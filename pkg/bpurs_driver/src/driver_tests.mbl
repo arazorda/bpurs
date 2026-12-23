@@ -1,0 +1,393 @@
+--- Comprehensive tests for `bpurs_driver`:
+--- 1. CLI argument parsing, GHC `+RTS ... -RTS` stripping, and Spago `1.0.6` `pursArgs`
+--- 2. Filesystem glob discovery (`**`, `*`, `?`, `[...]`), `--source-globs-file`, `-x`, bounded snapshots
+--- 3. Production credit-bounded deadlock-free two-stage DAG scheduler (stress & leak-free under ASan/TSan/UBSan)
+--- 4. Parallel `bpurs graph` parity (header-only, duplicate modules, `Prim`, `ModuleNotFound`, `CycleInModules`, `--json-errors`)
+--- 5. Parallel `bpurs parse-check` corpus runner (pass/fail counts, timing, per-file diagnostics & snippets)
+module bpurs_driver
+
+import std.sync (Shared)
+import std.sys (Fs, MemFs)
+import std.tasks (PoolTasks)
+
+-- =============================================================================
+-- 1. CLI Argument Parsing & `+RTS ... -RTS` Stripping Tests
+-- =============================================================================
+
+test "strip rts args removes blocks anywhere and honors --RTS sentinel" =
+  let raw : Vec str = [
+    "+RTS", "-N4", "-A32m", "-RTS",
+    "graph",
+    "+RTS", "-qg", "-RTS",
+    "--json-errors",
+    "--RTS",
+    "+RTS",
+    "src/**/*.purs"
+  ]
+  let cleaned = strip_rts_args(raw)
+  assert cleaned.len() == 4
+  assert cleaned[0] == "graph"
+  assert cleaned[1] == "--json-errors"
+  assert cleaned[2] == "+RTS"
+  assert cleaned[3] == "src/**/*.purs"
+
+  let unclosed = strip_rts_args(["compile", "A.purs", "+RTS", "-N2", "-s"])
+  assert unclosed.len() == 2
+  assert unclosed[0] == "compile"
+  assert unclosed[1] == "A.purs"
+
+test "cli parser accepts spago 1.0.6 pursArgs on both compile and graph" =
+  let graph_args : Vec str = [
+    "graph",
+    "+RTS", "-N2", "-RTS",
+    "--release",
+    "--fast-and-loose",
+    "--abi=tagged-str",
+    "--codegen", "corefn,docs,js,sourcemaps",
+    "-o", "out-dir",
+    "--json-errors",
+    "--comments",
+    "--no-prefix",
+    "--verbose-errors",
+    "--strict",
+    "--source-globs-file", "globs.txt",
+    "-x", "src/Excluded.purs",
+    "-j", "4",
+    "src/**/*.purs"
+  ]
+  let cmd = parse_cli_args(graph_args)?
+  case cmd of
+    .CmdGraph(f) ->
+      assert f.mode == .ModeRelease
+      assert f.fast_and_loose
+      assert f.abi == .AbiTaggedStr
+      assert f.codegen.corefn and f.codegen.docs and f.codegen.js and f.codegen.sourcemaps
+      assert f.output_dir == "out-dir"
+      assert f.json_errors and f.comments and f.no_prefix and f.verbose_errors and f.strict
+      assert f.source_globs_files.len() == 1 and f.source_globs_files[0] == "globs.txt"
+      assert f.exclude_files.len() == 1 and f.exclude_files[0] == "src/Excluded.purs"
+      assert f.jobs == 4
+      assert f.globs.len() == 1 and f.globs[0] == "src/**/*.purs"
+    _ -> assert false
+
+  let compile_args : Vec str = [
+    "compile", "--dev", "--abi", "tagged-int", "-g", "sourcemaps", "-p", "-c", "-v", "Main.purs"
+  ]
+  let ccmd = parse_cli_args(compile_args)?
+  case ccmd of
+    .CmdCompile(f) ->
+      assert f.mode == .ModeDev
+      assert f.abi == .AbiTaggedInt
+      -- sourcemaps implies js!
+      assert f.codegen.sourcemaps and f.codegen.js
+      assert not f.codegen.corefn and not f.codegen.docs
+      assert f.no_prefix and f.comments and f.verbose_errors
+      assert f.globs.len() == 1 and f.globs[0] == "Main.purs"
+    _ -> assert false
+
+test "cli parser handles --version and rejects invalid flags cleanly" =
+  let vcmd = parse_cli_args(["+RTS", "-N1", "-RTS", "--version"])?
+  assert vcmd is .CmdVersion
+
+  let bad_abi = try parse_cli_args(["compile", "--abi=bogus"])
+  assert bad_abi.is_err()
+
+  let bad_cg = try parse_cli_args(["compile", "--codegen=wasm"])
+  assert bad_cg.is_err()
+
+  let bad_opt = try parse_cli_args(["graph", "--definitely-unknown"])
+  assert bad_opt.is_err()
+
+-- =============================================================================
+-- 2. Filesystem Glob Discovery & Safe Bounded Snapshot Tests
+-- =============================================================================
+
+test "discover expands **, *, ?, [...] globs, globs file, excludes, and enforces size cap" =
+  provide MemFs
+    Fs.make_dir_all("proj/src/Data")?
+    Fs.make_dir_all("proj/test")?
+    std.sys.write_text("proj/src/Main.purs", "module Main where\n")?
+    std.sys.write_text("proj/src/Data/A1.purs", "module Data.A1 where\n")?
+    std.sys.write_text("proj/src/Data/A2.purs", "module Data.A2 where\n")?
+    std.sys.write_text("proj/src/Data/B9.purs", "module Data.B9 where\n")?
+    std.sys.write_text("proj/src/Excluded.purs", "module Excluded where\n")?
+    std.sys.write_text("proj/test/Test.purs", "module Test where\n")?
+    std.sys.write_text("proj/globs.txt", "\n  proj/src/**/*.purs  \n\"proj/src/Main.purs\"\n")?
+
+    let found = discover_source_files_sorted(
+      Vec.new(),
+      ["proj/globs.txt"],
+      ["proj/src/Excluded.purs", "proj/src/Data/B?.purs"]
+    )?
+    assert found.len() == 3
+    assert found[0] == "proj/src/Data/A1.purs"
+    assert found[1] == "proj/src/Data/A2.purs"
+    assert found[2] == "proj/src/Main.purs"
+
+    let class_only = expand_glob_pattern("proj/src/Data/[A][1-2].purs")
+    assert class_only.len() == 2
+    assert class_only[0] == "proj/src/Data/A1.purs"
+    assert class_only[1] == "proj/src/Data/A2.purs"
+
+    -- Bounded source snapshotting succeeds within cap and fails cleanly over cap.
+    let snap = snapshot_source_file("proj/src/Main.purs", 1024)?
+    assert snap.content == "module Main where\n"
+    assert snap.byte_len == 18
+
+    let too_big = try snapshot_source_file("proj/src/Main.purs", 4)
+    assert too_big.is_err()
+
+-- =============================================================================
+-- 3. Production Credit-Bounded Deadlock-Free Scheduler Stress Tests
+-- =============================================================================
+
+def test_stage_a_ok(mod_id : u32, deps : [Shared DriverIface]) -> StageAOutcome =
+  let acc : u64 = mod_id.to_u64() * 31 + 7
+  loop go(i : u64 = 0) =
+    if i < deps.len then
+      let h = Shared.with(deps[i]) \iface -> iface.semantic_hash
+      acc += h
+      go(i + 1)
+  .OkStageA {
+    iface = DriverIface {
+      mod_id,
+      stage = 0u8,
+      semantic_hash = acc,
+      opt_hash = 0,
+      payload_bytes = [mod_id.to_u8(), 1u8, 2u8, 3u8]
+    },
+    elab = DriverElabPayload {
+      mod_id,
+      bytes = 64,
+      payload = [10u8, 20u8, 30u8]
+    }
+  }
+
+def test_stage_b_ok(
+  mod_id : u32,
+  deps : [Shared DriverIface],
+  elab : Option DriverElabPayload,
+  was_spilled : bool
+) -> StageBOutcome =
+  let acc : u64 = mod_id.to_u64() * 17 + (if was_spilled then 99 else 1)
+  case elab of
+    .Some(e) -> acc += e.bytes
+    .None    -> ()
+  loop go(i : u64 = 0) =
+    if i < deps.len then
+      let h = Shared.with(deps[i]) \iface -> iface.semantic_hash + iface.opt_hash
+      acc += h
+      go(i + 1)
+  .OkStageB {
+    iface = DriverIface {
+      mod_id,
+      stage = 1u8,
+      semantic_hash = acc,
+      opt_hash = acc + 1,
+      payload_bytes = [mod_id.to_u8(), 9u8]
+    }
+  }
+
+def test_stage_a_fail_on_mod3(mod_id : u32, deps : [Shared DriverIface]) -> StageAOutcome =
+  if mod_id == 3u32 then
+    .ErrStageA(DriverWorkerError {
+      mod_id,
+      stage = .StageA,
+      code = 2001u32,
+      message = "injected failure on module 3"
+    })
+  else
+    test_stage_a_ok(mod_id, deps)
+
+test "scheduler preserves hard credit invariant on 1-worker cap-1 and long ready list" =
+  provide PoolTasks
+    -- Case 1: 1 worker, cap 1, 12-module chain with Stage A + Stage B.
+    let chain : Vec DagModuleSpec = Vec.new()
+    loop mk_chain(i : u32 = 0) =
+      if i < 12u32 then
+        let deps : Vec u32 = if i == 0u32 then Vec.new() else [i - 1u32]
+        chain.push(DagModuleSpec {
+          mod_id = i,
+          deps = move deps,
+          stage_a_bytes = 64,
+          elab_bytes = 32,
+          stage_b_bytes = 64,
+          needs_stage_b = true
+        })
+        mk_chain(i + 1u32)
+    let cfg1 = DriverSchedulerConfig {
+      workers = 1,
+      work_cap = 1,
+      results_cap = 1,
+      max_active_bytes = 512,
+      spill_threshold_bytes = 0,
+      fail_fast = true
+    }
+    let r1 = run_dag_scheduler(chain.view_of(), cfg1, test_stage_a_ok, test_stage_b_ok)
+    assert r1.stage_a_completed == 12
+    assert r1.stage_b_completed == 12
+    assert r1.committed_modules.len() == 12
+    assert r1.max_in_flight <= 1
+    assert r1.final_in_flight == 0
+    assert r1.final_reserved_bytes == 0
+    assert r1.final_live_ifaces == 0
+    assert r1.final_live_elabs == 0
+    assert not r1.credit_invariant_violated
+    assert not r1.stuck_invariant_violated
+
+    -- Case 2: Long ready list (80 independent modules, 4 workers, cap 4) — no deadlock!
+    let wide : Vec DagModuleSpec = Vec.new()
+    loop mk_wide(i : u32 = 0) =
+      if i < 80u32 then
+        wide.push(DagModuleSpec {
+          mod_id = i,
+          deps = Vec.new(),
+          stage_a_bytes = 32,
+          elab_bytes = 16,
+          stage_b_bytes = 32,
+          needs_stage_b = true
+        })
+        mk_wide(i + 1u32)
+    let cfg2 = DriverSchedulerConfig {
+      workers = 4,
+      work_cap = 4,
+      results_cap = 4,
+      max_active_bytes = 4096,
+      spill_threshold_bytes = 0,
+      fail_fast = true
+    }
+    let r2 = run_dag_scheduler(wide.view_of(), cfg2, test_stage_a_ok, test_stage_b_ok)
+    assert r2.stage_a_completed == 80
+    assert r2.stage_b_completed == 80
+    assert r2.committed_modules.len() == 80
+    assert r2.max_in_flight <= 4
+    assert r2.final_in_flight == 0
+    assert r2.final_reserved_bytes == 0
+    assert r2.final_live_ifaces == 0
+    assert r2.final_live_elabs == 0
+    assert not r2.credit_invariant_violated
+    assert not r2.stuck_invariant_violated
+
+test "scheduler handles Stage B byte-pressure deadlock freedom, oversized Stage A, and fail-fast partial commit" =
+  provide PoolTasks
+    -- Case 1: Tight byte budget forcing Elaborated IR spilling + Stage B admission under pressure.
+    let specs : Vec DagModuleSpec = [
+      DagModuleSpec { mod_id = 0u32, deps = Vec.new(), stage_a_bytes = 100, elab_bytes = 80, stage_b_bytes = 250, needs_stage_b = true },
+      DagModuleSpec { mod_id = 1u32, deps = [0u32], stage_a_bytes = 100, elab_bytes = 80, stage_b_bytes = 100, needs_stage_b = true },
+      DagModuleSpec { mod_id = 2u32, deps = [0u32], stage_a_bytes = 100, elab_bytes = 80, stage_b_bytes = 100, needs_stage_b = true },
+      DagModuleSpec { mod_id = 3u32, deps = [1u32, 2u32], stage_a_bytes = 300, elab_bytes = 80, stage_b_bytes = 100, needs_stage_b = true }
+    ]
+    let cfg = DriverSchedulerConfig {
+      workers = 2,
+      work_cap = 4,
+      results_cap = 4,
+      max_active_bytes = 200,
+      spill_threshold_bytes = 150,
+      fail_fast = true
+    }
+    let rep = run_dag_scheduler(specs.view_of(), cfg, test_stage_a_ok, test_stage_b_ok)
+    assert rep.stage_a_completed == 4
+    assert rep.stage_b_completed == 4
+    assert rep.oversized_a_completed == 1
+    assert rep.stage_b_admitted_under_pressure >= 1
+    assert rep.final_in_flight == 0
+    assert rep.final_reserved_bytes == 0
+    assert rep.final_live_ifaces == 0
+    assert rep.final_live_elabs == 0
+    assert not rep.credit_invariant_violated
+    assert not rep.stuck_invariant_violated
+
+    -- Case 2: Fail-fast on mod 3 cancels remaining work, commits succeeded roots, leaks zero handles.
+    let fail_specs : Vec DagModuleSpec = [
+      DagModuleSpec { mod_id = 0u32, deps = Vec.new(), stage_a_bytes = 32, elab_bytes = 16, stage_b_bytes = 32, needs_stage_b = false },
+      DagModuleSpec { mod_id = 1u32, deps = Vec.new(), stage_a_bytes = 32, elab_bytes = 16, stage_b_bytes = 32, needs_stage_b = false },
+      DagModuleSpec { mod_id = 2u32, deps = [0u32], stage_a_bytes = 32, elab_bytes = 16, stage_b_bytes = 32, needs_stage_b = false },
+      DagModuleSpec { mod_id = 3u32, deps = [0u32], stage_a_bytes = 32, elab_bytes = 16, stage_b_bytes = 32, needs_stage_b = false },
+      DagModuleSpec { mod_id = 4u32, deps = [3u32], stage_a_bytes = 32, elab_bytes = 16, stage_b_bytes = 32, needs_stage_b = false }
+    ]
+    let frep = run_dag_scheduler(fail_specs.view_of(), cfg, test_stage_a_fail_on_mod3, test_stage_b_ok)
+    assert frep.cancelled
+    assert frep.errors.len() == 1
+    assert frep.errors[0].mod_id == 3u32
+    assert frep.committed_modules.len() >= 1
+    assert frep.final_in_flight == 0
+    assert frep.final_reserved_bytes == 0
+    assert frep.final_live_ifaces == 0
+    assert frep.final_live_elabs == 0
+
+test "check depth budget fails cleanly before recursing" =
+  let ok = try check_depth_budget("driver_test", 10u32, 64u32)
+  assert ok.is_ok()
+  let bad = try check_depth_budget("driver_test", 64u32, 64u32)
+  assert bad.is_err()
+
+-- =============================================================================
+-- 4. Parallel `graph` & `parse-check` End-to-End Tests
+-- =============================================================================
+
+test "execute graph handles header-only body errors, Prim stripping, duplicates, missing modules, and cycles" =
+  provide std.sys.Host, PoolTasks
+    let tmp = std.test.TempDir.with_prefix("bpurs_drv_graph_")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+
+    -- 1. Valid DAG + body syntax error + Prim imports
+    std.sys.write_text("${root}/A.purs", "module A where\nimport Prim\nimport Prim.Row as R\nimport B\nbroken = case 1 of\n  -> -> (((\n")?
+    std.sys.write_text("${root}/B.purs", "module B where\nx = 1\n")?
+    let f1 = CommonFlags.default()
+    f1.globs = ["${root}/A.purs", "${root}/B.purs"]
+    f1.json_errors = true
+    let g1 = execute_graph(f1)
+    assert g1.exit_code == 0u8
+    assert g1.module_count == 2
+    let out1 = g1.stdout_bytes.to_str() ?? ""
+    let err1 = g1.stderr_bytes.to_str() ?? ""
+    assert out1.contains("\"A\":{\"depends\":[\"B\"]")
+    assert out1.contains("\"B\":{\"depends\":[]")
+    assert not out1.contains("Prim")
+    assert err1 == "{\"warnings\":[],\"errors\":[]}\n"
+
+    -- 2. Duplicate module: last file wins (`rc = 0`)
+    std.sys.write_text("${root}/Dup1.purs", "module Dup where\n")?
+    std.sys.write_text("${root}/Dup2.purs", "module Dup where\n")?
+    let f2 = CommonFlags.default()
+    f2.globs = ["${root}/Dup1.purs", "${root}/Dup2.purs"]
+    f2.json_errors = true
+    let g2 = execute_graph(f2)
+    assert g2.exit_code == 0u8
+    let out2 = g2.stdout_bytes.to_str() ?? ""
+    assert out2.contains("Dup2.purs")
+    assert not out2.contains("Dup1.purs")
+
+    -- 3. CycleInModules (`rc = 1`, empty stdout, JSON error on stderr)
+    std.sys.write_text("${root}/CycA.purs", "module CycA where\nimport CycB\n")?
+    std.sys.write_text("${root}/CycB.purs", "module CycB where\nimport CycA\n")?
+    let f3 = CommonFlags.default()
+    f3.globs = ["${root}/CycA.purs", "${root}/CycB.purs"]
+    f3.json_errors = true
+    let g3 = execute_graph(f3)
+    assert g3.exit_code == 1u8
+    assert g3.stdout_bytes.is_empty()
+    let err3 = g3.stderr_bytes.to_str() ?? ""
+    assert err3.contains("\"errorCode\":\"CycleInModules\"")
+    assert err3.contains("CycA") and err3.contains("CycB")
+
+    -- 4. ModuleNotFound (`rc = 1`)
+    std.sys.write_text("${root}/Miss.purs", "module Miss where\nimport NoSuchMod\n")?
+    let f4 = CommonFlags.default()
+    f4.globs = ["${root}/Miss.purs"]
+    f4.json_errors = true
+    let g4 = execute_graph(f4)
+    assert g4.exit_code == 1u8
+    assert g4.stdout_bytes.is_empty()
+    let err4 = g4.stderr_bytes.to_str() ?? ""
+    assert err4.contains("\"errorCode\":\"ModuleNotFound\"")
+
+    -- 5. Parallel `parse-check` reports exact pass/fail counts and line/snippet diagnostics
+    let pc = execute_parse_check(["${root}/A.purs", "${root}/B.purs"], 2, true)
+    assert pc.total_files == 2
+    assert pc.passed_files == 1
+    assert pc.failed_files == 1
+    assert pc.failures.len() == 1
+    assert pc.failures[0].path.ends_with("A.purs")
+    assert not pc.failures[0].errors.is_empty()

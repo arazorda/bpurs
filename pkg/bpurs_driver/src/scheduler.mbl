@@ -1,0 +1,807 @@
+--- Production Credit-Bounded Deadlock-Free Scheduler & Two-Stage DAG Driver
+--- (graduated from `spikes/scheduler_stress/src/scheduler.mbl`; PLAN.md §4.1, §4.2, §4.3, §4.6).
+---
+--- Hard invariants upheld on every run:
+--- 1. Strict credit invariant: `in_flight <= results.capacity` at all times. When zero credit
+---    remains, the coordinator MUST `recv` from `results` and NEVER `send` to `work`, so
+---    workers never deadlock sending a result.
+--- 2. Stage B earliest-admission deadlock freedom: always admits the topologically earliest
+---    pending Stage B job (`active_stage_b == 0`) regardless of `max_active_bytes`, spilling
+---    furthest-downstream waiting Elaborated IRs when active bytes exceed `spill_threshold_bytes`.
+--- 3. Oversized Stage A exclusivity: a single Stage A job exceeding `max_active_bytes` runs
+---    exclusively once `ready_b.is_empty() and active_stage_b == 0 and reserved_bytes == 0`.
+--- 4. Clean cancellation & partial-success commit: sets `Atomic bool`, closes `work`, drains
+---    queued `work` + in-flight `results` releasing every linear `Shared` & byte reservation,
+---    commits all modules that succeeded, and joins every forked `Task` handle.
+module bpurs_driver
+
+import std.sync (Atomic, Channel, ChannelClosed, Shared)
+import std.tasks (NoError, Task, Tasks)
+
+import bpurs_base (FullSpan, InternalError)
+
+const NO_SLOT : u64 = 18446744073709551615
+
+--- Pre-recursion nesting depth guard (PLAN.md §2.2 rule 3 & §4.6).
+--- Checks `depth >= max_depth` BEFORE recursing so pathological inputs produce a typed
+--- `InternalError` rather than a worker SIGBUS / stack overflow trap.
+pub def check_depth_budget(
+  component : str,
+  depth : u32,
+  max_depth : u32,
+  span : Option FullSpan = .None
+)
+  fails InternalError =
+  if depth >= max_depth then
+    fail InternalError.new(
+      component,
+      "Recursion depth budget exceeded (${depth} >= ${max_depth})",
+      span
+    )
+
+-- =============================================================================
+-- Two-Stage DAG Scheduler Types (Stage A Semantic + Stage B Opt/Emit)
+-- =============================================================================
+
+--- Build stage for two-stage readiness (PLAN.md §4.1).
+pub data BuildStage
+  = StageA
+  | StageB
+  deriving Copy, Eq
+
+--- Compact promoted module interface shared across workers via `Shared DriverIface`.
+pub record DriverIface
+  pub mod_id        : u32
+  pub stage         : u8
+  pub semantic_hash : u64
+  pub opt_hash      : u64
+  pub payload_bytes : Vec u8
+
+--- Heap-backed Elaborated IR payload retained between Stage A and Stage B.
+pub record DriverElabPayload
+  pub mod_id  : u32
+  pub bytes   : u64
+  pub payload : Vec u8
+
+--- Typed worker failure routed cleanly through results (never traps/panics).
+pub record DriverWorkerError
+  pub mod_id  : u32
+  pub stage   : BuildStage
+  pub code    : u32
+  pub message : str
+
+--- Input DAG node specification for one module in the two-stage scheduler.
+pub record DagModuleSpec
+  pub mod_id        : u32
+  pub deps          : Vec u32
+  pub stage_a_bytes : u64
+  pub elab_bytes    : u64
+  pub stage_b_bytes : u64
+  pub needs_stage_b : bool
+
+--- Production scheduler configuration.
+pub record DriverSchedulerConfig
+  pub workers : u64 = 4
+  pub work_cap : u64 = 8
+  pub results_cap : u64 = 8
+  pub max_active_bytes : u64 = 67108864
+  pub spill_threshold_bytes : u64 = 0
+  pub fail_fast : bool = true
+  deriving Copy
+
+pub def DriverSchedulerConfig.for_workers(workers : u64) -> DriverSchedulerConfig =
+  let w = if workers == 0 then 1 else workers
+  let cap = if w * 2 < 4 then 4 else w * 2
+  DriverSchedulerConfig {
+    workers = w,
+    work_cap = cap,
+    results_cap = cap,
+    max_active_bytes = 67108864,
+    spill_threshold_bytes = 0,
+    fail_fast = true
+  }
+
+--- Stage A handler return payload.
+pub data StageAOutcome
+  = OkStageA { iface : DriverIface, elab : DriverElabPayload }
+  | ErrStageA DriverWorkerError
+
+--- Stage B handler return payload.
+pub data StageBOutcome
+  = OkStageB { iface : DriverIface }
+  | ErrStageB DriverWorkerError
+
+--- Summary report produced by `run_dag_scheduler`.
+pub record DagBuildReport
+  pub total_modules : u64
+  pub stage_a_completed : u64
+  pub stage_b_completed : u64
+  pub committed_modules : Vec u32
+  pub errors : Vec DriverWorkerError
+  pub cancelled : bool
+  pub cancelled_jobs : u64
+  pub drained_work_jobs : u64
+  pub spilled_elabs : u64
+  pub max_in_flight : u64
+  pub max_reserved_bytes : u64
+  pub final_in_flight : u64
+  pub final_reserved_bytes : u64
+  pub final_live_ifaces : u64
+  pub final_live_elabs : u64
+  pub oversized_a_completed : u64
+  pub stage_b_admitted_under_pressure : u64
+  pub credit_invariant_violated : bool
+  pub stuck_invariant_violated : bool
+
+linear record DagJob
+  mod_id         : u32
+  stage          : BuildStage
+  reserved_bytes : u64
+  elab_bytes     : u64
+  dep_ifaces     : Vec (Shared DriverIface)
+  elab           : Option DriverElabPayload
+  was_spilled    : bool
+  is_oversized_a : bool
+
+linear data DagJobOutcome
+  = JobStageAOk { iface : Shared DriverIface, elab : DriverElabPayload }
+  | JobStageBOk { iface : Shared DriverIface }
+  | JobFailed { err : DriverWorkerError }
+  | JobCancelled
+
+linear record DagJobResult
+  mod_id         : u32
+  stage          : BuildStage
+  reserved_bytes : u64
+  is_oversized_a : bool
+  outcome        : DagJobOutcome
+
+def alloc_shared_iface(move iface : DriverIface, live_ifaces : Atomic u64) -> Shared DriverIface =
+  let _ = live_ifaces.fetch_add(1, .AcqRel)
+  Shared.new(move iface)
+
+def release_driver_iface(move s : Shared DriverIface, live_ifaces : Atomic u64) =
+  Shared.release_with(move s) \(move _iface) ->
+    let _ = live_ifaces.fetch_sub(1, .AcqRel)
+
+def release_driver_iface_vec(move xs : Vec (Shared DriverIface), live_ifaces : Atomic u64) =
+  Vec.drain_with(move xs) \(move s) ->
+    release_driver_iface(move s, live_ifaces)
+
+def drop_driver_elab(move _e : DriverElabPayload, live_elabs : Atomic u64) =
+  let _ = live_elabs.fetch_sub(1, .AcqRel)
+
+def drop_opt_driver_elab(move opt : Option DriverElabPayload, live_elabs : Atomic u64) =
+  case move opt of
+    .Some(e) -> drop_driver_elab(move e, live_elabs)
+    .None    -> ()
+
+def dispose_dag_job(move job : DagJob, live_ifaces : Atomic u64, live_elabs : Atomic u64) =
+  let DagJob { dep_ifaces, elab, .. } = move job
+  release_driver_iface_vec(move dep_ifaces, live_ifaces)
+  drop_opt_driver_elab(move elab, live_elabs)
+
+def dispose_dag_result(move res : DagJobResult, live_ifaces : Atomic u64, live_elabs : Atomic u64) =
+  let DagJobResult { outcome, .. } = move res
+  case move outcome of
+    .JobStageAOk { iface, elab } ->
+      release_driver_iface(move iface, live_ifaces)
+      drop_driver_elab(move elab, live_elabs)
+    .JobStageBOk { iface } ->
+      release_driver_iface(move iface, live_ifaces)
+    .JobFailed { .. } -> ()
+    .JobCancelled     -> ()
+
+--- Computes deterministic topological rank (`0..n-1`) and reverse adjacency lists.
+def compute_dag_ranks(specs : [DagModuleSpec]) -> (Vec u32, Vec (Vec u32)) =
+  let n = specs.len
+  let dependents : Vec (Vec u32) = Vec.with_capacity(n)
+  let indeg : Vec u32 = Vec.with_capacity(n)
+  let ranks : Vec u32 = Vec.with_capacity(n)
+  loop init(i : u64 = 0) =
+    if i < n then
+      dependents.push([])
+      indeg.push(0)
+      ranks.push(0)
+      init(i + 1)
+  loop edges(i : u64 = 0) =
+    if i < n then
+      let deps = specs[i].deps.view_of()
+      indeg[i] = deps.len.to_u32()
+      loop inner(j : u64 = 0) =
+        if j < deps.len then
+          let d = deps[j].to_u64()
+          dependents[d].push(i.to_u32())
+          inner(j + 1)
+      edges(i + 1)
+  let queue : Vec u32 = Vec.with_capacity(n)
+  loop roots(i : u64 = 0) =
+    if i < n then
+      if indeg[i] == 0 then queue.push(i.to_u32())
+      roots(i + 1)
+  let head : u64 = 0
+  let next_rank : u32 = 0
+  while head < queue.len()
+    let u = queue[head]
+    head += 1
+    ranks[u.to_u64()] = next_rank
+    next_rank += 1
+    let kids = dependents[u.to_u64()].view_of()
+    loop k(j : u64 = 0) =
+      if j < kids.len then
+        let v = kids[j].to_u64()
+        indeg[v] -= 1
+        if indeg[v] == 0 then queue.push(v.to_u32())
+        k(j + 1)
+  assert next_rank.to_u64() == n
+  (move ranks, move dependents)
+
+def swap_remove_u32(mut v : Vec u32, idx : u64) -> u32 =
+  let last = v.len() - 1
+  let val = v[idx]
+  if idx != last then
+    v[idx] = v[last]
+  let _ = v.pop() ?? 0
+  val
+
+def find_min_rank_idx(ready : Vec u32, ranks : Vec u32) -> u64 =
+  let best_idx : u64 = 0
+  let best_rank : u32 = ranks[ready[0].to_u64()]
+  loop go(i : u64 = 1) =
+    if i >= ready.len() then best_idx
+    else
+      let r = ranks[ready[i].to_u64()]
+      if r < best_rank then
+        best_idx = i
+        best_rank = r
+      go(i + 1)
+
+def find_fitting_stage_a(
+  ready_a : Vec u32,
+  specs : [DagModuleSpec],
+  ranks : Vec u32,
+  reserved_bytes : u64,
+  max_active_bytes : u64
+) -> u64 =
+  let best_idx : u64 = NO_SLOT
+  let best_rank : u32 = 4294967295
+  loop go(i : u64 = 0) =
+    if i >= ready_a.len() then best_idx
+    else
+      let m = ready_a[i].to_u64()
+      let req = specs[m].stage_a_bytes
+      if req <= max_active_bytes and reserved_bytes + req <= max_active_bytes then
+        let r = ranks[m]
+        if best_idx == NO_SLOT or r < best_rank then
+          best_idx = i
+          best_rank = r
+      go(i + 1)
+
+def find_oversized_stage_a(
+  ready_a : Vec u32,
+  specs : [DagModuleSpec],
+  ranks : Vec u32,
+  max_active_bytes : u64
+) -> u64 =
+  let best_idx : u64 = NO_SLOT
+  let best_rank : u32 = 4294967295
+  loop go(i : u64 = 0) =
+    if i >= ready_a.len() then best_idx
+    else
+      let m = ready_a[i].to_u64()
+      if specs[m].stage_a_bytes > max_active_bytes then
+        let r = ranks[m]
+        if best_idx == NO_SLOT or r < best_rank then
+          best_idx = i
+          best_rank = r
+      go(i + 1)
+
+def find_spill_victim(
+  held_elabs : Vec (Option DriverElabPayload),
+  ranks : Vec u32,
+  protected_mod : u64
+) -> u64 =
+  let best_mod : u64 = NO_SLOT
+  let best_rank : u32 = 0
+  loop go(m : u64 = 0) =
+    if m >= held_elabs.len() then best_mod
+    else
+      if m != protected_mod and held_elabs[m].is_some() then
+        let r = ranks[m]
+        if best_mod == NO_SLOT or r > best_rank then
+          best_mod = m
+          best_rank = r
+      go(m + 1)
+
+def share_stage_a_deps(
+  deps : [u32],
+  sem_ifaces : Vec (Shared DriverIface),
+  sem_slot : Vec u64
+) -> Vec (Shared DriverIface) =
+  let out : Vec (Shared DriverIface) = Vec.new_linear()
+  let view = Vec.view_linear(sem_ifaces)
+  loop go(i : u64 = 0) =
+    if i < deps.len then
+      let d = deps[i].to_u64()
+      let slot = sem_slot[d]
+      if slot != NO_SLOT then
+        Vec.push_linear(mut out, Shared.share(view[slot]))
+      go(i + 1)
+  out
+
+def share_stage_b_deps(
+  mod_id : u64,
+  deps : [u32],
+  sem_ifaces : Vec (Shared DriverIface),
+  sem_slot : Vec u64,
+  opt_ifaces : Vec (Shared DriverIface),
+  opt_slot : Vec u64
+) -> Vec (Shared DriverIface) =
+  let out : Vec (Shared DriverIface) = Vec.new_linear()
+  let sem_view = Vec.view_linear(sem_ifaces)
+  let opt_view = Vec.view_linear(opt_ifaces)
+  let self_slot = sem_slot[mod_id]
+  if self_slot != NO_SLOT then
+    Vec.push_linear(mut out, Shared.share(sem_view[self_slot]))
+  loop go(i : u64 = 0) =
+    if i < deps.len then
+      let d = deps[i].to_u64()
+      let os = opt_slot[d]
+      if os != NO_SLOT then
+        Vec.push_linear(mut out, Shared.share(opt_view[os]))
+      else
+        let ss = sem_slot[d]
+        if ss != NO_SLOT then
+          Vec.push_linear(mut out, Shared.share(sem_view[ss]))
+      go(i + 1)
+  out
+
+def dag_worker_loop(
+  work : Channel DagJob,
+  results : Channel DagJobResult,
+  cancelled : Atomic bool,
+  live_ifaces : Atomic u64,
+  live_elabs : Atomic u64,
+  run_stage_a : fn (u32, [Shared DriverIface]) -> StageAOutcome,
+  run_stage_b : fn (u32, [Shared DriverIface], Option DriverElabPayload, bool) -> StageBOutcome
+) =
+  loop
+    let job_res = try work.recv()
+    case job_res of
+      .Err(ChannelClosed { .. }) -> break
+      .Ok(job) ->
+        let DagJob { mod_id, stage, reserved_bytes, dep_ifaces, elab, was_spilled, is_oversized_a, .. } = move job
+        let outcome : DagJobOutcome =
+          if cancelled.load(.Acquire) then
+            release_driver_iface_vec(move dep_ifaces, live_ifaces)
+            drop_opt_driver_elab(move elab, live_elabs)
+            .JobCancelled
+          else
+            case stage of
+              .StageA ->
+                drop_opt_driver_elab(move elab, live_elabs)
+                let a_res = run_stage_a(mod_id, Vec.view_linear(dep_ifaces))
+                release_driver_iface_vec(move dep_ifaces, live_ifaces)
+                if cancelled.load(.Acquire) then
+                  .JobCancelled
+                else
+                  case move a_res of
+                    .OkStageA { iface, elab = out_elab } ->
+                      let shared = alloc_shared_iface(move iface, live_ifaces)
+                      let _ = live_elabs.fetch_add(1, .AcqRel)
+                      .JobStageAOk { iface = move shared, elab = move out_elab }
+                    .ErrStageA(err) ->
+                      .JobFailed { err }
+              .StageB ->
+                let had_elab = elab.is_some()
+                let b_res = run_stage_b(mod_id, Vec.view_linear(dep_ifaces), elab, was_spilled)
+                if had_elab then
+                  let _ = live_elabs.fetch_sub(1, .AcqRel)
+                release_driver_iface_vec(move dep_ifaces, live_ifaces)
+                if cancelled.load(.Acquire) then
+                  .JobCancelled
+                else
+                  case move b_res of
+                    .OkStageB { iface } ->
+                      let shared = alloc_shared_iface(move iface, live_ifaces)
+                      .JobStageBOk { iface = move shared }
+                    .ErrStageB(err) ->
+                      .JobFailed { err }
+        let res = DagJobResult {
+          mod_id,
+          stage,
+          reserved_bytes,
+          is_oversized_a,
+          outcome = move outcome
+        }
+        case results.send(move res) of
+          .Ok(_) -> ()
+          .Err(.Closed { item }) | .Err(.Full { item }) ->
+            dispose_dag_result(move item, live_ifaces, live_elabs)
+
+--- Execute a two-stage (Stage A + Stage B) module DAG on the production credit-bounded
+--- deadlock-free scheduler (PLAN.md §4.1, §4.2, §4.3).
+pub def run_dag_scheduler(
+  specs : [DagModuleSpec],
+  config : DriverSchedulerConfig,
+  run_stage_a : fn (u32, [Shared DriverIface]) -> StageAOutcome,
+  run_stage_b : fn (u32, [Shared DriverIface], Option DriverElabPayload, bool) -> StageBOutcome
+) -> DagBuildReport
+  needs Tasks =
+  assert config.workers >= 1
+  assert config.work_cap >= 1
+  assert config.results_cap >= 1
+  assert config.max_active_bytes >= 1
+
+  let n = specs.len
+  let (ranks, dependents) = compute_dag_ranks(specs)
+
+  let stage_a_rem_deps : Vec u32 = Vec.with_capacity(n)
+  let stage_b_rem_deps : Vec u32 = Vec.with_capacity(n)
+  let stage_a_done : Vec bool = Vec.with_capacity(n)
+  let sem_slot : Vec u64 = Vec.with_capacity(n)
+  let opt_slot : Vec u64 = Vec.with_capacity(n)
+  let held_elabs : Vec (Option DriverElabPayload) = Vec.with_capacity(n)
+  let elab_reserved : Vec u64 = Vec.with_capacity(n)
+  let elab_spilled : Vec bool = Vec.with_capacity(n)
+  let ready_a : Vec u32 = Vec.with_capacity(n)
+  let ready_b : Vec u32 = Vec.with_capacity(n)
+
+  let remaining_jobs : u64 = 0
+  loop init_mod(m : u64 = 0) =
+    if m < n then
+      let deps = specs[m].deps.view_of()
+      let a_deps = deps.len.to_u32()
+      let b_deps : u32 = 0
+      loop count_b(j : u64 = 0) =
+        if j < deps.len then
+          if specs[deps[j].to_u64()].needs_stage_b then b_deps += 1
+          count_b(j + 1)
+      stage_a_rem_deps.push(a_deps)
+      stage_b_rem_deps.push(b_deps)
+      stage_a_done.push(false)
+      sem_slot.push(NO_SLOT)
+      opt_slot.push(NO_SLOT)
+      held_elabs.push(.None)
+      elab_reserved.push(0)
+      elab_spilled.push(false)
+      remaining_jobs += 1
+      if specs[m].needs_stage_b then remaining_jobs += 1
+      if a_deps == 0 then ready_a.push(m.to_u32())
+      init_mod(m + 1)
+
+  let sem_ifaces : Vec (Shared DriverIface) = Vec.new_linear()
+  let opt_ifaces : Vec (Shared DriverIface) = Vec.new_linear()
+  let committed_modules : Vec u32 = Vec.with_capacity(n)
+  let errors : Vec DriverWorkerError = Vec.new()
+
+  let work : Channel DagJob = Channel.new(config.work_cap)
+  let results : Channel DagJobResult = Channel.new(config.results_cap)
+
+  let cancelled : Atomic bool = Atomic.new(false)
+  let live_ifaces : Atomic u64 = Atomic.new(0)
+  let live_elabs : Atomic u64 = Atomic.new(0)
+
+  let spill_threshold : u64 =
+    if config.spill_threshold_bytes == 0 then config.max_active_bytes else config.spill_threshold_bytes
+
+  let in_flight : u64 = 0
+  let reserved_bytes : u64 = 0
+  let max_in_flight : u64 = 0
+  let max_reserved_bytes : u64 = 0
+  let active_stage_b : u64 = 0
+  let oversized_a_running : bool = false
+  let oversized_a_completed : u64 = 0
+  let stage_a_completed : u64 = 0
+  let stage_b_completed : u64 = 0
+  let cancelled_jobs : u64 = 0
+  let drained_work_jobs : u64 = 0
+  let spilled_elabs : u64 = 0
+  let stage_b_admitted_under_pressure : u64 = 0
+  let credit_invariant_violated : bool = false
+  let stuck_invariant_violated : bool = false
+  let aborting : bool = false
+
+  scope
+    let worker_handles : Vec (Task () NoError) = Vec.new_linear()
+    loop spawn_w(w : u64 = 0) =
+      if w < config.workers then
+        let h = fork dag_worker_loop(
+          work,
+          results,
+          cancelled,
+          live_ifaces,
+          live_elabs,
+          run_stage_a,
+          run_stage_b
+        )
+        Vec.push_linear(mut worker_handles, move h)
+        spawn_w(w + 1)
+
+    while remaining_jobs > 0 and not aborting
+      -- 1. Spill furthest-downstream waiting Elaborated IRs if active bytes exceed threshold.
+      let protected_b : u64 =
+        if not ready_b.is_empty() then ready_b[find_min_rank_idx(ready_b, ranks)].to_u64()
+        else NO_SLOT
+      while reserved_bytes > spill_threshold
+        let victim = find_spill_victim(held_elabs, ranks, protected_b)
+        if victim == NO_SLOT then break
+        let old_elab = Vec.replace(mut held_elabs, victim, .None) ?? .None
+        drop_opt_driver_elab(move old_elab, live_elabs)
+        reserved_bytes -= elab_reserved[victim]
+        elab_reserved[victim] = 0
+        elab_spilled[victim] = true
+        spilled_elabs += 1
+
+      -- 2. Dispatch phase: strictly enforce credit invariant `in_flight < config.results_cap`.
+      while in_flight < config.results_cap and not aborting and not oversized_a_running
+        let dispatched_any = false
+
+        -- Prefer topologically earliest Stage B job (guarantees deadlock freedom under byte pressure).
+        if not ready_b.is_empty() then
+          let best_b_idx = find_min_rank_idx(ready_b, ranks)
+          let m = ready_b[best_b_idx].to_u64()
+          let cur_elab_res = elab_reserved[m]
+          let b_bytes = specs[m].stage_b_bytes
+          let projected = reserved_bytes - cur_elab_res + b_bytes
+          let can_admit_b = active_stage_b == 0 or projected <= config.max_active_bytes
+          if can_admit_b then
+            let dep_ifaces = share_stage_b_deps(
+              m,
+              specs[m].deps.view_of(),
+              sem_ifaces,
+              sem_slot,
+              opt_ifaces,
+              opt_slot
+            )
+            let taken_elab = Vec.replace(mut held_elabs, m, .None) ?? .None
+            let was_spilled = elab_spilled[m]
+            let under_pressure = projected > config.max_active_bytes
+            reserved_bytes = projected
+            elab_reserved[m] = 0
+            let job = DagJob {
+              mod_id = m.to_u32(),
+              stage = .StageB,
+              reserved_bytes = b_bytes,
+              elab_bytes = 0,
+              dep_ifaces = move dep_ifaces,
+              elab = move taken_elab,
+              was_spilled,
+              is_oversized_a = false
+            }
+            case work.try_send(move job) of
+              .Ok(_) ->
+                let _ = swap_remove_u32(mut ready_b, best_b_idx)
+                in_flight += 1
+                active_stage_b += 1
+                if in_flight > max_in_flight then max_in_flight = in_flight
+                if reserved_bytes > max_reserved_bytes then max_reserved_bytes = reserved_bytes
+                if under_pressure then stage_b_admitted_under_pressure += 1
+                dispatched_any = true
+              .Err(.Full { item }) | .Err(.Closed { item }) ->
+                let DagJob { dep_ifaces = back_deps, elab = back_elab, .. } = move item
+                release_driver_iface_vec(move back_deps, live_ifaces)
+                let old_none = Vec.replace(mut held_elabs, m, move back_elab) ?? .None
+                drop_opt_driver_elab(move old_none, live_elabs)
+                reserved_bytes = reserved_bytes - b_bytes + cur_elab_res
+                elab_reserved[m] = cur_elab_res
+                break
+
+        -- Otherwise admit Stage A (normal fitting job, or exclusive oversized Stage A when quiescent).
+        if not dispatched_any and not ready_a.is_empty() then
+          let norm_idx = find_fitting_stage_a(ready_a, specs, ranks, reserved_bytes, config.max_active_bytes)
+          let chosen_idx : u64 = NO_SLOT
+          let is_oversized = false
+          if norm_idx != NO_SLOT then
+            chosen_idx = norm_idx
+          else if ready_b.is_empty() and active_stage_b == 0 and reserved_bytes == 0 and in_flight == 0 then
+            let over_idx = find_oversized_stage_a(ready_a, specs, ranks, config.max_active_bytes)
+            if over_idx != NO_SLOT then
+              chosen_idx = over_idx
+              is_oversized = true
+
+          if chosen_idx != NO_SLOT then
+            let m = ready_a[chosen_idx].to_u64()
+            let a_bytes = specs[m].stage_a_bytes
+            let dep_ifaces = share_stage_a_deps(specs[m].deps.view_of(), sem_ifaces, sem_slot)
+            reserved_bytes += a_bytes
+            let job = DagJob {
+              mod_id = m.to_u32(),
+              stage = .StageA,
+              reserved_bytes = a_bytes,
+              elab_bytes = specs[m].elab_bytes,
+              dep_ifaces = move dep_ifaces,
+              elab = .None,
+              was_spilled = false,
+              is_oversized_a = is_oversized
+            }
+            case work.try_send(move job) of
+              .Ok(_) ->
+                let _ = swap_remove_u32(mut ready_a, chosen_idx)
+                in_flight += 1
+                if is_oversized then oversized_a_running = true
+                if in_flight > max_in_flight then max_in_flight = in_flight
+                if reserved_bytes > max_reserved_bytes then max_reserved_bytes = reserved_bytes
+                dispatched_any = true
+              .Err(.Full { item }) | .Err(.Closed { item }) ->
+                reserved_bytes -= a_bytes
+                dispose_dag_job(move item, live_ifaces, live_elabs)
+                break
+
+        if not dispatched_any then break
+
+      if in_flight > config.results_cap then
+        credit_invariant_violated = true
+        aborting = true
+        break
+
+      if in_flight == 0 then
+        stuck_invariant_violated = true
+        aborting = true
+        break
+
+      -- 3. Receive phase: MUST drain results whenever credit is exhausted or nothing else fits.
+      let recv_first = try results.recv()
+      case recv_first of
+        .Err(ChannelClosed { .. }) ->
+          aborting = true
+        .Ok(res) ->
+          in_flight -= 1
+          let DagJobResult { mod_id, stage, reserved_bytes = res_bytes, is_oversized_a, outcome } = move res
+          reserved_bytes -= res_bytes
+          if is_oversized_a then
+            oversized_a_running = false
+            oversized_a_completed += 1
+          if stage == .StageB then active_stage_b -= 1
+          let m = mod_id.to_u64()
+          case move outcome of
+            .JobStageAOk { iface, elab } ->
+              let slot = Vec.len_linear(sem_ifaces)
+              Vec.push_linear(mut sem_ifaces, move iface)
+              sem_slot[m] = slot
+              stage_a_done[m] = true
+              remaining_jobs -= 1
+              stage_a_completed += 1
+              if specs[m].needs_stage_b then
+                let old_e = Vec.replace(mut held_elabs, m, .Some(move elab)) ?? .None
+                drop_opt_driver_elab(move old_e, live_elabs)
+                elab_reserved[m] = specs[m].elab_bytes
+                reserved_bytes += specs[m].elab_bytes
+                if reserved_bytes > max_reserved_bytes then max_reserved_bytes = reserved_bytes
+                if stage_b_rem_deps[m] == 0 then ready_b.push(mod_id)
+              else
+                drop_driver_elab(move elab, live_elabs)
+                committed_modules.push(mod_id)
+              let kids = dependents[m].view_of()
+              loop unlock_a(j : u64 = 0) =
+                if j < kids.len then
+                  let v = kids[j].to_u64()
+                  stage_a_rem_deps[v] -= 1
+                  if stage_a_rem_deps[v] == 0 then ready_a.push(v.to_u32())
+                  unlock_a(j + 1)
+            .JobStageBOk { iface } ->
+              let slot = Vec.len_linear(opt_ifaces)
+              Vec.push_linear(mut opt_ifaces, move iface)
+              opt_slot[m] = slot
+              remaining_jobs -= 1
+              stage_b_completed += 1
+              committed_modules.push(mod_id)
+              let kids = dependents[m].view_of()
+              loop unlock_b(j : u64 = 0) =
+                if j < kids.len then
+                  let v = kids[j].to_u64()
+                  stage_b_rem_deps[v] -= 1
+                  if stage_b_rem_deps[v] == 0 and stage_a_done[v] and specs[v].needs_stage_b then
+                    ready_b.push(v.to_u32())
+                  unlock_b(j + 1)
+            .JobFailed { err } ->
+              errors.push(err)
+              if config.fail_fast then
+                aborting = true
+              else
+                remaining_jobs -= 1
+            .JobCancelled ->
+              cancelled_jobs += 1
+
+    -- 4. Shutdown & drain protocol: cancel, close work, drain queued work & in-flight results, join all workers.
+    if aborting then
+      cancelled.store(true, .Release)
+    Channel.close(work)
+
+    while in_flight > 0
+      loop drain_work() =
+        case work.try_recv() of
+          .Ok(job) ->
+            let r_bytes = job.reserved_bytes
+            let was_over = job.is_oversized_a
+            let stg = job.stage
+            dispose_dag_job(move job, live_ifaces, live_elabs)
+            reserved_bytes -= r_bytes
+            if was_over then oversized_a_running = false
+            if stg == .StageB then active_stage_b -= 1
+            in_flight -= 1
+            drained_work_jobs += 1
+            drain_work()
+          .Err(_) -> ()
+      if in_flight == 0 then break
+
+      let drain_res = try results.recv()
+      case drain_res of
+        .Err(ChannelClosed { .. }) -> break
+        .Ok(res) ->
+          in_flight -= 1
+          let DagJobResult { mod_id, stage, reserved_bytes = res_bytes, is_oversized_a, outcome } = move res
+          reserved_bytes -= res_bytes
+          if is_oversized_a then oversized_a_running = false
+          if stage == .StageB then active_stage_b -= 1
+          let m = mod_id.to_u64()
+          case move outcome of
+            .JobStageAOk { iface, elab } ->
+              release_driver_iface(move iface, live_ifaces)
+              drop_driver_elab(move elab, live_elabs)
+              stage_a_completed += 1
+              if not specs[m].needs_stage_b then
+                committed_modules.push(mod_id)
+            .JobStageBOk { iface } ->
+              release_driver_iface(move iface, live_ifaces)
+              stage_b_completed += 1
+              committed_modules.push(mod_id)
+            .JobFailed { err } ->
+              errors.push(err)
+            .JobCancelled ->
+              cancelled_jobs += 1
+
+    Vec.drain_with(move worker_handles) \(move h) ->
+      Task.join_ok(move h)
+
+  -- 5. Release all remaining coordinator-owned linear handles & channels.
+  loop free_elabs(m : u64 = 0) =
+    if m < n then
+      let old_e = Vec.replace(mut held_elabs, m, .None) ?? .None
+      drop_opt_driver_elab(move old_e, live_elabs)
+      reserved_bytes -= elab_reserved[m]
+      elab_reserved[m] = 0
+      free_elabs(m + 1)
+
+  release_driver_iface_vec(move sem_ifaces, live_ifaces)
+  release_driver_iface_vec(move opt_ifaces, live_ifaces)
+
+  Channel.close_drain(move work) \(move job) ->
+    dispose_dag_job(move job, live_ifaces, live_elabs)
+  Channel.close_drain(move results) \(move res) ->
+    dispose_dag_result(move res, live_ifaces, live_elabs)
+
+  DagBuildReport {
+    total_modules = n,
+    stage_a_completed,
+    stage_b_completed,
+    committed_modules = move committed_modules,
+    errors = move errors,
+    cancelled = cancelled.load(.SeqCst),
+    cancelled_jobs,
+    drained_work_jobs,
+    spilled_elabs,
+    max_in_flight,
+    max_reserved_bytes,
+    final_in_flight = in_flight,
+    final_reserved_bytes = reserved_bytes,
+    final_live_ifaces = live_ifaces.load(.SeqCst),
+    final_live_elabs = live_elabs.load(.SeqCst),
+    oversized_a_completed,
+    stage_b_admitted_under_pressure,
+    credit_invariant_violated,
+    stuck_invariant_violated
+  }
+
+-- =============================================================================
+-- Credit-Bounded Parallel Batch Executor (for `graph` & `parse-check`)
+-- =============================================================================
+
+--- Resolve effective worker count (`requested` if > 0, else `Tasks.width()`, clamped to `>= 1`).
+pub def effective_worker_count(requested : u64, item_count : u64) -> u64
+  needs Tasks =
+  let base = if requested > 0 then requested else Tasks.width()
+  let clamped = if base == 0 then 1 else base
+  if item_count == 0 then 1
+  else if clamped > item_count then item_count
+  else clamped

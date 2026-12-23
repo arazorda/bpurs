@@ -1,0 +1,595 @@
+--- Parallel Header-Only Module Graph Runner (`bpurs graph`) with 100% `purs graph` parity
+--- (PLAN.md §4.1, §4.2, §5.5).
+---
+--- Contract:
+--- - Parses module headers only in parallel on a credit-bounded worker pool (`in_flight <= results_cap`),
+---   ignoring body syntax/lex errors and dropping source buffers immediately inside workers.
+--- - Duplicate modules: last file wins (`rc = 0`, matching `purs graph`).
+--- - Built-in `Prim` / `Prim.*` modules are stripped from `depends` and never flagged `ModuleNotFound`.
+--- - Missing non-Prim imports fail with `ModuleNotFound` (`rc = 1`).
+--- - Cyclic module dependencies (including self-imports) fail with `CycleInModules` (`rc = 1`)
+---   via iterative O(V + E) Tarjan's SCC (zero stack-overflow risk).
+--- - Stream split:
+---   - Success: graph JSON to **stdout**; with `--json-errors`, `{"warnings":[],"errors":[]}\n` to **stderr**.
+---   - Failure: **empty stdout**; diagnostics (JSON if `--json-errors`, text otherwise) to **stderr**; exit `1`.
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.json (PutStrOptions, push_str_with)
+import std.sync (Channel, ChannelClosed)
+import std.sys (Fs, IoError, Stdio)
+import std.tasks (NoError, Task, Tasks)
+
+import bpurs_base (
+  DiagBag,
+  DiagCode,
+  Diagnostic,
+  FullSpan,
+  LineIndex,
+  PsStrInterner,
+  ResolvedSpan,
+  SourceId,
+  Span,
+  SymInterner,
+  render_json_errors_into
+)
+
+import bpurs_syntax (parse_module_header)
+
+--- Pre-resolved diagnostic transferred out of a worker (allows dropping source text immediately).
+pub record ResolvedDiagItem
+  pub code        : DiagCode
+  pub message     : str
+  pub filename    : str
+  pub module_name : Option str
+  pub primary     : Option ResolvedSpan
+  pub all_spans   : Vec ResolvedSpan
+
+--- One resolved import reference from a parsed module header.
+record GraphImportRef
+  module_name : str
+  full_span   : ResolvedSpan
+
+--- Parsed header summary for a single source file.
+record ParsedHeaderSummary
+  file_idx    : u64
+  path        : str
+  abs_path    : str
+  module_name : str
+  header_span : ResolvedSpan
+  imports     : Vec GraphImportRef
+
+data HeaderJobOutcome
+  = HeaderOk ParsedHeaderSummary
+  | HeaderErr (Vec ResolvedDiagItem)
+
+record HeaderJob
+  file_idx : u64
+  path     : str
+
+record HeaderJobResult
+  file_idx : u64
+  outcome  : HeaderJobOutcome
+
+--- Result of running `bpurs graph` (separating stdout/stderr payloads for clean CLI & unit testing).
+pub record GraphRunOutput
+  pub exit_code    : u8
+  pub stdout_bytes : Bytes
+  pub stderr_bytes : Bytes
+  pub module_count : u64
+
+--- Returns `true` if `name` is one of the 9 built-in PureScript `0.15.17` `Prim` modules.
+pub def is_builtin_prim_module(name : view str) -> bool =
+  case name of
+    "Prim" | "Prim.Boolean" | "Prim.Coerce" | "Prim.Int" | "Prim.Ordering"
+    | "Prim.Row" | "Prim.RowList" | "Prim.Symbol" | "Prim.TypeError" -> true
+    _ -> false
+
+def resolve_diag_bag(
+  bag : DiagBag,
+  src : view str,
+  line_idx : LineIndex,
+  abs_path : view str
+) -> Vec ResolvedDiagItem =
+  let out : Vec ResolvedDiagItem = Vec.with_capacity(bag.errors.len())
+  for d in bag.errors
+    let primary : Option ResolvedSpan = case d.span of
+      .Some(fs) ->
+        let (sp, ep) = line_idx.span_positions(src, fs.span)
+        .Some(ResolvedSpan { filename = abs_path.to_owned(), start_pos = sp, end_pos = ep })
+      .None -> .None
+    let spans : Vec ResolvedSpan = Vec.with_capacity(d.all_spans.len())
+    for aspan in d.all_spans
+      let (sp, ep) = line_idx.span_positions(src, aspan.span)
+      spans.push(ResolvedSpan { filename = abs_path.to_owned(), start_pos = sp, end_pos = ep })
+    out.push(ResolvedDiagItem {
+      code = d.code.clone(),
+      message = d.message.clone(),
+      filename = abs_path.to_owned(),
+      module_name = d.module_name.clone(),
+      primary,
+      all_spans = move spans
+    })
+  out
+
+def parse_single_header_job(file_idx : u64, path : view str) -> HeaderJobOutcome
+  needs Fs =
+  let snap = case try snapshot_source_file(path) of
+    .Ok(s) -> move s
+    .Err(err) ->
+      let diag = ResolvedDiagItem {
+        code = .ErrorParsingModule,
+        message = "  ${err.message()}\n",
+        filename = path.to_owned(),
+        module_name = .None,
+        primary = .None,
+        all_spans = Vec.new()
+      }
+      return .HeaderErr([diag])
+
+  let syms = SymInterner.new()
+  let strs = PsStrInterner.new()
+  let diags = DiagBag.new()
+  let sid = SourceId(file_idx.to_u32())
+  let hdr_res = try parse_module_header(snap.content, sid, mut syms, mut strs, mut diags)
+  case hdr_res of
+    .Err(ie) ->
+      let diag = ResolvedDiagItem {
+        code = .InternalCompilerError,
+        message = "  Internal compiler error in ${ie.component}: ${ie.message}\n",
+        filename = snap.abs_path,
+        module_name = .None,
+        primary = .None,
+        all_spans = Vec.new()
+      }
+      .HeaderErr([diag])
+    .Ok(hdr_opt) ->
+      if diags.has_errors() then
+        let li = case try LineIndex.build(snap.content) of
+          .Ok(idx) -> move idx
+          .Err(_)  -> LineIndex { line_starts = [0u32], byte_len = 0u32 }
+        let items = resolve_diag_bag(diags, snap.content, li, snap.abs_path)
+        return .HeaderErr(move items)
+      case hdr_opt of
+        .None ->
+          let diag = ResolvedDiagItem {
+            code = .ErrorParsingModule,
+            message = "  Unable to parse module header.\n",
+            filename = snap.abs_path,
+            module_name = .None,
+            primary = .None,
+            all_spans = Vec.new()
+          }
+          .HeaderErr([diag])
+        .Some(hdr) ->
+          let mod_name = (syms.resolve(hdr.module_name) ?? "").to_owned()
+          let (h_start, h_end) = hdr.line_index.span_positions(snap.content, hdr.header_span)
+          let header_span = ResolvedSpan {
+            filename = snap.abs_path.clone(),
+            start_pos = h_start,
+            end_pos = h_end
+          }
+          let imports : Vec GraphImportRef = Vec.with_capacity(hdr.imports.len())
+          for imp in hdr.imports
+            let iname = (syms.resolve(imp.module_name) ?? "").to_owned()
+            let (is_pos, ie_pos) = hdr.line_index.span_positions(snap.content, imp.full_span)
+            imports.push(GraphImportRef {
+              module_name = iname,
+              full_span = ResolvedSpan {
+                filename = snap.abs_path.clone(),
+                start_pos = is_pos,
+                end_pos = ie_pos
+              }
+            })
+          .HeaderOk(ParsedHeaderSummary {
+            file_idx,
+            path = snap.path,
+            abs_path = snap.abs_path,
+            module_name = mod_name,
+            header_span,
+            imports = move imports
+          })
+
+def header_worker_loop(work : Channel HeaderJob, results : Channel HeaderJobResult)
+  needs Fs =
+  loop
+    let job_res = try work.recv()
+    case job_res of
+      .Err(ChannelClosed { .. }) -> break
+      .Ok(job) ->
+        let outcome = parse_single_header_job(job.file_idx, job.path)
+        let res = HeaderJobResult { file_idx = job.file_idx, outcome = move outcome }
+        let _ = results.send(move res)
+
+--- Parse all file headers in parallel on a credit-bounded worker pool (`in_flight <= results_cap`).
+def parse_headers_parallel(files : Vec str, requested_jobs : u64) -> Vec HeaderJobOutcome
+  needs Fs, Tasks =
+  let n = files.len()
+  if n == 0 then return Vec.new()
+  let workers = effective_worker_count(requested_jobs, n)
+  let cap = if workers * 2 < 4 then 4 else workers * 2
+
+  let slots : Vec (Option HeaderJobOutcome) = Vec.with_capacity(n)
+  loop init_slots(i : u64 = 0) =
+    if i < n then
+      slots.push(.None)
+      init_slots(i + 1)
+
+  let work : Channel HeaderJob = Channel.new(cap)
+  let results : Channel HeaderJobResult = Channel.new(cap)
+  let next_to_send : u64 = 0
+  let in_flight : u64 = 0
+  let completed : u64 = 0
+
+  scope
+    let handles : Vec (Task () NoError) = Vec.new_linear()
+    loop spawn_w(w : u64 = 0) =
+      if w < workers then
+        let h = fork header_worker_loop(work, results)
+        Vec.push_linear(mut handles, move h)
+        spawn_w(w + 1)
+
+    while completed < n
+      -- Enforce hard credit invariant `in_flight < cap` before ever sending to `work`.
+      while in_flight < cap and next_to_send < n
+        let job = HeaderJob { file_idx = next_to_send, path = files[next_to_send].clone() }
+        case work.try_send(move job) of
+          .Ok(_) ->
+            next_to_send += 1
+            in_flight += 1
+          .Err(_) -> break
+
+      if in_flight == 0 then break
+      case try results.recv() of
+        .Err(ChannelClosed { .. }) -> break
+        .Ok(res) ->
+          in_flight -= 1
+          completed += 1
+          let _ = Vec.replace(mut slots, res.file_idx, .Some(move res.outcome)) ?? .None
+
+    Channel.close(work)
+    while in_flight > 0
+      case try results.recv() of
+        .Err(ChannelClosed { .. }) -> break
+        .Ok(res) ->
+          in_flight -= 1
+          let _ = Vec.replace(mut slots, res.file_idx, .Some(move res.outcome)) ?? .None
+
+    Vec.drain_with(move handles) \(move h) ->
+      Task.join_ok(move h)
+
+  Channel.release(move work)
+  Channel.release(move results)
+
+  let ordered : Vec HeaderJobOutcome = Vec.with_capacity(n)
+  loop collect(i : u64 = 0) =
+    if i < n then
+      let item = Vec.replace(mut slots, i, .None) ?? .None
+      case move item of
+        .Some(o) -> ordered.push(move o)
+        .None    -> ordered.push(.HeaderErr(Vec.new()))
+      collect(i + 1)
+  ordered
+
+record TarjanFrame
+  node     : u64
+  edge_idx : u64
+  deriving Copy
+
+--- Iterative O(V + E) Tarjan's SCC cycle detector (zero recursion / zero stack overflow risk).
+--- Returns all cyclic SCCs (size > 1, or size == 1 with self-edge), with each SCC sorted by node index.
+def find_cycle_sccs(adj : Vec (Vec u64)) -> Vec (Vec u64) =
+  let n = adj.len()
+  let index_of : Vec i64 = Vec.with_capacity(n)
+  let lowlink : Vec i64 = Vec.with_capacity(n)
+  let on_stack : Vec bool = Vec.with_capacity(n)
+  loop init(i : u64 = 0) =
+    if i < n then
+      index_of.push(-1i64)
+      lowlink.push(0i64)
+      on_stack.push(false)
+      init(i + 1)
+
+  let tarjan_stack : Vec u64 = Vec.with_capacity(n)
+  let frames : Vec TarjanFrame = Vec.with_capacity(32)
+  let cycles : Vec (Vec u64) = Vec.new()
+  let next_index : i64 = 0i64
+
+  loop visit_all(start : u64 = 0) =
+    if start < n then
+      if index_of[start] == -1i64 then
+        index_of[start] = next_index
+        lowlink[start] = next_index
+        next_index += 1i64
+        tarjan_stack.push(start)
+        on_stack[start] = true
+        frames.push(TarjanFrame { node = start, edge_idx = 0 })
+
+        while not frames.is_empty()
+          let top_idx = frames.len() - 1
+          let u = frames[top_idx].node
+          let ei = frames[top_idx].edge_idx
+          if ei < adj[u].len() then
+            frames[top_idx].edge_idx = ei + 1
+            let w = adj[u][ei]
+            if index_of[w] == -1i64 then
+              index_of[w] = next_index
+              lowlink[w] = next_index
+              next_index += 1i64
+              tarjan_stack.push(w)
+              on_stack[w] = true
+              frames.push(TarjanFrame { node = w, edge_idx = 0 })
+            else if on_stack[w] then
+              if index_of[w] < lowlink[u] then
+                lowlink[u] = index_of[w]
+          else
+            let _ = frames.pop() ?? TarjanFrame { node = 0, edge_idx = 0 }
+            if not frames.is_empty() then
+              let parent = frames[frames.len() - 1].node
+              if lowlink[u] < lowlink[parent] then
+                lowlink[parent] = lowlink[u]
+            if lowlink[u] == index_of[u] then
+              let scc : Vec u64 = Vec.new()
+              loop pop_scc() =
+                let w = case try tarjan_stack.pop() of
+                  .Ok(x)  -> x
+                  .Err(_) -> u
+                on_stack[w] = false
+                scc.push(w)
+                if w != u then pop_scc()
+              if scc.len() > 1 then
+                scc.sort()
+                cycles.push(move scc)
+              else if scc.len() == 1 then
+                let only = scc[0]
+                if adj[only].contains(only) then
+                  cycles.push(move scc)
+      visit_all(start + 1)
+  cycles
+
+--- Format resolved diagnostics into PureScript `0.15.17`-compatible JSON or human-readable text.
+pub def format_resolved_diags(
+  items : Vec ResolvedDiagItem,
+  json_errors : bool,
+  mut out : Bytes
+) =
+  if json_errors then
+    let bag = DiagBag.new()
+    let span_table : Vec ResolvedSpan = Vec.with_capacity(items.len() * 2)
+    for item in items
+      let primary_fs : Option FullSpan = case item.primary of
+        .Some(rs) ->
+          let id = SourceId(span_table.len().to_u32())
+          span_table.push(rs.clone())
+          .Some(FullSpan.new(id, Span.empty()))
+        .None -> .None
+      let all_fs : Vec FullSpan = Vec.with_capacity(item.all_spans.len())
+      for rs in item.all_spans
+        let id = SourceId(span_table.len().to_u32())
+        span_table.push(rs.clone())
+        all_fs.push(FullSpan.new(id, Span.empty()))
+      let d = Diagnostic {
+        severity = .Error,
+        code = item.code.clone(),
+        span = primary_fs,
+        message = item.message.clone(),
+        module_name = item.module_name.clone(),
+        filename = .Some(item.filename.clone()),
+        all_spans = move all_fs
+      }
+      bag.push(move d)
+    render_json_errors_into(
+      bag,
+      \fs ->
+        let idx = fs.source.raw.to_u64()
+        if idx < span_table.len() then .Some(span_table[idx].clone()) else .None,
+      mut out
+    )
+    out.push_byte(10u8)
+  else
+    let i : u64 = 0
+    while i < items.len()
+      let item = items[i]
+      out.push_str("Error found:\n")
+      case item.module_name of
+        .Some(mn) -> out.push_str("in module ${mn}\n")
+        .None     -> ()
+      case item.primary of
+        .Some(rs) ->
+          out.push_str(
+            "at ${rs.filename}:${rs.start_pos.line}:${rs.start_pos.col} - ${rs.end_pos.line}:${rs.end_pos.col}\n\n"
+          )
+        .None ->
+          out.push_str("at ${item.filename}\n\n")
+      out.push_str(item.message)
+      out.push_str("\nSee ${item.code.error_link()} for more information.\n\n")
+      i += 1
+
+def push_json_str(s : view str, mut out : Bytes) =
+  push_str_with(mut out, s, PutStrOptions { escape_del = false, escape_non_ascii = false })
+
+--- Core `bpurs graph` execution returning structured stdout/stderr buffers and exit code.
+pub def execute_graph(flags : CommonFlags) -> GraphRunOutput
+  needs Fs, Tasks =
+  let stdout = Bytes.with_capacity(4096)
+  let stderr = Bytes.with_capacity(256)
+
+  if flags.globs.is_empty() and flags.source_globs_files.is_empty() then
+    if flags.json_errors then
+      let err = ResolvedDiagItem {
+        code = .Custom("NoInputFiles"),
+        message = "  bpurs graph: No input files.\n",
+        filename = "",
+        module_name = .None,
+        primary = .None,
+        all_spans = Vec.new()
+      }
+      format_resolved_diags([err], true, mut stderr)
+    else
+      stderr.push_str("bpurs graph: No input files.\n")
+    return GraphRunOutput { exit_code = 1u8, stdout_bytes = move stdout, stderr_bytes = move stderr, module_count = 0 }
+
+  let files = case try discover_source_files(flags.globs, flags.source_globs_files, flags.exclude_files) of
+    .Ok(fs) -> move fs
+    .Err(err) ->
+      if flags.json_errors then
+        let diag = ResolvedDiagItem {
+          code = .ErrorParsingModule,
+          message = "  ${err.message()}\n",
+          filename = "",
+          module_name = .None,
+          primary = .None,
+          all_spans = Vec.new()
+        }
+        format_resolved_diags([diag], true, mut stderr)
+      else
+        stderr.push_str("bpurs graph: ${err.message()}\n")
+      return GraphRunOutput { exit_code = 1u8, stdout_bytes = move stdout, stderr_bytes = move stderr, module_count = 0 }
+
+  -- Parse all headers in parallel on the credit-bounded scheduler.
+  let outcomes = parse_headers_parallel(files, flags.jobs)
+
+  -- Collect any header parse / I/O errors in deterministic file order.
+  let parse_errors : Vec ResolvedDiagItem = Vec.new()
+  let parsed_ok : Vec ParsedHeaderSummary = Vec.with_capacity(outcomes.len())
+  for out in outcomes
+    case out of
+      .HeaderOk(summary) -> parsed_ok.push(summary.clone())
+      .HeaderErr(errs) ->
+        for e in errs
+          parse_errors.push(e.clone())
+
+  if not parse_errors.is_empty() then
+    format_resolved_diags(parse_errors, flags.json_errors, mut stderr)
+    return GraphRunOutput { exit_code = 1u8, stdout_bytes = move stdout, stderr_bytes = move stderr, module_count = 0 }
+
+  -- Build module map: duplicate module names overwrite (last file wins, matching `purs graph`).
+  let mod_map : Map str u64 = Map.new()
+  let entries : Vec ParsedHeaderSummary = Vec.with_capacity(parsed_ok.len())
+  for hdr in parsed_ok
+    let idx = entries.len()
+    entries.push(hdr.clone())
+    mod_map.insert(hdr.module_name.clone(), idx)
+
+  -- Sort unique module names lexicographically for deterministic output & cycle ordering.
+  let mod_names : Vec str = Vec.with_capacity(mod_map.len())
+  for k in mod_map.keys_view()
+    mod_names.push(k.clone())
+  mod_names.sort()
+
+  let name_to_node : Map str u64 = Map.new()
+  let ni : u64 = 0
+  while ni < mod_names.len()
+    name_to_node.insert(mod_names[ni].clone(), ni)
+    ni += 1
+
+  -- Validate imports (`ModuleNotFound`) and build graph adjacency + `depends` lists.
+  let mcount = mod_names.len()
+  let adj : Vec (Vec u64) = Vec.with_capacity(mcount)
+  let depends_names : Vec (Vec str) = Vec.with_capacity(mcount)
+  let missing_errors : Vec ResolvedDiagItem = Vec.new()
+
+  let mi : u64 = 0
+  while mi < mcount
+    let mname = mod_names[mi]
+    let eidx = mod_map.lookup(mname) ?? 0
+    let hdr = entries[eidx]
+    let edges : Vec u64 = Vec.with_capacity(hdr.imports.len())
+    let deps : Vec str = Vec.with_capacity(hdr.imports.len())
+    for imp in hdr.imports
+      if is_builtin_prim_module(imp.module_name) then ()
+      else
+        case name_to_node.lookup(imp.module_name) of
+          .Some(target_node) ->
+            edges.push(target_node)
+            deps.push(imp.module_name.clone())
+          .None ->
+            missing_errors.push(ResolvedDiagItem {
+              code = .ModuleNotFound,
+              message = "  Module ${imp.module_name} was not found.\n  Make sure the source file exists, and that it has been provided as an input to the compiler.\n",
+              filename = hdr.abs_path.clone(),
+              module_name = .Some(mname.clone()),
+              primary = .Some(imp.full_span.clone()),
+              all_spans = [imp.full_span.clone()]
+            })
+    adj.push(move edges)
+    depends_names.push(move deps)
+    mi += 1
+
+  if not missing_errors.is_empty() then
+    format_resolved_diags(missing_errors, flags.json_errors, mut stderr)
+    return GraphRunOutput { exit_code = 1u8, stdout_bytes = move stdout, stderr_bytes = move stderr, module_count = mcount }
+
+  -- Detect cyclic module dependencies via iterative Tarjan's SCC.
+  let cycles = find_cycle_sccs(adj)
+  if not cycles.is_empty() then
+    let cycle_errors : Vec ResolvedDiagItem = Vec.with_capacity(cycles.len())
+    for cyc in cycles
+      let first_node = cyc[0]
+      let first_name = mod_names[first_node]
+      let first_hdr = entries[mod_map.lookup(first_name) ?? 0]
+      let all_spans : Vec ResolvedSpan = Vec.with_capacity(cyc.len())
+      let msg_buf = Bytes.with_capacity(128)
+      if cyc.len() == 1 then
+        all_spans.push(first_hdr.header_span.clone())
+        msg_buf.push_str("  Module ${first_name} imports itself.\n")
+      else
+        msg_buf.push_str("  There is a cycle in module dependencies in these modules:\n\n")
+        for node in cyc
+          let nm = mod_names[node]
+          let h = entries[mod_map.lookup(nm) ?? 0]
+          all_spans.push(h.header_span.clone())
+          msg_buf.push_str("    ${nm}\n")
+      cycle_errors.push(ResolvedDiagItem {
+        code = .CycleInModules,
+        message = msg_buf.to_str() ?? "",
+        filename = first_hdr.abs_path.clone(),
+        module_name = .None,
+        primary = .Some(first_hdr.header_span.clone()),
+        all_spans = move all_spans
+      })
+    format_resolved_diags(cycle_errors, flags.json_errors, mut stderr)
+    return GraphRunOutput { exit_code = 1u8, stdout_bytes = move stdout, stderr_bytes = move stderr, module_count = mcount }
+
+  -- Emit exact `purs graph` JSON to stdout.
+  stdout.push_byte(123u8)
+  let oi : u64 = 0
+  while oi < mcount
+    if oi > 0 then stdout.push_byte(44u8)
+    let mname = mod_names[oi]
+    let hdr = entries[mod_map.lookup(mname) ?? 0]
+    push_json_str(mname, mut stdout)
+    stdout.push_str(":{\"depends\":[")
+    let deps = depends_names[oi]
+    let di : u64 = 0
+    while di < deps.len()
+      if di > 0 then stdout.push_byte(44u8)
+      push_json_str(deps[di], mut stdout)
+      di += 1
+    stdout.push_str("],\"path\":")
+    push_json_str(hdr.abs_path, mut stdout)
+    stdout.push_byte(125u8)
+    oi += 1
+  stdout.push_byte(125u8)
+
+  -- With `--json-errors`, emit empty diagnostics JSON to stderr even on success!
+  if flags.json_errors then
+    stderr.push_str("{\"warnings\":[],\"errors\":[]}\n")
+
+  GraphRunOutput {
+    exit_code = 0u8,
+    stdout_bytes = move stdout,
+    stderr_bytes = move stderr,
+    module_count = mcount
+  }
+
+--- Run `bpurs graph` writing stdout/stderr directly to host `Stdio`.
+pub def run_graph_cmd(flags : CommonFlags) -> u8
+  needs Fs, Stdio, Tasks
+  fails IoError =
+  let res = execute_graph(flags)
+  if not res.stdout_bytes.is_empty() then
+    Stdio.write_out(res.stdout_bytes.view_of())?
+  if not res.stderr_bytes.is_empty() then
+    Stdio.write_err_bytes(res.stderr_bytes.view_of())?
+  res.exit_code

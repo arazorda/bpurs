@@ -1,0 +1,260 @@
+--- Filesystem glob discovery (`**`, `*`, `?`, `[...]`), `--source-globs-file`,
+--- `-x`/`--exclude-files`, deterministic sorted expansion, and safe bounded `Fs.read`
+--- source snapshotting (PLAN.md §2.2 rule 5, §4.1, §5.5).
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.sys (Fs, IoError)
+
+import bpurs_base (
+  glob_match,
+  glob_match_any,
+  glob_match_segment,
+  normalize_glob_path,
+  parse_source_globs_file
+)
+
+--- Hard safety bound on a single PureScript source file snapshot (64 MiB).
+pub const DEFAULT_MAX_SOURCE_BYTES : u64 = 67108864
+
+--- Maximum directory recursion depth during glob traversal (guards against symlink loops).
+const MAX_WALK_DEPTH : u32 = 64u32
+
+--- Typed file discovery / source snapshotting error.
+pub data DiscoverError
+  = GlobFileReadFailed { path : str, reason : str }
+  | SourceReadFailed { path : str, reason : str }
+  | SourceTooLarge { path : str, size : u64, limit : u64 }
+  | InvalidUtf8 { path : str }
+  deriving Eq
+
+pub def DiscoverError.message(self : DiscoverError) -> str =
+  case self of
+    .GlobFileReadFailed { path, reason } -> "Failed to read --source-globs-file '${path}': ${reason}"
+    .SourceReadFailed { path, reason } -> "Failed to read source file '${path}': ${reason}"
+    .SourceTooLarge { path, size, limit } -> "Source file '${path}' size (${size} bytes) exceeds limit (${limit} bytes)"
+    .InvalidUtf8 { path } -> "Source file '${path}' is not valid UTF-8"
+
+--- Owned, bounded source file snapshot (PLAN.md §2.2 rule 5: no mmap for live user sources).
+pub record SourceSnapshot
+  pub path     : str
+  pub abs_path : str
+  pub content  : str
+  pub byte_len : u64
+
+--- Returns `true` if `pat` contains any Haskell `Glob` wildcard metacharacter (`*`, `?`, `[`).
+pub def has_glob_meta(pat : view str) -> bool =
+  let i : u64 = 0
+  let n = pat.len()
+  while i < n
+    let b = pat.byte(i)
+    if b == 42u8 or b == 63u8 or b == 91u8 then return true
+    i += 1
+  false
+
+--- Split a normalized path/pattern on `/` into non-empty segments (preserving leading `/` info separately).
+def split_path_segments(s : view str) -> Vec str =
+  let out : Vec str = Vec.new()
+  let n = s.len()
+  let i : u64 = 0
+  while i < n
+    while i < n and s.byte(i) == 47u8
+      i += 1
+    if i >= n then break
+    let start = i
+    while i < n and s.byte(i) != 47u8
+      i += 1
+    let seg : view str = s[start..i]
+    out.push(seg.to_owned())
+  out
+
+--- Join a parent directory path and child entry name cleanly (avoiding leading `./` when parent is `.`).
+def join_dir_child(dir : view str, child : view str) -> str =
+  if dir.is_empty() or dir == "." then
+    child.to_owned()
+  else if dir == "/" then
+    "/${child}"
+  else if dir.byte(dir.len() - 1) == 47u8 then
+    "${dir}${child}"
+  else
+    "${dir}/${child}"
+
+--- Compute the longest static directory prefix of `pattern` before the first wildcard segment.
+--- Returns `(base_dir, is_abs)`.
+def static_glob_base(norm_pat : view str) -> (str, bool) =
+  let is_abs = not norm_pat.is_empty() and norm_pat.byte(0) == 47u8
+  let segs = split_path_segments(norm_pat)
+  let prefix : Vec str = Vec.new()
+  let i : u64 = 0
+  while i < segs.len()
+    let seg = segs[i]
+    if has_glob_meta(seg) then break
+    prefix.push(seg.clone())
+    i += 1
+  if prefix.is_empty() then
+    if is_abs then ("/", true) else (".", false)
+  else
+    let out = Bytes.with_capacity(norm_pat.len())
+    if is_abs then out.push_byte(47u8)
+    let j : u64 = 0
+    while j < prefix.len()
+      if j > 0 then out.push_byte(47u8)
+      out.push_str(prefix[j])
+      j += 1
+    (out.to_str() ?? ".", is_abs)
+
+--- Returns `true` if any descendant file inside directory `dir_segs` could match `pat_segs`.
+--- Enables aggressive directory pruning (e.g., skips `.git/`, `test/`, etc. when matching `src/**/*.purs`).
+def dir_prefix_can_match(pat_segs : Vec str, dir_segs : Vec str) -> bool =
+  let pn = pat_segs.len()
+  let dn = dir_segs.len()
+  let pi : u64 = 0
+  let di : u64 = 0
+  while di < dn
+    if pi >= pn then return false
+    if pat_segs[pi] == "**" then return true
+    if not glob_match_segment(pat_segs[pi], dir_segs[di]) then return false
+    pi += 1
+    di += 1
+  -- Directory itself matched prefix; descendants can match iff pattern still has remaining segments.
+  pi < pn
+
+record WalkItem
+  dir   : str
+  depth : u32
+
+--- Expand a single glob pattern (or literal file path) over the filesystem, returning
+--- deterministically sorted matching file paths.
+pub def expand_glob_pattern(pattern : view str) -> Vec str
+  needs Fs =
+  let norm = normalize_glob_path(pattern)
+  if norm.is_empty() then return Vec.new()
+
+  -- Fast path: literal file path without wildcards.
+  if not has_glob_meta(norm) then
+    let out : Vec str = Vec.new()
+    let st_res = try Fs.stat(norm)
+    case st_res of
+      .Ok(st) ->
+        if st.kind == .File or st.kind == .Symlink then
+          out.push(norm)
+      .Err(_) -> ()
+    return out
+
+  -- Wildcard glob: iterative stack walk rooted at static prefix with prefix pruning.
+  let (base_dir, _is_abs) = static_glob_base(norm)
+  let pat_segs = split_path_segments(norm)
+  let matches : Vec str = Vec.new()
+  let stack : Vec WalkItem = Vec.with_capacity(32)
+  stack.push(WalkItem { dir = base_dir, depth = 0u32 })
+
+  while not stack.is_empty()
+    let item = case try stack.pop() of
+      .Ok(it) -> move it
+      .Err(_) -> break
+    let entries_res = try Fs.list(item.dir)
+    case entries_res of
+      .Err(_) -> ()
+      .Ok(entries) ->
+        for ent in entries
+          let child_path = join_dir_child(item.dir, ent.name)
+          let is_dir = ent.kind == .Dir
+          let is_file = ent.kind == .File
+          -- Follow symlinks conservatively via `Fs.stat` (bounded by `MAX_WALK_DEPTH`).
+          if ent.kind == .Symlink then
+            case try Fs.stat(child_path) of
+              .Ok(st) ->
+                if st.kind == .Dir then is_dir = true
+                else if st.kind == .File then is_file = true
+              .Err(_) -> ()
+          if is_dir then
+            if item.depth < MAX_WALK_DEPTH then
+              let dsegs = split_path_segments(child_path)
+              if dir_prefix_can_match(pat_segs, dsegs) then
+                stack.push(WalkItem { dir = child_path, depth = item.depth + 1u32 })
+          else if is_file then
+            if glob_match(norm, child_path) then
+              matches.push(child_path)
+
+  matches.sort()
+  matches
+
+--- Expand all positional globs + `--source-globs-file` entries minus `-x`/`--exclude-files`.
+--- Preserves CLI pattern ordering (matching `purs graph` duplicate-module last-wins semantics),
+--- sorts matches deterministically within every glob pattern, and deduplicates exact paths.
+pub def discover_source_files(
+  globs : Vec str,
+  source_globs_files : Vec str,
+  exclude_globs : Vec str
+) -> Vec str
+  needs Fs
+  fails DiscoverError =
+  let all_includes : Vec str = Vec.with_capacity(globs.len() + source_globs_files.len() * 4)
+  for g in globs
+    all_includes.push(g.clone())
+  for gf in source_globs_files
+    let text = try Fs.read_text(gf)? catch
+      IoError { kind, .. } ->
+        fail DiscoverError.GlobFileReadFailed { path = gf.clone(), reason = kind.message() }
+      Malformed { .. } ->
+        fail DiscoverError.InvalidUtf8 { path = gf.clone() }
+    let parsed = parse_source_globs_file(text)
+    for pg in parsed
+      all_includes.push(pg.clone())
+
+  let seen : Set str = Set.new()
+  let out : Vec str = Vec.new()
+  for pat in all_includes
+    let found = expand_glob_pattern(pat)
+    for f in found
+      let norm = normalize_glob_path(f)
+      if not glob_match_any(exclude_globs, norm) and not glob_match_any(exclude_globs, f) then
+        if seen.insert(norm.clone()) then
+          out.push(f.clone())
+  out
+
+--- Discover and return all matching source files in globally sorted deterministic order.
+pub def discover_source_files_sorted(
+  globs : Vec str,
+  source_globs_files : Vec str,
+  exclude_globs : Vec str
+) -> Vec str
+  needs Fs
+  fails DiscoverError =
+  let files = discover_source_files(globs, source_globs_files, exclude_globs)?
+  files.sort()
+  files
+
+--- Safe bounded `Fs.read` source snapshotting (PLAN.md §2.2 rule 5).
+--- Checks file size against `max_bytes`, reads into an owned `Bytes` buffer, and validates UTF-8.
+pub def snapshot_source_file(
+  path : view str,
+  max_bytes : u64 = DEFAULT_MAX_SOURCE_BYTES
+) -> SourceSnapshot
+  needs Fs
+  fails DiscoverError =
+  let path_str = path.to_owned()
+  let st = try Fs.stat(path_str)? catch
+    IoError { kind, .. } ->
+      fail DiscoverError.SourceReadFailed { path = path_str, reason = kind.message() }
+  if st.len > max_bytes then
+    fail DiscoverError.SourceTooLarge { path = path_str, size = st.len, limit = max_bytes }
+  let buf = Bytes.with_capacity(st.len + 1)
+  try Fs.read_into(path_str, mut buf)? catch
+    IoError { kind, .. } ->
+      fail DiscoverError.SourceReadFailed { path = path_str, reason = kind.message() }
+  let byte_len = buf.len()
+  if byte_len > max_bytes then
+    fail DiscoverError.SourceTooLarge { path = path_str, size = byte_len, limit = max_bytes }
+  let content = try buf.to_str()? catch
+    Malformed { .. } ->
+      fail DiscoverError.InvalidUtf8 { path = path_str }
+  let abs_path = case try Fs.resolve(path_str) of
+    .Ok(resolved) -> resolved
+    .Err(_)       -> path_str.clone()
+  SourceSnapshot {
+    path = path_str,
+    abs_path,
+    content,
+    byte_len
+  }
