@@ -1,0 +1,577 @@
+--- Post-Typecheck General & Unused-Import Linter (PLAN.md §5.4, §7 Phase 3C).
+---
+--- Runs strictly AFTER typechecking & `Coercible` solving so constructors recorded in
+--- `env.coercion_used_ctors` (including `derive newtype` and `Safe.Coerce.coerce`) are
+--- NEVER falsely flagged as unused!
+---
+--- Emits exact PureScript `0.15.17` warning codes + spans:
+--- - `MissingKindDeclaration` (for kind-polymorphic type/data/newtype/class decls lacking a kind sig)
+--- - `UnusedExplicitImport` (for unused explicit value/type/class/op imports)
+--- - `UnusedDctorExplicitImport` (for unused explicit data constructor imports `T(A, B)`)
+--- - `UnusedImport` (when an explicit import statement uses zero imported items/instances)
+--- - `ScopeShadowing` (when a local module value/type shadows an explicitly imported name)
+module bpurs_typecheck
+
+import bpurs_base (DiagBag, SliceRange, SymInterner)
+
+import bpurs_resolve (
+  RES_BINDER_ARRAY,
+  RES_BINDER_CON,
+  RES_BINDER_NAMED,
+  RES_BINDER_RECORD,
+  RES_BINDER_TYPED,
+  RES_EXPR_APP,
+  RES_EXPR_ARRAY,
+  RES_EXPR_CASE,
+  RES_EXPR_CON,
+  RES_EXPR_LAMBDA,
+  RES_EXPR_LET,
+  RES_EXPR_RECORD,
+  RES_EXPR_REC_ACCESS,
+  RES_EXPR_REC_UPDATE,
+  RES_EXPR_TYPED,
+  RES_EXPR_VAR,
+  RES_EXPR_VTA,
+  RES_TYPE_APP,
+  RES_TYPE_ARROW,
+  RES_TYPE_CON,
+  RES_TYPE_CONSTRAINED,
+  RES_TYPE_FORALL,
+  RES_TYPE_KINDED,
+  RES_TYPE_RECORD,
+  RES_TYPE_ROW,
+  ResolvedArena,
+  ResolvedModule
+)
+
+import bpurs_syntax (BinderId as AstBinderId, ExprId, INVALID_AST_ID, TypeId)
+import std.sync (Shared)
+
+-- =============================================================================
+-- Used-Reference Collector Across Expressions, Binders, Types, Exports & Evidence
+-- =============================================================================
+
+record UsedRefs
+  values  : Vec (str, str) -- `(origin_module, name)`
+  ctors   : Vec (str, str) -- `(origin_or_via_module, ctor_name)`
+  types   : Vec (str, str) -- `(origin_module, name)`
+  classes : Vec (str, str) -- `(origin_module, name)`
+  modules : Vec str -- any module whose symbols/instances/re-exports were used
+
+def UsedRefs.new() -> UsedRefs =
+  UsedRefs {
+    values = Vec.new(),
+    ctors = Vec.new(),
+    types = Vec.new(),
+    classes = Vec.new(),
+    modules = Vec.new()
+  }
+
+def push_unique_str_lint(mut xs : Vec str, s : view str) =
+  let i : u64 = 0u64
+  while i < xs.len()
+    if xs[i] == s then return
+    i += 1u64
+  xs.push(s.to_owned())
+
+def push_unique_pair_lint(mut xs : Vec (str, str), a, b : view str) =
+  let i : u64 = 0u64
+  while i < xs.len()
+    if xs[i].0 == a and xs[i].1 == b then return
+    i += 1u64
+  xs.push((a.to_owned(), b.to_owned()))
+
+def pair_set_contains(xs : Vec (str, str), a, b : view str) -> bool =
+  let i : u64 = 0u64
+  while i < xs.len()
+    if xs[i].0 == a and xs[i].1 == b then return true
+    i += 1u64
+  false
+
+def pair_set_contains_name(xs : Vec (str, str), b : view str) -> bool =
+  let i : u64 = 0u64
+  while i < xs.len()
+    if xs[i].1 == b then return true
+    i += 1u64
+  false
+
+def str_set_contains(xs : Vec str, s : view str) -> bool =
+  let i : u64 = 0u64
+  while i < xs.len()
+    if xs[i] == s then return true
+    i += 1u64
+  false
+
+def collect_used_in_type(arena : ResolvedArena, syms : SymInterner, tid : TypeId, mut used : UsedRefs, depth : u32) =
+  if depth >= 128u32 then return
+  let node = arena.ty(tid)
+  if node.tag == RES_TYPE_CON then
+    let q = arena.names[node.a.to_u64()]
+    let m = res_sym_str(syms, q.module_sym)
+    let n = res_sym_str(syms, q.name_sym)
+    if not m.is_empty() and not n.is_empty() then
+      push_unique_pair_lint(mut used.types, m, n)
+      push_unique_pair_lint(mut used.classes, m, n)
+      push_unique_str_lint(mut used.modules, m)
+  else if node.tag == RES_TYPE_APP or node.tag == RES_TYPE_ARROW or node.tag == RES_TYPE_CONSTRAINED or node.tag == RES_TYPE_KINDED then
+    collect_used_in_type(arena, syms, TypeId(node.a), mut used, depth + 1u32)
+    collect_used_in_type(arena, syms, TypeId(node.b), mut used, depth + 1u32)
+  else if node.tag == RES_TYPE_FORALL then
+    let ex = node.a.to_u64()
+    let vr = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+    let vids = arena.slice_u32(vr)
+    let i : u64 = 0u64
+    while i < vids.len
+      case arena.type_vars[vids[i].to_u64()].kind of
+        .Some(k) -> collect_used_in_type(arena, syms, k, mut used, depth + 1u32)
+        .None    -> ()
+      i += 1u64
+    collect_used_in_type(arena, syms, TypeId(node.b), mut used, depth + 1u32)
+  else if node.tag == RES_TYPE_ROW or node.tag == RES_TYPE_RECORD then
+    let ex = node.a.to_u64()
+    let fr = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+    let fids = arena.slice_u32(fr)
+    let i : u64 = 0u64
+    while i < fids.len
+      collect_used_in_type(arena, syms, arena.row_fields[fids[i].to_u64()].ty, mut used, depth + 1u32)
+      i += 1u64
+    if node.b != INVALID_AST_ID then
+      collect_used_in_type(arena, syms, TypeId(node.b), mut used, depth + 1u32)
+
+def collect_used_in_binder(arena : ResolvedArena, syms : SymInterner, bid : AstBinderId, mut used : UsedRefs, depth : u32) =
+  if depth >= 128u32 then return
+  let node = arena.binder(bid)
+  if node.tag == RES_BINDER_CON then
+    let ex = node.a.to_u64()
+    let q = arena.names[arena.extra[ex].to_u64()]
+    let m = res_sym_str(syms, q.module_sym)
+    let n = res_sym_str(syms, q.name_sym)
+    if not m.is_empty() and not n.is_empty() then
+      push_unique_pair_lint(mut used.ctors, m, n)
+      push_unique_str_lint(mut used.modules, m)
+    let ar = SliceRange { start = arena.extra[ex + 1u64], len = arena.extra[ex + 2u64] }
+    let aids = arena.slice_u32(ar)
+    let i : u64 = 0u64
+    while i < aids.len
+      collect_used_in_binder(arena, syms, AstBinderId(aids[i]), mut used, depth + 1u32)
+      i += 1u64
+  else if node.tag == RES_BINDER_NAMED then
+    collect_used_in_binder(arena, syms, AstBinderId(node.b), mut used, depth + 1u32)
+  else if node.tag == RES_BINDER_ARRAY then
+    let ids = arena.slice_u32(SliceRange { start = node.a, len = node.b })
+    let i : u64 = 0u64
+    while i < ids.len
+      collect_used_in_binder(arena, syms, AstBinderId(ids[i]), mut used, depth + 1u32)
+      i += 1u64
+  else if node.tag == RES_BINDER_RECORD then
+    let ids = arena.slice_u32(SliceRange { start = node.a, len = node.b })
+    let i : u64 = 0u64
+    while i < ids.len
+      collect_used_in_binder(arena, syms, AstBinderId(arena.rec_fields[ids[i].to_u64()].value_id), mut used, depth + 1u32)
+      i += 1u64
+  else if node.tag == RES_BINDER_TYPED then
+    collect_used_in_binder(arena, syms, AstBinderId(node.a), mut used, depth + 1u32)
+    collect_used_in_type(arena, syms, TypeId(node.b), mut used, depth + 1u32)
+
+def collect_used_in_expr(arena : ResolvedArena, syms : SymInterner, eid : ExprId, mut used : UsedRefs, depth : u32) =
+  if depth >= 128u32 then return
+  let node = arena.expr(eid)
+  if node.tag == RES_EXPR_VAR then
+    let q = arena.names[node.a.to_u64()]
+    if not q.is_local then
+      let m = res_sym_str(syms, q.module_sym)
+      let n = res_sym_str(syms, q.name_sym)
+      if not m.is_empty() and not n.is_empty() then
+        push_unique_pair_lint(mut used.values, m, n)
+        push_unique_str_lint(mut used.modules, m)
+  else if node.tag == RES_EXPR_CON then
+    let q = arena.names[node.a.to_u64()]
+    let m = res_sym_str(syms, q.module_sym)
+    let n = res_sym_str(syms, q.name_sym)
+    if not m.is_empty() and not n.is_empty() then
+      push_unique_pair_lint(mut used.ctors, m, n)
+      push_unique_str_lint(mut used.modules, m)
+  else if node.tag == RES_EXPR_ARRAY then
+    let ids = arena.slice_u32(SliceRange { start = node.a, len = node.b })
+    let i : u64 = 0u64
+    while i < ids.len
+      collect_used_in_expr(arena, syms, ExprId(ids[i]), mut used, depth + 1u32)
+      i += 1u64
+  else if node.tag == RES_EXPR_RECORD then
+    let ids = arena.slice_u32(SliceRange { start = node.a, len = node.b })
+    let i : u64 = 0u64
+    while i < ids.len
+      collect_used_in_expr(arena, syms, ExprId(arena.rec_fields[ids[i].to_u64()].value_id), mut used, depth + 1u32)
+      i += 1u64
+  else if node.tag == RES_EXPR_APP then
+    collect_used_in_expr(arena, syms, ExprId(node.a), mut used, depth + 1u32)
+    collect_used_in_expr(arena, syms, ExprId(node.b), mut used, depth + 1u32)
+  else if node.tag == RES_EXPR_VTA or node.tag == RES_EXPR_TYPED then
+    collect_used_in_expr(arena, syms, ExprId(node.a), mut used, depth + 1u32)
+    collect_used_in_type(arena, syms, TypeId(node.b), mut used, depth + 1u32)
+  else if node.tag == RES_EXPR_REC_ACCESS then
+    collect_used_in_expr(arena, syms, ExprId(node.a), mut used, depth + 1u32)
+  else if node.tag == RES_EXPR_REC_UPDATE then
+    collect_used_in_expr(arena, syms, ExprId(node.a), mut used, depth + 1u32)
+    let ex = node.b.to_u64()
+    let uids = arena.slice_u32(SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] })
+    let i : u64 = 0u64
+    while i < uids.len
+      collect_used_in_expr(arena, syms, arena.rec_updates[uids[i].to_u64()].expr, mut used, depth + 1u32)
+      i += 1u64
+  else if node.tag == RES_EXPR_LAMBDA then
+    let ex = node.a.to_u64()
+    let bids = arena.slice_u32(SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] })
+    let i : u64 = 0u64
+    while i < bids.len
+      collect_used_in_binder(arena, syms, AstBinderId(bids[i]), mut used, depth + 1u32)
+      i += 1u64
+    collect_used_in_expr(arena, syms, ExprId(node.b), mut used, depth + 1u32)
+  else if node.tag == RES_EXPR_CASE then
+    let ex = node.a.to_u64()
+    let sids = arena.slice_u32(SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] })
+    let cbids = arena.slice_u32(SliceRange { start = arena.extra[ex + 2u64], len = arena.extra[ex + 3u64] })
+    let si : u64 = 0u64
+    while si < sids.len
+      collect_used_in_expr(arena, syms, ExprId(sids[si]), mut used, depth + 1u32)
+      si += 1u64
+    let bi : u64 = 0u64
+    while bi < cbids.len
+      let cb = arena.case_branches[cbids[bi].to_u64()]
+      let pbids = arena.slice_u32(cb.binders)
+      let pi : u64 = 0u64
+      while pi < pbids.len
+        collect_used_in_binder(arena, syms, AstBinderId(pbids[pi]), mut used, depth + 1u32)
+        pi += 1u64
+      case cb.guarded of
+        .AstUnguarded(rhs) -> collect_used_in_expr(arena, syms, rhs, mut used, depth + 1u32)
+        .AstGuardedBranches(gr) ->
+          let gbids = arena.slice_u32(gr)
+          let gi : u64 = 0u64
+          while gi < gbids.len
+            let gb = arena.guarded_branches[gbids[gi].to_u64()]
+            let gids = arena.slice_u32(gb.guards)
+            let k : u64 = 0u64
+            while k < gids.len
+              case arena.guards[gids[k].to_u64()].kind of
+                .AstGuardExpr(ge) -> collect_used_in_expr(arena, syms, ge, mut used, depth + 1u32)
+                .AstGuardPattern { binder, expr } ->
+                  collect_used_in_binder(arena, syms, binder, mut used, depth + 1u32)
+                  collect_used_in_expr(arena, syms, expr, mut used, depth + 1u32)
+              k += 1u64
+            collect_used_in_expr(arena, syms, gb.rhs, mut used, depth + 1u32)
+            gi += 1u64
+      bi += 1u64
+  else if node.tag == RES_EXPR_LET then
+    let ex = node.a.to_u64()
+    let lbids = arena.slice_u32(SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] })
+    let i : u64 = 0u64
+    while i < lbids.len
+      case arena.let_binds[lbids[i].to_u64()].kind of
+        .ResLetValue { sig, expr, .. } ->
+          case sig of
+            .Some(st) -> collect_used_in_type(arena, syms, st, mut used, depth + 1u32)
+            .None     -> ()
+          collect_used_in_expr(arena, syms, expr, mut used, depth + 1u32)
+        .ResLetPattern { binder, expr } ->
+          collect_used_in_binder(arena, syms, binder, mut used, depth + 1u32)
+          collect_used_in_expr(arena, syms, expr, mut used, depth + 1u32)
+      i += 1u64
+    collect_used_in_expr(arena, syms, ExprId(node.b), mut used, depth + 1u32)
+
+def collect_all_used_refs(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  deps : Vec (Shared ModuleInterface),
+  env : InferEnv,
+  ctx : CheckCtx
+) -> UsedRefs =
+  let used = UsedRefs.new()
+  let arena = resolved.arena
+
+  -- 1. All declarations in the module
+  let di : u64 = 0u64
+  while di < resolved.decls.len()
+    case resolved.decls[di] of
+      .ResDeclData { vars, ctors, .. } ->
+        let vids = arena.slice_u32(vars)
+        let vi : u64 = 0u64
+        while vi < vids.len
+          case arena.type_vars[vids[vi].to_u64()].kind of
+            .Some(k) -> collect_used_in_type(arena, syms, k, mut used, 0u32)
+            .None    -> ()
+          vi += 1u64
+        let cids = arena.slice_u32(ctors)
+        let ci : u64 = 0u64
+        while ci < cids.len
+          let fids = arena.slice_u32(arena.data_ctors[cids[ci].to_u64()].fields)
+          let fi : u64 = 0u64
+          while fi < fids.len
+            collect_used_in_type(arena, syms, TypeId(fids[fi]), mut used, 0u32)
+            fi += 1u64
+          ci += 1u64
+      .ResDeclNewtype { ctor_ty, .. } ->
+        collect_used_in_type(arena, syms, ctor_ty, mut used, 0u32)
+      .ResDeclTypeSyn { ty, .. } ->
+        collect_used_in_type(arena, syms, ty, mut used, 0u32)
+      .ResDeclKindSig { kind_ty, .. } ->
+        collect_used_in_type(arena, syms, kind_ty, mut used, 0u32)
+      .ResDeclClass { supers, members, .. } ->
+        let sids = arena.slice_u32(supers)
+        let si : u64 = 0u64
+        while si < sids.len
+          collect_used_in_type(arena, syms, TypeId(sids[si]), mut used, 0u32)
+          si += 1u64
+        let mids = arena.slice_u32(members)
+        let mi : u64 = 0u64
+        while mi < mids.len
+          collect_used_in_type(arena, syms, arena.class_members[mids[mi].to_u64()].ty, mut used, 0u32)
+          mi += 1u64
+      .ResDeclInstance { constraints, class_qual, types, methods, .. } ->
+        let cm = res_sym_str(syms, class_qual.module_sym)
+        let cn = res_sym_str(syms, class_qual.name_sym)
+        if not cm.is_empty() and not cn.is_empty() then
+          push_unique_pair_lint(mut used.classes, cm, cn)
+          push_unique_str_lint(mut used.modules, cm)
+        let cids = arena.slice_u32(constraints)
+        let ci : u64 = 0u64
+        while ci < cids.len
+          collect_used_in_type(arena, syms, TypeId(cids[ci]), mut used, 0u32)
+          ci += 1u64
+        let tids = arena.slice_u32(types)
+        let ti : u64 = 0u64
+        while ti < tids.len
+          collect_used_in_type(arena, syms, TypeId(tids[ti]), mut used, 0u32)
+          ti += 1u64
+        let mi : u64 = 0u64
+        while mi < methods.len()
+          case methods[mi].sig of
+            .Some(st) -> collect_used_in_type(arena, syms, st, mut used, 0u32)
+            .None     -> ()
+          collect_used_in_expr(arena, syms, methods[mi].expr, mut used, 0u32)
+          mi += 1u64
+      .ResDeclForeignValue { ty, .. } ->
+        collect_used_in_type(arena, syms, ty, mut used, 0u32)
+      .ResDeclForeignData { kind_ty, .. } ->
+        collect_used_in_type(arena, syms, kind_ty, mut used, 0u32)
+      .ResDeclValue { sig, expr, .. } ->
+        case sig of
+          .Some(st) -> collect_used_in_type(arena, syms, st, mut used, 0u32)
+          .None     -> ()
+        collect_used_in_expr(arena, syms, expr, mut used, 0u32)
+      .ResDeclTypeRole { .. } -> ()
+    di += 1u64
+
+  -- 2. Re-exports (`module M` or explicit re-exports mark those imported names/modules as used!)
+  let ri : u64 = 0u64
+  while ri < resolved.exports.reexports.len()
+    let re = resolved.exports.reexports[ri]
+    push_unique_str_lint(mut used.modules, re.source_module)
+    push_unique_str_lint(mut used.modules, re.origin.module_name)
+    case re.namespace of
+      .NsValue ->
+        push_unique_pair_lint(mut used.values, re.source_module, re.name)
+        push_unique_pair_lint(mut used.values, re.origin.module_name, re.origin.name)
+      .NsCtor ->
+        push_unique_pair_lint(mut used.ctors, re.source_module, re.name)
+        push_unique_pair_lint(mut used.ctors, re.origin.module_name, re.origin.name)
+      .NsType ->
+        push_unique_pair_lint(mut used.types, re.source_module, re.name)
+        push_unique_pair_lint(mut used.types, re.origin.module_name, re.origin.name)
+      .NsClass ->
+        push_unique_pair_lint(mut used.classes, re.source_module, re.name)
+        push_unique_pair_lint(mut used.classes, re.origin.module_name, re.origin.name)
+      _ -> ()
+    ri += 1u64
+
+  -- 3. Constructors used by `Coercible` and `derive newtype` MUST count as used!
+  let ci : u64 = 0u64
+  while ci < env.coercion_used_ctors.len()
+    let cc = env.coercion_used_ctors[ci]
+    push_unique_pair_lint(mut used.ctors, cc.type_module, cc.ctor_name)
+    push_unique_pair_lint(mut used.ctors, cc.via_module, cc.ctor_name)
+    push_unique_str_lint(mut used.modules, cc.type_module)
+    push_unique_str_lint(mut used.modules, cc.via_module)
+    ci += 1u64
+
+  -- 4. Resolved typeclass instances in `ctx.evidence` mark their defining module as used!
+  let evi : u64 = 0u64
+  while evi < ctx.evidence.len()
+    case ctx.evidence[evi] of
+      .EvDict { class_con, .. } ->
+        case class_con of
+          .ForeignType { iface, .. } ->
+            let idx = iface.raw.to_u64()
+            if idx < deps.len() then
+              let dm : str = deps[idx].with \mi -> mi.module_name.clone()
+              push_unique_str_lint(mut used.modules, dm)
+          _ -> ()
+      _ -> ()
+    evi += 1u64
+
+  move used
+
+--- Look up the constructors of type `(mod_name, type_name)` from `deps`.
+def lookup_dep_type_ctors(
+  deps : Vec (Shared ModuleInterface),
+  mod_name : view str,
+  type_name : view str
+) -> Vec str =
+  case find_dep_iface(deps, mod_name) of
+    .None -> Vec.new()
+    .Some(ix) ->
+      deps[ix.raw.to_u64()].with \mi ->
+        let out : Vec str = Vec.new()
+        let ti : u64 = 0u64
+        while ti < mi.arena.type_decls.len()
+          let td = mi.arena.type_decls[ti]
+          if mi.arena.strings[td.name_ix.raw.to_u64()] == type_name then
+            let ci : u32 = 0u32
+            while ci < td.ctors.len
+              let c = mi.arena.ctors[td.ctors.start.to_u64() + ci.to_u64()]
+              out.push(mi.arena.strings[c.name_ix.raw.to_u64()].clone())
+              ci += 1u32
+            return move out
+          ti += 1u64
+        -- Also check re-exported ctors in `exported_ctor_vis`
+        let vi : u64 = 0u64
+        while vi < mi.arena.exported_ctor_vis.len()
+          let cv = mi.arena.exported_ctor_vis[vi]
+          if cv.parent_type == type_name then
+            out.push(cv.ctor_name.clone())
+          vi += 1u64
+        move out
+
+--- Check if a `(via_mod, name)` item is used (also checking re-export origin in `used`!).
+def is_imported_name_used(
+  pair_set : Vec (str, str),
+  via_mod : view str,
+  name : view str
+) -> bool =
+  if pair_set_contains(pair_set, via_mod, name) then return true
+  -- If `via_mod` re-exported `name` from another defining module, `pair_set` stores `(origin_mod, name)`.
+  pair_set_contains_name(pair_set, name)
+
+--- Run the complete post-typecheck general & unused-import linter on `resolved`!
+--- Runs AFTER typechecking & `Coercible` solving so `env.coercion_used_ctors` is complete.
+pub def run_post_check_lint(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  deps : Vec (Shared ModuleInterface),
+  kenv : KindEnv,
+  env : InferEnv,
+  ctx : CheckCtx,
+  mut diags : DiagBag
+) =
+  -- 1. `MissingKindDeclaration` warnings for kind-polymorphic declarations lacking standalone kind sigs.
+  let mki : u64 = 0u64
+  while mki < kenv.missing_kind_sigs.len()
+    let (tname, sp) = kenv.missing_kind_sigs[mki]
+    emit_tc_warning(
+      kenv,
+      .MissingKindDeclaration,
+      sp,
+      "  No kind declaration was provided for the type declaration ${tname}.\n",
+      mut diags
+    )
+    mki += 1u64
+
+  -- 2. Unused explicit import & unused explicit data constructor lint (retaining coercion-used ctors!).
+  let used = collect_all_used_refs(resolved, syms, deps, env, ctx)
+  let ii : u64 = 0u64
+  while ii < resolved.imports.len()
+    let imp = resolved.imports[ii]
+    if imp.has_list and not imp.is_hiding and not imp.items.is_empty() then
+      let total_items = imp.items.len()
+      let unused_explicit : Vec str = Vec.new()
+      let unused_dctors : Vec (str, Vec str) = Vec.new()
+      let any_item_used = false
+
+      let ki : u64 = 0u64
+      while ki < total_items
+        case imp.items[ki] of
+          .ResImpValue { name } ->
+            if is_imported_name_used(used.values, imp.module_name, name) then
+              any_item_used = true
+            else
+              unused_explicit.push(name.clone())
+          .ResImpClass { name } ->
+            if is_imported_name_used(used.classes, imp.module_name, name) then
+              any_item_used = true
+            else
+              unused_explicit.push("class ${name}")
+          .ResImpOp { .. } ->
+            -- Operators are desugared to their target functions before `ResolvedModule`; treat as used.
+            any_item_used = true
+          .ResImpTypeOp { .. } ->
+            any_item_used = true
+          .ResImpType { name, all_ctors, explicit_ctors } ->
+            let type_used = is_imported_name_used(used.types, imp.module_name, name)
+            if not all_ctors and explicit_ctors.is_empty() then
+              if type_used then any_item_used = true
+              else unused_explicit.push(name.clone())
+            else if all_ctors then
+              -- `T(..)`: check type OR any constructor (including coercion-used ctors!).
+              let dep_ctors = lookup_dep_type_ctors(deps, imp.module_name, name)
+              let any_ctor_used = false
+              let ci : u64 = 0u64
+              while ci < dep_ctors.len()
+                if is_imported_name_used(used.ctors, imp.module_name, dep_ctors[ci]) then
+                  any_ctor_used = true
+                  break
+                ci += 1u64
+              if type_used or any_ctor_used then
+                any_item_used = true
+              else
+                unused_explicit.push("${name}(..)")
+            else
+              -- `T(C1, C2, ...)`: check each explicitly named constructor!
+              let unused_cs : Vec str = Vec.new()
+              let any_ctor_used = false
+              let ci : u64 = 0u64
+              while ci < explicit_ctors.len()
+                let cn = explicit_ctors[ci]
+                if is_imported_name_used(used.ctors, imp.module_name, cn) then
+                  any_ctor_used = true
+                else
+                  unused_cs.push(cn.clone())
+                ci += 1u64
+              if type_used or any_ctor_used then
+                any_item_used = true
+                if not unused_cs.is_empty() then
+                  unused_dctors.push((name.clone(), move unused_cs))
+              else
+                unused_explicit.push(name.clone())
+        ki += 1u64
+
+      if not any_item_used and not str_set_contains(used.modules, imp.module_name) then
+        emit_tc_warning(
+          kenv,
+          .UnusedImport,
+          imp.span,
+          "  The import of module ${imp.module_name} is redundant.\n",
+          mut diags
+        )
+      else
+        if not unused_explicit.is_empty() then
+          let list_s = join_str_comma(unused_explicit)
+          emit_tc_warning(
+            kenv,
+            .UnusedExplicitImport,
+            imp.span,
+            "  The import of ${imp.module_name} has unused explicit imports: ${list_s}.\n",
+            mut diags
+          )
+        let di_u : u64 = 0u64
+        while di_u < unused_dctors.len()
+          let (tname, cs) = (unused_dctors[di_u].0.clone(), unused_dctors[di_u].1.clone())
+          let cs_s = join_str_comma(cs)
+          emit_tc_warning(
+            kenv,
+            .UnusedDctorExplicitImport,
+            imp.span,
+            "  The import of data constructor(s) ${cs_s} for type ${tname} from ${imp.module_name} is redundant.\n",
+            mut diags
+          )
+          di_u += 1u64
+    ii += 1u64
