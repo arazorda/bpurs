@@ -1,0 +1,398 @@
+--- Module Dependency Graph (`purs graph` & `purs compile` parity).
+---
+--- Builds a deterministic module dependency DAG from fast-parsed `ModuleHeader`s,
+--- handles duplicate module names (`GraphOverwrite` matching `purs graph` vs
+--- `CompileStrict` emitting `DuplicateModule` matching `purs compile`), detects
+--- all strongly connected cycle components (`CycleInModules`), and computes a
+--- deterministic topological compilation order (dependencies before dependents).
+module bpurs_resolve
+
+import bpurs_base (DiagBag, Diagnostic, FullSpan, SourceId, Span, SymInterner)
+import bpurs_syntax (ModuleHeader)
+
+--- Duplicate-module handling policy.
+pub data GraphMode
+  = GraphOverwrite -- `purs graph`: later file overwrites earlier duplicate (exit 0)
+  | CompileStrict -- `purs compile`: duplicate module emits `DuplicateModule` error (exit 1)
+  deriving Copy, Eq
+
+--- Canonical module-header descriptor (independent of module-local `SymInterner`).
+pub record GraphHeaderEntry
+  pub source_id    : SourceId
+  pub module_name  : str
+  pub filename     : str
+  pub header_span  : Span
+  pub imports      : Vec str
+  pub import_spans : Vec Span
+
+--- Single deduplicated module node inside `ModuleGraph`.
+pub record ModuleNode
+  pub index        : u32
+  pub source_id    : SourceId
+  pub module_name  : str
+  pub filename     : str
+  pub header_span  : Span
+  pub raw_imports  : Vec str -- all imports in source order (including Prim / duplicates)
+  pub depends      : Vec str -- known local module imports in source order (for `purs graph`)
+  pub dep_indices  : Vec u32 -- deduplicated local dependency node indices
+  pub import_spans : Vec Span
+
+--- Result of module graph construction.
+pub record ModuleGraph
+  pub nodes      : Vec ModuleNode -- sorted deterministically by `module_name`
+  pub topo_order : Vec u32 -- indices into `nodes`, dependencies BEFORE dependents
+  pub cycles     : Vec (Vec str) -- non-trivial SCCs (size > 1 or self-loop), sorted
+
+--- Convert a fast-parsed `ModuleHeader` (with its `SymInterner`) into a canonical `GraphHeaderEntry`.
+pub def graph_entry_from_header(
+  header : ModuleHeader,
+  filename : str,
+  syms : SymInterner
+) -> GraphHeaderEntry =
+  let mod_name = (syms.resolve(header.module_name) ?? "").to_owned()
+  let imports : Vec str = Vec.with_capacity(header.imports.len())
+  let import_spans : Vec Span = Vec.with_capacity(header.imports.len())
+  for imp in header.imports
+    imports.push((syms.resolve(imp.module_name) ?? "").to_owned())
+    import_spans.push(imp.full_span)
+  GraphHeaderEntry {
+    source_id = header.source_id,
+    module_name = move mod_name,
+    filename = filename.clone(),
+    header_span = header.header_span,
+    imports = move imports,
+    import_spans = move import_spans
+  }
+
+--- Whether `mod_name` is a compiler built-in `Prim` module (`Prim` or `Prim.*`).
+pub def is_prim_module_name(mod_name : view str) -> bool =
+  mod_name == "Prim"
+    or mod_name == "Prim.Boolean"
+    or mod_name == "Prim.Coerce"
+    or mod_name == "Prim.Int"
+    or mod_name == "Prim.Ordering"
+    or mod_name == "Prim.Row"
+    or mod_name == "Prim.RowList"
+    or mod_name == "Prim.Symbol"
+    or mod_name == "Prim.TypeError"
+
+--- Look up a module node index by canonical module name (binary search on sorted `nodes`).
+pub def ModuleGraph.find_node(self : ModuleGraph, mod_name : view str) -> Option u32 =
+  let lo : u64 = 0
+  let hi : u64 = self.nodes.len()
+  while lo < hi
+    let mid = lo + ((hi - lo) >> 1u64)
+    let cmp = self.nodes[mid].module_name.cmp(mod_name)
+    case cmp of
+      .Equal   -> return .Some(mid.to_u32())
+      .Less    -> lo = mid + 1
+      .Greater -> hi = mid
+  .None
+
+def find_entry_by_name(entries : Vec GraphHeaderEntry, name : view str) -> Option u64 =
+  let i : u64 = 0
+  let n = entries.len()
+  while i < n
+    if entries[i].module_name == name then return .Some(i)
+    i += 1
+  .None
+
+def contains_u32(xs : Vec u32, target : u32) -> bool =
+  for x in xs
+    if x == target then return true
+  false
+
+def clone_entry(e : GraphHeaderEntry) -> GraphHeaderEntry =
+  let imps : Vec str = Vec.with_capacity(e.imports.len())
+  for s in e.imports
+    imps.push(s.clone())
+  let spans : Vec Span = Vec.with_capacity(e.import_spans.len())
+  for sp in e.import_spans
+    spans.push(sp)
+  GraphHeaderEntry {
+    source_id = e.source_id,
+    module_name = e.module_name.clone(),
+    filename = e.filename.clone(),
+    header_span = e.header_span,
+    imports = move imps,
+    import_spans = move spans
+  }
+
+def sort_entries_by_name(mut entries : Vec GraphHeaderEntry) =
+  -- Deterministic insertion/shell sort by `module_name` (avoids closure captures).
+  let n = entries.len()
+  let gap = n / 2
+  while gap > 0
+    let i = gap
+    while i < n
+      let j = i
+      while j >= gap
+        if entries[j - gap].module_name > entries[j].module_name then
+          entries.swap(j - gap, j)
+          j -= gap
+        else break
+      i += 1
+    gap /= 2
+
+def sort_strings(mut xs : Vec str) =
+  let n = xs.len()
+  let gap = n / 2
+  while gap > 0
+    let i = gap
+    while i < n
+      let j = i
+      while j >= gap
+        if xs[j - gap] > xs[j] then
+          xs.swap(j - gap, j)
+          j -= gap
+        else break
+      i += 1
+    gap /= 2
+
+--- Iterative Tarjan SCC algorithm (no call-stack recursion, immune to deep graphs).
+record TarjanFrame
+  node     : u32
+  edge_pos : u64
+  entered  : bool
+  deriving Copy, Eq
+
+def detect_sccs(nodes : Vec ModuleNode) -> Vec (Vec u32) =
+  let n = nodes.len()
+  let unvisited : u32 = 0xFFFFFFFFu32
+  let index_of : Vec u32 = Vec.with_capacity(n)
+  let lowlink : Vec u32 = Vec.with_capacity(n)
+  let on_stack : Vec bool = Vec.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    index_of.push(unvisited)
+    lowlink.push(unvisited)
+    on_stack.push(false)
+    i += 1
+  let next_idx : u32 = 0u32
+  let tarjan_stack : Vec u32 = Vec.with_capacity(n)
+  let call_stack : Vec TarjanFrame = Vec.with_capacity(n)
+  let sccs : Vec (Vec u32) = Vec.new()
+  let start : u64 = 0
+  while start < n
+    if index_of[start] != unvisited then
+      start += 1
+      continue
+    call_stack.push(TarjanFrame { node = start.to_u32(), edge_pos = 0, entered = false })
+    while not call_stack.is_empty()
+      let top_idx = call_stack.len() - 1
+      let frame = call_stack[top_idx]
+      let v = frame.node.to_u64()
+      if not frame.entered then
+        index_of[v] = next_idx
+        lowlink[v] = next_idx
+        next_idx += 1u32
+        tarjan_stack.push(frame.node)
+        on_stack[v] = true
+        call_stack[top_idx] = TarjanFrame { node = frame.node, edge_pos = 0, entered = true }
+      let cur = call_stack[top_idx]
+      let deg = nodes[v].dep_indices.len()
+      if cur.edge_pos < deg then
+        let w = nodes[v].dep_indices[cur.edge_pos]
+        let wu = w.to_u64()
+        call_stack[top_idx] = TarjanFrame { node = cur.node, edge_pos = cur.edge_pos + 1, entered = true }
+        if index_of[wu] == unvisited then
+          call_stack.push(TarjanFrame { node = w, edge_pos = 0, entered = false })
+        else if on_stack[wu] then
+          if index_of[wu] < lowlink[v] then
+            lowlink[v] = index_of[wu]
+      else
+        let _ = call_stack.try_pop()
+        if not call_stack.is_empty() then
+          let p_idx = call_stack.len() - 1
+          let p = call_stack[p_idx].node.to_u64()
+          if lowlink[v] < lowlink[p] then
+            lowlink[p] = lowlink[v]
+        if lowlink[v] == index_of[v] then
+          let comp : Vec u32 = Vec.new()
+          loop
+            case tarjan_stack.try_pop() of
+              .Some(w) ->
+                on_stack[w.to_u64()] = false
+                comp.push(w)
+                if w == cur.node then break
+              .None -> break
+          sccs.push(move comp)
+    start += 1
+  move sccs
+
+def has_self_loop(node : ModuleNode) -> bool =
+  for d in node.dep_indices
+    if d == node.index then return true
+  false
+
+--- Deterministic Kahn's topological sort (dependencies BEFORE dependents, tie-breaking
+--- by smallest node index which corresponds to lexicographical `module_name` order).
+def compute_topo_order(nodes : Vec ModuleNode) -> Vec u32 =
+  let n = nodes.len()
+  -- `remaining_deps[i]` = number of unsatisfied dependencies of module `i`.
+  let remaining_deps : Vec u32 = Vec.with_capacity(n)
+  let dependents : Vec (Vec u32) = Vec.with_capacity(n)
+  let emitted : Vec bool = Vec.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    remaining_deps.push(0u32)
+    dependents.push(Vec.new())
+    emitted.push(false)
+    i += 1
+  let ni : u64 = 0
+  while ni < n
+    let deps = nodes[ni].dep_indices.len()
+    let di : u64 = 0
+    while di < deps
+      let dep = nodes[ni].dep_indices[di]
+      if dep.to_u64() != ni then
+        remaining_deps[ni] += 1u32
+        dependents[dep.to_u64()].push(ni.to_u32())
+      di += 1
+    ni += 1
+  let order : Vec u32 = Vec.with_capacity(n)
+  loop
+    -- Pick the smallest index with `remaining_deps == 0` and not yet emitted.
+    let picked : Option u64 = .None
+    let k : u64 = 0
+    while k < n
+      if not emitted[k] and remaining_deps[k] == 0u32 then
+        picked = .Some(k)
+        break
+      k += 1
+    case picked of
+      .Some(u) ->
+        emitted[u] = true
+        order.push(u.to_u32())
+        let m = dependents[u].len()
+        let mi : u64 = 0
+        while mi < m
+          let dep_of = dependents[u][mi].to_u64()
+          if remaining_deps[dep_of] > 0u32 then
+            remaining_deps[dep_of] -= 1u32
+          mi += 1
+      .None -> break
+  move order
+
+--- Build the module dependency graph, report duplicate modules (`CompileStrict`) and
+--- module dependency cycles (`CycleInModules`), and compute deterministic topological order.
+pub def build_module_graph(
+  entries : Vec GraphHeaderEntry,
+  mode : GraphMode,
+  mut diags : DiagBag
+) -> ModuleGraph =
+  let dedup : Vec GraphHeaderEntry = Vec.with_capacity(entries.len())
+  let dup_reported : Vec str = Vec.new()
+  for entry in entries
+    case find_entry_by_name(dedup, entry.module_name) of
+      .Some(existing_idx) ->
+        case mode of
+          .GraphOverwrite ->
+            -- `purs graph`: last file wins!
+            dedup[existing_idx] = clone_entry(entry)
+          .CompileStrict ->
+            -- `purs compile`: emit `DuplicateModule` at the FIRST definition's header span.
+            let already = contains_str(dup_reported, entry.module_name)
+            if not already then
+              dup_reported.push(entry.module_name.clone())
+              let first_src = dedup[existing_idx].source_id
+              let first_span = dedup[existing_idx].header_span
+              let first_file = dedup[existing_idx].filename.clone()
+              let mname = entry.module_name.clone()
+              let second_file = entry.filename.clone()
+              diags.push(Diagnostic.error(
+                .DuplicateModule,
+                .Some(FullSpan.new(first_src, first_span)),
+                "  Module ${mname} has been defined multiple times:\n    ${first_file}\n    ${second_file}\n",
+                .None,
+                .Some(move first_file)
+              ))
+      .None ->
+        dedup.push(clone_entry(entry))
+  sort_entries_by_name(mut dedup)
+  let n = dedup.len()
+  -- Build nodes with index = sorted position.
+  let nodes : Vec ModuleNode = Vec.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    let raw_imps : Vec str = Vec.with_capacity(dedup[i].imports.len())
+    for s in dedup[i].imports
+      raw_imps.push(s.clone())
+    let imp_spans : Vec Span = Vec.with_capacity(dedup[i].import_spans.len())
+    for sp in dedup[i].import_spans
+      imp_spans.push(sp)
+    nodes.push(ModuleNode {
+      index = i.to_u32(),
+      source_id = dedup[i].source_id,
+      module_name = dedup[i].module_name.clone(),
+      filename = dedup[i].filename.clone(),
+      header_span = dedup[i].header_span,
+      raw_imports = move raw_imps,
+      depends = Vec.new(),
+      dep_indices = Vec.new(),
+      import_spans = move imp_spans
+    })
+    i += 1
+  -- Populate `depends` (preserving duplicates & order for `purs graph`) and `dep_indices`.
+  let ni : u64 = 0
+  while ni < n
+    let imp_count = nodes[ni].raw_imports.len()
+    let ii : u64 = 0
+    while ii < imp_count
+      let target_name = nodes[ni].raw_imports[ii].clone()
+      -- Binary search sorted `nodes` for `target_name`.
+      let lo : u64 = 0
+      let hi : u64 = n
+      let found : Option u32 = .None
+      while lo < hi
+        let mid = lo + ((hi - lo) >> 1u64)
+        case nodes[mid].module_name.cmp(target_name) of
+          .Equal ->
+            found = .Some(mid.to_u32())
+            break
+          .Less    -> lo = mid + 1
+          .Greater -> hi = mid
+      case found of
+        .Some(dep_idx) ->
+          nodes[ni].depends.push(move target_name)
+          if not contains_u32(nodes[ni].dep_indices, dep_idx) then
+            nodes[ni].dep_indices.push(dep_idx)
+        .None -> ()
+      ii += 1
+    ni += 1
+  -- Detect cycles via iterative Tarjan SCC.
+  let sccs = detect_sccs(nodes)
+  let cycles : Vec (Vec str) = Vec.new()
+  for comp in sccs
+    let is_cycle = if comp.len() > 1 then true
+    else if comp.len() == 1 then has_self_loop(nodes[comp[0].to_u64()])
+    else false
+    if is_cycle then
+      -- Pick lexicographically smallest module in the cycle as the diagnostic anchor.
+      let min_idx = comp[0]
+      let names : Vec str = Vec.with_capacity(comp.len())
+      for idx in comp
+        if idx < min_idx then min_idx = idx
+        names.push(nodes[idx.to_u64()].module_name.clone())
+      sort_strings(mut names)
+      let anchor_src = nodes[min_idx.to_u64()].source_id
+      let anchor_span = nodes[min_idx.to_u64()].header_span
+      let anchor_file = nodes[min_idx.to_u64()].filename.clone()
+      let msg = "  Cycle in module dependencies:"
+      for cname in names
+        msg = "${msg} ${cname}"
+      msg = "${msg}\n"
+      diags.push(Diagnostic.error(
+        .CycleInModules,
+        .Some(FullSpan.new(anchor_src, anchor_span)),
+        msg,
+        .None,
+        .Some(move anchor_file)
+      ))
+      cycles.push(move names)
+  let topo_order = compute_topo_order(nodes)
+  ModuleGraph {
+    nodes = move nodes,
+    topo_order = move topo_order,
+    cycles = move cycles
+  }

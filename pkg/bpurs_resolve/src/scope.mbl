@@ -1,0 +1,1662 @@
+--- PureScript `0.15.17` Export/Import Environments, Namespaces, `Prim` Builtins & Visibility.
+---
+--- Models all 6 PureScript namespaces independently:
+---   1. Values (functions, foreign values, class methods, instances)
+---   2. Data Constructors (with parent type & newtype flag)
+---   3. Types (`data`, `newtype`, `type` synonyms, `foreign import data`, `Prim.*` types)
+---   4. Type Classes (`class`, `Prim.*` classes)
+---   5. Value Operators (`infix`/`infixl`/`infixr` value/ctor aliases + fixity)
+---   6. Type Operators (`infix`/`infixl`/`infixr type` aliases + fixity)
+---
+--- Tracks hidden constructors & transitive export visibility for `Coercible` and
+--- post-typecheck unused-import lint, and emits exact `0.15.17` diagnostics:
+--- `ModuleNotFound`, `UnknownImport`, `UnknownImportDataConstructor`, `UnknownExport`,
+--- `DuplicateExportRef`, `DuplicateImportRef`, `DuplicateSelectiveImport`, `ScopeConflict`.
+module bpurs_resolve
+
+import bpurs_base (
+  DiagBag,
+  Diagnostic,
+  FullSpan,
+  INVALID_SYM_ID,
+  SourceId,
+  Span,
+  SymId,
+  SymInterner
+)
+
+import bpurs_syntax (
+  DECL_FIXITY,
+  FixityAssoc,
+  ParsedModule
+)
+
+-- =============================================================================
+-- Canonical Cross-Module Identities & Export Interface
+-- =============================================================================
+
+--- Canonical cross-module qualified name (independent of any module's `SymInterner`).
+pub record QualName
+  pub module_name : str
+  pub name        : str
+  deriving Eq
+
+pub def QualName.new(module_name, name : str) -> QualName =
+  QualName { module_name = module_name.clone(), name = name.clone() }
+
+pub def QualName.clone_val(self : QualName) -> QualName =
+  QualName { module_name = self.module_name.clone(), name = self.name.clone() }
+
+--- Kind of a type declaration in `ModuleExports`.
+pub data TypeDeclKind
+  = TypeKindData
+  | TypeKindNewtype
+  | TypeKindSynonym
+  | TypeKindForeignData
+  | TypeKindPrim
+  deriving Copy, Eq
+
+--- Operator fixity metadata carried across module boundaries.
+pub record FixityInfo
+  pub assoc          : FixityAssoc
+  pub precedence     : u8
+  pub target         : QualName
+  pub target_is_ctor : bool
+  deriving Eq
+
+pub def FixityInfo.clone_val(self : FixityInfo) -> FixityInfo =
+  FixityInfo {
+    assoc = self.assoc,
+    precedence = self.precedence,
+    target = self.target.clone_val(),
+    target_is_ctor = self.target_is_ctor
+  }
+
+pub record ExportedValue
+  pub name : str
+  pub origin : QualName
+  pub is_class_member : bool
+  pub class_origin : Option QualName
+  deriving Eq
+
+pub record ExportedType
+  pub name : str
+  pub origin : QualName
+  pub kind : TypeDeclKind
+  pub exported_ctors : Vec str
+  pub all_ctors : Vec str
+  pub has_hidden_ctors : bool
+
+pub record ExportedCtor
+  pub name        : str
+  pub origin      : QualName
+  pub parent_type : QualName
+  pub is_newtype  : bool
+  deriving Eq
+
+pub record ExportedClass
+  pub name    : str
+  pub origin  : QualName
+  pub members : Vec str
+
+pub record ExportedOp
+  pub op     : str
+  pub origin : QualName
+  pub fixity : FixityInfo
+  deriving Eq
+
+--- Record of a transitive re-export (`module M`) for downstream visibility checks.
+pub record ReExportEntry
+  pub source_module : str
+  pub namespace     : NamespaceKind
+  pub name          : str
+  pub origin        : QualName
+  deriving Eq
+
+pub data NamespaceKind
+  = NsValue
+  | NsCtor
+  | NsType
+  | NsClass
+  | NsValueOp
+  | NsTypeOp
+  deriving Copy, Eq
+
+--- Self-contained canonical export surface of a compiled/resolved PureScript module.
+pub record ModuleExports
+  pub module_name : str
+  pub values      : Vec ExportedValue
+  pub types       : Vec ExportedType
+  pub ctors       : Vec ExportedCtor
+  pub classes     : Vec ExportedClass
+  pub value_ops   : Vec ExportedOp
+  pub type_ops    : Vec ExportedOp
+  pub reexports   : Vec ReExportEntry
+
+pub def ModuleExports.empty(module_name : str) -> ModuleExports =
+  ModuleExports {
+    module_name = module_name.clone(),
+    values = Vec.new(),
+    types = Vec.new(),
+    ctors = Vec.new(),
+    classes = Vec.new(),
+    value_ops = Vec.new(),
+    type_ops = Vec.new(),
+    reexports = Vec.new()
+  }
+
+pub def ExportedValue.clone_val(self : ExportedValue) -> ExportedValue =
+  ExportedValue {
+    name = self.name.clone(),
+    origin = self.origin.clone_val(),
+    is_class_member = self.is_class_member,
+    class_origin = case self.class_origin of
+      .Some(q) -> .Some(q.clone_val())
+      .None    -> .None
+  }
+
+pub def ExportedType.clone_val(self : ExportedType) -> ExportedType =
+  let ec : Vec str = Vec.with_capacity(self.exported_ctors.len())
+  for s in self.exported_ctors
+    ec.push(s.clone())
+  let ac : Vec str = Vec.with_capacity(self.all_ctors.len())
+  for s in self.all_ctors
+    ac.push(s.clone())
+  ExportedType {
+    name = self.name.clone(),
+    origin = self.origin.clone_val(),
+    kind = self.kind,
+    exported_ctors = move ec,
+    all_ctors = move ac,
+    has_hidden_ctors = self.has_hidden_ctors
+  }
+
+pub def ExportedCtor.clone_val(self : ExportedCtor) -> ExportedCtor =
+  ExportedCtor {
+    name = self.name.clone(),
+    origin = self.origin.clone_val(),
+    parent_type = self.parent_type.clone_val(),
+    is_newtype = self.is_newtype
+  }
+
+pub def ExportedClass.clone_val(self : ExportedClass) -> ExportedClass =
+  let mems : Vec str = Vec.with_capacity(self.members.len())
+  for m in self.members
+    mems.push(m.clone())
+  ExportedClass {
+    name = self.name.clone(),
+    origin = self.origin.clone_val(),
+    members = move mems
+  }
+
+pub def ExportedOp.clone_val(self : ExportedOp) -> ExportedOp =
+  ExportedOp {
+    op = self.op.clone(),
+    origin = self.origin.clone_val(),
+    fixity = self.fixity.clone_val()
+  }
+
+pub def ModuleExports.clone_val(self : ModuleExports) -> ModuleExports =
+  let values : Vec ExportedValue = Vec.with_capacity(self.values.len())
+  for v in self.values
+    values.push(v.clone_val())
+  let types : Vec ExportedType = Vec.with_capacity(self.types.len())
+  for t in self.types
+    types.push(t.clone_val())
+  let ctors : Vec ExportedCtor = Vec.with_capacity(self.ctors.len())
+  for c in self.ctors
+    ctors.push(c.clone_val())
+  let classes : Vec ExportedClass = Vec.with_capacity(self.classes.len())
+  for cl in self.classes
+    classes.push(cl.clone_val())
+  let vops : Vec ExportedOp = Vec.with_capacity(self.value_ops.len())
+  for o in self.value_ops
+    vops.push(o.clone_val())
+  let tops : Vec ExportedOp = Vec.with_capacity(self.type_ops.len())
+  for o in self.type_ops
+    tops.push(o.clone_val())
+  let reex : Vec ReExportEntry = Vec.with_capacity(self.reexports.len())
+  for r in self.reexports
+    reex.push(ReExportEntry {
+      source_module = r.source_module.clone(),
+      namespace = r.namespace,
+      name = r.name.clone(),
+      origin = r.origin.clone_val()
+    })
+  ModuleExports {
+    module_name = self.module_name.clone(),
+    values = move values,
+    types = move types,
+    ctors = move ctors,
+    classes = move classes,
+    value_ops = move vops,
+    type_ops = move tops,
+    reexports = move reex
+  }
+
+pub def ModuleExports.find_value(self : ModuleExports, name : view str) -> Option ExportedValue =
+  for v in self.values
+    if v.name == name then return .Some(v.clone_val())
+  .None
+
+pub def ModuleExports.find_type(self : ModuleExports, name : view str) -> Option ExportedType =
+  for t in self.types
+    if t.name == name then return .Some(t.clone_val())
+  .None
+
+pub def ModuleExports.find_ctor(self : ModuleExports, name : view str) -> Option ExportedCtor =
+  for c in self.ctors
+    if c.name == name then return .Some(c.clone_val())
+  .None
+
+pub def ModuleExports.find_class(self : ModuleExports, name : view str) -> Option ExportedClass =
+  for c in self.classes
+    if c.name == name then return .Some(c.clone_val())
+  .None
+
+pub def ModuleExports.find_value_op(self : ModuleExports, op : view str) -> Option ExportedOp =
+  for o in self.value_ops
+    if o.op == op then return .Some(o.clone_val())
+  .None
+
+pub def ModuleExports.find_type_op(self : ModuleExports, op : view str) -> Option ExportedOp =
+  for o in self.type_ops
+    if o.op == op then return .Some(o.clone_val())
+  .None
+
+-- =============================================================================
+-- Built-In `Prim` & `Prim.*` Modules (PureScript 0.15.17)
+-- =============================================================================
+
+def add_prim_type(mut out : ModuleExports, mname, tname : str) =
+  out.types.push(ExportedType {
+    name = tname.clone(),
+    origin = QualName.new(mname, tname),
+    kind = .TypeKindPrim,
+    exported_ctors = Vec.new(),
+    all_ctors = Vec.new(),
+    has_hidden_ctors = false
+  })
+
+def add_prim_class(mut out : ModuleExports, mname, cname : str) =
+  out.classes.push(ExportedClass {
+    name = cname.clone(),
+    origin = QualName.new(mname, cname),
+    members = Vec.new()
+  })
+
+--- Built-in PureScript `0.15.17` `Prim` / `Prim.*` export tables.
+pub def prim_module_exports(mod_name : view str) -> Option ModuleExports =
+  if mod_name == "Prim" then
+    let ex = ModuleExports.empty("Prim")
+    let prim_types : [str; 13] = [
+      "Type", "Constraint", "Symbol", "Row", "Function", "Array",
+      "Record", "Number", "Int", "String", "Char", "Boolean", "Partial"
+    ]
+    for t in prim_types
+      add_prim_type(mut ex, "Prim", t)
+    add_prim_class(mut ex, "Prim", "Partial")
+    ex.type_ops.push(ExportedOp {
+      op = "->",
+      origin = QualName.new("Prim", "->"),
+      fixity = FixityInfo {
+        assoc = .InfixRight,
+        precedence = 0u8,
+        target = QualName.new("Prim", "Function"),
+        target_is_ctor = false
+      }
+    })
+    return .Some(move ex)
+  if mod_name == "Prim.Boolean" then
+    let ex = ModuleExports.empty("Prim.Boolean")
+    add_prim_type(mut ex, "Prim.Boolean", "True")
+    add_prim_type(mut ex, "Prim.Boolean", "False")
+    return .Some(move ex)
+  if mod_name == "Prim.Ordering" then
+    let ex = ModuleExports.empty("Prim.Ordering")
+    add_prim_type(mut ex, "Prim.Ordering", "Ordering")
+    add_prim_type(mut ex, "Prim.Ordering", "LT")
+    add_prim_type(mut ex, "Prim.Ordering", "EQ")
+    add_prim_type(mut ex, "Prim.Ordering", "GT")
+    return .Some(move ex)
+  if mod_name == "Prim.Row" then
+    let ex = ModuleExports.empty("Prim.Row")
+    add_prim_class(mut ex, "Prim.Row", "Union")
+    add_prim_class(mut ex, "Prim.Row", "Nub")
+    add_prim_class(mut ex, "Prim.Row", "Lacks")
+    add_prim_class(mut ex, "Prim.Row", "Cons")
+    return .Some(move ex)
+  if mod_name == "Prim.RowList" then
+    let ex = ModuleExports.empty("Prim.RowList")
+    add_prim_type(mut ex, "Prim.RowList", "RowList")
+    add_prim_type(mut ex, "Prim.RowList", "Cons")
+    add_prim_type(mut ex, "Prim.RowList", "Nil")
+    add_prim_class(mut ex, "Prim.RowList", "RowToList")
+    return .Some(move ex)
+  if mod_name == "Prim.Symbol" then
+    let ex = ModuleExports.empty("Prim.Symbol")
+    add_prim_class(mut ex, "Prim.Symbol", "Append")
+    add_prim_class(mut ex, "Prim.Symbol", "Compare")
+    add_prim_class(mut ex, "Prim.Symbol", "Cons")
+    return .Some(move ex)
+  if mod_name == "Prim.Int" then
+    let ex = ModuleExports.empty("Prim.Int")
+    add_prim_class(mut ex, "Prim.Int", "Add")
+    add_prim_class(mut ex, "Prim.Int", "Compare")
+    add_prim_class(mut ex, "Prim.Int", "Mul")
+    add_prim_class(mut ex, "Prim.Int", "ToString")
+    return .Some(move ex)
+  if mod_name == "Prim.TypeError" then
+    let ex = ModuleExports.empty("Prim.TypeError")
+    add_prim_type(mut ex, "Prim.TypeError", "Doc")
+    add_prim_type(mut ex, "Prim.TypeError", "Text")
+    add_prim_type(mut ex, "Prim.TypeError", "Quote")
+    add_prim_type(mut ex, "Prim.TypeError", "QuoteLabel")
+    add_prim_type(mut ex, "Prim.TypeError", "Beside")
+    add_prim_type(mut ex, "Prim.TypeError", "Above")
+    add_prim_class(mut ex, "Prim.TypeError", "Fail")
+    add_prim_class(mut ex, "Prim.TypeError", "Warn")
+    return .Some(move ex)
+  if mod_name == "Prim.Coerce" then
+    let ex = ModuleExports.empty("Prim.Coerce")
+    add_prim_class(mut ex, "Prim.Coerce", "Coercible")
+    return .Some(move ex)
+  .None
+
+-- =============================================================================
+-- Module Import & Resolution Environment
+-- =============================================================================
+
+pub data BindingSource
+  = BindLocal
+  | BindExplicitImport
+  | BindImplicitImport
+  deriving Copy, Eq
+
+--- Single name-binding entry in a module's resolution environment.
+--- `qualifier == ""` means unqualified; otherwise `qualifier` is the `as Alias` name.
+pub record EnvBinding
+  pub qualifier   : str
+  pub name        : str
+  pub namespace   : NamespaceKind
+  pub origin      : QualName
+  pub via_module  : str -- module from which it was imported (or current module for locals)
+  pub source      : BindingSource
+  pub is_newtype  : bool
+  pub parent_type : Option QualName
+  pub fixity      : Option FixityInfo
+  pub used        : bool
+
+--- Hidden constructor visibility record (for `Coercible` & unused-import lint).
+pub record HiddenCtorInfo
+  pub type_origin : QualName
+  pub ctor_name   : str
+  pub from_module : str
+  deriving Eq
+
+--- Record of each resolved `import` declaration (retained in `ResolvedModule`).
+pub record ResolvedImport
+  pub module_name : str
+  pub alias       : Option str
+  pub is_hiding   : bool
+  pub has_list    : bool
+  pub span        : Span
+
+--- Result of looking up a name in `ModuleEnv`.
+pub data LookupResult
+  = FoundOne EnvBinding
+  | FoundAmbiguous (Vec QualName)
+  | NotFound
+
+--- Complete per-module resolution environment across all 6 PureScript namespaces.
+pub record ModuleEnv
+  pub module_name       : str
+  pub source_id         : SourceId
+  pub module_span       : Span
+  pub filename          : Option str
+  pub bindings          : Vec EnvBinding
+  pub local_types       : Vec ExportedType
+  pub local_classes     : Vec ExportedClass
+  pub hidden_ctors      : Vec HiddenCtorInfo
+  pub resolved_imports  : Vec ResolvedImport
+  pub imported_mod_keys : Vec str -- modules imported (unqualified or via alias) for `module M` re-exports
+
+pub def ModuleEnv.new(
+  module_name : str,
+  source_id : SourceId,
+  module_span : Span,
+  filename : Option str
+) -> ModuleEnv =
+  ModuleEnv {
+    module_name = module_name.clone(),
+    source_id,
+    module_span,
+    filename = filename.clone(),
+    bindings = Vec.new(),
+    local_types = Vec.new(),
+    local_classes = Vec.new(),
+    hidden_ctors = Vec.new(),
+    resolved_imports = Vec.new(),
+    imported_mod_keys = Vec.new()
+  }
+
+pub def EnvBinding.clone_val(self : EnvBinding) -> EnvBinding =
+  EnvBinding {
+    qualifier = self.qualifier.clone(),
+    name = self.name.clone(),
+    namespace = self.namespace,
+    origin = self.origin.clone_val(),
+    via_module = self.via_module.clone(),
+    source = self.source,
+    is_newtype = self.is_newtype,
+    parent_type = case self.parent_type of
+      .Some(q) -> .Some(q.clone_val())
+      .None    -> .None,
+    fixity = case self.fixity of
+      .Some(f) -> .Some(f.clone_val())
+      .None    -> .None,
+    used = self.used
+  }
+
+def contains_str(xs : Vec str, target : view str) -> bool =
+  for x in xs
+    if x == target then return true
+  false
+
+def contains_qual(xs : Vec QualName, target : QualName) -> bool =
+  for x in xs
+    if x == target then return true
+  false
+
+def add_binding(mut env : ModuleEnv, move b : EnvBinding) =
+  -- Deduplicate identical `(qualifier, name, namespace, origin, via_module)` entries,
+  -- promoting `BindImplicitImport` -> `BindExplicitImport` / `BindLocal` if stronger.
+  let i : u64 = 0
+  let n = env.bindings.len()
+  while i < n
+    let cur_same = env.bindings[i].qualifier == b.qualifier
+      and env.bindings[i].name == b.name
+      and env.bindings[i].namespace == b.namespace
+      and env.bindings[i].origin == b.origin
+    if cur_same then
+      if b.source == .BindLocal or (b.source == .BindExplicitImport and env.bindings[i].source == .BindImplicitImport) then
+        env.bindings[i].source = b.source
+      if env.bindings[i].fixity is .None and b.fixity is .Some(_) then
+        env.bindings[i].fixity = move b.fixity
+      return ()
+    i += 1
+  env.bindings.push(move b)
+
+--- Look up `(qualifier, name)` in `ns`, applying PureScript `0.15.17` shadowing & conflict rules:
+--- - Local definitions shadow implicit/open imports.
+--- - Multiple distinct origins at the same priority trigger `FoundAmbiguous` (`ScopeConflict`).
+--- - Identical canonical origins imported via multiple paths (e.g. re-exports) NEVER conflict.
+pub def ModuleEnv.lookup(
+  mut self : ModuleEnv,
+  qualifier : view str,
+  name : view str,
+  ns : NamespaceKind
+) -> LookupResult =
+  let locals : Vec u64 = Vec.new()
+  let explicits : Vec u64 = Vec.new()
+  let implicits : Vec u64 = Vec.new()
+  let i : u64 = 0
+  let n = self.bindings.len()
+  while i < n
+    if self.bindings[i].namespace == ns and self.bindings[i].qualifier == qualifier and self.bindings[i].name == name then
+      case self.bindings[i].source of
+        .BindLocal          -> locals.push(i)
+        .BindExplicitImport -> explicits.push(i)
+        .BindImplicitImport -> implicits.push(i)
+    i += 1
+  -- Priority:
+  -- 1. If local + explicit import both exist with DIFFERENT origins -> conflict!
+  -- 2. Otherwise local shadows implicit imports.
+  if not locals.is_empty() then
+    let origins : Vec QualName = Vec.new()
+    for idx in locals
+      let orig = self.bindings[idx].origin.clone_val()
+      if not contains_qual(origins, orig) then origins.push(move orig)
+    for idx in explicits
+      let orig = self.bindings[idx].origin.clone_val()
+      if not contains_qual(origins, orig) then origins.push(move orig)
+    if origins.len() > 1 then return .FoundAmbiguous(move origins)
+    let hit = locals[0]
+    self.bindings[hit].used = true
+    return .FoundOne(self.bindings[hit].clone_val())
+  -- Combine explicit and implicit imports; distinct origins conflict!
+  let matched : Vec u64 = Vec.with_capacity(explicits.len() + implicits.len())
+  for idx in explicits
+    matched.push(idx)
+  for idx in implicits
+    matched.push(idx)
+  if matched.is_empty() then return .NotFound
+  let origins : Vec QualName = Vec.new()
+  for idx in matched
+    let orig = self.bindings[idx].origin.clone_val()
+    if not contains_qual(origins, orig) then origins.push(move orig)
+  if origins.len() > 1 then return .FoundAmbiguous(move origins)
+  let hit = matched[0]
+  self.bindings[hit].used = true
+  .FoundOne(self.bindings[hit].clone_val())
+
+--- Compute the full module span (`header_span.start` .. end of last declaration),
+--- matching stock `purs 0.15.17`'s span for module-level diagnostics (e.g. `DuplicateExportRef`, FFI).
+pub def compute_module_span(parsed : ParsedModule) -> Span =
+  let start = parsed.header_span.start
+  let end = parsed.header_span.end
+  let dids = parsed.ast.slice_u32(parsed.decls)
+  let i : u64 = 0
+  while i < dids.len
+    let sp = parsed.ast.decl_spans[dids[i].to_u64()]
+    if sp.end > end then end = sp.end
+    i += 1
+  Span.new(start, end)
+
+def lookup_dep_exports(available : Vec ModuleExports, mod_name : view str) -> Option ModuleExports =
+  for ex in available
+    if ex.module_name == mod_name then return .Some(ex.clone_val())
+  prim_module_exports(mod_name)
+
+--- Import a single exported value/ctor/type/class/op into `env`.
+def import_value_into(mut env : ModuleEnv, qual : str, via : str, src : BindingSource, v : ExportedValue) =
+  add_binding(mut env, EnvBinding {
+    qualifier = qual.clone(),
+    name = v.name.clone(),
+    namespace = .NsValue,
+    origin = v.origin.clone_val(),
+    via_module = via.clone(),
+    source = src,
+    is_newtype = false,
+    parent_type = .None,
+    fixity = .None,
+    used = false
+  })
+
+def import_ctor_into(mut env : ModuleEnv, qual : str, via : str, src : BindingSource, c : ExportedCtor) =
+  add_binding(mut env, EnvBinding {
+    qualifier = qual.clone(),
+    name = c.name.clone(),
+    namespace = .NsCtor,
+    origin = c.origin.clone_val(),
+    via_module = via.clone(),
+    source = src,
+    is_newtype = c.is_newtype,
+    parent_type = .Some(c.parent_type.clone_val()),
+    fixity = .None,
+    used = false
+  })
+
+def import_type_into(mut env : ModuleEnv, qual : str, via : str, src : BindingSource, t : ExportedType) =
+  add_binding(mut env, EnvBinding {
+    qualifier = qual.clone(),
+    name = t.name.clone(),
+    namespace = .NsType,
+    origin = t.origin.clone_val(),
+    via_module = via.clone(),
+    source = src,
+    is_newtype = t.kind == .TypeKindNewtype,
+    parent_type = .None,
+    fixity = .None,
+    used = false
+  })
+
+def import_class_into(mut env : ModuleEnv, qual : str, via : str, src : BindingSource, cl : ExportedClass) =
+  add_binding(mut env, EnvBinding {
+    qualifier = qual.clone(),
+    name = cl.name.clone(),
+    namespace = .NsClass,
+    origin = cl.origin.clone_val(),
+    via_module = via.clone(),
+    source = src,
+    is_newtype = false,
+    parent_type = .None,
+    fixity = .None,
+    used = false
+  })
+
+def import_op_into(mut env : ModuleEnv, qual : str, via : str, src : BindingSource, ns : NamespaceKind, o : ExportedOp) =
+  add_binding(mut env, EnvBinding {
+    qualifier = qual.clone(),
+    name = o.op.clone(),
+    namespace = ns,
+    origin = o.origin.clone_val(),
+    via_module = via.clone(),
+    source = src,
+    is_newtype = false,
+    parent_type = .None,
+    fixity = .Some(o.fixity.clone_val()),
+    used = false
+  })
+
+def import_all_from(mut env : ModuleEnv, qual : str, src : BindingSource, target : ModuleExports) =
+  let via = target.module_name.clone()
+  for v in target.values
+    import_value_into(mut env, qual, via, src, v)
+  for t in target.types
+    import_type_into(mut env, qual, via, src, t)
+    if t.has_hidden_ctors then
+      for cname in t.all_ctors
+        if not contains_str(t.exported_ctors, cname) then
+          env.hidden_ctors.push(HiddenCtorInfo {
+            type_origin = t.origin.clone_val(),
+            ctor_name = cname.clone(),
+            from_module = via.clone()
+          })
+  for c in target.ctors
+    import_ctor_into(mut env, qual, via, src, c)
+  for cl in target.classes
+    import_class_into(mut env, qual, via, src, cl)
+  for o in target.value_ops
+    import_op_into(mut env, qual, via, src, .NsValueOp, o)
+  for o in target.type_ops
+    import_op_into(mut env, qual, via, src, .NsTypeOp, o)
+
+def sym_str(syms : SymInterner, id : SymId) -> str =
+  if id == INVALID_SYM_ID then ""
+  else (syms.resolve(id) ?? "").to_owned()
+
+--- Collect all local declarations of `parsed` into `env` (first pass, before fixity target lookup).
+def collect_local_decls(parsed : ParsedModule, syms : SymInterner, mut env : ModuleEnv) =
+  let mname = env.module_name.clone()
+  let dids = parsed.ast.slice_u32(parsed.decls)
+  let di : u64 = 0
+  while di < dids.len
+    let did = dids[di]
+    let node = parsed.ast.decls[did.to_u64()]
+    case node.tag of
+      0u8 ->
+        -- DECL_DATA: a = name, b = extra [vars.s, vars.l, ctors.s, ctors.l, der.s, der.l]
+        let tname = sym_str(syms, SymId(node.a))
+        let ex = node.b.to_u64()
+        let ctors_r = bpurs_base.SliceRange { start = parsed.ast.extra[ex + 2], len = parsed.ast.extra[ex + 3] }
+        let cids = parsed.ast.slice_u32(ctors_r)
+        let all_ctors : Vec str = Vec.with_capacity(cids.len)
+        let exp_ctors : Vec str = Vec.with_capacity(cids.len)
+        let ci : u64 = 0
+        while ci < cids.len
+          let dc = parsed.ast.data_ctors[cids[ci].to_u64()]
+          let cname = sym_str(syms, dc.name)
+          all_ctors.push(cname.clone())
+          exp_ctors.push(cname.clone())
+          add_binding(mut env, EnvBinding {
+            qualifier = "",
+            name = cname.clone(),
+            namespace = .NsCtor,
+            origin = QualName.new(mname, cname),
+            via_module = mname.clone(),
+            source = .BindLocal,
+            is_newtype = false,
+            parent_type = .Some(QualName.new(mname, tname)),
+            fixity = .None,
+            used = false
+          })
+          ci += 1
+        let et = ExportedType {
+          name = tname.clone(),
+          origin = QualName.new(mname, tname),
+          kind = .TypeKindData,
+          exported_ctors = move exp_ctors,
+          all_ctors = move all_ctors,
+          has_hidden_ctors = false
+        }
+        env.local_types.push(et.clone_val())
+        import_type_into(mut env, "", mname, .BindLocal, et)
+      1u8 ->
+        -- DECL_NEWTYPE: a = name, b = extra [vars.s, vars.l, ctor_name, ctor_ty, der.s, der.l]
+        let tname = sym_str(syms, SymId(node.a))
+        let ex = node.b.to_u64()
+        let cname = sym_str(syms, SymId(parsed.ast.extra[ex + 2]))
+        add_binding(mut env, EnvBinding {
+          qualifier = "",
+          name = cname.clone(),
+          namespace = .NsCtor,
+          origin = QualName.new(mname, cname),
+          via_module = mname.clone(),
+          source = .BindLocal,
+          is_newtype = true,
+          parent_type = .Some(QualName.new(mname, tname)),
+          fixity = .None,
+          used = false
+        })
+        let all_c : Vec str = [cname.clone()]
+        let exp_c : Vec str = [cname.clone()]
+        let et = ExportedType {
+          name = tname.clone(),
+          origin = QualName.new(mname, tname),
+          kind = .TypeKindNewtype,
+          exported_ctors = move exp_c,
+          all_ctors = move all_c,
+          has_hidden_ctors = false
+        }
+        env.local_types.push(et.clone_val())
+        import_type_into(mut env, "", mname, .BindLocal, et)
+      2u8 ->
+        -- DECL_TYPE_SYN
+        let tname = sym_str(syms, SymId(node.a))
+        let et = ExportedType {
+          name = tname.clone(),
+          origin = QualName.new(mname, tname),
+          kind = .TypeKindSynonym,
+          exported_ctors = Vec.new(),
+          all_ctors = Vec.new(),
+          has_hidden_ctors = false
+        }
+        env.local_types.push(et.clone_val())
+        import_type_into(mut env, "", mname, .BindLocal, et)
+      5u8 ->
+        -- DECL_CLASS: a = name, b = extra [sup.s, sup.l, vars.s, vars.l, fd.s, fd.l, mem.s, mem.l]
+        let cname = sym_str(syms, SymId(node.a))
+        let ex = node.b.to_u64()
+        let mem_r = bpurs_base.SliceRange { start = parsed.ast.extra[ex + 6], len = parsed.ast.extra[ex + 7] }
+        let mids = parsed.ast.slice_u32(mem_r)
+        let mems : Vec str = Vec.with_capacity(mids.len)
+        let mi : u64 = 0
+        while mi < mids.len
+          let cm = parsed.ast.class_members[mids[mi].to_u64()]
+          let msym = sym_str(syms, cm.name)
+          mems.push(msym.clone())
+          add_binding(mut env, EnvBinding {
+            qualifier = "",
+            name = msym.clone(),
+            namespace = .NsValue,
+            origin = QualName.new(mname, msym),
+            via_module = mname.clone(),
+            source = .BindLocal,
+            is_newtype = false,
+            parent_type = .None,
+            fixity = .None,
+            used = false
+          })
+          mi += 1
+        let ec = ExportedClass {
+          name = cname.clone(),
+          origin = QualName.new(mname, cname),
+          members = move mems
+        }
+        env.local_classes.push(ec.clone_val())
+        import_class_into(mut env, "", mname, .BindLocal, ec)
+      7u8 ->
+        -- DECL_FOREIGN_VALUE
+        let vname = sym_str(syms, SymId(node.a))
+        add_binding(mut env, EnvBinding {
+          qualifier = "",
+          name = vname.clone(),
+          namespace = .NsValue,
+          origin = QualName.new(mname, vname),
+          via_module = mname.clone(),
+          source = .BindLocal,
+          is_newtype = false,
+          parent_type = .None,
+          fixity = .None,
+          used = false
+        })
+      8u8 ->
+        -- DECL_FOREIGN_DATA
+        let tname = sym_str(syms, SymId(node.a))
+        let et = ExportedType {
+          name = tname.clone(),
+          origin = QualName.new(mname, tname),
+          kind = .TypeKindForeignData,
+          exported_ctors = Vec.new(),
+          all_ctors = Vec.new(),
+          has_hidden_ctors = false
+        }
+        env.local_types.push(et.clone_val())
+        import_type_into(mut env, "", mname, .BindLocal, et)
+      11u8 ->
+        -- DECL_VALUE
+        let vname = sym_str(syms, SymId(node.a))
+        add_binding(mut env, EnvBinding {
+          qualifier = "",
+          name = vname.clone(),
+          namespace = .NsValue,
+          origin = QualName.new(mname, vname),
+          via_module = mname.clone(),
+          source = .BindLocal,
+          is_newtype = false,
+          parent_type = .None,
+          fixity = .None,
+          used = false
+        })
+      _ -> ()
+    di += 1
+
+--- Register local `DECL_FIXITY` declarations AFTER imports and local values/types are in `env`
+--- so fixity targets (`infixl 6 add as +` or `infixr 4 type Pair as <+>`) resolve cleanly!
+def collect_local_fixities(
+  parsed : ParsedModule,
+  syms : SymInterner,
+  mut env : ModuleEnv,
+  mut diags : DiagBag
+) =
+  let mname = env.module_name.clone()
+  let dids = parsed.ast.slice_u32(parsed.decls)
+  let di : u64 = 0
+  while di < dids.len
+    let did = dids[di]
+    let node = parsed.ast.decls[did.to_u64()]
+    if node.tag == DECL_FIXITY then
+      let sp = parsed.ast.decl_spans[did.to_u64()]
+      let ex = node.a.to_u64()
+      let assoc_u32 = parsed.ast.extra[ex]
+      let assoc : FixityAssoc = case assoc_u32 of
+        0u32 -> .InfixNone
+        1u32 -> .InfixLeft
+        _    -> .InfixRight
+      let prec = parsed.ast.extra[ex + 1].to_u8()
+      let is_type = parsed.ast.extra[ex + 2] != 0u32
+      let target_qual = sym_str(syms, SymId(parsed.ast.extra[ex + 3]))
+      let target_name = sym_str(syms, SymId(parsed.ast.extra[ex + 4]))
+      let op_str = sym_str(syms, SymId(node.b))
+      if is_type then
+        let resolved_target : QualName = case env.lookup(target_qual, target_name, .NsType) of
+          .FoundOne(b) -> b.origin
+          .FoundAmbiguous(_) ->
+            diags.push(Diagnostic.error(
+              .Custom("ScopeConflict"),
+              .Some(FullSpan.new(env.source_id, sp)),
+              "  Conflicting definitions are in scope for type ${target_name}.\n",
+              .Some(mname.clone()),
+              env.filename
+            ))
+            QualName.new(mname, target_name)
+          .NotFound ->
+            diags.push(Diagnostic.error(
+              .UnknownName,
+              .Some(FullSpan.new(env.source_id, sp)),
+              "  Unknown type ${target_name} in type operator fixity declaration.\n",
+              .Some(mname.clone()),
+              env.filename
+            ))
+            QualName.new(mname, target_name)
+        let finfo = FixityInfo {
+          assoc,
+          precedence = prec,
+          target = move resolved_target,
+          target_is_ctor = false
+        }
+        add_binding(mut env, EnvBinding {
+          qualifier = "",
+          name = op_str.clone(),
+          namespace = .NsTypeOp,
+          origin = QualName.new(mname, op_str),
+          via_module = mname.clone(),
+          source = .BindLocal,
+          is_newtype = false,
+          parent_type = .None,
+          fixity = .Some(move finfo),
+          used = false
+        })
+      else
+        -- Value fixity target can be EITHER a value OR a data constructor!
+        let is_ctor = false
+        let resolved_target : QualName = case env.lookup(target_qual, target_name, .NsValue) of
+          .FoundOne(b) -> b.origin
+          .FoundAmbiguous(_) ->
+            diags.push(Diagnostic.error(
+              .Custom("ScopeConflict"),
+              .Some(FullSpan.new(env.source_id, sp)),
+              "  Conflicting definitions are in scope for value ${target_name}.\n",
+              .Some(mname.clone()),
+              env.filename
+            ))
+            QualName.new(mname, target_name)
+          .NotFound ->
+            case env.lookup(target_qual, target_name, .NsCtor) of
+              .FoundOne(b) ->
+                is_ctor = true
+                b.origin
+              .FoundAmbiguous(_) ->
+                is_ctor = true
+                diags.push(Diagnostic.error(
+                  .Custom("ScopeConflict"),
+                  .Some(FullSpan.new(env.source_id, sp)),
+                  "  Conflicting definitions are in scope for constructor ${target_name}.\n",
+                  .Some(mname.clone()),
+                  env.filename
+                ))
+                QualName.new(mname, target_name)
+              .NotFound ->
+                diags.push(Diagnostic.error(
+                  .UnknownName,
+                  .Some(FullSpan.new(env.source_id, sp)),
+                  "  Unknown value ${target_name} in operator fixity declaration.\n",
+                  .Some(mname.clone()),
+                  env.filename
+                ))
+                QualName.new(mname, target_name)
+        let finfo = FixityInfo {
+          assoc,
+          precedence = prec,
+          target = move resolved_target,
+          target_is_ctor = is_ctor
+        }
+        add_binding(mut env, EnvBinding {
+          qualifier = "",
+          name = op_str.clone(),
+          namespace = .NsValueOp,
+          origin = QualName.new(mname, op_str),
+          via_module = mname.clone(),
+          source = .BindLocal,
+          is_newtype = false,
+          parent_type = .None,
+          fixity = .Some(move finfo),
+          used = false
+        })
+    di += 1
+
+def import_item_key(kind : bpurs_syntax.CstImportItemKind, syms : SymInterner) -> str =
+  case kind of
+    .CstImportValue(s) -> "v:${sym_str(syms, s)}"
+    .CstImportOp(s) -> "vo:${sym_str(syms, s)}"
+    .CstImportType { name, .. } -> "t:${sym_str(syms, name)}"
+    .CstImportTypeOp(s) -> "to:${sym_str(syms, s)}"
+    .CstImportClass(s) -> "c:${sym_str(syms, s)}"
+
+def export_item_key(kind : bpurs_syntax.CstExportKind, syms : SymInterner) -> str =
+  case kind of
+    .CstExportValue(s) -> "v:${sym_str(syms, s)}"
+    .CstExportOp(s) -> "vo:${sym_str(syms, s)}"
+    .CstExportType { name, .. } -> "t:${sym_str(syms, name)}"
+    .CstExportTypeOp(s) -> "to:${sym_str(syms, s)}"
+    .CstExportClass(s) -> "c:${sym_str(syms, s)}"
+    .CstExportModule(s) -> "m:${sym_str(syms, s)}"
+
+--- Process all `import` declarations (plus implicit `Prim` when not explicitly imported).
+def process_imports(
+  parsed : ParsedModule,
+  syms : SymInterner,
+  available : Vec ModuleExports,
+  mut env : ModuleEnv,
+  mut diags : DiagBag
+) =
+  let mname = env.module_name.clone()
+  let explicit_prim = false
+  -- Track `(mod_name, alias_key)` of selective explicit imports to emit `DuplicateSelectiveImport`.
+  let selective_keys : Vec str = Vec.new()
+  let imp_ids = parsed.ast.slice_u32(parsed.imports)
+  let ii : u64 = 0
+  while ii < imp_ids.len
+    let imp = parsed.ast.imports[imp_ids[ii].to_u64()]
+    let target_mod = sym_str(syms, imp.module_name)
+    if target_mod == "Prim" then explicit_prim = true
+    let qual : str = case imp.alias of
+      .Some(a) -> sym_str(syms, a)
+      .None    -> ""
+    let alias_opt : Option str = case imp.alias of
+      .Some(_) -> .Some(qual.clone())
+      .None    -> .None
+    env.resolved_imports.push(ResolvedImport {
+      module_name = target_mod.clone(),
+      alias = move alias_opt,
+      is_hiding = imp.is_hiding,
+      has_list = imp.has_list,
+      span = imp.span
+    })
+    let mod_key = if qual.is_empty() then target_mod.clone() else qual.clone()
+    if not contains_str(env.imported_mod_keys, mod_key) then
+      env.imported_mod_keys.push(move mod_key)
+    -- Look up target module's export table.
+    let target_opt = lookup_dep_exports(available, target_mod)
+    let target = case target_opt of
+      .Some(ex) -> move ex
+      .None ->
+        diags.push(Diagnostic.error(
+          .ModuleNotFound,
+          .Some(FullSpan.new(env.source_id, imp.span)),
+          "  Module ${target_mod} was not found.\n",
+          .Some(mname.clone()),
+          env.filename
+        ))
+        ii += 1
+        continue
+    -- Check `DuplicateSelectiveImport` for multiple explicit (non-hiding) lists of the same module + alias.
+    if imp.has_list and not imp.is_hiding then
+      let skey = "${target_mod}|${qual}"
+      if contains_str(selective_keys, skey) then
+        diags.push(Diagnostic.warning(
+          .Custom("DuplicateSelectiveImport"),
+          .Some(FullSpan.new(env.source_id, imp.span)),
+          "  There is an existing import of ${target_mod}, consider merging the import lists.\n",
+          .Some(mname.clone()),
+          env.filename
+        ))
+      else
+        selective_keys.push(move skey)
+    if not imp.has_list then
+      -- Open import (`import M` or `import M as A`)
+      import_all_from(mut env, qual, .BindImplicitImport, target)
+    else if not imp.is_hiding then
+      -- Explicit import list (`import M (a, T(..), ...)`)
+      let item_ids = parsed.ast.slice_u32(imp.items)
+      let seen_items : Vec str = Vec.new()
+      let dup_warned = false
+      let ji : u64 = 0
+      while ji < item_ids.len
+        let item = parsed.ast.import_items[item_ids[ji].to_u64()]
+        let ikey = import_item_key(item.kind, syms)
+        if contains_str(seen_items, ikey) then
+          if not dup_warned then
+            dup_warned = true
+            diags.push(Diagnostic.warning(
+              .Custom("DuplicateImportRef"),
+              .Some(FullSpan.new(env.source_id, imp.span)),
+              "  Duplicate import reference in import of ${target_mod}.\n",
+              .Some(mname.clone()),
+              env.filename
+            ))
+        else
+          seen_items.push(move ikey)
+        case item.kind of
+          .CstImportValue(s) ->
+            let vname = sym_str(syms, s)
+            case target.find_value(vname) of
+              .Some(ev) -> import_value_into(mut env, qual, target_mod, .BindExplicitImport, ev)
+              .None ->
+                diags.push(Diagnostic.error(
+                  .UnknownImport,
+                  .Some(FullSpan.new(env.source_id, item.span)),
+                  "  Cannot import value ${vname} from module ${target_mod}\n  It either does not exist or the module does not export it.\n",
+                  .Some(mname.clone()),
+                  env.filename
+                ))
+          .CstImportOp(s) ->
+            let op = sym_str(syms, s)
+            case target.find_value_op(op) of
+              .Some(eo) -> import_op_into(mut env, qual, target_mod, .BindExplicitImport, .NsValueOp, eo)
+              .None ->
+                diags.push(Diagnostic.error(
+                  .UnknownImport,
+                  .Some(FullSpan.new(env.source_id, item.span)),
+                  "  Cannot import value operator (${op}) from module ${target_mod}\n",
+                  .Some(mname.clone()),
+                  env.filename
+                ))
+          .CstImportTypeOp(s) ->
+            let op = sym_str(syms, s)
+            case target.find_type_op(op) of
+              .Some(eo) -> import_op_into(mut env, qual, target_mod, .BindExplicitImport, .NsTypeOp, eo)
+              .None ->
+                diags.push(Diagnostic.error(
+                  .UnknownImport,
+                  .Some(FullSpan.new(env.source_id, item.span)),
+                  "  Cannot import type operator type (${op}) from module ${target_mod}\n",
+                  .Some(mname.clone()),
+                  env.filename
+                ))
+          .CstImportClass(s) ->
+            let cname = sym_str(syms, s)
+            case target.find_class(cname) of
+              .Some(ec) -> import_class_into(mut env, qual, target_mod, .BindExplicitImport, ec)
+              .None ->
+                diags.push(Diagnostic.error(
+                  .UnknownImport,
+                  .Some(FullSpan.new(env.source_id, item.span)),
+                  "  Cannot import type class ${cname} from module ${target_mod}\n",
+                  .Some(mname.clone()),
+                  env.filename
+                ))
+          .CstImportType { name, members } ->
+            let tname = sym_str(syms, name)
+            case target.find_type(tname) of
+              .None ->
+                diags.push(Diagnostic.error(
+                  .UnknownImport,
+                  .Some(FullSpan.new(env.source_id, item.span)),
+                  "  Cannot import type ${tname} from module ${target_mod}\n",
+                  .Some(mname.clone()),
+                  env.filename
+                ))
+              .Some(et) ->
+                import_type_into(mut env, qual, target_mod, .BindExplicitImport, et)
+                case members of
+                  .MembersNone ->
+                    for cname in et.all_ctors
+                      env.hidden_ctors.push(HiddenCtorInfo {
+                        type_origin = et.origin.clone_val(),
+                        ctor_name = cname.clone(),
+                        from_module = target_mod.clone()
+                      })
+                  .MembersAll ->
+                    for cname in et.exported_ctors
+                      case target.find_ctor(cname) of
+                        .Some(ec) -> import_ctor_into(mut env, qual, target_mod, .BindExplicitImport, ec)
+                        .None     -> ()
+                    if et.has_hidden_ctors then
+                      for cname in et.all_ctors
+                        if not contains_str(et.exported_ctors, cname) then
+                          env.hidden_ctors.push(HiddenCtorInfo {
+                            type_origin = et.origin.clone_val(),
+                            ctor_name = cname.clone(),
+                            from_module = target_mod.clone()
+                          })
+                  .MembersExplicit(csyms) ->
+                    let cids = parsed.ast.slice_u32(csyms)
+                    let imported_ctors : Vec str = Vec.new()
+                    let ci : u64 = 0
+                    while ci < cids.len
+                      let cname = sym_str(syms, SymId(cids[ci]))
+                      if contains_str(et.exported_ctors, cname) then
+                        imported_ctors.push(cname.clone())
+                        case target.find_ctor(cname) of
+                          .Some(ec) -> import_ctor_into(mut env, qual, target_mod, .BindExplicitImport, ec)
+                          .None     -> ()
+                      else
+                        diags.push(Diagnostic.error(
+                          .Custom("UnknownImportDataConstructor"),
+                          .Some(FullSpan.new(env.source_id, item.span)),
+                          "  Cannot import data constructor ${cname} from module ${target_mod}\n  It either does not exist or the module does not export it.\n",
+                          .Some(mname.clone()),
+                          env.filename
+                        ))
+                      ci += 1
+                    for cname in et.all_ctors
+                      if not contains_str(imported_ctors, cname) then
+                        env.hidden_ctors.push(HiddenCtorInfo {
+                          type_origin = et.origin.clone_val(),
+                          ctor_name = cname.clone(),
+                          from_module = target_mod.clone()
+                        })
+        ji += 1
+    else
+      -- Hiding import (`import M hiding (a, T(..), ...)`)
+      let hidden_vals : Vec str = Vec.new()
+      let hidden_types : Vec str = Vec.new()
+      let hidden_ctors : Vec str = Vec.new()
+      let hidden_classes : Vec str = Vec.new()
+      let hidden_vops : Vec str = Vec.new()
+      let hidden_tops : Vec str = Vec.new()
+      let item_ids = parsed.ast.slice_u32(imp.items)
+      let ji : u64 = 0
+      while ji < item_ids.len
+        let item = parsed.ast.import_items[item_ids[ji].to_u64()]
+        case item.kind of
+          .CstImportValue(s) ->
+            let vname = sym_str(syms, s)
+            if target.find_value(vname) is .None then
+              diags.push(Diagnostic.error(
+                .UnknownImport,
+                .Some(FullSpan.new(env.source_id, item.span)),
+                "  Cannot hide unknown value ${vname} from module ${target_mod}\n",
+                .Some(mname.clone()),
+                env.filename
+              ))
+            else hidden_vals.push(move vname)
+          .CstImportOp(s) ->
+            let op = sym_str(syms, s)
+            if target.find_value_op(op) is .None then
+              diags.push(Diagnostic.error(
+                .UnknownImport,
+                .Some(FullSpan.new(env.source_id, item.span)),
+                "  Cannot hide unknown operator (${op}) from module ${target_mod}\n",
+                .Some(mname.clone()),
+                env.filename
+              ))
+            else hidden_vops.push(move op)
+          .CstImportTypeOp(s) ->
+            let op = sym_str(syms, s)
+            if target.find_type_op(op) is .None then
+              diags.push(Diagnostic.error(
+                .UnknownImport,
+                .Some(FullSpan.new(env.source_id, item.span)),
+                "  Cannot hide unknown type operator (${op}) from module ${target_mod}\n",
+                .Some(mname.clone()),
+                env.filename
+              ))
+            else hidden_tops.push(move op)
+          .CstImportClass(s) ->
+            let cname = sym_str(syms, s)
+            if target.find_class(cname) is .None then
+              diags.push(Diagnostic.error(
+                .UnknownImport,
+                .Some(FullSpan.new(env.source_id, item.span)),
+                "  Cannot hide unknown class ${cname} from module ${target_mod}\n",
+                .Some(mname.clone()),
+                env.filename
+              ))
+            else hidden_classes.push(move cname)
+          .CstImportType { name, members } ->
+            let tname = sym_str(syms, name)
+            case target.find_type(tname) of
+              .None ->
+                diags.push(Diagnostic.error(
+                  .UnknownImport,
+                  .Some(FullSpan.new(env.source_id, item.span)),
+                  "  Cannot hide unknown type ${tname} from module ${target_mod}\n",
+                  .Some(mname.clone()),
+                  env.filename
+                ))
+              .Some(et) ->
+                case members of
+                  .MembersNone ->
+                    hidden_types.push(move tname)
+                  .MembersAll ->
+                    hidden_types.push(move tname)
+                    for cname in et.exported_ctors
+                      hidden_ctors.push(cname.clone())
+                  .MembersExplicit(csyms) ->
+                    let cids = parsed.ast.slice_u32(csyms)
+                    let ci : u64 = 0
+                    while ci < cids.len
+                      let cname = sym_str(syms, SymId(cids[ci]))
+                      if contains_str(et.exported_ctors, cname) then
+                        hidden_ctors.push(move cname)
+                      else
+                        diags.push(Diagnostic.error(
+                          .Custom("UnknownImportDataConstructor"),
+                          .Some(FullSpan.new(env.source_id, item.span)),
+                          "  Cannot hide unknown data constructor ${cname} from module ${target_mod}\n",
+                          .Some(mname.clone()),
+                          env.filename
+                        ))
+                      ci += 1
+        ji += 1
+      -- Import everything from `target` EXCEPT hidden items.
+      for v in target.values
+        if not contains_str(hidden_vals, v.name) then
+          import_value_into(mut env, qual, target_mod, .BindImplicitImport, v)
+      for t in target.types
+        if not contains_str(hidden_types, t.name) then
+          import_type_into(mut env, qual, target_mod, .BindImplicitImport, t)
+      for c in target.ctors
+        if not contains_str(hidden_ctors, c.name) then
+          import_ctor_into(mut env, qual, target_mod, .BindImplicitImport, c)
+        else
+          env.hidden_ctors.push(HiddenCtorInfo {
+            type_origin = c.parent_type.clone_val(),
+            ctor_name = c.name.clone(),
+            from_module = target_mod.clone()
+          })
+      for cl in target.classes
+        if not contains_str(hidden_classes, cl.name) then
+          import_class_into(mut env, qual, target_mod, .BindImplicitImport, cl)
+      for o in target.value_ops
+        if not contains_str(hidden_vops, o.op) then
+          import_op_into(mut env, qual, target_mod, .BindImplicitImport, .NsValueOp, o)
+      for o in target.type_ops
+        if not contains_str(hidden_tops, o.op) then
+          import_op_into(mut env, qual, target_mod, .BindImplicitImport, .NsTypeOp, o)
+    ii += 1
+  -- Implicitly import `Prim` unless the module explicitly imported `Prim` (and isn't `Prim` itself).
+  if not explicit_prim and mname != "Prim" then
+    case prim_module_exports("Prim") of
+      .Some(prim_ex) -> import_all_from(mut env, "", .BindImplicitImport, prim_ex)
+      .None          -> ()
+
+def push_unique_exp_val(mut out : ModuleExports, move v : ExportedValue) =
+  for existing in out.values
+    if existing.name == v.name and existing.origin == v.origin then return ()
+  out.values.push(move v)
+
+def push_unique_exp_type(mut out : ModuleExports, move t : ExportedType) =
+  for existing in out.types
+    if existing.name == t.name and existing.origin == t.origin then return ()
+  out.types.push(move t)
+
+def push_unique_exp_ctor(mut out : ModuleExports, move c : ExportedCtor) =
+  for existing in out.ctors
+    if existing.name == c.name and existing.origin == c.origin then return ()
+  out.ctors.push(move c)
+
+def push_unique_exp_class(mut out : ModuleExports, move cl : ExportedClass) =
+  for existing in out.classes
+    if existing.name == cl.name and existing.origin == cl.origin then return ()
+  out.classes.push(move cl)
+
+def push_unique_exp_vop(mut out : ModuleExports, move o : ExportedOp) =
+  for existing in out.value_ops
+    if existing.op == o.op and existing.origin == o.origin then return ()
+  out.value_ops.push(move o)
+
+def push_unique_exp_top(mut out : ModuleExports, move o : ExportedOp) =
+  for existing in out.type_ops
+    if existing.op == o.op and existing.origin == o.origin then return ()
+  out.type_ops.push(move o)
+
+def export_all_locals(env : ModuleEnv, mut out : ModuleExports) =
+  for t in env.local_types
+    push_unique_exp_type(mut out, t.clone_val())
+  for cl in env.local_classes
+    push_unique_exp_class(mut out, cl.clone_val())
+  for b in env.bindings
+    if b.source == .BindLocal then
+      case b.namespace of
+        .NsValue ->
+          push_unique_exp_val(mut out, ExportedValue {
+            name = b.name.clone(),
+            origin = b.origin.clone_val(),
+            is_class_member = false,
+            class_origin = .None
+          })
+        .NsCtor ->
+          let pt = case b.parent_type of
+            .Some(q) -> q.clone_val()
+            .None    -> QualName.new(env.module_name, "")
+          push_unique_exp_ctor(mut out, ExportedCtor {
+            name = b.name.clone(),
+            origin = b.origin.clone_val(),
+            parent_type = move pt,
+            is_newtype = b.is_newtype
+          })
+        .NsValueOp ->
+          case b.fixity of
+            .Some(f) ->
+              push_unique_exp_vop(mut out, ExportedOp {
+                op = b.name.clone(),
+                origin = b.origin.clone_val(),
+                fixity = f.clone_val()
+              })
+            .None -> ()
+        .NsTypeOp ->
+          case b.fixity of
+            .Some(f) ->
+              push_unique_exp_top(mut out, ExportedOp {
+                op = b.name.clone(),
+                origin = b.origin.clone_val(),
+                fixity = f.clone_val()
+              })
+            .None -> ()
+        _ -> ()
+
+def find_local_type(env : ModuleEnv, name : view str) -> Option ExportedType =
+  for t in env.local_types
+    if t.name == name then return .Some(t.clone_val())
+  .None
+
+def find_local_class(env : ModuleEnv, name : view str) -> Option ExportedClass =
+  for cl in env.local_classes
+    if cl.name == name then return .Some(cl.clone_val())
+  .None
+
+def find_local_binding(env : ModuleEnv, name : view str, ns : NamespaceKind) -> Option EnvBinding =
+  for b in env.bindings
+    if b.source == .BindLocal and b.namespace == ns and b.name == name then
+      return .Some(b.clone_val())
+  .None
+
+--- Build the module's canonical `ModuleExports` from its export list (or implicit all-locals)
+--- and emit `DuplicateExportRef` / `UnknownExport` diagnostics matching PureScript `0.15.17`.
+def build_module_exports(
+  parsed : ParsedModule,
+  syms : SymInterner,
+  env : ModuleEnv,
+  available : Vec ModuleExports,
+  mut diags : DiagBag
+) -> ModuleExports =
+  let mname = env.module_name.clone()
+  let out = ModuleExports.empty(mname)
+  if not parsed.has_exports then
+    export_all_locals(env, mut out)
+    return move out
+  let exp_ids = parsed.ast.slice_u32(parsed.exports)
+  let seen_exports : Vec str = Vec.new()
+  let dup_warned = false
+  let ei : u64 = 0
+  while ei < exp_ids.len
+    let ce = parsed.ast.exports[exp_ids[ei].to_u64()]
+    let ekey = export_item_key(ce.kind, syms)
+    if contains_str(seen_exports, ekey) then
+      if not dup_warned then
+        dup_warned = true
+        -- Matches `tests/compat/frontend/resolve/duplicate_import_export`:
+        -- `DuplicateExportRef` warning anchored on the module span (`1:1..4:6`).
+        diags.push(Diagnostic.warning(
+          .DuplicateExportRef,
+          .Some(FullSpan.new(env.source_id, env.module_span)),
+          "  Duplicate export reference in module ${mname}.\n",
+          .Some(mname.clone()),
+          env.filename
+        ))
+    else
+      seen_exports.push(move ekey)
+    case ce.kind of
+      .CstExportValue(s) ->
+        let vname = sym_str(syms, s)
+        case find_local_binding(env, vname, .NsValue) of
+          .Some(b) ->
+            push_unique_exp_val(mut out, ExportedValue {
+              name = b.name.clone(),
+              origin = b.origin.clone_val(),
+              is_class_member = false,
+              class_origin = .None
+            })
+          .None ->
+            diags.push(Diagnostic.error(
+              .UnknownExport,
+              .Some(FullSpan.new(env.source_id, ce.span)),
+              "  Cannot export unknown value ${vname}\n",
+              .Some(mname.clone()),
+              env.filename
+            ))
+      .CstExportOp(s) ->
+        let op = sym_str(syms, s)
+        case find_local_binding(env, op, .NsValueOp) of
+          .Some(b) ->
+            case b.fixity of
+              .Some(f) ->
+                push_unique_exp_vop(mut out, ExportedOp {
+                  op = b.name.clone(),
+                  origin = b.origin.clone_val(),
+                  fixity = f.clone_val()
+                })
+              .None -> ()
+          .None ->
+            diags.push(Diagnostic.error(
+              .UnknownExport,
+              .Some(FullSpan.new(env.source_id, ce.span)),
+              "  Cannot export unknown value operator (${op})\n",
+              .Some(mname.clone()),
+              env.filename
+            ))
+      .CstExportTypeOp(s) ->
+        let op = sym_str(syms, s)
+        case find_local_binding(env, op, .NsTypeOp) of
+          .Some(b) ->
+            case b.fixity of
+              .Some(f) ->
+                push_unique_exp_top(mut out, ExportedOp {
+                  op = b.name.clone(),
+                  origin = b.origin.clone_val(),
+                  fixity = f.clone_val()
+                })
+              .None -> ()
+          .None ->
+            diags.push(Diagnostic.error(
+              .UnknownExport,
+              .Some(FullSpan.new(env.source_id, ce.span)),
+              "  Cannot export unknown type operator type (${op})\n",
+              .Some(mname.clone()),
+              env.filename
+            ))
+      .CstExportClass(s) ->
+        let cname = sym_str(syms, s)
+        case find_local_class(env, cname) of
+          .Some(cl) -> push_unique_exp_class(mut out, move cl)
+          .None ->
+            diags.push(Diagnostic.error(
+              .UnknownExport,
+              .Some(FullSpan.new(env.source_id, ce.span)),
+              "  Cannot export unknown type class ${cname}\n",
+              .Some(mname.clone()),
+              env.filename
+            ))
+      .CstExportType { name, members } ->
+        let tname = sym_str(syms, name)
+        case find_local_type(env, tname) of
+          .None ->
+            diags.push(Diagnostic.error(
+              .UnknownExport,
+              .Some(FullSpan.new(env.source_id, ce.span)),
+              "  Cannot export unknown type ${tname}\n",
+              .Some(mname.clone()),
+              env.filename
+            ))
+          .Some(lt) ->
+            let exp_ctors : Vec str = Vec.new()
+            case members of
+              .MembersNone -> ()
+              .MembersAll ->
+                for cname in lt.all_ctors
+                  exp_ctors.push(cname.clone())
+                  case find_local_binding(env, cname, .NsCtor) of
+                    .Some(cb) ->
+                      push_unique_exp_ctor(mut out, ExportedCtor {
+                        name = cname.clone(),
+                        origin = cb.origin.clone_val(),
+                        parent_type = lt.origin.clone_val(),
+                        is_newtype = lt.kind == .TypeKindNewtype
+                      })
+                    .None -> ()
+              .MembersExplicit(csyms) ->
+                let cids = parsed.ast.slice_u32(csyms)
+                let ci : u64 = 0
+                while ci < cids.len
+                  let cname = sym_str(syms, SymId(cids[ci]))
+                  if contains_str(lt.all_ctors, cname) then
+                    exp_ctors.push(cname.clone())
+                    case find_local_binding(env, cname, .NsCtor) of
+                      .Some(cb) ->
+                        push_unique_exp_ctor(mut out, ExportedCtor {
+                          name = cname.clone(),
+                          origin = cb.origin.clone_val(),
+                          parent_type = lt.origin.clone_val(),
+                          is_newtype = lt.kind == .TypeKindNewtype
+                        })
+                      .None -> ()
+                  else
+                    diags.push(Diagnostic.error(
+                      .UnknownExport,
+                      .Some(FullSpan.new(env.source_id, ce.span)),
+                      "  Cannot export unknown data constructor ${cname} for type ${tname}\n",
+                      .Some(mname.clone()),
+                      env.filename
+                    ))
+                  ci += 1
+            let has_hidden = exp_ctors.len() < lt.all_ctors.len()
+            push_unique_exp_type(mut out, ExportedType {
+              name = lt.name.clone(),
+              origin = lt.origin.clone_val(),
+              kind = lt.kind,
+              exported_ctors = move exp_ctors,
+              all_ctors = lt.all_ctors.clone(),
+              has_hidden_ctors = has_hidden
+            })
+      .CstExportModule(msym) ->
+        let re_mod = sym_str(syms, msym)
+        if re_mod == mname then
+          export_all_locals(env, mut out)
+        else if not contains_str(env.imported_mod_keys, re_mod) then
+          diags.push(Diagnostic.error(
+            .UnknownExport,
+            .Some(FullSpan.new(env.source_id, ce.span)),
+            "  Cannot export unknown module ${re_mod}\n",
+            .Some(mname.clone()),
+            env.filename
+          ))
+        else
+          -- Re-export every binding brought into scope under `re_mod` (either qualified `as re_mod`
+          -- OR unqualified from `import re_mod ...`).
+          -- First gather re-exported ctors grouped by parent type to build accurate `ExportedType`s.
+          let re_ctors : Vec ExportedCtor = Vec.new()
+          for b in env.bindings
+            let matches_mod = (b.qualifier == re_mod) or (b.qualifier.is_empty() and b.via_module == re_mod and b.source != .BindLocal)
+            if matches_mod then
+              out.reexports.push(ReExportEntry {
+                source_module = re_mod.clone(),
+                namespace = b.namespace,
+                name = b.name.clone(),
+                origin = b.origin.clone_val()
+              })
+              case b.namespace of
+                .NsValue ->
+                  push_unique_exp_val(mut out, ExportedValue {
+                    name = b.name.clone(),
+                    origin = b.origin.clone_val(),
+                    is_class_member = false,
+                    class_origin = .None
+                  })
+                .NsCtor ->
+                  let pt = case b.parent_type of
+                    .Some(q) -> q.clone_val()
+                    .None    -> QualName.new(b.origin.module_name, "")
+                  let ec = ExportedCtor {
+                    name = b.name.clone(),
+                    origin = b.origin.clone_val(),
+                    parent_type = move pt,
+                    is_newtype = b.is_newtype
+                  }
+                  re_ctors.push(ec.clone_val())
+                  push_unique_exp_ctor(mut out, move ec)
+                .NsClass ->
+                  push_unique_exp_class(mut out, ExportedClass {
+                    name = b.name.clone(),
+                    origin = b.origin.clone_val(),
+                    members = Vec.new()
+                  })
+                .NsValueOp ->
+                  case b.fixity of
+                    .Some(f) ->
+                      push_unique_exp_vop(mut out, ExportedOp {
+                        op = b.name.clone(),
+                        origin = b.origin.clone_val(),
+                        fixity = f.clone_val()
+                      })
+                    .None -> ()
+                .NsTypeOp ->
+                  case b.fixity of
+                    .Some(f) ->
+                      push_unique_exp_top(mut out, ExportedOp {
+                        op = b.name.clone(),
+                        origin = b.origin.clone_val(),
+                        fixity = f.clone_val()
+                      })
+                    .None -> ()
+                .NsType -> ()
+          -- Now build `ExportedType` entries with accurate exported/all ctor lists.
+          for b in env.bindings
+            let matches_mod = (b.qualifier == re_mod) or (b.qualifier.is_empty() and b.via_module == re_mod and b.source != .BindLocal)
+            if matches_mod and b.namespace == .NsType then
+              let exp_c : Vec str = Vec.new()
+              for rc in re_ctors
+                if rc.parent_type == b.origin then
+                  if not contains_str(exp_c, rc.name) then exp_c.push(rc.name.clone())
+              let all_c : Vec str = exp_c.clone()
+              let tkind : TypeDeclKind = if b.is_newtype then .TypeKindNewtype else .TypeKindData
+              -- Enrich `all_c` and `tkind` from `available` if present.
+              case lookup_dep_exports(available, b.via_module) of
+                .Some(src_ex) ->
+                  case src_ex.find_type(b.name) of
+                    .Some(orig_t) ->
+                      all_c = orig_t.all_ctors.clone()
+                      tkind = orig_t.kind
+                    .None -> ()
+                .None -> ()
+              let has_hidden = exp_c.len() < all_c.len()
+              push_unique_exp_type(mut out, ExportedType {
+                name = b.name.clone(),
+                origin = b.origin.clone_val(),
+                kind = tkind,
+                exported_ctors = move exp_c,
+                all_ctors = move all_c,
+                has_hidden_ctors = has_hidden
+              })
+    ei += 1
+  move out
+
+--- Build the complete `ModuleEnv` and canonical `ModuleExports` for a single `ParsedModule`.
+pub def build_module_env_and_exports(
+  parsed : ParsedModule,
+  filename : Option str,
+  syms : SymInterner,
+  available : Vec ModuleExports,
+  mut diags : DiagBag
+) -> (ModuleEnv, ModuleExports) =
+  let mname = sym_str(syms, parsed.name)
+  let mspan = compute_module_span(parsed)
+  let env = ModuleEnv.new(mname, parsed.source_id, mspan, filename)
+  collect_local_decls(parsed, syms, mut env)
+  process_imports(parsed, syms, available, mut env, mut diags)
+  collect_local_fixities(parsed, syms, mut env, mut diags)
+  let exports = build_module_exports(parsed, syms, env, available, mut diags)
+  (move env, move exports)

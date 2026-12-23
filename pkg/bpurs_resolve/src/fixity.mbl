@@ -1,0 +1,604 @@
+--- Separate Value & Type Operator Fixity Resolution & Shunting-Yard Re-association.
+---
+--- Re-associates flat `EXPR_OP`/`EXPR_INFIX`, `TYPE_OP`, and `BINDER_OP` chains using
+--- separate value-operator (`NsValueOp`) and type-operator (`NsTypeOp`) fixity tables,
+--- respecting explicit parentheses (preserved via `outer.span.start < lhs.span.start`
+--- and `rhs` being an op node), unary `-` precedence, and emitting exact `0.15.17`
+--- `NonAssociativeError` and `MixedAssociativityError` diagnostics with exact operator spans!
+module bpurs_resolve
+
+import bpurs_base (
+  DiagBag,
+  Diagnostic,
+  FullSpan,
+  INVALID_SYM_ID,
+  InternalError,
+  Span,
+  SymId,
+  SymInterner
+)
+
+import bpurs_syntax (
+  AstArena,
+  BINDER_OP,
+  BinderId,
+  EXPR_INFIX,
+  EXPR_OP,
+  ExprId,
+  FixityAssoc,
+  PackedNode,
+  TYPE_OP,
+  TypeId
+)
+
+-- =============================================================================
+-- Exact Operator Token Span Extraction Between `lhs` and `rhs`
+-- =============================================================================
+
+def is_ps_space(b : u8) -> bool =
+  b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8
+
+--- Recover the exact byte span of an infix operator token located between `lhs_end` and
+--- `rhs_start` in `src` (skipping any closing `)` from a parenthesized `lhs`, whitespace,
+--- and PureScript `--` / `{- -}` comments). Falls back cleanly if `src` is empty.
+pub def extract_op_span(src : view str, lhs_end : u32, rhs_start : u32, qual_str : view str, op_str : view str) -> Span =
+  let n = src.len()
+  let lo = lhs_end.to_u64()
+  let hi = rhs_start.to_u64()
+  if n == 0 or lo >= hi or hi > n then
+    return Span.new(lhs_end, rhs_start)
+  let i = lo
+  -- Skip closing parens `)`, whitespace, and comments after `lhs`.
+  while i < hi
+    let b = src.byte(i)
+    if is_ps_space(b) or b == 41u8 then
+      i += 1
+      continue
+    -- Line comment `-- ...`
+    if b == 45u8 and i + 1 < hi and src.byte(i + 1) == 45u8 then
+      i += 2
+      while i < hi and src.byte(i) != 10u8
+        i += 1
+      continue
+    -- Block comment `{- ... -}`
+    if b == 123u8 and i + 1 < hi and src.byte(i + 1) == 45u8 then
+      i += 2
+      let depth : u32 = 1u32
+      while i + 1 < hi and depth > 0u32
+        if src.byte(i) == 123u8 and src.byte(i + 1) == 45u8 then
+          depth += 1u32
+          i += 2
+        else if src.byte(i) == 45u8 and src.byte(i + 1) == 125u8 then
+          depth -= 1u32
+          i += 2
+        else
+          i += 1
+      continue
+    break
+  let expected_len = if qual_str.is_empty() then op_str.len() else qual_str.len() + 1 + op_str.len()
+  if expected_len > 0 and i + expected_len <= hi then
+    return Span.new(i.to_u32(), (i + expected_len).to_u32())
+  -- Trim trailing whitespace / opening `(` from `hi`.
+  let end = hi
+  while end > i
+    let b = src.byte(end - 1)
+    if is_ps_space(b) or b == 40u8 then end -= 1 else break
+  Span.new(i.to_u32(), end.to_u32())
+
+-- =============================================================================
+-- Expression Operator Chain Re-association (`EXPR_OP` & `EXPR_INFIX`)
+-- =============================================================================
+
+record ExprChainOp
+  is_backtick : bool
+  op_expr     : ExprId -- resolved op function/ctor expr (or backtick expr)
+  op_str      : str
+  assoc       : FixityAssoc
+  prec        : u16 -- `0..255` for user operators; `256` for backtick infix (higher than all user ops)
+  span        : Span
+
+def emit_assoc_error(
+  top_op_str : view str,
+  top_span : Span,
+  top_assoc : FixityAssoc,
+  next_op_str : view str,
+  next_assoc : FixityAssoc,
+  ctx : ResolveCtx,
+  mut diags : DiagBag
+) =
+  if top_assoc == .InfixNone and next_assoc == .InfixNone then
+    -- Matches `tests/compat/frontend/resolve/fixity_non_associative`:
+    -- `NonAssociativeError`, `moduleName: null`, anchored on first operator span!
+    diags.push(Diagnostic.error(
+      .Custom("NonAssociativeError"),
+      .Some(FullSpan.new(ctx.env.source_id, top_span)),
+      "  Cannot use non-associative operator ${top_op_str} without parentheses.\n",
+      .None,
+      ctx.env.filename
+    ))
+  else
+    -- Matches `tests/compat/frontend/resolve/fixity_mixed_associativity`:
+    -- `MixedAssociativityError`, `moduleName: null`, anchored on first operator span!
+    diags.push(Diagnostic.error(
+      .Custom("MixedAssociativityError"),
+      .Some(FullSpan.new(ctx.env.source_id, top_span)),
+      "  Cannot mix operators ${top_op_str} and ${next_op_str} of the same precedence with different associativities.\n",
+      .None,
+      ctx.env.filename
+    ))
+
+def reduce_expr_op(
+  op : ExprChainOp,
+  lhs : ExprId,
+  rhs : ExprId,
+  mut ctx : ResolveCtx
+) -> ExprId
+  fails InternalError =
+  let lhs_sp = ctx.out.expr_span(lhs)
+  let rhs_sp = ctx.out.expr_span(rhs)
+  let partial_sp = Span.merge(lhs_sp, op.span)
+  let full_sp = Span.merge(lhs_sp, rhs_sp)
+  let app1 = ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = op.op_expr.raw, b = lhs.raw }, partial_sp)?
+  ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = app1.raw, b = rhs.raw }, full_sp)?
+
+--- Flatten an unparenthesized left-leaning chain of `EXPR_OP`/`EXPR_INFIX` nodes,
+--- resolve each operand and operator (in `NsValueOp`), and re-associate via shunting-yard!
+pub def resolve_expr_op_chain(
+  ast : AstArena,
+  root_id : ExprId,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  -- Collect chain nodes in reverse (right-to-left) by walking unparenthesized `lhs`.
+  let raw_ops : Vec ExprId = Vec.new()
+  let cur = root_id
+  loop
+    let node = ast.expr(cur)
+    if node.tag != EXPR_OP and node.tag != EXPR_INFIX then break
+    let cur_sp = ast.expr_span(cur)
+    raw_ops.push(cur)
+    let lhs_id = ExprId(ast.extra[node.a.to_u64()])
+    let lhs_node = ast.expr(lhs_id)
+    let lhs_sp = ast.expr_span(lhs_id)
+    -- If `lhs` was parenthesized, `cur_sp.start < lhs_sp.start` -> stop flattening!
+    if (lhs_node.tag == EXPR_OP or lhs_node.tag == EXPR_INFIX) and cur_sp.start == lhs_sp.start then
+      cur = lhs_id
+    else
+      cur = lhs_id
+      break
+  -- Resolve leftmost operand (`cur`).
+  let first_ast_span = ast.expr_span(cur)
+  let first_outer_start = if raw_ops.is_empty() then first_ast_span.start else ast.expr_span(raw_ops[raw_ops.len() - 1]).start
+  let first_was_paren = first_ast_span.start > first_outer_start
+  let first_val = resolve_expr_inner(ast, cur, src, mut ctx, mut syms, mut diags)?
+  if first_was_paren then
+    first_val = finalize_sections(first_val, mut ctx, mut syms)?
+  let val_stack : Vec ExprId = Vec.with_capacity(raw_ops.len() + 1)
+  let op_stack : Vec ExprChainOp = Vec.with_capacity(raw_ops.len())
+  val_stack.push(first_val)
+  -- Walk operators left-to-right (reverse of `raw_ops`).
+  let idx = raw_ops.len()
+  while idx > 0
+    idx -= 1
+    let op_node_id = raw_ops[idx]
+    let op_node = ast.expr(op_node_id)
+    let op_node_sp = ast.expr_span(op_node_id)
+    let ex = op_node.a.to_u64()
+    let lhs_ast_sp = ast.expr_span(ExprId(ast.extra[ex]))
+    let incoming : ExprChainOp = if op_node.tag == EXPR_OP then
+      let qual_sym = SymId(ast.extra[ex + 1])
+      let name_sym = SymId(ast.extra[ex + 2])
+      let rhs_ast_id = ExprId(ast.extra[ex + 3])
+      let rhs_ast_sp = ast.expr_span(rhs_ast_id)
+      let qual_s = sym_str(syms, qual_sym)
+      let op_s = sym_str(syms, name_sym)
+      let op_sp = extract_op_span(src, lhs_ast_sp.end, rhs_ast_sp.start, qual_s, op_s)
+      let assoc : FixityAssoc = .InfixLeft
+      let prec : u16 = 9u16
+      let fn_expr : ExprId = case ctx.env.lookup(qual_s, op_s, .NsValueOp) of
+        .FoundOne(b) ->
+          case b.fixity of
+            .Some(f) ->
+              assoc = f.assoc
+              prec = f.precedence.to_u16()
+              let qidx = ctx.intern_qual(f.target, f.target_is_ctor, mut syms)?
+              let tag = if f.target_is_ctor then RES_EXPR_CON else RES_EXPR_VAR
+              ctx.out.push_expr(PackedNode { tag, a = qidx, b = 0u32 }, op_sp)?
+            .None ->
+              ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, op_sp)?
+        .FoundAmbiguous(_) ->
+          diags.push(Diagnostic.error(
+            .Custom("ScopeConflict"),
+            .Some(FullSpan.new(ctx.env.source_id, op_sp)),
+            "  Conflicting definitions are in scope for operator (${op_s}).\n",
+            .Some(ctx.env.module_name.clone()),
+            ctx.env.filename
+          ))
+          ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, op_sp)?
+        .NotFound ->
+          diags.push(Diagnostic.error(
+            .UnknownName,
+            .Some(FullSpan.new(ctx.env.source_id, op_sp)),
+            "  Unknown value operator (${op_s})\n",
+            .Some(ctx.env.module_name.clone()),
+            ctx.env.filename
+          ))
+          ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, op_sp)?
+      ExprChainOp {
+        is_backtick = false,
+        op_expr = fn_expr,
+        op_str = move op_s,
+        assoc,
+        prec,
+        span = op_sp
+      }
+    else
+      -- EXPR_INFIX: `[lhs, op_expr, rhs]` -> backtick infix has higher precedence than all user operators (0..255)
+      let op_ast_id = ExprId(ast.extra[ex + 1])
+      let op_sp = ast.expr_span(op_ast_id)
+      let fn_expr = resolve_expr_inner(ast, op_ast_id, src, mut ctx, mut syms, mut diags)?
+      let fn_expr = finalize_sections(fn_expr, mut ctx, mut syms)?
+      ExprChainOp {
+        is_backtick = true,
+        op_expr = fn_expr,
+        op_str = "`infix`",
+        assoc = .InfixLeft,
+        prec = 256u16,
+        span = op_sp
+      }
+    -- Shunting-yard precedence & associativity check against `op_stack` top!
+    while not op_stack.is_empty()
+      let top_idx = op_stack.len() - 1
+      let top_prec = op_stack[top_idx].prec
+      let top_assoc = op_stack[top_idx].assoc
+      let should_reduce = false
+      if top_prec > incoming.prec then
+        should_reduce = true
+      else if top_prec == incoming.prec then
+        if top_assoc == .InfixLeft and incoming.assoc == .InfixLeft then
+          should_reduce = true
+        else if top_assoc == .InfixRight and incoming.assoc == .InfixRight then
+          should_reduce = false
+        else
+          emit_assoc_error(
+            op_stack[top_idx].op_str,
+            op_stack[top_idx].span,
+            top_assoc,
+            incoming.op_str,
+            incoming.assoc,
+            ctx,
+            mut diags
+          )
+          should_reduce = true
+      if not should_reduce then break
+      case op_stack.try_pop() of
+        .Some(popped) ->
+          let rhs_v = val_stack.try_pop() ?? first_val
+          let lhs_v = val_stack.try_pop() ?? first_val
+          let reduced = reduce_expr_op(popped, lhs_v, rhs_v, mut ctx)?
+          val_stack.push(reduced)
+        .None -> break
+    op_stack.push(move incoming)
+    -- Resolve `rhs` operand of this op node.
+    let rhs_ast_id = if op_node.tag == EXPR_OP then ExprId(ast.extra[ex + 3]) else ExprId(ast.extra[ex + 2])
+    let rhs_ast_sp = ast.expr_span(rhs_ast_id)
+    let rhs_was_paren = rhs_ast_sp.end < op_node_sp.end
+    let rhs_val = resolve_expr_inner(ast, rhs_ast_id, src, mut ctx, mut syms, mut diags)?
+    if rhs_was_paren then
+      rhs_val = finalize_sections(rhs_val, mut ctx, mut syms)?
+    val_stack.push(rhs_val)
+  -- Drain remaining operators on `op_stack`.
+  while not op_stack.is_empty()
+    case op_stack.try_pop() of
+      .Some(popped) ->
+        let rhs_v = val_stack.try_pop() ?? first_val
+        let lhs_v = val_stack.try_pop() ?? first_val
+        let reduced = reduce_expr_op(popped, lhs_v, rhs_v, mut ctx)?
+        val_stack.push(reduced)
+      .None -> break
+  val_stack.try_pop() ?? first_val
+
+-- =============================================================================
+-- Type Operator Chain Re-association (`TYPE_OP`, Separate `NsTypeOp` Table!)
+-- =============================================================================
+
+record TypeChainOp
+  op_ty  : TypeId
+  op_str : str
+  assoc  : FixityAssoc
+  prec   : u8
+  span   : Span
+
+def reduce_type_op(
+  op : TypeChainOp,
+  lhs : TypeId,
+  rhs : TypeId,
+  mut ctx : ResolveCtx
+) -> TypeId
+  fails InternalError =
+  let lhs_sp = ctx.out.type_span(lhs)
+  let rhs_sp = ctx.out.type_span(rhs)
+  let app1 = ctx.out.push_type(PackedNode { tag = RES_TYPE_APP, a = op.op_ty.raw, b = lhs.raw }, Span.merge(lhs_sp, op.span))?
+  ctx.out.push_type(PackedNode { tag = RES_TYPE_APP, a = app1.raw, b = rhs.raw }, Span.merge(lhs_sp, rhs_sp))?
+
+--- Flatten an unparenthesized `TYPE_OP` chain, resolve operators in the SEPARATE
+--- `NsTypeOp` namespace, and re-associate via shunting-yard!
+pub def resolve_type_op_chain(
+  ast : AstArena,
+  root_id : TypeId,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> TypeId
+  fails InternalError =
+  let raw_ops : Vec TypeId = Vec.new()
+  let cur = root_id
+  loop
+    let node = ast.ty(cur)
+    if node.tag != TYPE_OP then break
+    let cur_sp = ast.type_span(cur)
+    raw_ops.push(cur)
+    let lhs_id = TypeId(ast.extra[node.a.to_u64()])
+    let lhs_node = ast.ty(lhs_id)
+    let lhs_sp = ast.type_span(lhs_id)
+    if lhs_node.tag == TYPE_OP and cur_sp.start == lhs_sp.start then
+      cur = lhs_id
+    else
+      cur = lhs_id
+      break
+  let first_ty = resolve_type_node(ast, cur, false, src, mut ctx, mut syms, mut diags)?
+  let val_stack : Vec TypeId = Vec.with_capacity(raw_ops.len() + 1)
+  let op_stack : Vec TypeChainOp = Vec.with_capacity(raw_ops.len())
+  val_stack.push(first_ty)
+  let idx = raw_ops.len()
+  while idx > 0
+    idx -= 1
+    let op_node_id = raw_ops[idx]
+    let op_node = ast.ty(op_node_id)
+    let ex = op_node.a.to_u64()
+    let lhs_sp = ast.type_span(TypeId(ast.extra[ex]))
+    let qual_s = sym_str(syms, SymId(ast.extra[ex + 1]))
+    let op_s = sym_str(syms, SymId(ast.extra[ex + 2]))
+    let rhs_ast_id = TypeId(ast.extra[ex + 3])
+    let rhs_sp = ast.type_span(rhs_ast_id)
+    let op_sp = extract_op_span(src, lhs_sp.end, rhs_sp.start, qual_s, op_s)
+    let assoc : FixityAssoc = .InfixLeft
+    let prec : u8 = 9u8
+    let op_ty : TypeId = case ctx.env.lookup(qual_s, op_s, .NsTypeOp) of
+      .FoundOne(b) ->
+        case b.fixity of
+          .Some(f) ->
+            assoc = f.assoc
+            prec = f.precedence
+            let qidx = ctx.intern_qual(f.target, false, mut syms)?
+            ctx.out.push_type(PackedNode { tag = RES_TYPE_CON, a = qidx, b = 0u32 }, op_sp)?
+          .None ->
+            ctx.out.push_type(PackedNode { tag = RES_TYPE_ERROR, a = 0u32, b = 0u32 }, op_sp)?
+      .FoundAmbiguous(_) ->
+        diags.push(Diagnostic.error(
+          .Custom("ScopeConflict"),
+          .Some(FullSpan.new(ctx.env.source_id, op_sp)),
+          "  Conflicting definitions are in scope for type operator (${op_s}).\n",
+          .Some(ctx.env.module_name.clone()),
+          ctx.env.filename
+        ))
+        ctx.out.push_type(PackedNode { tag = RES_TYPE_ERROR, a = 0u32, b = 0u32 }, op_sp)?
+      .NotFound ->
+        diags.push(Diagnostic.error(
+          .UnknownName,
+          .Some(FullSpan.new(ctx.env.source_id, op_sp)),
+          "  Unknown type operator (${op_s})\n",
+          .Some(ctx.env.module_name.clone()),
+          ctx.env.filename
+        ))
+        ctx.out.push_type(PackedNode { tag = RES_TYPE_ERROR, a = 0u32, b = 0u32 }, op_sp)?
+    let incoming = TypeChainOp { op_ty, op_str = move op_s, assoc, prec, span = op_sp }
+    while not op_stack.is_empty()
+      let top_idx = op_stack.len() - 1
+      let top_prec = op_stack[top_idx].prec
+      let top_assoc = op_stack[top_idx].assoc
+      let should_reduce = false
+      if top_prec > incoming.prec then
+        should_reduce = true
+      else if top_prec == incoming.prec then
+        if top_assoc == .InfixLeft and incoming.assoc == .InfixLeft then
+          should_reduce = true
+        else if top_assoc == .InfixRight and incoming.assoc == .InfixRight then
+          should_reduce = false
+        else
+          emit_assoc_error(
+            op_stack[top_idx].op_str,
+            op_stack[top_idx].span,
+            top_assoc,
+            incoming.op_str,
+            incoming.assoc,
+            ctx,
+            mut diags
+          )
+          should_reduce = true
+      if not should_reduce then break
+      case op_stack.try_pop() of
+        .Some(popped) ->
+          let rhs_v = val_stack.try_pop() ?? first_ty
+          let lhs_v = val_stack.try_pop() ?? first_ty
+          val_stack.push(reduce_type_op(popped, lhs_v, rhs_v, mut ctx)?)
+        .None -> break
+    op_stack.push(move incoming)
+    let rhs_ty = resolve_type_node(ast, rhs_ast_id, false, src, mut ctx, mut syms, mut diags)?
+    val_stack.push(rhs_ty)
+  while not op_stack.is_empty()
+    case op_stack.try_pop() of
+      .Some(popped) ->
+        let rhs_v = val_stack.try_pop() ?? first_ty
+        let lhs_v = val_stack.try_pop() ?? first_ty
+        val_stack.push(reduce_type_op(popped, lhs_v, rhs_v, mut ctx)?)
+      .None -> break
+  val_stack.try_pop() ?? first_ty
+
+-- =============================================================================
+-- Binder Operator Chain Re-association (`BINDER_OP`, Constructor Operators)
+-- =============================================================================
+
+record BinderChainOp
+  ctor_qual_idx : u32
+  op_str        : str
+  assoc         : FixityAssoc
+  prec          : u8
+  span          : Span
+
+def reduce_binder_op(
+  op : BinderChainOp,
+  lhs : BinderId,
+  rhs : BinderId,
+  mut ctx : ResolveCtx
+) -> BinderId
+  fails InternalError =
+  let lhs_sp = ctx.out.binder_span(lhs)
+  let rhs_sp = ctx.out.binder_span(rhs)
+  let mark = ctx.out.slices.mark()?
+  ctx.out.slices.push(lhs.raw)
+  ctx.out.slices.push(rhs.raw)
+  let args = ctx.out.slices.commit(mark)?
+  let ex = ctx.out.push_extra3(op.ctor_qual_idx, args.start, args.len)?
+  ctx.out.push_binder(PackedNode { tag = RES_BINDER_CON, a = ex, b = 0u32 }, Span.merge(lhs_sp, rhs_sp))?
+
+--- Flatten an unparenthesized `BINDER_OP` chain, verify operator targets are constructors,
+--- and re-associate via shunting-yard!
+pub def resolve_binder_op_chain(
+  ast : AstArena,
+  root_id : BinderId,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> BinderId
+  fails InternalError =
+  let raw_ops : Vec BinderId = Vec.new()
+  let cur = root_id
+  loop
+    let node = ast.binder(cur)
+    if node.tag != BINDER_OP then break
+    let cur_sp = ast.binder_span(cur)
+    raw_ops.push(cur)
+    let lhs_id = BinderId(ast.extra[node.a.to_u64()])
+    let lhs_node = ast.binder(lhs_id)
+    let lhs_sp = ast.binder_span(lhs_id)
+    if lhs_node.tag == BINDER_OP and cur_sp.start == lhs_sp.start then
+      cur = lhs_id
+    else
+      cur = lhs_id
+      break
+  let first_b = resolve_binder_node(ast, cur, src, mut ctx, mut syms, mut diags)?
+  let val_stack : Vec BinderId = Vec.with_capacity(raw_ops.len() + 1)
+  let op_stack : Vec BinderChainOp = Vec.with_capacity(raw_ops.len())
+  val_stack.push(first_b)
+  let idx = raw_ops.len()
+  while idx > 0
+    idx -= 1
+    let op_node_id = raw_ops[idx]
+    let op_node = ast.binder(op_node_id)
+    let ex = op_node.a.to_u64()
+    let lhs_sp = ast.binder_span(BinderId(ast.extra[ex]))
+    let qual_s = sym_str(syms, SymId(ast.extra[ex + 1]))
+    let op_s = sym_str(syms, SymId(ast.extra[ex + 2]))
+    let rhs_ast_id = BinderId(ast.extra[ex + 3])
+    let rhs_sp = ast.binder_span(rhs_ast_id)
+    let op_sp = extract_op_span(src, lhs_sp.end, rhs_sp.start, qual_s, op_s)
+    let assoc : FixityAssoc = .InfixLeft
+    let prec : u8 = 9u8
+    let qidx : u32 = case ctx.env.lookup(qual_s, op_s, .NsValueOp) of
+      .FoundOne(b) ->
+        case b.fixity of
+          .Some(f) ->
+            assoc = f.assoc
+            prec = f.precedence
+            if not f.target_is_ctor then
+              diags.push(Diagnostic.error(
+                .UnknownName,
+                .Some(FullSpan.new(ctx.env.source_id, op_sp)),
+                "  Operator (${op_s}) is not a data constructor operator and cannot be used in a pattern.\n",
+                .Some(ctx.env.module_name.clone()),
+                ctx.env.filename
+              ))
+            ctx.intern_qual(f.target, true, mut syms)?
+          .None ->
+            ctx.out.push_name(ResolvedQual {
+              module_sym = INVALID_SYM_ID,
+              name_sym = INVALID_SYM_ID,
+              is_local = false,
+              is_ctor = true
+            })?
+      .FoundAmbiguous(_) ->
+        diags.push(Diagnostic.error(
+          .Custom("ScopeConflict"),
+          .Some(FullSpan.new(ctx.env.source_id, op_sp)),
+          "  Conflicting definitions are in scope for operator (${op_s}).\n",
+          .Some(ctx.env.module_name.clone()),
+          ctx.env.filename
+        ))
+        ctx.out.push_name(ResolvedQual {
+          module_sym = INVALID_SYM_ID,
+          name_sym = INVALID_SYM_ID,
+          is_local = false,
+          is_ctor = true
+        })?
+      .NotFound ->
+        diags.push(Diagnostic.error(
+          .UnknownName,
+          .Some(FullSpan.new(ctx.env.source_id, op_sp)),
+          "  Unknown data constructor operator (${op_s})\n",
+          .Some(ctx.env.module_name.clone()),
+          ctx.env.filename
+        ))
+        ctx.out.push_name(ResolvedQual {
+          module_sym = INVALID_SYM_ID,
+          name_sym = INVALID_SYM_ID,
+          is_local = false,
+          is_ctor = true
+        })?
+    let incoming = BinderChainOp { ctor_qual_idx = qidx, op_str = move op_s, assoc, prec, span = op_sp }
+    while not op_stack.is_empty()
+      let top_idx = op_stack.len() - 1
+      let top_prec = op_stack[top_idx].prec
+      let top_assoc = op_stack[top_idx].assoc
+      let should_reduce = false
+      if top_prec > incoming.prec then
+        should_reduce = true
+      else if top_prec == incoming.prec then
+        if top_assoc == .InfixLeft and incoming.assoc == .InfixLeft then
+          should_reduce = true
+        else if top_assoc == .InfixRight and incoming.assoc == .InfixRight then
+          should_reduce = false
+        else
+          emit_assoc_error(
+            op_stack[top_idx].op_str,
+            op_stack[top_idx].span,
+            top_assoc,
+            incoming.op_str,
+            incoming.assoc,
+            ctx,
+            mut diags
+          )
+          should_reduce = true
+      if not should_reduce then break
+      case op_stack.try_pop() of
+        .Some(popped) ->
+          let rhs_v = val_stack.try_pop() ?? first_b
+          let lhs_v = val_stack.try_pop() ?? first_b
+          val_stack.push(reduce_binder_op(popped, lhs_v, rhs_v, mut ctx)?)
+        .None -> break
+    op_stack.push(move incoming)
+    let rhs_b = resolve_binder_node(ast, rhs_ast_id, src, mut ctx, mut syms, mut diags)?
+    val_stack.push(rhs_b)
+  while not op_stack.is_empty()
+    case op_stack.try_pop() of
+      .Some(popped) ->
+        let rhs_v = val_stack.try_pop() ?? first_b
+        let lhs_v = val_stack.try_pop() ?? first_b
+        val_stack.push(reduce_binder_op(popped, lhs_v, rhs_v, mut ctx)?)
+      .None -> break
+  val_stack.try_pop() ?? first_b
