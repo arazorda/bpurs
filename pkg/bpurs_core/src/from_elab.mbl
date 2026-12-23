@@ -1,0 +1,1309 @@
+--- Elaborated IR (`bpurs_elab`) -> Optimized Typed Core IR (`bpurs_core`) Lowering.
+---
+--- Translates `ElabArena` + `ElabModule` into verified ANF + join points:
+--- - Every non-atomic operand of `PrimOp`, `App`, `CtorApp`, `Case`, `Record*`, `DictProj`,
+---   and `ArrayLit` is bound via fresh SSA `Let` bindings into atomic `Var`/`Lit` operands.
+--- - Multi-scrutinee, nested-pattern, and guarded `Case` expressions lower into shallow
+---   single-scrutinee `Case` + lexical `Join`/`Jump` (tail-position, zero branch duplication).
+--- - Saturated `0.15.17` primitive operations are recognized via `bpurs_base.lookup_prim_op`
+---   (respecting the exact saturated vs higher-order boundary for `zshr`, `&&`, `||`, `Int.mul`).
+--- - Short-circuit `&&` / `||` with non-pure RHS lowers to `Case` so ANF never eagerly
+---   evaluates the RHS!
+--- - Recursive non-function groups (`LazyInitPlan`) lower to `LazyThunk` / `LazyForce`.
+--- - Computes per-binding `OptFactSummary` (arity, effect, repr, inline cost, unfolding
+---   candidate, and private helper dependencies) ready for `bpurs_cache.OptFactsSection`.
+module bpurs_core
+
+import bpurs_base (Span, PsStrId, SliceRange, PrimOp, InternalError, lookup_prim_op)
+
+import bpurs_elab (
+  ElabArena, ElabModule, ElabExprId, ElabBinderId, ElabTextId, ElabCaseAlt,
+  LazyInitPlan, INVALID_ELAB_TEXT,
+  EE_VAR, EEFLAG_PURE, EEFLAG_DICT_APP,
+  elab_var_kind_from_u8, collect_app_spine, plan_lazy_init
+)
+
+const DEFAULT_UNFOLD_COST_CAP : u16 = 80u16
+
+-- ============================================================================
+-- 1. Lowering Context
+-- ============================================================================
+
+record ScopeEntry
+  elab_name : ElabTextId
+  var_id    : CoreVarId
+  deriving Copy, Eq
+
+record ImportedVarEntry
+  mod_text   : CoreTextId
+  ident_text : CoreTextId
+  kind       : CoreVarKind
+  var_id     : CoreVarId
+  deriving Copy, Eq
+
+record HoistedDictEntry
+  elab_name : ElabTextId
+  rhs_expr  : ElabExprId
+  deriving Copy, Eq
+
+record ElabToCoreCtx
+  current_mod_elab : ElabTextId
+  current_mod_str  : str
+  abi_mode         : CoreAbiMode
+  fast_and_loose   : FastAndLooseMode
+  fresh_counter    : u32
+  top_vars         : Vec ScopeEntry
+  foreign_vars     : Vec ScopeEntry
+  local_scope      : Vec ScopeEntry
+  active_lazy      : Vec ScopeEntry
+  imported_cache   : Vec ImportedVarEntry
+  hoisted_dicts    : Vec HoistedDictEntry
+
+def ElabToCoreCtx.fresh_name(mut self : ElabToCoreCtx, prefix : view str) -> str =
+  let n = self.fresh_counter
+  self.fresh_counter += 1u32
+  "${prefix}${n}"
+
+def ElabToCoreCtx.lookup_local(self : ElabToCoreCtx, name : ElabTextId) -> Option CoreVarId =
+  let i = self.local_scope.len()
+  while i > 0
+    i -= 1
+    if self.local_scope[i].elab_name == name then
+      return .Some(self.local_scope[i].var_id)
+  .None
+
+def ElabToCoreCtx.lookup_active_lazy(self : ElabToCoreCtx, name : ElabTextId) -> Option CoreVarId =
+  -- Shadowed by local?
+  if self.lookup_local(name) is .Some(_) then return .None
+  let i = self.active_lazy.len()
+  while i > 0
+    i -= 1
+    if self.active_lazy[i].elab_name == name then
+      return .Some(self.active_lazy[i].var_id)
+  .None
+
+def ElabToCoreCtx.lookup_top(self : ElabToCoreCtx, name : ElabTextId) -> Option CoreVarId =
+  let i : u64 = 0
+  while i < self.top_vars.len()
+    if self.top_vars[i].elab_name == name then return .Some(self.top_vars[i].var_id)
+    i += 1
+  .None
+
+def ElabToCoreCtx.lookup_foreign(self : ElabToCoreCtx, name : ElabTextId) -> Option CoreVarId =
+  let i : u64 = 0
+  while i < self.foreign_vars.len()
+    if self.foreign_vars[i].elab_name == name then return .Some(self.foreign_vars[i].var_id)
+    i += 1
+  .None
+
+def ElabToCoreCtx.lookup_hoisted_dict(self : ElabToCoreCtx, name : ElabTextId) -> Option ElabExprId =
+  let i : u64 = 0
+  while i < self.hoisted_dicts.len()
+    if self.hoisted_dicts[i].elab_name == name then return .Some(self.hoisted_dicts[i].rhs_expr)
+    i += 1
+  .None
+
+def ElabToCoreCtx.intern_external_var(
+  mut self : ElabToCoreCtx,
+  mut core : CoreArena,
+  mod_text, ident_text : CoreTextId,
+  kind : CoreVarKind,
+  arity : u16,
+  span : Span
+) -> CoreVarId
+  fails InternalError =
+  let i : u64 = 0
+  while i < self.imported_cache.len()
+    let e = self.imported_cache[i]
+    if e.mod_text == mod_text and e.ident_text == ident_text and e.kind == kind then
+      return e.var_id
+    i += 1
+  let eff = if kind == .VarForeign then EffectSummary.foreign_call() else EffectSummary.pure()
+  let vid = core.alloc_var(ident_text, kind, mod_text, .Canonical, PUBLIC_REGION, eff, arity, CoreVarFlags.default(), span)?
+  self.imported_cache.push(ImportedVarEntry { mod_text, ident_text, kind, var_id = vid })
+  vid
+
+def intern_elab_text(elab : ElabArena, mut core : CoreArena, tid : ElabTextId) -> CoreTextId
+  fails InternalError =
+  if tid == INVALID_ELAB_TEXT then return INVALID_CORE_TEXT
+  core.intern_text(elab.resolve_text(tid))?
+
+--- Wrap `cont` in a chain of non-recursive `Let` bindings (`binds[0]`, ..., `binds[n-1]`).
+def wrap_lets(mut core : CoreArena, binds : Vec CoreBind, cont : CoreExprId) -> CoreExprId
+  fails InternalError =
+  let cur = cont
+  let i = binds.len()
+  while i > 0
+    i -= 1
+    let b = binds[i]
+    cur = core.expr_let(b, cur, b.span)?
+  cur
+
+--- Ensure `expr` is an ANF atom (`Lit` or `Var`); if not, bind it to a fresh SSA `Let` var
+--- appended to `pending` and return the `Var` expression.
+def atomize(
+  mut core : CoreArena,
+  expr : CoreExprId,
+  prefix : view str,
+  mut ctx : ElabToCoreCtx,
+  mut pending : Vec CoreBind
+) -> CoreExprId
+  fails InternalError =
+  if core.is_atom(expr) then return expr
+  let node = core.exprs[expr.raw.to_u64()]
+  let tmp_name = ctx.fresh_name(prefix)
+  let tmp_var = core.alloc_local_var(tmp_name, node.repr, node.region, node.span)?
+  pending.push(CoreBind {
+    var_id = tmp_var,
+    expr,
+    effect = node.effect,
+    repr = node.repr,
+    region = node.region,
+    directive = .Default,
+    is_dict = false,
+    is_ctor = false,
+    is_exported = false,
+    is_lazy = false,
+    span = node.span
+  })
+  core.expr_var(tmp_var, node.span)?
+
+-- ============================================================================
+-- 2. PrimOp Recognition (Exact PureScript `0.15.17` Saturated Boundary)
+-- ============================================================================
+
+def try_lower_prim_op(
+  elab : ElabArena,
+  mut core : CoreArena,
+  head : ElabExprId,
+  args : Vec ElabExprId,
+  span : Span,
+  mut ctx : ElabToCoreCtx,
+  lazy_plan : LazyInitPlan
+) -> Option CoreExprId
+  fails InternalError =
+  let hnode = elab.exprs[head.raw.to_u64()]
+  if hnode.tag != EE_VAR then return .None
+  let hkind = elab_var_kind_from_u8(hnode.aux)
+
+  -- Case A: Hoisted dict CSE alias (`mul1(a)(b)` where `mul1 = Data.Semiring.mul(semiringInt)`)
+  if hkind == .VarTopLevel then
+    let tid = ElabTextId(hnode.b)
+    if ctx.lookup_local(tid) is .None then
+      case ctx.lookup_hoisted_dict(tid) of
+        .Some(rhs_id) ->
+          let (rhead, rargs) = collect_app_spine(elab, rhs_id)
+          if rargs.len() == 1 then
+            let rh = elab.exprs[rhead.raw.to_u64()]
+            let rd = elab.exprs[rargs[0].raw.to_u64()]
+            if rh.tag == EE_VAR and rd.tag == EE_VAR then
+              let mname = if rh.a != INVALID_ELAB_TEXT.raw then elab.resolve_text(ElabTextId(rh.a)).to_owned() else ctx.current_mod_str.clone()
+              let mem = elab.resolve_text(ElabTextId(rh.b)).to_owned()
+              let dict = elab.resolve_text(ElabTextId(rd.b)).to_owned()
+              if args.len() <= 4 then
+                case lookup_prim_op(mname, dict, mem, args.len().to_u8(), .Saturated) of
+                  .Some(spec) ->
+                    return .Some(lower_recognized_prim(elab, mut core, spec.op, spec.short_circuit, args, 0, span, mut ctx, lazy_plan)?)
+                  .None -> ()
+        .None -> ()
+
+  let mod_name : str = case hkind of
+    .VarImported ->
+      if hnode.a != INVALID_ELAB_TEXT.raw then elab.resolve_text(ElabTextId(hnode.a)).to_owned()
+      else ctx.current_mod_str.clone()
+    .VarTopLevel -> ctx.current_mod_str.clone()
+    _ -> return .None
+  let mem_name = elab.resolve_text(ElabTextId(hnode.b)).to_owned()
+
+  -- Case B: Direct module primop (`Data.Int.Bits.zshr(a)(b)`)
+  if args.len() <= 4 then
+    case lookup_prim_op(mod_name, "", mem_name, args.len().to_u8(), .Saturated) of
+      .Some(spec) ->
+        return .Some(lower_recognized_prim(elab, mut core, spec.op, spec.short_circuit, args, 0, span, mut ctx, lazy_plan)?)
+      .None -> ()
+
+  -- Case C: Dictionary primop (`Data.Semiring.mul(semiringInt)(a)(b)`)
+  if args.len() >= 2 and args.len() <= 5 then
+    let dnode = elab.exprs[args[0].raw.to_u64()]
+    if dnode.tag == EE_VAR then
+      let dict_name = elab.resolve_text(ElabTextId(dnode.b)).to_owned()
+      let val_count = (args.len() - 1).to_u8()
+      case lookup_prim_op(mod_name, dict_name, mem_name, val_count, .Saturated) of
+        .Some(spec) ->
+          return .Some(lower_recognized_prim(elab, mut core, spec.op, spec.short_circuit, args, 1, span, mut ctx, lazy_plan)?)
+        .None -> ()
+  .None
+
+def lower_recognized_prim(
+  elab : ElabArena,
+  mut core : CoreArena,
+  op : PrimOp,
+  short_circuit : bool,
+  args : Vec ElabExprId,
+  start_idx : u64,
+  span : Span,
+  mut ctx : ElabToCoreCtx,
+  lazy_plan : LazyInitPlan
+) -> CoreExprId
+  fails InternalError =
+  -- Short-circuit `&&` / `||`: lower RHS lazily via `Case` if RHS is not pure!
+  if short_circuit and args.len() - start_idx == 2 then
+    let pending : Vec CoreBind = Vec.new()
+    let lhs_e = lower_expr(elab, mut core, args[start_idx], mut ctx, lazy_plan)?
+    let lhs_atom = atomize(mut core, lhs_e, r"$sc", mut ctx, mut pending)?
+    let rhs_e = lower_expr(elab, mut core, args[start_idx + 1], mut ctx, lazy_plan)?
+    let rhs_node = core.exprs[rhs_e.raw.to_u64()]
+    if core.is_atom(rhs_e) and rhs_node.effect.flags.is_pure() then
+      let p_e = core.expr_prim_op(op, [lhs_atom, rhs_e], EffectSummary.pure(), .Canonical, PUBLIC_REGION, span)?
+      return wrap_lets(mut core, pending, p_e)?
+    -- Preserve exact short-circuit evaluation order in ANF using `Case`:
+    -- `a && b` -> `case a of true -> b | _ -> false`
+    -- `a || b` -> `case a of true -> true | _ -> b`
+    let case_e = if op == .BoolAnd then
+      let f_lit = core.expr_bool(false, PUBLIC_REGION, span)?
+      let alt_t = CoreAlt {
+        pat = .PatLitBool(true),
+        branch = CoreBranch { body = rhs_e, repr = .Canonical, effect = rhs_node.effect, span }
+      }
+      core.expr_case(lhs_atom, [alt_t], f_lit, false, .Canonical, PUBLIC_REGION, span)?
+    else
+      let t_lit = core.expr_bool(true, PUBLIC_REGION, span)?
+      let alt_t = CoreAlt {
+        pat = .PatLitBool(true),
+        branch = CoreBranch { body = t_lit, repr = .Canonical, effect = EffectSummary.pure(), span }
+      }
+      core.expr_case(lhs_atom, [alt_t], rhs_e, false, .Canonical, PUBLIC_REGION, span)?
+    return wrap_lets(mut core, pending, case_e)?
+
+  -- General strict PrimOp: atomize operands left-to-right!
+  let pending : Vec CoreBind = Vec.new()
+  let atom_args : Vec CoreExprId = Vec.with_capacity(args.len() - start_idx)
+  let i = start_idx
+  while i < args.len()
+    let ae = lower_expr(elab, mut core, args[i], mut ctx, lazy_plan)?
+    let aa = atomize(mut core, ae, r"$op", mut ctx, mut pending)?
+    atom_args.push(aa)
+    i += 1
+  let res = core.expr_prim_op(op, atom_args.view_of(), EffectSummary.pure(), .Canonical, PUBLIC_REGION, span)?
+  wrap_lets(mut core, pending, res)?
+
+-- ============================================================================
+-- 3. Case Lowering -> Shallow Single-Scrutinee `Case` + `Join`/`Jump`
+-- ============================================================================
+
+--- True iff `binder_id` is completely irrefutable (always matches any value).
+def is_irrefutable_binder(elab : ElabArena, bid : ElabBinderId) -> bool =
+  let b = elab.binders[bid.raw.to_u64()]
+  case b.tag of
+    0u8 -> true -- EB_WILDCARD
+    1u8 -> true -- EB_VAR
+    8u8 -> is_irrefutable_binder(elab, ElabBinderId(b.b)) -- EB_NAMED
+    7u8 -> -- EB_CTOR
+      let d = elab.ctor_binders[b.a.to_u64()]
+      if not d.is_newtype and not d.is_product then return false
+      let s = d.sub_binders.start.to_u64()
+      let len = d.sub_binders.len.to_u64()
+      let i : u64 = 0
+      while i < len
+        if not is_irrefutable_binder(elab, elab.binder_lists[s + i]) then return false
+        i += 1
+      true
+    _ -> false
+
+def is_alt_irrefutable(elab : ElabArena, alt : ElabCaseAlt) -> bool =
+  if alt.is_guarded then return false
+  let s = alt.binders.start.to_u64()
+  let len = alt.binders.len.to_u64()
+  let i : u64 = 0
+  while i < len
+    if not is_irrefutable_binder(elab, elab.binder_lists[s + i]) then return false
+    i += 1
+  true
+
+--- Compile a list of `(scrutinee_atom, binder)` pairs left-to-right, then lower `alt`'s body
+--- (or guarded chain) with all matched binder variables in scope. On pattern mismatch, jumps
+--- in tail position to `fail_join` (or evaluates `fail_fallback`). Zero closures!
+def compile_binder_seq(
+  elab : ElabArena,
+  mut core : CoreArena,
+  atoms : Vec CoreExprId,
+  binders : Vec ElabBinderId,
+  idx : u64,
+  alt : ElabCaseAlt,
+  fail_join : Option CoreJoinId,
+  fail_fallback : CoreExprId,
+  mut ctx : ElabToCoreCtx,
+  lazy_plan : LazyInitPlan
+) -> CoreExprId
+  fails InternalError =
+  if idx >= atoms.len() or idx >= binders.len() then
+    if alt.is_guarded then
+      return compile_guarded_chain(elab, mut core, alt.guards, 0, fail_join, fail_fallback, mut ctx, lazy_plan)?
+    else
+      return lower_expr(elab, mut core, alt.body, mut ctx, lazy_plan)?
+
+  let scrut_atom = atoms[idx]
+  let bid = binders[idx]
+  let b = elab.binders[bid.raw.to_u64()]
+  let sp = b.span
+  case b.tag of
+    0u8 -> -- EB_WILDCARD
+      compile_binder_seq(elab, mut core, atoms, binders, idx + 1, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+    1u8 -> -- EB_VAR
+      let elab_name = ElabTextId(b.a)
+      let name_tid = intern_elab_text(elab, mut core, elab_name)?
+      let v = core.alloc_var(name_tid, .VarLocal, INVALID_CORE_TEXT, .Canonical, PUBLIC_REGION, EffectSummary.pure(), 0u16, CoreVarFlags.default(), sp)?
+      let bind = CoreBind {
+        var_id = v, expr = scrut_atom, effect = EffectSummary.pure(),
+        repr = .Canonical, region = PUBLIC_REGION, directive = .Default,
+        is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = sp
+      }
+      ctx.local_scope.push(ScopeEntry { elab_name, var_id = v })
+      let body = compile_binder_seq(elab, mut core, atoms, binders, idx + 1, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let _ = ctx.local_scope.try_pop()
+      core.expr_let(bind, body, sp)?
+    8u8 -> -- EB_NAMED (`x@pat`)
+      let elab_name = ElabTextId(b.a)
+      let name_tid = intern_elab_text(elab, mut core, elab_name)?
+      let v = core.alloc_var(name_tid, .VarLocal, INVALID_CORE_TEXT, .Canonical, PUBLIC_REGION, EffectSummary.pure(), 0u16, CoreVarFlags.default(), sp)?
+      let bind = CoreBind {
+        var_id = v, expr = scrut_atom, effect = EffectSummary.pure(),
+        repr = .Canonical, region = PUBLIC_REGION, directive = .Default,
+        is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = sp
+      }
+      let next_atoms : Vec CoreExprId = Vec.with_capacity(atoms.len() - idx)
+      let next_binders : Vec ElabBinderId = Vec.with_capacity(binders.len() - idx)
+      next_atoms.push(scrut_atom)
+      next_binders.push(ElabBinderId(b.b))
+      let k = idx + 1
+      while k < atoms.len() and k < binders.len()
+        next_atoms.push(atoms[k])
+        next_binders.push(binders[k])
+        k += 1
+      ctx.local_scope.push(ScopeEntry { elab_name, var_id = v })
+      let body = compile_binder_seq(elab, mut core, next_atoms, next_binders, 0, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let _ = ctx.local_scope.try_pop()
+      core.expr_let(bind, body, sp)?
+    2u8 -> -- EB_LIT_INT
+      let body = compile_binder_seq(elab, mut core, atoms, binders, idx + 1, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let bnode = core.exprs[body.raw.to_u64()]
+      let calt = CoreAlt { pat = .PatLitInt(b.a.to_i32()), branch = CoreBranch { body, repr = bnode.repr, effect = bnode.effect, span = sp } }
+      let def_e = make_fail_jump(mut core, fail_join, fail_fallback, sp)?
+      core.expr_case(scrut_atom, [calt], def_e, false, bnode.repr, PUBLIC_REGION, sp)?
+    3u8 -> -- EB_LIT_NUM
+      let fval = elab.f64s[b.a.to_u64()]
+      let fidx = core.f64s.len().to_u32()
+      core.f64s.push(fval)
+      let body = compile_binder_seq(elab, mut core, atoms, binders, idx + 1, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let bnode = core.exprs[body.raw.to_u64()]
+      let calt = CoreAlt { pat = .PatLitNum(fidx), branch = CoreBranch { body, repr = bnode.repr, effect = bnode.effect, span = sp } }
+      let def_e = make_fail_jump(mut core, fail_join, fail_fallback, sp)?
+      core.expr_case(scrut_atom, [calt], def_e, false, bnode.repr, PUBLIC_REGION, sp)?
+    4u8 -> -- EB_LIT_CHAR
+      let body = compile_binder_seq(elab, mut core, atoms, binders, idx + 1, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let bnode = core.exprs[body.raw.to_u64()]
+      let calt = CoreAlt { pat = .PatLitChar(b.a), branch = CoreBranch { body, repr = bnode.repr, effect = bnode.effect, span = sp } }
+      let def_e = make_fail_jump(mut core, fail_join, fail_fallback, sp)?
+      core.expr_case(scrut_atom, [calt], def_e, false, bnode.repr, PUBLIC_REGION, sp)?
+    5u8 -> -- EB_LIT_STR
+      let body = compile_binder_seq(elab, mut core, atoms, binders, idx + 1, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let bnode = core.exprs[body.raw.to_u64()]
+      let calt = CoreAlt { pat = .PatLitStr(PsStrId(b.a)), branch = CoreBranch { body, repr = bnode.repr, effect = bnode.effect, span = sp } }
+      let def_e = make_fail_jump(mut core, fail_join, fail_fallback, sp)?
+      core.expr_case(scrut_atom, [calt], def_e, false, bnode.repr, PUBLIC_REGION, sp)?
+    6u8 -> -- EB_LIT_BOOL
+      let body = compile_binder_seq(elab, mut core, atoms, binders, idx + 1, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let bnode = core.exprs[body.raw.to_u64()]
+      let calt = CoreAlt { pat = .PatLitBool(b.a != 0u32), branch = CoreBranch { body, repr = bnode.repr, effect = bnode.effect, span = sp } }
+      let def_e = make_fail_jump(mut core, fail_join, fail_fallback, sp)?
+      core.expr_case(scrut_atom, [calt], def_e, false, bnode.repr, PUBLIC_REGION, sp)?
+    7u8 -> -- EB_CTOR
+      let desc = elab.ctor_binders[b.a.to_u64()]
+      if desc.is_newtype then
+        if desc.sub_binders.len == 1u32 then
+          let next_atoms : Vec CoreExprId = Vec.with_capacity(atoms.len() - idx)
+          let next_binders : Vec ElabBinderId = Vec.with_capacity(binders.len() - idx)
+          next_atoms.push(scrut_atom)
+          next_binders.push(elab.binder_lists[desc.sub_binders.start.to_u64()])
+          let k = idx + 1
+          while k < atoms.len() and k < binders.len()
+            next_atoms.push(atoms[k])
+            next_binders.push(binders[k])
+            k += 1
+          return compile_binder_seq(elab, mut core, next_atoms, next_binders, 0, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+        return compile_binder_seq(elab, mut core, atoms, binders, idx + 1, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let mod_tid = intern_elab_text(elab, mut core, desc.module_name)?
+      let type_tid = intern_elab_text(elab, mut core, desc.type_name)?
+      let ctor_tid = intern_elab_text(elab, mut core, desc.ctor_name)?
+      let sub_len = desc.sub_binders.len.to_u64()
+      let field_vars : Vec CoreVarId = Vec.with_capacity(sub_len)
+      let next_atoms : Vec CoreExprId = Vec.with_capacity(sub_len + atoms.len() - idx)
+      let next_binders : Vec ElabBinderId = Vec.with_capacity(sub_len + binders.len() - idx)
+      let ss = desc.sub_binders.start.to_u64()
+      let fi : u64 = 0
+      while fi < sub_len
+        let fname = ctx.fresh_name(r"$fld")
+        let fv = core.alloc_local_var(fname, .Canonical, PUBLIC_REGION, sp)?
+        field_vars.push(fv)
+        next_atoms.push(core.expr_var(fv, sp)?)
+        next_binders.push(elab.binder_lists[ss + fi])
+        fi += 1
+      let k = idx + 1
+      while k < atoms.len() and k < binders.len()
+        next_atoms.push(atoms[k])
+        next_binders.push(binders[k])
+        k += 1
+      let field_slice = core.push_var_list(field_vars.view_of())?
+      let body = compile_binder_seq(elab, mut core, next_atoms, next_binders, 0, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let bnode = core.exprs[body.raw.to_u64()]
+      let calt = CoreAlt {
+        pat = .PatCtor {
+          module_name = mod_tid,
+          type_name = type_tid,
+          ctor_name = ctor_tid,
+          tag = desc.tag,
+          arity = desc.arity,
+          is_newtype = false,
+          is_product = desc.is_product,
+          fields = field_slice
+        },
+        branch = CoreBranch { body, repr = bnode.repr, effect = bnode.effect, span = sp }
+      }
+      let def_e = if desc.is_product then INVALID_CORE_EXPR else make_fail_jump(mut core, fail_join, fail_fallback, sp)?
+      core.expr_case(scrut_atom, [calt], def_e, false, bnode.repr, PUBLIC_REGION, sp)?
+    9u8 -> -- EB_ARRAY
+      let elen = b.b.to_u64()
+      let es = b.a.to_u64()
+      let elem_vars : Vec CoreVarId = Vec.with_capacity(elen)
+      let next_atoms : Vec CoreExprId = Vec.with_capacity(elen + atoms.len() - idx)
+      let next_binders : Vec ElabBinderId = Vec.with_capacity(elen + binders.len() - idx)
+      let i : u64 = 0
+      while i < elen
+        let ename = ctx.fresh_name(r"$arr")
+        let ev = core.alloc_local_var(ename, .Canonical, PUBLIC_REGION, sp)?
+        elem_vars.push(ev)
+        next_atoms.push(core.expr_var(ev, sp)?)
+        next_binders.push(elab.binder_lists[es + i])
+        i += 1
+      let k = idx + 1
+      while k < atoms.len() and k < binders.len()
+        next_atoms.push(atoms[k])
+        next_binders.push(binders[k])
+        k += 1
+      let elem_slice = core.push_var_list(elem_vars.view_of())?
+      let body = compile_binder_seq(elab, mut core, next_atoms, next_binders, 0, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let bnode = core.exprs[body.raw.to_u64()]
+      let calt = CoreAlt {
+        pat = .PatArray { len = b.b, elems = elem_slice },
+        branch = CoreBranch { body, repr = bnode.repr, effect = bnode.effect, span = sp }
+      }
+      let def_e = make_fail_jump(mut core, fail_join, fail_fallback, sp)?
+      core.expr_case(scrut_atom, [calt], def_e, false, bnode.repr, PUBLIC_REGION, sp)?
+    10u8 -> -- EB_RECORD
+      let flen = b.b.to_u64()
+      let fs = b.a.to_u64()
+      let pat_fields : Vec CoreRecordPatField = Vec.with_capacity(flen)
+      let next_atoms : Vec CoreExprId = Vec.with_capacity(flen + atoms.len() - idx)
+      let next_binders : Vec ElabBinderId = Vec.with_capacity(flen + binders.len() - idx)
+      let i : u64 = 0
+      while i < flen
+        let fb = elab.field_binders[fs + i]
+        let fname = ctx.fresh_name(r"$rec")
+        let fv = core.alloc_local_var(fname, .Canonical, PUBLIC_REGION, sp)?
+        let ktid = if fb.use_ps then INVALID_CORE_TEXT else intern_elab_text(elab, mut core, fb.key_text)?
+        pat_fields.push(CoreRecordPatField { key_text = ktid, key_ps = fb.key_ps, var_id = fv, use_ps = fb.use_ps })
+        next_atoms.push(core.expr_var(fv, sp)?)
+        next_binders.push(fb.binder)
+        i += 1
+      let k = idx + 1
+      while k < atoms.len() and k < binders.len()
+        next_atoms.push(atoms[k])
+        next_binders.push(binders[k])
+        k += 1
+      let pat_slice = core.push_record_pat_fields(pat_fields.view_of())?
+      let body = compile_binder_seq(elab, mut core, next_atoms, next_binders, 0, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+      let bnode = core.exprs[body.raw.to_u64()]
+      let calt = CoreAlt {
+        pat = .PatRecord { fields = pat_slice },
+        branch = CoreBranch { body, repr = bnode.repr, effect = bnode.effect, span = sp }
+      }
+      core.expr_case(scrut_atom, [calt], INVALID_CORE_EXPR, false, bnode.repr, PUBLIC_REGION, sp)?
+    _ ->
+      compile_binder_seq(elab, mut core, atoms, binders, idx + 1, alt, fail_join, fail_fallback, mut ctx, lazy_plan)?
+
+def make_fail_jump(
+  mut core : CoreArena,
+  fail_join : Option CoreJoinId,
+  fail_fallback : CoreExprId,
+  span : Span
+) -> CoreExprId
+  fails InternalError =
+  case fail_join of
+    .Some(jid) -> core.expr_jump(jid, [], .Canonical, PUBLIC_REGION, span)?
+    .None      -> fail_fallback
+
+def compile_guarded_chain(
+  elab : ElabArena,
+  mut core : CoreArena,
+  guards_range : SliceRange,
+  idx : u64,
+  fail_join : Option CoreJoinId,
+  fail_fallback : CoreExprId,
+  mut ctx : ElabToCoreCtx,
+  lazy_plan : LazyInitPlan
+) -> CoreExprId
+  fails InternalError =
+  let gs = guards_range.start.to_u64()
+  let glen = guards_range.len.to_u64()
+  if idx >= glen then
+    return make_fail_jump(mut core, fail_join, fail_fallback, NO_CORE_SPAN)?
+  let ge = elab.guarded_exprs[gs + idx]
+  let pending : Vec CoreBind = Vec.new()
+  let cond_e = lower_expr(elab, mut core, ge.guard, mut ctx, lazy_plan)?
+  let cond_atom = atomize(mut core, cond_e, r"$grd", mut ctx, mut pending)?
+  let then_e = lower_expr(elab, mut core, ge.body, mut ctx, lazy_plan)?
+  let then_node = core.exprs[then_e.raw.to_u64()]
+  let else_e = compile_guarded_chain(elab, mut core, guards_range, idx + 1, fail_join, fail_fallback, mut ctx, lazy_plan)?
+  let alt = CoreAlt {
+    pat = .PatLitBool(true),
+    branch = CoreBranch { body = then_e, repr = then_node.repr, effect = then_node.effect, span = ge.span }
+  }
+  let c = core.expr_case(cond_atom, [alt], else_e, false, then_node.repr, PUBLIC_REGION, ge.span)?
+  wrap_lets(mut core, pending, c)?
+
+def lower_case_expr(
+  elab : ElabArena,
+  mut core : CoreArena,
+  desc_idx : u32,
+  span : Span,
+  mut ctx : ElabToCoreCtx,
+  lazy_plan : LazyInitPlan
+) -> CoreExprId
+  fails InternalError =
+  let desc = elab.case_descs[desc_idx.to_u64()]
+  let pending : Vec CoreBind = Vec.new()
+  let ss = desc.scrutinees.start.to_u64()
+  let slen = desc.scrutinees.len.to_u64()
+  let scrut_atoms : Vec CoreExprId = Vec.with_capacity(slen)
+  let si : u64 = 0
+  while si < slen
+    let se = lower_expr(elab, mut core, elab.expr_lists[ss + si], mut ctx, lazy_plan)?
+    let sa = atomize(mut core, se, r"$scrut", mut ctx, mut pending)?
+    scrut_atoms.push(sa)
+    si += 1
+
+  let fail_msg = core.intern_text("Failed pattern match")?
+  let cur_fallback = core.expr_pattern_failure(fail_msg, .Canonical, PUBLIC_REGION, span)?
+
+  -- Fold alternatives right-to-left using lexical `Join` points so fallback alternatives
+  -- are NEVER duplicated across nested pattern tests or guards!
+  let as_ = desc.alts.start.to_u64()
+  let alen = desc.alts.len.to_u64()
+  let ai = alen
+  while ai > 0
+    ai -= 1
+    let alt = elab.case_alts[as_ + ai]
+    let bs = alt.binders.start.to_u64()
+    let blen = alt.binders.len.to_u64()
+    let binders : Vec ElabBinderId = Vec.with_capacity(blen)
+    let bi : u64 = 0
+    while bi < blen
+      binders.push(elab.binder_lists[bs + bi])
+      bi += 1
+
+    if is_alt_irrefutable(elab, alt) then
+      -- Irrefutable alternative: cannot fall through, no join point needed!
+      cur_fallback = compile_binder_seq(elab, mut core, scrut_atoms, binders, 0, alt, .None, cur_fallback, mut ctx, lazy_plan)?
+    else
+      -- Refutable / guarded alternative: bind `join j_next() = cur_fallback in <match alt>`!
+      let jname = core.intern_text(ctx.fresh_name(r"$j_alt"))?
+      let jid = core.alloc_join(jname, [], cur_fallback, .Canonical, PUBLIC_REGION, false, alt.span)?
+      let cont = compile_binder_seq(elab, mut core, scrut_atoms, binders, 0, alt, .Some(jid), cur_fallback, mut ctx, lazy_plan)?
+      cur_fallback = core.expr_join(jid, cont, alt.span)?
+
+  wrap_lets(mut core, pending, cur_fallback)?
+
+-- ============================================================================
+-- 4. Expression Lowering (`ElabExprId` -> ANF `CoreExprId`)
+-- ============================================================================
+
+def lower_expr(
+  elab : ElabArena,
+  mut core : CoreArena,
+  eid : ElabExprId,
+  mut ctx : ElabToCoreCtx,
+  lazy_plan : LazyInitPlan
+) -> CoreExprId
+  fails InternalError =
+  let node = elab.exprs[eid.raw.to_u64()]
+  let sp = node.span
+  case node.tag of
+    0u8 -> core.expr_int(node.a.to_i32(), PUBLIC_REGION, sp)? -- EE_LIT_INT
+    1u8 -> core.expr_num(elab.f64s[node.a.to_u64()], PUBLIC_REGION, sp)? -- EE_LIT_NUM
+    2u8 -> core.expr_char(node.a, PUBLIC_REGION, sp)? -- EE_LIT_CHAR
+    3u8 -> core.expr_str(PsStrId(node.a), PUBLIC_REGION, sp)? -- EE_LIT_STR
+    4u8 -> core.expr_bool(node.a != 0u32, PUBLIC_REGION, sp)? -- EE_LIT_BOOL
+    5u8 -> -- EE_LIT_ARRAY
+      let pending : Vec CoreBind = Vec.new()
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let elems : Vec CoreExprId = Vec.with_capacity(len)
+      let i : u64 = 0
+      while i < len
+        let ee = lower_expr(elab, mut core, elab.expr_lists[s + i], mut ctx, lazy_plan)?
+        elems.push(atomize(mut core, ee, r"$el", mut ctx, mut pending)?)
+        i += 1
+      let arr = core.expr_array_lit(elems.view_of(), PUBLIC_REGION, sp)?
+      wrap_lets(mut core, pending, arr)?
+    6u8 -> -- EE_LIT_OBJECT
+      let pending : Vec CoreBind = Vec.new()
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(len)
+      let i : u64 = 0
+      while i < len
+        let fe = elab.field_lists[s + i]
+        let ve = lower_expr(elab, mut core, fe.value, mut ctx, lazy_plan)?
+        let va = atomize(mut core, ve, r"$rf", mut ctx, mut pending)?
+        let ktid = if fe.use_ps then INVALID_CORE_TEXT else intern_elab_text(elab, mut core, fe.key_text)?
+        fields.push(CoreFieldEntry { key_text = ktid, key_ps = fe.key_ps, value = va, use_ps = fe.use_ps })
+        i += 1
+      let rec_e = core.expr_record_lit(fields.view_of(), .Canonical, PUBLIC_REGION, sp)?
+      wrap_lets(mut core, pending, rec_e)?
+    7u8 -> -- EE_VAR
+      lower_var_node(elab, mut core, node, mut ctx)?
+    8u8 -> -- EE_ABS
+      let param_elab = ElabTextId(node.a)
+      let param_tid = intern_elab_text(elab, mut core, param_elab)?
+      let param_v = core.alloc_var(param_tid, .VarParam, INVALID_CORE_TEXT, .Canonical, PUBLIC_REGION, EffectSummary.pure(), 0u16, CoreVarFlags.default(), sp)?
+      ctx.local_scope.push(ScopeEntry { elab_name = param_elab, var_id = param_v })
+      let body = lower_expr(elab, mut core, ElabExprId(node.b), mut ctx, lazy_plan)?
+      let _ = ctx.local_scope.try_pop()
+      core.expr_lam(param_v, body, .PureValue, PUBLIC_REGION, sp)?
+    9u8 -> -- EE_APP
+      let (head, args) = collect_app_spine(elab, eid)
+      -- 1. Try saturated PureScript 0.15.17 PrimOp recognition
+      case try_lower_prim_op(elab, mut core, head, args, sp, mut ctx, lazy_plan)? of
+        .Some(prim_e) -> return prim_e
+        .None         -> ()
+
+      -- 2. Try saturated ADT or Newtype constructor application
+      let hnode = elab.exprs[head.raw.to_u64()]
+      if hnode.tag == EE_VAR then
+        let hkind = elab_var_kind_from_u8(hnode.aux)
+        if hkind == .VarAdtCtor and args.len().to_u32() == hnode.c then
+          let pending : Vec CoreBind = Vec.new()
+          let cargs : Vec CoreExprId = Vec.with_capacity(args.len())
+          let i : u64 = 0
+          while i < args.len()
+            let ae = lower_expr(elab, mut core, args[i], mut ctx, lazy_plan)?
+            cargs.push(atomize(mut core, ae, r"$ca", mut ctx, mut pending)?)
+            i += 1
+          let mod_tid = intern_elab_text(elab, mut core, ElabTextId(hnode.a))?
+          let ctor_tid = intern_elab_text(elab, mut core, ElabTextId(hnode.b))?
+          let shape : CoreCtorShape = if (hnode.flags & 16u8) != 0u8 then .CoreCtorProduct else .CoreCtorSum
+          let ctor_e = core.expr_ctor_app(mod_tid, INVALID_CORE_TEXT, ctor_tid, 0u32, hnode.c, shape, cargs.view_of(), .Canonical, PUBLIC_REGION, sp)?
+          return wrap_lets(mut core, pending, ctor_e)?
+        if hkind == .VarNewtypeCtor and args.len() == 1 then
+          let pending : Vec CoreBind = Vec.new()
+          let ae = lower_expr(elab, mut core, args[0], mut ctx, lazy_plan)?
+          let aa = atomize(mut core, ae, r"$nt", mut ctx, mut pending)?
+          let mod_tid = intern_elab_text(elab, mut core, ElabTextId(hnode.a))?
+          let ctor_tid = intern_elab_text(elab, mut core, ElabTextId(hnode.b))?
+          let ctor_e = core.expr_ctor_app(mod_tid, INVALID_CORE_TEXT, ctor_tid, 0u32, 1u32, .CoreCtorNewtype, [aa], .Canonical, PUBLIC_REGION, sp)?
+          return wrap_lets(mut core, pending, ctor_e)?
+
+      -- 3. General curried ANF application chain `f(a0)(a1)...`
+      let pending : Vec CoreBind = Vec.new()
+      let cur_e = lower_expr(elab, mut core, head, mut ctx, lazy_plan)?
+      let is_pure_flag = (node.flags & (EEFLAG_PURE | EEFLAG_DICT_APP)) != 0u8
+      let app_eff = if is_pure_flag then EffectSummary.pure() else EffectSummary.unknown()
+      let i : u64 = 0
+      while i < args.len()
+        let fn_atom = atomize(mut core, cur_e, r"$fn", mut ctx, mut pending)?
+        let arg_e = lower_expr(elab, mut core, args[i], mut ctx, lazy_plan)?
+        let arg_atom = atomize(mut core, arg_e, r"$arg", mut ctx, mut pending)?
+        cur_e = core.expr_app(fn_atom, arg_atom, app_eff, .Canonical, PUBLIC_REGION, is_pure_flag, sp)?
+        i += 1
+      wrap_lets(mut core, pending, cur_e)?
+    10u8 -> -- EE_LET
+      lower_let_groups(elab, mut core, eid, SliceRange { start = node.a, len = node.b }, 0, ElabExprId(node.c), mut ctx, lazy_plan)?
+    11u8 -> -- EE_CASE
+      lower_case_expr(elab, mut core, node.a, sp, mut ctx, lazy_plan)?
+    12u8 -> -- EE_ACCESSOR
+      let pending : Vec CoreBind = Vec.new()
+      let tgt_e = lower_expr(elab, mut core, ElabExprId(node.a), mut ctx, lazy_plan)?
+      let tgt_a = atomize(mut core, tgt_e, r"$rec", mut ctx, mut pending)?
+      let res = if node.aux != 0u8 then
+        core.expr_record_proj_ps(tgt_a, PsStrId(node.b), .Canonical, PUBLIC_REGION, sp)?
+      else
+        let ftid = intern_elab_text(elab, mut core, ElabTextId(node.b))?
+        core.expr_record_proj_utf8(tgt_a, ftid, .Canonical, PUBLIC_REGION, sp)?
+      wrap_lets(mut core, pending, res)?
+    13u8 -> -- EE_OBJECT_UPDATE
+      let desc = elab.update_descs[node.a.to_u64()]
+      let pending : Vec CoreBind = Vec.new()
+      let tgt_e = lower_expr(elab, mut core, desc.target, mut ctx, lazy_plan)?
+      let tgt_a = atomize(mut core, tgt_e, r"$ru", mut ctx, mut pending)?
+      let us = desc.updates.start.to_u64()
+      let ulen = desc.updates.len.to_u64()
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(ulen)
+      let ui : u64 = 0
+      while ui < ulen
+        let fe = elab.field_lists[us + ui]
+        let ve = lower_expr(elab, mut core, fe.value, mut ctx, lazy_plan)?
+        let va = atomize(mut core, ve, r"$uv", mut ctx, mut pending)?
+        let ktid = if fe.use_ps then INVALID_CORE_TEXT else intern_elab_text(elab, mut core, fe.key_text)?
+        updates.push(CoreFieldEntry { key_text = ktid, key_ps = fe.key_ps, value = va, use_ps = fe.use_ps })
+        ui += 1
+      let upd_e = if desc.is_closed then
+        let cs = desc.copy_fields.start.to_u64()
+        let clen = desc.copy_fields.len.to_u64()
+        let copies : Vec CoreLabel = Vec.with_capacity(clen)
+        let ci : u64 = 0
+        while ci < clen
+          let lbl = elab.label_lists[cs + ci]
+          let ktid = if lbl.use_ps then INVALID_CORE_TEXT else intern_elab_text(elab, mut core, lbl.key_text)?
+          copies.push(CoreLabel { key_text = ktid, key_ps = lbl.key_ps, use_ps = lbl.use_ps })
+          ci += 1
+        core.expr_record_update_closed(tgt_a, copies.view_of(), updates.view_of(), .Canonical, PUBLIC_REGION, sp)?
+      else
+        core.expr_record_update_open(tgt_a, updates.view_of(), .Canonical, PUBLIC_REGION, sp)?
+      wrap_lets(mut core, pending, upd_e)?
+    14u8 -> -- EE_DICT_CTOR
+      let desc = elab.dict_descs[node.a.to_u64()]
+      let cm = intern_elab_text(elab, mut core, desc.class_module)?
+      let cn = intern_elab_text(elab, mut core, desc.class_name)?
+      let ps = desc.dict_params.start.to_u64()
+      let plen = desc.dict_params.len.to_u64()
+      let pvars : Vec CoreVarId = Vec.with_capacity(plen)
+      let scope_mark = ctx.local_scope.len()
+      let pi : u64 = 0
+      while pi < plen
+        let pelab = elab.text_lists[ps + pi]
+        let ptid = intern_elab_text(elab, mut core, pelab)?
+        let pv = core.alloc_var(ptid, .VarParam, INVALID_CORE_TEXT, .Canonical, PUBLIC_REGION, EffectSummary.pure(), 0u16, CoreVarFlags.default(), sp)?
+        pvars.push(pv)
+        ctx.local_scope.push(ScopeEntry { elab_name = pelab, var_id = pv })
+        pi += 1
+      let ms = desc.members.start.to_u64()
+      let mlen = desc.members.len.to_u64()
+      let members : Vec CoreFieldEntry = Vec.with_capacity(mlen)
+      let mi : u64 = 0
+      while mi < mlen
+        let fe = elab.field_lists[ms + mi]
+        let ve = lower_expr(elab, mut core, fe.value, mut ctx, lazy_plan)?
+        let ktid = if fe.use_ps then INVALID_CORE_TEXT else intern_elab_text(elab, mut core, fe.key_text)?
+        members.push(CoreFieldEntry { key_text = ktid, key_ps = fe.key_ps, value = ve, use_ps = fe.use_ps })
+        mi += 1
+      ctx.local_scope.truncate(scope_mark)
+      core.expr_dict_lit(cm, cn, pvars.view_of(), members.view_of(), PUBLIC_REGION, sp)?
+    15u8 -> -- EE_DICT_PROJ
+      let pending : Vec CoreBind = Vec.new()
+      let de = lower_expr(elab, mut core, ElabExprId(node.a), mut ctx, lazy_plan)?
+      let da = atomize(mut core, de, r"$dct", mut ctx, mut pending)?
+      let mtid = intern_elab_text(elab, mut core, ElabTextId(node.b))?
+      let is_super = node.aux != 0u8
+      let dp = core.expr_dict_proj(da, mtid, is_super, .Canonical, PUBLIC_REGION, sp)?
+      wrap_lets(mut core, pending, dp)?
+    16u8 -> -- EE_CONSTRUCTOR
+      let desc = elab.ctor_descs[node.a.to_u64()]
+      let ttid = intern_elab_text(elab, mut core, desc.type_name)?
+      let ctid = intern_elab_text(elab, mut core, desc.ctor_name)?
+      let shape : CoreCtorShape = if desc.is_newtype then .CoreCtorNewtype else .CoreCtorSum
+      core.expr_ctor_app(INVALID_CORE_TEXT, ttid, ctid, 0u32, desc.arity, shape, [], .Canonical, PUBLIC_REGION, sp)?
+    _ ->
+      core.expr_unit(PUBLIC_REGION, sp)?
+
+def lower_var_node(
+  elab : ElabArena,
+  mut core : CoreArena,
+  node : bpurs_elab.ElabExprNode,
+  mut ctx : ElabToCoreCtx
+) -> CoreExprId
+  fails InternalError =
+  let kind = elab_var_kind_from_u8(node.aux)
+  let ident_elab = ElabTextId(node.b)
+  let sp = node.span
+  case kind of
+    .VarLocal ->
+      case ctx.lookup_local(ident_elab) of
+        .Some(v) -> return core.expr_var(v, sp)?
+        .None    -> ()
+      case ctx.lookup_active_lazy(ident_elab) of
+        .Some(v) ->
+          let orig = intern_elab_text(elab, mut core, ident_elab)?
+          return core.expr_lazy_force(v, orig, 0u32, .Canonical, PUBLIC_REGION, sp)?
+        .None -> ()
+      case ctx.lookup_top(ident_elab) of
+        .Some(v) -> return core.expr_var(v, sp)?
+        .None    -> ()
+      let tid = intern_elab_text(elab, mut core, ident_elab)?
+      let v = ctx.intern_external_var(mut core, INVALID_CORE_TEXT, tid, .VarImported, 0u16, sp)?
+      core.expr_var(v, sp)?
+    .VarTopLevel ->
+      case ctx.lookup_local(ident_elab) of
+        .Some(v) -> return core.expr_var(v, sp)?
+        .None    -> ()
+      case ctx.lookup_active_lazy(ident_elab) of
+        .Some(v) ->
+          let orig = intern_elab_text(elab, mut core, ident_elab)?
+          return core.expr_lazy_force(v, orig, 0u32, .Canonical, PUBLIC_REGION, sp)?
+        .None -> ()
+      case ctx.lookup_top(ident_elab) of
+        .Some(v) -> return core.expr_var(v, sp)?
+        .None    -> ()
+      let tid = intern_elab_text(elab, mut core, ident_elab)?
+      let v = ctx.intern_external_var(mut core, INVALID_CORE_TEXT, tid, .VarImported, 0u16, sp)?
+      core.expr_var(v, sp)?
+    .VarForeign ->
+      case ctx.lookup_foreign(ident_elab) of
+        .Some(v) -> return core.expr_var(v, sp)?
+        .None    -> ()
+      let tid = intern_elab_text(elab, mut core, ident_elab)?
+      let v = ctx.intern_external_var(mut core, INVALID_CORE_TEXT, tid, .VarForeign, 0u16, sp)?
+      core.expr_var(v, sp)?
+    .VarImported ->
+      let mod_elab = ElabTextId(node.a)
+      if mod_elab == INVALID_ELAB_TEXT or mod_elab == ctx.current_mod_elab then
+        case ctx.lookup_active_lazy(ident_elab) of
+          .Some(v) ->
+            let orig = intern_elab_text(elab, mut core, ident_elab)?
+            return core.expr_lazy_force(v, orig, 0u32, .Canonical, PUBLIC_REGION, sp)?
+          .None -> ()
+        case ctx.lookup_top(ident_elab) of
+          .Some(v) -> return core.expr_var(v, sp)?
+          .None    -> ()
+      let mtid = intern_elab_text(elab, mut core, mod_elab)?
+      let itid = intern_elab_text(elab, mut core, ident_elab)?
+      let v = ctx.intern_external_var(mut core, mtid, itid, .VarImported, 0u16, sp)?
+      core.expr_var(v, sp)?
+    .VarAdtCtor ->
+      let mtid = intern_elab_text(elab, mut core, ElabTextId(node.a))?
+      let ctid = intern_elab_text(elab, mut core, ident_elab)?
+      let v = ctx.intern_external_var(mut core, mtid, ctid, .VarAdtCtor, node.c.to_u16(), sp)?
+      core.expr_var(v, sp)?
+    .VarNewtypeCtor ->
+      let mtid = intern_elab_text(elab, mut core, ElabTextId(node.a))?
+      let ctid = intern_elab_text(elab, mut core, ident_elab)?
+      let v = ctx.intern_external_var(mut core, mtid, ctid, .VarNewtypeCtor, 1u16, sp)?
+      core.expr_var(v, sp)?
+
+def lower_let_groups(
+  elab : ElabArena,
+  mut core : CoreArena,
+  let_expr : ElabExprId,
+  groups : SliceRange,
+  idx : u64,
+  body_elab : ElabExprId,
+  mut ctx : ElabToCoreCtx,
+  lazy_plan : LazyInitPlan
+) -> CoreExprId
+  fails InternalError =
+  let gs = groups.start.to_u64()
+  let glen = groups.len.to_u64()
+  if idx >= glen then
+    return lower_expr(elab, mut core, body_elab, mut ctx, lazy_plan)?
+  let grp = elab.bind_groups[gs + idx]
+  let bs = grp.binds.start.to_u64()
+  let blen = grp.binds.len.to_u64()
+  if not grp.is_rec then
+    -- NonRec group: lower each bind sequentially, extending lexical scope
+    let scope_mark = ctx.local_scope.len()
+    let lowered_binds : Vec CoreBind = Vec.with_capacity(blen)
+    let bi : u64 = 0
+    while bi < blen
+      let eb = elab.binds[bs + bi]
+      let rhs = lower_expr(elab, mut core, eb.expr, mut ctx, lazy_plan)?
+      let rnode = core.exprs[rhs.raw.to_u64()]
+      let ntid = intern_elab_text(elab, mut core, eb.name)?
+      let vid = core.alloc_var(ntid, .VarLocal, INVALID_CORE_TEXT, rnode.repr, rnode.region, rnode.effect, core_expr_arity(core, rhs), CoreVarFlags.default(), eb.span)?
+      lowered_binds.push(CoreBind {
+        var_id = vid, expr = rhs, effect = rnode.effect, repr = rnode.repr, region = rnode.region,
+        directive = .Default, is_dict = eb.is_dict, is_ctor = eb.is_ctor, is_exported = false, is_lazy = false, span = eb.span
+      })
+      ctx.local_scope.push(ScopeEntry { elab_name = eb.name, var_id = vid })
+      bi += 1
+    let rest = lower_let_groups(elab, mut core, let_expr, groups, idx + 1, body_elab, mut ctx, lazy_plan)?
+    ctx.local_scope.truncate(scope_mark)
+    wrap_lets(mut core, lowered_binds, rest)?
+  else
+    -- Rec group: pre-allocate all binder `CoreVarId`s in scope, check local lazy plan
+    let scope_mark = ctx.local_scope.len()
+    let lazy_mark = ctx.active_lazy.len()
+    let local_lplan = lazy_plan.find_local_group(let_expr, idx.to_u32())
+    let vids : Vec CoreVarId = Vec.with_capacity(blen)
+    let is_lazy_flags : Vec bool = Vec.with_capacity(blen)
+    let bi : u64 = 0
+    while bi < blen
+      let eb = elab.binds[bs + bi]
+      let need_lazy = case local_lplan of
+        .Some(lidx) -> bi < lazy_plan.local_groups[lidx].needs_lazy.len() and lazy_plan.local_groups[lidx].needs_lazy[bi]
+        .None       -> false
+      let ntid = intern_elab_text(elab, mut core, eb.name)?
+      let vid = core.alloc_var(ntid, .VarLocal, INVALID_CORE_TEXT, .Canonical, PUBLIC_REGION, EffectSummary.pure(), 0u16, CoreVarFlags { is_exported = false, is_lazy = need_lazy }, eb.span)?
+      vids.push(vid)
+      is_lazy_flags.push(need_lazy)
+      if need_lazy then
+        ctx.active_lazy.push(ScopeEntry { elab_name = eb.name, var_id = vid })
+      else
+        ctx.local_scope.push(ScopeEntry { elab_name = eb.name, var_id = vid })
+      bi += 1
+
+    let rec_binds : Vec CoreBind = Vec.with_capacity(blen)
+    let bi2 : u64 = 0
+    while bi2 < blen
+      let eb = elab.binds[bs + bi2]
+      let vid = vids[bi2]
+      let rhs0 = lower_expr(elab, mut core, eb.expr, mut ctx, lazy_plan)?
+      let rhs = if is_lazy_flags[bi2] then
+        let orig = intern_elab_text(elab, mut core, eb.name)?
+        core.expr_lazy_thunk(vid, orig, rhs0, 0u32, .Canonical, PUBLIC_REGION, eb.span)?
+      else rhs0
+      let rnode = core.exprs[rhs.raw.to_u64()]
+      core.vars[vid.raw.to_u64()].arity = core_expr_arity(core, rhs)
+      core.vars[vid.raw.to_u64()].effect = rnode.effect
+      rec_binds.push(CoreBind {
+        var_id = vid, expr = rhs, effect = rnode.effect, repr = rnode.repr, region = rnode.region,
+        directive = .Default, is_dict = eb.is_dict, is_ctor = eb.is_ctor, is_exported = false, is_lazy = is_lazy_flags[bi2], span = eb.span
+      })
+      bi2 += 1
+
+    -- After group init, lazy vars are forced and bound normally in body scope!
+    ctx.active_lazy.truncate(lazy_mark)
+    let bi3 : u64 = 0
+    while bi3 < blen
+      if is_lazy_flags[bi3] then
+        ctx.local_scope.push(ScopeEntry { elab_name = elab.binds[bs + bi3].name, var_id = vids[bi3] })
+      bi3 += 1
+    let rest = lower_let_groups(elab, mut core, let_expr, groups, idx + 1, body_elab, mut ctx, lazy_plan)?
+    ctx.local_scope.truncate(scope_mark)
+    core.expr_let_rec(rec_binds.view_of(), rest, elab.binds[bs].span)?
+
+-- ============================================================================
+-- 5. Private Helper Dependency Collection (for `OptFactSummary`)
+-- ============================================================================
+
+def collect_private_helper_deps(
+  core : CoreArena,
+  root : CoreExprId,
+  self_var : CoreVarId
+) -> Vec CoreTextId =
+  let out : Vec CoreTextId = Vec.new()
+  let work : Vec CoreExprId = Vec.with_capacity(16)
+  work.push(root)
+  let steps : u32 = 0u32
+  while not work.is_empty()
+    steps += 1u32
+    if steps > 4096u32 then break
+    case work.try_pop() of
+      .None -> break
+      .Some(eid) ->
+        let idx = eid.raw.to_u64()
+        if idx >= core.exprs.len() then continue
+        let node = core.exprs[idx]
+        case node.tag of
+          6u8 -> -- CE_VAR
+            let vid = CoreVarId(node.a)
+            if vid != self_var and vid.raw.to_u64() < core.vars.len() then
+              let v = core.vars[vid.raw.to_u64()]
+              if v.kind == .VarTopLevel and not v.is_exported then
+                if not vec_contains_core_text(out, v.name) then
+                  out.push(v.name)
+          7u8 -> push_expr_slice(core, core.prim_descs[node.a.to_u64()].args, mut work)
+          8u8 ->
+            work.push(CoreExprId(node.a))
+            work.push(CoreExprId(node.b))
+          9u8 ->
+            work.push(CoreExprId(node.a))
+            push_expr_slice(core, SliceRange { start = node.b, len = node.c }, mut work)
+          10u8 -> work.push(CoreExprId(node.b))
+          11u8 -> work.push(CoreExprId(node.c))
+          12u8 ->
+            work.push(core.binds[node.a.to_u64()].expr)
+            work.push(CoreExprId(node.b))
+          13u8 ->
+            let bs = node.a.to_u64()
+            let blen = node.b.to_u64()
+            let i : u64 = 0
+            while i < blen
+              work.push(core.binds[bs + i].expr)
+              i += 1
+            work.push(CoreExprId(node.c))
+          14u8 ->
+            let j = core.joins[node.a.to_u64()]
+            if j.body != INVALID_CORE_EXPR then work.push(j.body)
+            work.push(CoreExprId(node.b))
+          15u8 -> push_expr_slice(core, SliceRange { start = node.b, len = node.c }, mut work)
+          16u8 ->
+            let d = core.case_descs[node.a.to_u64()]
+            work.push(d.scrutinee)
+            let as_ = d.alts.start.to_u64()
+            let alen = d.alts.len.to_u64()
+            let i : u64 = 0
+            while i < alen
+              work.push(core.alts[as_ + i].branch.body)
+              i += 1
+            if d.default_branch != INVALID_CORE_EXPR then work.push(d.default_branch)
+          17u8 -> push_expr_slice(core, core.ctor_descs[node.a.to_u64()].args, mut work)
+          18u8 -> push_expr_slice(core, SliceRange { start = node.a, len = node.b }, mut work)
+          19u8 ->
+            let fs = node.a.to_u64()
+            let flen = node.b.to_u64()
+            let i : u64 = 0
+            while i < flen
+              work.push(core.field_lists[fs + i].value)
+              i += 1
+          20u8 -> work.push(CoreExprId(node.a))
+          21u8 ->
+            let d = core.update_descs[node.a.to_u64()]
+            work.push(d.target)
+            let us = d.updates.start.to_u64()
+            let ulen = d.updates.len.to_u64()
+            let i : u64 = 0
+            while i < ulen
+              work.push(core.field_lists[us + i].value)
+              i += 1
+          22u8 ->
+            let d = core.update_descs[node.a.to_u64()]
+            work.push(d.target)
+            let us = d.updates.start.to_u64()
+            let ulen = d.updates.len.to_u64()
+            let i : u64 = 0
+            while i < ulen
+              work.push(core.field_lists[us + i].value)
+              i += 1
+          23u8 ->
+            let d = core.dict_descs[node.a.to_u64()]
+            let ms = d.members.start.to_u64()
+            let mlen = d.members.len.to_u64()
+            let i : u64 = 0
+            while i < mlen
+              work.push(core.field_lists[ms + i].value)
+              i += 1
+          24u8 -> work.push(CoreExprId(node.a))
+          25u8 -> work.push(core.coerce_descs[node.a.to_u64()].expr)
+          26u8 -> work.push(core.mat_descs[node.a.to_u64()].expr)
+          27u8 -> work.push(core.lazy_descs[node.a.to_u64()].init_expr)
+          _    -> ()
+  out
+
+def vec_contains_core_text(xs : Vec CoreTextId, target : CoreTextId) -> bool =
+  let i : u64 = 0
+  while i < xs.len()
+    if xs[i] == target then return true
+    i += 1
+  false
+
+-- ============================================================================
+-- 6. Public Entry Point: `lower_elab_to_core`
+-- ============================================================================
+
+--- Lower a pre-optimization `ElabModule` into verified ANF + join-point `CoreModule`
+--- with initial `EffectSummary`, `Canonical` representations, and `OptFactSummary` entries.
+pub def lower_elab_to_core(
+  elab_arena : ElabArena,
+  elab_mod : ElabModule,
+  abi_mode : CoreAbiMode = .AbiCanonical,
+  fast_and_loose : FastAndLooseMode = .StrictCompat
+) -> (CoreArena, CoreModule)
+  fails InternalError =
+  let core = CoreArena.with_capacity(elab_arena.exprs.len() * 2 + 64, elab_arena.binds.len() * 2 + 64)
+  let mod_tid = intern_elab_text(elab_arena, mut core, elab_mod.name)?
+  let cmod = CoreModule.new(mod_tid, elab_mod.source_meta.module_path, abi_mode, fast_and_loose)
+
+  let ctx = ElabToCoreCtx {
+    current_mod_elab = elab_mod.name,
+    current_mod_str = elab_arena.resolve_text(elab_mod.name).to_owned(),
+    abi_mode,
+    fast_and_loose,
+    fresh_counter = 0u32,
+    top_vars = Vec.with_capacity(elab_arena.binds.len()),
+    foreign_vars = Vec.with_capacity(elab_mod.foreigns.len()),
+    local_scope = Vec.with_capacity(32),
+    active_lazy = Vec.with_capacity(8),
+    imported_cache = Vec.with_capacity(32),
+    hoisted_dicts = Vec.new()
+  }
+
+  -- 1. Lower imports, data types, newtypes, foreigns
+  let ii : u64 = 0
+  while ii < elab_mod.imports.len()
+    let imp = elab_mod.imports[ii]
+    cmod.imports.push(CoreImport {
+      module_name = intern_elab_text(elab_arena, mut core, imp.module_name)?,
+      alias = intern_elab_text(elab_arena, mut core, imp.alias)?,
+      span = imp.span
+    })
+    ii += 1
+
+  let di : u64 = 0
+  while di < elab_mod.data_types.len()
+    let dt = elab_mod.data_types[di]
+    let ctors : Vec CoreCtorDecl = Vec.with_capacity(dt.ctors.len())
+    let ci : u64 = 0
+    while ci < dt.ctors.len()
+      let c = dt.ctors[ci]
+      ctors.push(CoreCtorDecl {
+        name = intern_elab_text(elab_arena, mut core, c.name)?,
+        tag = c.tag,
+        arity = c.arity,
+        span = c.span
+      })
+      ci += 1
+    cmod.data_types.push(CoreDataType {
+      name = intern_elab_text(elab_arena, mut core, dt.name)?,
+      ctors = move ctors,
+      span = dt.span
+    })
+    di += 1
+
+  let ni : u64 = 0
+  while ni < elab_mod.newtypes.len()
+    let nt = elab_mod.newtypes[ni]
+    cmod.newtypes.push(CoreNewtype {
+      name = intern_elab_text(elab_arena, mut core, nt.name)?,
+      ctor_name = intern_elab_text(elab_arena, mut core, nt.ctor_name)?,
+      span = nt.span
+    })
+    ni += 1
+
+  let fi : u64 = 0
+  while fi < elab_mod.foreigns.len()
+    let f = elab_mod.foreigns[fi]
+    let ftid = intern_elab_text(elab_arena, mut core, f.name)?
+    let fv = core.alloc_var(ftid, .VarForeign, INVALID_CORE_TEXT, .Canonical, PUBLIC_REGION, EffectSummary.foreign_call(), 0u16, CoreVarFlags.default(), f.span)?
+    ctx.foreign_vars.push(ScopeEntry { elab_name = f.name, var_id = fv })
+    cmod.foreigns.push(CoreForeign { name = ftid, var_id = fv, span = f.span })
+    fi += 1
+
+  -- 2. Plan JS lazy initialization & pre-allocate top-level `CoreVarId`s
+  let lazy_plan = plan_lazy_init(elab_arena, elab_mod)
+
+  -- Check which top-level names are exported
+  let gi : u64 = 0
+  while gi < elab_mod.bind_groups.len()
+    let grp = elab_mod.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let eb = elab_arena.binds[bs + bi]
+      let is_exp = is_elab_exported(elab_mod, eb.name)
+      let is_lazy = lazy_plan.is_top_bind_lazy(gi, bi)
+      let ntid = intern_elab_text(elab_arena, mut core, eb.name)?
+      let vid = core.alloc_var(ntid, .VarTopLevel, INVALID_CORE_TEXT, .Canonical, PUBLIC_REGION, EffectSummary.pure(), 0u16, CoreVarFlags { is_exported = is_exp, is_lazy }, eb.span)?
+      ctx.top_vars.push(ScopeEntry { elab_name = eb.name, var_id = vid })
+      if eb.is_hoisted_cse then
+        ctx.hoisted_dicts.push(HoistedDictEntry { elab_name = eb.name, rhs_expr = eb.expr })
+      bi += 1
+    gi += 1
+
+  -- 3. Lower every top-level binding group to ANF + Join Points
+  let gi2 : u64 = 0
+  while gi2 < elab_mod.bind_groups.len()
+    let grp = elab_mod.bind_groups[gi2]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let lazy_mark = ctx.active_lazy.len()
+    let bi0 : u64 = 0
+    while bi0 < blen
+      if lazy_plan.is_top_bind_lazy(gi2, bi0) then
+        let eb = elab_arena.binds[bs + bi0]
+        case ctx.lookup_top(eb.name) of
+          .Some(vid) -> ctx.active_lazy.push(ScopeEntry { elab_name = eb.name, var_id = vid })
+          .None      -> ()
+      bi0 += 1
+
+    let group_binds : Vec CoreBind = Vec.with_capacity(blen)
+    let bi : u64 = 0
+    while bi < blen
+      let eb = elab_arena.binds[bs + bi]
+      let vid = case ctx.lookup_top(eb.name) of
+        .Some(v) -> v
+        .None ->
+          let ntid = intern_elab_text(elab_arena, mut core, eb.name)?
+          core.alloc_var(ntid, .VarTopLevel, INVALID_CORE_TEXT, .Canonical, PUBLIC_REGION, EffectSummary.pure(), 0u16, CoreVarFlags.default(), eb.span)?
+      let need_lazy = lazy_plan.is_top_bind_lazy(gi2, bi)
+      let rhs0 = lower_expr(elab_arena, mut core, eb.expr, mut ctx, lazy_plan)?
+      let rhs = if need_lazy then
+        let orig = intern_elab_text(elab_arena, mut core, eb.name)?
+        core.expr_lazy_thunk(vid, orig, rhs0, 0u32, .Canonical, PUBLIC_REGION, eb.span)?
+      else rhs0
+      let rnode = core.exprs[rhs.raw.to_u64()]
+      let arity = core_expr_arity(core, rhs)
+      let is_exp = core.vars[vid.raw.to_u64()].is_exported
+      core.vars[vid.raw.to_u64()].arity = arity
+      core.vars[vid.raw.to_u64()].effect = rnode.effect
+      core.vars[vid.raw.to_u64()].repr = rnode.repr
+      group_binds.push(CoreBind {
+        var_id = vid,
+        expr = rhs,
+        effect = rnode.effect,
+        repr = rnode.repr,
+        region = rnode.region,
+        directive = .Default,
+        is_dict = eb.is_dict,
+        is_ctor = eb.is_ctor,
+        is_exported = is_exp,
+        is_lazy = need_lazy,
+        span = eb.span
+      })
+      -- Build initial `OptFactSummary` ready for `bpurs_cache.OptFactsSection`
+      let cost = compute_expr_cost(core, rhs)
+      let unfolding : Option CoreExprId = if not grp.is_rec and not need_lazy and cost <= DEFAULT_UNFOLD_COST_CAP then .Some(rhs) else .None
+      let priv_deps = collect_private_helper_deps(core, rhs, vid)
+      cmod.opt_facts.push(OptFactSummary {
+        var_id = vid,
+        name = core.vars[vid.raw.to_u64()].name,
+        unfolding_candidate = unfolding,
+        arity,
+        effect = rnode.effect,
+        repr = rnode.repr,
+        directive = .Default,
+        inline_cost = cost,
+        private_helper_deps = move priv_deps
+      })
+      bi += 1
+    ctx.active_lazy.truncate(lazy_mark)
+
+    let br = core.push_binds(group_binds.view_of())?
+    cmod.bind_groups.push(CoreBindGroup { is_rec = grp.is_rec, binds = br })
+    gi2 += 1
+
+  -- 4. Lower exports & re-exports
+  let ei : u64 = 0
+  while ei < elab_mod.exports.len()
+    let ex = elab_mod.exports[ei]
+    let ntid = intern_elab_text(elab_arena, mut core, ex.name)?
+    let vid = if ex.is_foreign then
+      case ctx.lookup_foreign(ex.name) of
+        .Some(v) -> v
+        .None    -> INVALID_CORE_VAR
+    else if ex.is_ctor then
+      INVALID_CORE_VAR
+    else
+      case ctx.lookup_top(ex.name) of
+        .Some(v) -> v
+        .None    -> INVALID_CORE_VAR
+    cmod.exports.push(CoreExport { name = ntid, var_id = vid, is_ctor = ex.is_ctor, is_foreign = ex.is_foreign })
+    ei += 1
+
+  let ri : u64 = 0
+  while ri < elab_mod.re_exports.len()
+    let re = elab_mod.re_exports[ri]
+    cmod.re_exports.push(CoreReExport {
+      source_module = intern_elab_text(elab_arena, mut core, re.source_module)?,
+      name = intern_elab_text(elab_arena, mut core, re.name)?
+    })
+    ri += 1
+
+  (move core, move cmod)
+
+def is_elab_exported(m : ElabModule, name : ElabTextId) -> bool =
+  let i : u64 = 0
+  while i < m.exports.len()
+    if not m.exports[i].is_ctor and not m.exports[i].is_foreign and m.exports[i].name == name then
+      return true
+    i += 1
+  false

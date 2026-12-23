@@ -1,0 +1,1564 @@
+--- Optimized Typed Core IR: ANF + Join Points + Compact Arena Representation (PLAN.md §6.1, §6.3).
+---
+--- Follows PLAN.md §2.2 rule 4 & §4.4:
+--- - Compact arena-allocated flat `Copy` nodes (`CoreExprNode`) with deduplicated module-local
+---   `CoreTextId` pool and checked `SliceRange` sub-pools (zero per-node heap allocations).
+--- - Globally unique `CoreVarId` binders (SSA / unique binder invariant) with O(1) lookup in
+---   `CoreArena.vars`.
+--- - First-class lexical `Join` / `Jump` continuations (`CoreJoinId`) enabling loopification
+---   (`while (true)`) and duplicate-free multi-scrutinee/guarded `Case` lowering.
+--- - Per-expression `EffectSummary`, `ReprKind`, and `RegionId` carried directly on every node.
+--- - Per-binding `OptFactSummary` ready to serialize directly into `bpurs_cache.OptFactsSection`.
+module bpurs_core
+
+import std.bytes (Bytes)
+import bpurs_base (Span, PsStrId, SliceRange, PrimOp, InternalError, checked_u32, checked_add_u32, hash_str_canonical, blake3_bytes)
+
+-- ============================================================================
+-- 1. Typed Arena Indices & Sentinels
+-- ============================================================================
+
+--- Typed index into `CoreArena.exprs`.
+pub newtype CoreExprId = u32 deriving Copy, Eq, Ord, Hash
+
+--- Globally unique (per-module) binder/variable index into `CoreArena.vars`.
+pub newtype CoreVarId = u32 deriving Copy, Eq, Ord, Hash
+
+--- Globally unique (per-module) join-point index into `CoreArena.joins`.
+pub newtype CoreJoinId = u32 deriving Copy, Eq, Ord, Hash
+
+--- Deduplicated UTF-8 text index into `CoreArena.texts`.
+pub newtype CoreTextId = u32 deriving Copy, Eq, Ord, Hash
+
+--- Index into `CoreArena.binds`.
+pub newtype CoreBindId = u32 deriving Copy, Eq, Ord, Hash
+
+pub const INVALID_CORE_EXPR : CoreExprId = CoreExprId(0xFFFFFFFFu32)
+pub const INVALID_CORE_VAR : CoreVarId = CoreVarId(0xFFFFFFFFu32)
+pub const INVALID_CORE_JOIN : CoreJoinId = CoreJoinId(0xFFFFFFFFu32)
+pub const INVALID_CORE_TEXT : CoreTextId = CoreTextId(0xFFFFFFFFu32)
+pub const NO_CORE_SPAN : Span = Span { start = 0xFFFFFFFFu32, end = 0xFFFFFFFFu32 }
+
+@inline
+pub def has_core_span(span : Span) -> bool = span.start != 0xFFFFFFFFu32
+
+-- ============================================================================
+-- 2. Expression Node Tags & ANF Atoms
+-- ============================================================================
+
+pub const CE_LIT_INT : u8 = 0u8
+pub const CE_LIT_NUM : u8 = 1u8
+pub const CE_LIT_CHAR : u8 = 2u8
+pub const CE_LIT_STR : u8 = 3u8
+pub const CE_LIT_BOOL : u8 = 4u8
+pub const CE_LIT_UNIT : u8 = 5u8
+pub const CE_VAR : u8 = 6u8
+pub const CE_PRIM_OP : u8 = 7u8
+pub const CE_APP : u8 = 8u8
+pub const CE_UNCURRIED_APP : u8 = 9u8
+pub const CE_LAM : u8 = 10u8
+pub const CE_UNCURRIED_LAM : u8 = 11u8
+pub const CE_LET : u8 = 12u8
+pub const CE_LET_REC : u8 = 13u8
+pub const CE_JOIN : u8 = 14u8
+pub const CE_JUMP : u8 = 15u8
+pub const CE_CASE : u8 = 16u8
+pub const CE_CTOR_APP : u8 = 17u8
+pub const CE_ARRAY_LIT : u8 = 18u8
+pub const CE_RECORD_LIT : u8 = 19u8
+pub const CE_RECORD_PROJ : u8 = 20u8
+pub const CE_RECORD_UPDATE_CLOSED : u8 = 21u8
+pub const CE_RECORD_UPDATE_OPEN : u8 = 22u8
+pub const CE_DICT_LIT : u8 = 23u8
+pub const CE_DICT_PROJ : u8 = 24u8
+pub const CE_COERCE : u8 = 25u8
+pub const CE_MATERIALIZE : u8 = 26u8
+pub const CE_LAZY_THUNK : u8 = 27u8
+pub const CE_LAZY_FORCE : u8 = 28u8
+pub const CE_FAIL : u8 = 29u8
+
+--- Expression flags (bitmask in `CoreExprNode.flags`).
+pub const CEFLAG_PURE_ANNOT : u8 = 1u8
+pub const CEFLAG_PARTIAL : u8 = 2u8
+pub const CEFLAG_SUPERCLASS_THUNK : u8 = 4u8
+pub const CEFLAG_PS_KEY : u8 = 8u8
+
+--- Literal value convenience enum (for ANF `CoreAtom` construction & inspection).
+pub data CoreLit
+  = LitInt i32
+  | LitNum f64
+  | LitChar u32
+  | LitStr PsStrId
+  | LitBool bool
+  | LitUnit
+  deriving Copy, Eq
+
+--- ANF atomic value (`Lit` or `Var`).
+pub data CoreAtom
+  = AtomLit CoreLit
+  | AtomVar CoreVarId
+  deriving Copy, Eq
+
+--- Returns true iff expression tag `tag` is an ANF atom (`Lit` or `Var`).
+@inline
+pub def is_core_atom_tag(tag : u8) -> bool = tag <= CE_VAR
+
+--- Classification of a `CoreVarId`.
+pub data CoreVarKind
+  = VarLocal
+  | VarParam
+  | VarJoinParam
+  | VarTopLevel
+  | VarImported
+  | VarForeign
+  | VarAdtCtor
+  | VarNewtypeCtor
+  deriving Copy, Eq
+
+@inline
+pub def CoreVarKind.is_lexical_binder(self : CoreVarKind) -> bool =
+  case self of
+    .VarLocal -> true
+    .VarParam -> true
+    .VarJoinParam -> true
+    _ -> false
+
+@inline
+pub def CoreVarKind.is_external_symbol(self : CoreVarKind) -> bool =
+  case self of
+    .VarImported -> true
+    .VarForeign -> true
+    .VarAdtCtor -> true
+    .VarNewtypeCtor -> true
+    _ -> false
+
+-- ============================================================================
+-- 3. Packed Arena Nodes & Descriptors
+-- ============================================================================
+
+--- Packed flat Core expression node (`Copy`, zero heap pointers).
+--- Carries its `EffectSummary`, `ReprKind`, `RegionId`, and `Span` inline.
+pub record CoreExprNode
+  pub tag    : u8
+  pub flags  : u8
+  pub aux    : u16
+  pub a      : u32
+  pub b      : u32
+  pub c      : u32
+  pub effect : EffectSummary
+  pub repr   : ReprKind
+  pub region : RegionId
+  pub span   : Span
+  deriving Copy, Eq
+
+--- Metadata for a unique `CoreVarId` stored in `CoreArena.vars`.
+pub record CoreVarInfo
+  pub id          : CoreVarId
+  pub name        : CoreTextId
+  pub module_name : CoreTextId -- `INVALID_CORE_TEXT` for local / current-module bindings
+  pub kind        : CoreVarKind
+  pub repr        : ReprKind
+  pub region      : RegionId
+  pub effect      : EffectSummary
+  pub arity       : u16
+  pub is_exported : bool
+  pub is_lazy     : bool
+  pub span        : Span
+  deriving Copy, Eq
+
+--- Metadata for a lexical `Join` point stored in `CoreArena.joins`.
+pub record CoreJoinInfo
+  pub id           : CoreJoinId
+  pub name         : CoreTextId
+  pub params       : SliceRange -- into `arena.var_lists`
+  pub body         : CoreExprId
+  pub result_repr  : ReprKind
+  pub region       : RegionId
+  pub is_recursive : bool
+  pub span         : Span
+  deriving Copy, Eq
+
+--- A single Core value binding (used by `Let`, `LetRec`, and top-level `CoreBindGroup`).
+pub record CoreBind
+  pub var_id      : CoreVarId
+  pub expr        : CoreExprId
+  pub effect      : EffectSummary
+  pub repr        : ReprKind
+  pub region      : RegionId
+  pub directive   : InlineDirective
+  pub is_dict     : bool
+  pub is_ctor     : bool
+  pub is_exported : bool
+  pub is_lazy     : bool
+  pub span        : Span
+  deriving Copy, Eq
+
+--- Logical `NonRec` or `Rec` binding group.
+pub record CoreBindGroup
+  pub is_rec : bool
+  pub binds  : SliceRange -- into `arena.binds`
+  deriving Copy, Eq
+
+--- Record / dictionary field entry (`key -> expr`).
+pub record CoreFieldEntry
+  pub key_text : CoreTextId
+  pub key_ps   : PsStrId
+  pub value    : CoreExprId
+  pub use_ps   : bool
+  deriving Copy, Eq
+
+--- Record label (used in closed-row `copy_fields`).
+pub record CoreLabel
+  pub key_text : CoreTextId
+  pub key_ps   : PsStrId
+  pub use_ps   : bool
+  deriving Copy, Eq
+
+--- Record pattern field binder (`key -> var_id`).
+pub record CoreRecordPatField
+  pub key_text : CoreTextId
+  pub key_ps   : PsStrId
+  pub var_id   : CoreVarId
+  pub use_ps   : bool
+  deriving Copy, Eq
+
+--- Descriptor for `CE_PRIM_OP`.
+pub record CorePrimOpDesc
+  pub op   : PrimOp
+  pub args : SliceRange -- into `arena.expr_lists`
+  deriving Copy, Eq
+
+--- Descriptor for `CE_CTOR_APP`.
+pub record CoreCtorAppDesc
+  pub module_name : CoreTextId -- `INVALID_CORE_TEXT` for current module
+  pub type_name   : CoreTextId
+  pub ctor_name   : CoreTextId
+  pub tag         : u32
+  pub arity       : u32
+  pub is_newtype  : bool
+  pub is_product  : bool
+  pub args        : SliceRange -- into `arena.expr_lists`
+  deriving Copy, Eq
+
+--- Descriptor for `CE_RECORD_UPDATE_CLOSED` and `CE_RECORD_UPDATE_OPEN`.
+pub record CoreRecordUpdateDesc
+  pub target      : CoreExprId
+  pub is_closed   : bool
+  pub copy_fields : SliceRange -- into `arena.label_lists`
+  pub updates     : SliceRange -- into `arena.field_lists`
+  deriving Copy, Eq
+
+--- Descriptor for `CE_DICT_LIT`.
+pub record CoreDictLitDesc
+  pub class_module : CoreTextId
+  pub class_name   : CoreTextId
+  pub dict_params  : SliceRange -- into `arena.var_lists`
+  pub members      : SliceRange -- into `arena.field_lists`
+  deriving Copy, Eq
+
+--- Descriptor for `CE_COERCE`.
+pub record CoreCoerceDesc
+  pub expr          : CoreExprId
+  pub source_repr   : ReprKind
+  pub target_repr   : ReprKind
+  pub nested_depth  : u8
+  pub constraint_id : u32
+  deriving Copy, Eq
+
+--- Descriptor for `CE_MATERIALIZE`.
+pub record CoreMaterializeDesc
+  pub expr      : CoreExprId
+  pub from_repr : ReprKind
+  pub to_repr   : ReprKind
+  pub boundary  : RegionBoundaryKind
+  deriving Copy, Eq
+
+--- Descriptor for `CE_LAZY_THUNK` and `CE_LAZY_FORCE`.
+pub record CoreLazyDesc
+  pub var_id      : CoreVarId
+  pub orig_name   : CoreTextId
+  pub init_expr   : CoreExprId -- `INVALID_CORE_EXPR` for `CE_LAZY_FORCE`
+  pub line_number : u32
+  deriving Copy, Eq
+
+--- Single-level shallow pattern in a Core `Case` alternative.
+pub data CoreAltPat
+  = PatCtor {
+    module_name : CoreTextId,
+    type_name : CoreTextId,
+    ctor_name : CoreTextId,
+    tag : u32,
+    arity : u32,
+    is_newtype : bool,
+    is_product : bool,
+    fields : SliceRange -- into `arena.var_lists`
+  }
+  | PatLitInt i32
+  | PatLitNum u32 -- index into `arena.f64s`
+  | PatLitChar u32
+  | PatLitStr PsStrId
+  | PatLitBool bool
+  | PatArray { len : u32, elems : SliceRange } -- `elems` into `arena.var_lists`
+  | PatRecord { fields : SliceRange } -- `fields` into `arena.record_pat_fields`
+  | PatDefault
+  deriving Copy, Eq
+
+--- A branch body with its result representation and effect summary.
+pub record CoreBranch
+  pub body   : CoreExprId
+  pub repr   : ReprKind
+  pub effect : EffectSummary
+  pub span   : Span
+  deriving Copy, Eq
+
+--- One alternative in a `Case` expression (`pat -> branch`).
+pub record CoreAlt
+  pub pat    : CoreAltPat
+  pub branch : CoreBranch
+  deriving Copy, Eq
+
+--- Descriptor for `CE_CASE`.
+pub record CoreCaseDesc
+  pub scrutinee      : CoreExprId
+  pub alts           : SliceRange -- into `arena.alts`
+  pub default_branch : CoreExprId -- `INVALID_CORE_EXPR` if none
+  pub is_partial     : bool
+  deriving Copy, Eq
+
+-- ============================================================================
+-- 4. Module Declarations & `OptFactSummary` (for `bpurs_cache.OptFactsSection`)
+-- ============================================================================
+
+pub record CoreCtorDecl
+  pub name  : CoreTextId
+  pub tag   : u32
+  pub arity : u32
+  pub span  : Span
+  deriving Copy, Eq
+
+pub record CoreDataType
+  pub name  : CoreTextId
+  pub ctors : Vec CoreCtorDecl
+  pub span  : Span
+
+pub record CoreNewtype
+  pub name      : CoreTextId
+  pub ctor_name : CoreTextId
+  pub span      : Span
+  deriving Copy, Eq
+
+pub record CoreForeign
+  pub name   : CoreTextId
+  pub var_id : CoreVarId
+  pub span   : Span
+  deriving Copy, Eq
+
+pub record CoreImport
+  pub module_name : CoreTextId
+  pub alias       : CoreTextId -- `INVALID_CORE_TEXT` means canonical `module_name_to_js`
+  pub span        : Span
+  deriving Copy, Eq
+
+pub record CoreExport
+  pub name       : CoreTextId
+  pub var_id     : CoreVarId -- `INVALID_CORE_VAR` for pure type/ctor exports without value bind
+  pub is_ctor    : bool
+  pub is_foreign : bool
+  deriving Copy, Eq
+
+pub record CoreReExport
+  pub source_module : CoreTextId
+  pub name          : CoreTextId
+  deriving Copy, Eq
+
+--- High-level Core declaration wrapper.
+pub data CoreDecl
+  = CoreDeclData CoreDataType
+  | CoreDeclNewtype CoreNewtype
+  | CoreDeclForeign CoreForeign
+  | CoreDeclBindGroup CoreBindGroup
+
+--- Per-binding optimization fact summary ready to serialize into `bpurs_cache`'s
+--- `OptFactsSection` (`OptBindingFact`) and compute cross-module invalidation hashes!
+pub record OptFactSummary
+  pub var_id : CoreVarId
+  pub name : CoreTextId
+  pub unfolding_candidate : Option CoreExprId
+  pub arity : u16
+  pub effect : EffectSummary
+  pub repr : ReprKind
+  pub directive : InlineDirective
+  pub inline_cost : u16
+  pub private_helper_deps : Vec CoreTextId
+  deriving Eq
+
+--- Complete Optimized Typed Core Module.
+pub record CoreModule
+  pub name           : CoreTextId
+  pub module_path    : str
+  pub abi_mode       : CoreAbiMode
+  pub fast_and_loose : FastAndLooseMode
+  pub imports        : Vec CoreImport
+  pub exports        : Vec CoreExport
+  pub re_exports     : Vec CoreReExport
+  pub foreigns       : Vec CoreForeign
+  pub data_types     : Vec CoreDataType
+  pub newtypes       : Vec CoreNewtype
+  pub bind_groups    : Vec CoreBindGroup
+  pub regions        : Vec RegionInfo
+  pub coercions      : Vec CoercibleConstraint
+  pub opt_facts      : Vec OptFactSummary
+
+pub def CoreModule.new(
+  name : CoreTextId,
+  module_path : str = "",
+  abi_mode : CoreAbiMode = .AbiCanonical,
+  fast_and_loose : FastAndLooseMode = .StrictCompat
+) -> CoreModule =
+  let regions : Vec RegionInfo = Vec.with_capacity(4)
+  regions.push(RegionInfo.public_root(abi_mode))
+  CoreModule {
+    name,
+    module_path = module_path.clone(),
+    abi_mode,
+    fast_and_loose,
+    imports = Vec.new(),
+    exports = Vec.new(),
+    re_exports = Vec.new(),
+    foreigns = Vec.new(),
+    data_types = Vec.new(),
+    newtypes = Vec.new(),
+    bind_groups = Vec.new(),
+    regions = move regions,
+    coercions = Vec.new(),
+    opt_facts = Vec.new()
+  }
+
+pub def CoreModule.add_decl(mut self : CoreModule, move decl : CoreDecl) =
+  case decl of
+    .CoreDeclData(dt)       -> self.data_types.push(move dt)
+    .CoreDeclNewtype(nt)    -> self.newtypes.push(move nt)
+    .CoreDeclForeign(f)     -> self.foreigns.push(f)
+    .CoreDeclBindGroup(grp) -> self.bind_groups.push(grp)
+
+--- Allocate a new closed representation region inside `self` with parent `parent`.
+pub def CoreModule.alloc_closed_region(
+  mut self : CoreModule,
+  parent : RegionId = PUBLIC_REGION,
+  default_repr : ReprKind = .Canonical
+) -> RegionId
+  fails InternalError =
+  let raw = checked_u32(self.regions.len(), "CoreModule.alloc_closed_region")?
+  let rid = RegionId(raw)
+  self.regions.push(RegionInfo.closed(rid, parent, default_repr))
+  rid
+
+--- Record a `CoercibleConstraint` on `self`, returning its assigned `id`.
+pub def CoreModule.add_coercion_constraint(
+  mut self : CoreModule,
+  source_region, target_region : RegionId,
+  source_repr, target_repr : ReprKind,
+  nested_depth : u8,
+  span : Span = NO_CORE_SPAN
+) -> u32
+  fails InternalError =
+  let id = checked_u32(self.coercions.len(), "CoreModule.add_coercion_constraint")?
+  self.coercions.push(CoercibleConstraint {
+    id,
+    source_region,
+    target_region,
+    source_repr,
+    target_repr,
+    nested_depth,
+    span
+  })
+  id
+
+-- ============================================================================
+-- 5. Compact Arena (`CoreArena`)
+-- ============================================================================
+
+const CORE_EMPTY_BUCKET : u32 = 0xFFFFFFFFu32
+
+pub record CoreArena
+  pub exprs : Vec CoreExprNode
+  pub vars : Vec CoreVarInfo
+  pub joins : Vec CoreJoinInfo
+  pub f64s : Vec f64
+  pub binds : Vec CoreBind
+  pub prim_descs : Vec CorePrimOpDesc
+  pub ctor_descs : Vec CoreCtorAppDesc
+  pub update_descs : Vec CoreRecordUpdateDesc
+  pub dict_descs : Vec CoreDictLitDesc
+  pub coerce_descs : Vec CoreCoerceDesc
+  pub mat_descs : Vec CoreMaterializeDesc
+  pub lazy_descs : Vec CoreLazyDesc
+  pub case_descs : Vec CoreCaseDesc
+  pub alts : Vec CoreAlt
+  pub expr_lists : Vec CoreExprId
+  pub var_lists : Vec CoreVarId
+  pub field_lists : Vec CoreFieldEntry
+  pub label_lists : Vec CoreLabel
+  pub record_pat_fields : Vec CoreRecordPatField
+  texts : Vec str
+  text_hashes : Vec u64
+  text_buckets : Vec u32
+
+pub def CoreArena.new() -> CoreArena = CoreArena.with_capacity(128, 64)
+
+pub def CoreArena.with_capacity(expr_cap, var_cap : u64) -> CoreArena =
+  let bcap = core_next_pow2(if expr_cap < 32 then 64 else expr_cap)
+  let buckets : Vec u32 = Vec.with_capacity(bcap)
+  let i : u64 = 0
+  while i < bcap
+    buckets.push(CORE_EMPTY_BUCKET)
+    i += 1
+  CoreArena {
+    exprs = Vec.with_capacity(expr_cap),
+    vars = Vec.with_capacity(var_cap),
+    joins = Vec.with_capacity(16),
+    f64s = Vec.with_capacity(16),
+    binds = Vec.with_capacity(32),
+    prim_descs = Vec.with_capacity(16),
+    ctor_descs = Vec.with_capacity(16),
+    update_descs = Vec.with_capacity(16),
+    dict_descs = Vec.with_capacity(16),
+    coerce_descs = Vec.with_capacity(8),
+    mat_descs = Vec.with_capacity(8),
+    lazy_descs = Vec.with_capacity(8),
+    case_descs = Vec.with_capacity(16),
+    alts = Vec.with_capacity(32),
+    expr_lists = Vec.with_capacity(expr_cap),
+    var_lists = Vec.with_capacity(var_cap),
+    field_lists = Vec.with_capacity(32),
+    label_lists = Vec.with_capacity(32),
+    record_pat_fields = Vec.with_capacity(16),
+    texts = Vec.with_capacity(64),
+    text_hashes = Vec.with_capacity(64),
+    text_buckets = move buckets
+  }
+
+def core_next_pow2(n : u64) -> u64 =
+  let p : u64 = 16
+  while p < n
+    p = p << 1u64
+  p
+
+--- Intern a UTF-8 string into `CoreArena`. Zero heap allocations on cache hit.
+pub def CoreArena.intern_text(mut self : CoreArena, s : view str) -> CoreTextId
+  fails InternalError =
+  let h = hash_str_canonical(s)
+  if (self.texts.len() + 1) * 10 >= self.text_buckets.len() * 7 then
+    self.grow_text_buckets()
+  let mask = self.text_buckets.len() - 1
+  let slot = h & mask
+  loop
+    let idx = self.text_buckets[slot]
+    if idx == CORE_EMPTY_BUCKET then
+      let raw = checked_u32(self.texts.len(), "CoreArena.intern_text")?
+      self.texts.push(s.to_owned())
+      self.text_hashes.push(h)
+      self.text_buckets[slot] = raw
+      return CoreTextId(raw)
+    let ui = idx.to_u64()
+    if self.text_hashes[ui] == h and self.texts[ui] == s then
+      return CoreTextId(idx)
+    slot = (slot + 1) & mask
+
+def CoreArena.grow_text_buckets(mut self : CoreArena) =
+  let new_cap = self.text_buckets.len() * 2
+  let nb : Vec u32 = Vec.with_capacity(new_cap)
+  let i : u64 = 0
+  while i < new_cap
+    nb.push(CORE_EMPTY_BUCKET)
+    i += 1
+  let mask = new_cap - 1
+  let ei : u64 = 0
+  let en = self.texts.len()
+  while ei < en
+    let slot = self.text_hashes[ei] & mask
+    while nb[slot] != CORE_EMPTY_BUCKET
+      slot = (slot + 1) & mask
+    nb[slot] = ei.to_u32()
+    ei += 1
+  self.text_buckets = move nb
+
+@inline
+pub def CoreArena.resolve_text(self : CoreArena, id : CoreTextId) -> view str from self =
+  let idx = id.raw.to_u64()
+  if idx < self.texts.len() then self.texts.get_view(idx) ?? ""
+  else ""
+
+@inline
+pub def CoreArena.text_count(self : CoreArena) -> u64 = self.texts.len()
+
+@inline
+pub def CoreArena.is_atom(self : CoreArena, expr_id : CoreExprId) -> bool =
+  let idx = expr_id.raw.to_u64()
+  if idx >= self.exprs.len() then false
+  else is_core_atom_tag(self.exprs[idx].tag)
+
+-- ============================================================================
+-- 6. Checked Sub-Pool Allocation Helpers
+-- ============================================================================
+
+pub def CoreArena.push_expr_list(mut self : CoreArena, items : [CoreExprId]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.expr_lists.len(), "CoreArena.push_expr_list start")?
+  let len = checked_u32(items.len, "CoreArena.push_expr_list len")?
+  let _end = checked_add_u32(start, len, "CoreArena.push_expr_list end")?
+  let i : u64 = 0
+  while i < items.len
+    self.expr_lists.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def CoreArena.push_var_list(mut self : CoreArena, items : [CoreVarId]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.var_lists.len(), "CoreArena.push_var_list start")?
+  let len = checked_u32(items.len, "CoreArena.push_var_list len")?
+  let _end = checked_add_u32(start, len, "CoreArena.push_var_list end")?
+  let i : u64 = 0
+  while i < items.len
+    self.var_lists.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def CoreArena.push_binds(mut self : CoreArena, items : [CoreBind]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.binds.len(), "CoreArena.push_binds start")?
+  let len = checked_u32(items.len, "CoreArena.push_binds len")?
+  let _end = checked_add_u32(start, len, "CoreArena.push_binds end")?
+  let i : u64 = 0
+  while i < items.len
+    self.binds.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def CoreArena.push_field_list(mut self : CoreArena, items : [CoreFieldEntry]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.field_lists.len(), "CoreArena.push_field_list start")?
+  let len = checked_u32(items.len, "CoreArena.push_field_list len")?
+  let _end = checked_add_u32(start, len, "CoreArena.push_field_list end")?
+  let i : u64 = 0
+  while i < items.len
+    self.field_lists.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def CoreArena.push_label_list(mut self : CoreArena, items : [CoreLabel]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.label_lists.len(), "CoreArena.push_label_list start")?
+  let len = checked_u32(items.len, "CoreArena.push_label_list len")?
+  let _end = checked_add_u32(start, len, "CoreArena.push_label_list end")?
+  let i : u64 = 0
+  while i < items.len
+    self.label_lists.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def CoreArena.push_record_pat_fields(mut self : CoreArena, items : [CoreRecordPatField]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.record_pat_fields.len(), "CoreArena.push_record_pat_fields start")?
+  let len = checked_u32(items.len, "CoreArena.push_record_pat_fields len")?
+  let _end = checked_add_u32(start, len, "CoreArena.push_record_pat_fields end")?
+  let i : u64 = 0
+  while i < items.len
+    self.record_pat_fields.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def CoreArena.push_alts(mut self : CoreArena, items : [CoreAlt]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.alts.len(), "CoreArena.push_alts start")?
+  let len = checked_u32(items.len, "CoreArena.push_alts len")?
+  let _end = checked_add_u32(start, len, "CoreArena.push_alts end")?
+  let i : u64 = 0
+  while i < items.len
+    self.alts.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+-- ============================================================================
+-- 7. Variable & Join-Point Allocation
+-- ============================================================================
+
+--- Constructor layout shape for `expr_ctor_app`.
+pub data CoreCtorShape
+  = CoreCtorSum
+  | CoreCtorProduct
+  | CoreCtorNewtype
+  deriving Copy, Eq
+
+--- Visibility and initialization flags for `CoreArena.alloc_var`.
+pub record CoreVarFlags
+  pub is_exported : bool = false
+  pub is_lazy     : bool = false
+  deriving Copy, Eq
+
+pub def CoreVarFlags.default() -> CoreVarFlags = CoreVarFlags {}
+
+pub def CoreVarFlags.exported() -> CoreVarFlags = CoreVarFlags { is_exported = true, is_lazy = false }
+
+pub def CoreVarFlags.lazy_init() -> CoreVarFlags = CoreVarFlags { is_exported = false, is_lazy = true }
+
+pub def CoreArena.alloc_var(
+  mut self : CoreArena,
+  name : CoreTextId,
+  kind : CoreVarKind,
+  module_name : CoreTextId = INVALID_CORE_TEXT,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  effect : EffectSummary = EffectSummary.pure(),
+  arity : u16 = 0u16,
+  var_flags : CoreVarFlags = CoreVarFlags.default(),
+  span : Span = NO_CORE_SPAN
+) -> CoreVarId
+  fails InternalError =
+  let raw = checked_u32(self.vars.len(), "CoreArena.alloc_var")?
+  let id = CoreVarId(raw)
+  self.vars.push(CoreVarInfo {
+    id,
+    name,
+    module_name,
+    kind,
+    repr,
+    region,
+    effect,
+    arity,
+    is_exported = var_flags.is_exported,
+    is_lazy = var_flags.is_lazy,
+    span
+  })
+  id
+
+pub def CoreArena.alloc_local_var(
+  mut self : CoreArena,
+  name : view str,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreVarId
+  fails InternalError =
+  let tid = self.intern_text(name)?
+  self.alloc_var(tid, .VarLocal, INVALID_CORE_TEXT, repr, region, EffectSummary.pure(), 0u16, CoreVarFlags.default(), span)?
+
+pub def CoreArena.alloc_param_var(
+  mut self : CoreArena,
+  name : view str,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreVarId
+  fails InternalError =
+  let tid = self.intern_text(name)?
+  self.alloc_var(tid, .VarParam, INVALID_CORE_TEXT, repr, region, EffectSummary.pure(), 0u16, CoreVarFlags.default(), span)?
+
+pub def CoreArena.alloc_join_param_var(
+  mut self : CoreArena,
+  name : view str,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreVarId
+  fails InternalError =
+  let tid = self.intern_text(name)?
+  self.alloc_var(tid, .VarJoinParam, INVALID_CORE_TEXT, repr, region, EffectSummary.pure(), 0u16, CoreVarFlags.default(), span)?
+
+--- Reserve a `CoreJoinId` before lowering its body (supports recursive joins!).
+pub def CoreArena.reserve_join(
+  mut self : CoreArena,
+  name : CoreTextId,
+  params : [CoreVarId],
+  result_repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  is_recursive : bool = false,
+  span : Span = NO_CORE_SPAN
+) -> CoreJoinId
+  fails InternalError =
+  let pr = self.push_var_list(params)?
+  let raw = checked_u32(self.joins.len(), "CoreArena.reserve_join")?
+  let id = CoreJoinId(raw)
+  self.joins.push(CoreJoinInfo {
+    id,
+    name,
+    params = pr,
+    body = INVALID_CORE_EXPR,
+    result_repr,
+    region,
+    is_recursive,
+    span
+  })
+  id
+
+pub def CoreArena.set_join_body(mut self : CoreArena, join_id : CoreJoinId, body : CoreExprId) =
+  let idx = join_id.raw.to_u64()
+  if idx < self.joins.len() then
+    self.joins[idx].body = body
+
+pub def CoreArena.alloc_join(
+  mut self : CoreArena,
+  name : CoreTextId,
+  params : [CoreVarId],
+  body : CoreExprId,
+  result_repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  is_recursive : bool = false,
+  span : Span = NO_CORE_SPAN
+) -> CoreJoinId
+  fails InternalError =
+  let jid = self.reserve_join(name, params, result_repr, region, is_recursive, span)?
+  self.set_join_body(jid, body)
+  jid
+
+-- ============================================================================
+-- 8. Expression Builders (All 30 Core ANF + Join-Point Node Forms)
+-- ============================================================================
+
+def CoreArena.alloc_expr(mut self : CoreArena, node : CoreExprNode) -> CoreExprId
+  fails InternalError =
+  let raw = checked_u32(self.exprs.len(), "CoreArena.alloc_expr")?
+  self.exprs.push(node)
+  CoreExprId(raw)
+
+pub def CoreArena.expr_atom(
+  mut self : CoreArena,
+  atom : CoreAtom,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  case atom of
+    .AtomVar(v) -> self.expr_var(v, span)?
+    .AtomLit(lit) -> case lit of
+      .LitInt(v)  -> self.expr_int(v, region, span)?
+      .LitNum(v)  -> self.expr_num(v, region, span)?
+      .LitChar(v) -> self.expr_char(v, region, span)?
+      .LitStr(v)  -> self.expr_str(v, region, span)?
+      .LitBool(v) -> self.expr_bool(v, region, span)?
+      .LitUnit    -> self.expr_unit(region, span)?
+
+pub def CoreArena.expr_int(mut self : CoreArena, val : i32, region : RegionId = PUBLIC_REGION, span : Span = NO_CORE_SPAN) -> CoreExprId
+  fails InternalError =
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LIT_INT, flags = 0u8, aux = 0u16, a = val.to_u32(), b = 0u32, c = 0u32,
+    effect = EffectSummary.pure(), repr = .Canonical, region, span
+  })?
+
+pub def CoreArena.expr_num(mut self : CoreArena, val : f64, region : RegionId = PUBLIC_REGION, span : Span = NO_CORE_SPAN) -> CoreExprId
+  fails InternalError =
+  let idx = checked_u32(self.f64s.len(), "CoreArena.expr_num")?
+  self.f64s.push(val)
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LIT_NUM, flags = 0u8, aux = 0u16, a = idx, b = 0u32, c = 0u32,
+    effect = EffectSummary.pure(), repr = .Canonical, region, span
+  })?
+
+pub def CoreArena.expr_char(mut self : CoreArena, cp : u32, region : RegionId = PUBLIC_REGION, span : Span = NO_CORE_SPAN) -> CoreExprId
+  fails InternalError =
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LIT_CHAR, flags = 0u8, aux = 0u16, a = cp, b = 0u32, c = 0u32,
+    effect = EffectSummary.pure(), repr = .Canonical, region, span
+  })?
+
+pub def CoreArena.expr_str(mut self : CoreArena, ps_str : PsStrId, region : RegionId = PUBLIC_REGION, span : Span = NO_CORE_SPAN) -> CoreExprId
+  fails InternalError =
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LIT_STR, flags = 0u8, aux = 0u16, a = ps_str.raw, b = 0u32, c = 0u32,
+    effect = EffectSummary.pure(), repr = .Canonical, region, span
+  })?
+
+pub def CoreArena.expr_bool(mut self : CoreArena, val : bool, region : RegionId = PUBLIC_REGION, span : Span = NO_CORE_SPAN) -> CoreExprId
+  fails InternalError =
+  let b : u32 = if val then 1u32 else 0u32
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LIT_BOOL, flags = 0u8, aux = 0u16, a = b, b = 0u32, c = 0u32,
+    effect = EffectSummary.pure(), repr = .Canonical, region, span
+  })?
+
+pub def CoreArena.expr_unit(mut self : CoreArena, region : RegionId = PUBLIC_REGION, span : Span = NO_CORE_SPAN) -> CoreExprId
+  fails InternalError =
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LIT_UNIT, flags = 0u8, aux = 0u16, a = 0u32, b = 0u32, c = 0u32,
+    effect = EffectSummary.pure(), repr = .Canonical, region, span
+  })?
+
+pub def CoreArena.expr_var(mut self : CoreArena, var_id : CoreVarId, span : Span = NO_CORE_SPAN) -> CoreExprId
+  fails InternalError =
+  let idx = var_id.raw.to_u64()
+  let repr : ReprKind = if idx < self.vars.len() then self.vars[idx].repr else .Canonical
+  let region : RegionId = if idx < self.vars.len() then self.vars[idx].region else PUBLIC_REGION
+  self.alloc_expr(CoreExprNode {
+    tag = CE_VAR, flags = 0u8, aux = 0u16, a = var_id.raw, b = 0u32, c = 0u32,
+    effect = EffectSummary.pure(), repr, region, span
+  })?
+
+pub def CoreArena.expr_prim_op(
+  mut self : CoreArena,
+  op : PrimOp,
+  args : [CoreExprId],
+  effect : EffectSummary = EffectSummary.pure(),
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let ar = self.push_expr_list(args)?
+  let desc_idx = checked_u32(self.prim_descs.len(), "CoreArena.expr_prim_op")?
+  self.prim_descs.push(CorePrimOpDesc { op, args = ar })
+  self.alloc_expr(CoreExprNode {
+    tag = CE_PRIM_OP, flags = 0u8, aux = 0u16, a = desc_idx, b = 0u32, c = 0u32,
+    effect, repr, region, span
+  })?
+
+pub def CoreArena.expr_app(
+  mut self : CoreArena,
+  fn_expr, arg_expr : CoreExprId,
+  effect : EffectSummary = EffectSummary.unknown(),
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  pure_annot : bool = false,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let flags : u8 = if pure_annot then CEFLAG_PURE_ANNOT else 0u8
+  self.alloc_expr(CoreExprNode {
+    tag = CE_APP, flags, aux = 0u16, a = fn_expr.raw, b = arg_expr.raw, c = 0u32,
+    effect, repr, region, span
+  })?
+
+pub def CoreArena.expr_uncurried_app(
+  mut self : CoreArena,
+  fn_expr : CoreExprId,
+  args : [CoreExprId],
+  arity : u16,
+  effect : EffectSummary = EffectSummary.unknown(),
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  pure_annot : bool = false,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let ar = self.push_expr_list(args)?
+  let flags : u8 = if pure_annot then CEFLAG_PURE_ANNOT else 0u8
+  self.alloc_expr(CoreExprNode {
+    tag = CE_UNCURRIED_APP, flags, aux = arity, a = fn_expr.raw, b = ar.start, c = ar.len,
+    effect, repr, region, span
+  })?
+
+pub def CoreArena.expr_lam(
+  mut self : CoreArena,
+  param : CoreVarId,
+  body : CoreExprId,
+  latent : LatentEffect = .PureValue,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let eff = EffectSummary { flags = EffectFlags.empty(), provenance = .PsImmutable, latent }
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LAM, flags = 0u8, aux = 0u16, a = param.raw, b = body.raw, c = 0u32,
+    effect = eff, repr = .Canonical, region, span
+  })?
+
+pub def CoreArena.expr_uncurried_lam(
+  mut self : CoreArena,
+  params : [CoreVarId],
+  body : CoreExprId,
+  arity : u16,
+  latent : LatentEffect = .PureValue,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let pr = self.push_var_list(params)?
+  let eff = EffectSummary { flags = EffectFlags.empty(), provenance = .PsImmutable, latent }
+  self.alloc_expr(CoreExprNode {
+    tag = CE_UNCURRIED_LAM, flags = 0u8, aux = arity, a = pr.start, b = pr.len, c = body.raw,
+    effect = eff, repr = .UncurriedFn { arity }, region, span
+  })?
+
+pub def CoreArena.expr_let(
+  mut self : CoreArena,
+  bind : CoreBind,
+  body : CoreExprId,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let bidx = checked_u32(self.binds.len(), "CoreArena.expr_let")?
+  self.binds.push(bind)
+  let bnode = self.exprs[body.raw.to_u64()]
+  let eff = EffectSummary.seq(bind.effect, bnode.effect)
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LET, flags = 0u8, aux = 0u16, a = bidx, b = body.raw, c = 0u32,
+    effect = eff, repr = bnode.repr, region = bnode.region, span
+  })?
+
+pub def CoreArena.expr_let_rec(
+  mut self : CoreArena,
+  binds : [CoreBind],
+  body : CoreExprId,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let br = self.push_binds(binds)?
+  let bnode = self.exprs[body.raw.to_u64()]
+  let flags = bnode.effect.flags
+  let i : u64 = 0
+  while i < binds.len
+    flags = flags.union(binds[i].effect.flags)
+    i += 1
+  let eff = EffectSummary { flags, provenance = bnode.effect.provenance, latent = bnode.effect.latent }
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LET_REC, flags = 0u8, aux = 0u16, a = br.start, b = br.len, c = body.raw,
+    effect = eff, repr = bnode.repr, region = bnode.region, span
+  })?
+
+pub def CoreArena.expr_join(
+  mut self : CoreArena,
+  join_id : CoreJoinId,
+  cont : CoreExprId,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let jinfo = self.joins[join_id.raw.to_u64()]
+  let cnode = self.exprs[cont.raw.to_u64()]
+  let jbody_eff = if jinfo.body != INVALID_CORE_EXPR and jinfo.body.raw.to_u64() < self.exprs.len() then
+    self.exprs[jinfo.body.raw.to_u64()].effect
+  else EffectSummary.pure()
+  let eff = EffectSummary.join(cnode.effect, jbody_eff)
+  self.alloc_expr(CoreExprNode {
+    tag = CE_JOIN, flags = 0u8, aux = 0u16, a = join_id.raw, b = cont.raw, c = 0u32,
+    effect = eff, repr = jinfo.result_repr, region = jinfo.region, span
+  })?
+
+pub def CoreArena.expr_jump(
+  mut self : CoreArena,
+  join_id : CoreJoinId,
+  args : [CoreExprId],
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let ar = self.push_expr_list(args)?
+  let flags = EffectFlags.empty()
+  let i : u64 = 0
+  while i < args.len
+    let idx = args[i].raw.to_u64()
+    if idx < self.exprs.len() then flags = flags.union(self.exprs[idx].effect.flags)
+    i += 1
+  let eff = EffectSummary { flags, provenance = .PsImmutable, latent = .PureValue }
+  self.alloc_expr(CoreExprNode {
+    tag = CE_JUMP, flags = 0u8, aux = 0u16, a = join_id.raw, b = ar.start, c = ar.len,
+    effect = eff, repr, region, span
+  })?
+
+pub def CoreArena.expr_case(
+  mut self : CoreArena,
+  scrutinee : CoreExprId,
+  alts : [CoreAlt],
+  default_branch : CoreExprId = INVALID_CORE_EXPR,
+  is_partial : bool = false,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let ar = self.push_alts(alts)?
+  let desc_idx = checked_u32(self.case_descs.len(), "CoreArena.expr_case")?
+  self.case_descs.push(CoreCaseDesc { scrutinee, alts = ar, default_branch, is_partial })
+  let eff = self.exprs[scrutinee.raw.to_u64()].effect
+  let has_branch_eff = false
+  let branch_eff = EffectSummary.pure()
+  let i : u64 = 0
+  while i < alts.len
+    let be = alts[i].branch.effect
+    if not has_branch_eff then
+      branch_eff = be
+      has_branch_eff = true
+    else
+      branch_eff = EffectSummary.join(branch_eff, be)
+    i += 1
+  if default_branch != INVALID_CORE_EXPR and default_branch.raw.to_u64() < self.exprs.len() then
+    let de = self.exprs[default_branch.raw.to_u64()].effect
+    if not has_branch_eff then
+      branch_eff = de
+      has_branch_eff = true
+    else
+      branch_eff = EffectSummary.join(branch_eff, de)
+  let total_eff = if has_branch_eff then EffectSummary.seq(eff, branch_eff) else eff
+  let final_eff = if is_partial then
+    EffectSummary { flags = total_eff.flags.with_flag(EFF_MAY_THROW), provenance = total_eff.provenance, latent = total_eff.latent }
+  else total_eff
+  let flags : u8 = if is_partial then CEFLAG_PARTIAL else 0u8
+  self.alloc_expr(CoreExprNode {
+    tag = CE_CASE, flags, aux = 0u16, a = desc_idx, b = 0u32, c = 0u32,
+    effect = final_eff, repr, region, span
+  })?
+
+pub def CoreArena.expr_ctor_app(
+  mut self : CoreArena,
+  module_name, type_name, ctor_name : CoreTextId,
+  tag, arity : u32,
+  shape : CoreCtorShape,
+  args : [CoreExprId],
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let is_newtype = shape == .CoreCtorNewtype
+  let is_product = shape == .CoreCtorProduct or is_newtype
+  let ar = self.push_expr_list(args)?
+  let desc_idx = checked_u32(self.ctor_descs.len(), "CoreArena.expr_ctor_app")?
+  self.ctor_descs.push(CoreCtorAppDesc {
+    module_name,
+    type_name,
+    ctor_name,
+    tag,
+    arity,
+    is_newtype,
+    is_product,
+    args = ar
+  })
+  let flags = EffectFlags.empty()
+  let i : u64 = 0
+  while i < args.len
+    let idx = args[i].raw.to_u64()
+    if idx < self.exprs.len() then flags = flags.union(self.exprs[idx].effect.flags)
+    i += 1
+  let eff = EffectSummary { flags, provenance = .PsImmutable, latent = .PureValue }
+  let cflags : u8 = if flags.is_pure() and args.len > 0 and not is_newtype then CEFLAG_PURE_ANNOT else 0u8
+  self.alloc_expr(CoreExprNode {
+    tag = CE_CTOR_APP, flags = cflags, aux = 0u16, a = desc_idx, b = 0u32, c = 0u32,
+    effect = eff, repr, region, span
+  })?
+
+pub def CoreArena.expr_array_lit(
+  mut self : CoreArena,
+  elems : [CoreExprId],
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let er = self.push_expr_list(elems)?
+  let flags = EffectFlags.empty()
+  let i : u64 = 0
+  while i < elems.len
+    let idx = elems[i].raw.to_u64()
+    if idx < self.exprs.len() then flags = flags.union(self.exprs[idx].effect.flags)
+    i += 1
+  let eff = EffectSummary { flags, provenance = .PsImmutable, latent = .PureValue }
+  self.alloc_expr(CoreExprNode {
+    tag = CE_ARRAY_LIT, flags = 0u8, aux = 0u16, a = er.start, b = er.len, c = 0u32,
+    effect = eff, repr = .Canonical, region, span
+  })?
+
+pub def CoreArena.expr_record_lit(
+  mut self : CoreArena,
+  fields : [CoreFieldEntry],
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let fr = self.push_field_list(fields)?
+  let flags = EffectFlags.empty()
+  let i : u64 = 0
+  while i < fields.len
+    let idx = fields[i].value.raw.to_u64()
+    if idx < self.exprs.len() then flags = flags.union(self.exprs[idx].effect.flags)
+    i += 1
+  let eff = EffectSummary { flags, provenance = .PsImmutable, latent = .PureValue }
+  self.alloc_expr(CoreExprNode {
+    tag = CE_RECORD_LIT, flags = 0u8, aux = 0u16, a = fr.start, b = fr.len, c = 0u32,
+    effect = eff, repr, region, span
+  })?
+
+pub def CoreArena.expr_record_proj_utf8(
+  mut self : CoreArena,
+  target : CoreExprId,
+  field : CoreTextId,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let eff = self.exprs[target.raw.to_u64()].effect
+  self.alloc_expr(CoreExprNode {
+    tag = CE_RECORD_PROJ, flags = 0u8, aux = 0u16, a = target.raw, b = field.raw, c = 0u32,
+    effect = eff, repr, region, span
+  })?
+
+pub def CoreArena.expr_record_proj_ps(
+  mut self : CoreArena,
+  target : CoreExprId,
+  field : PsStrId,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let eff = self.exprs[target.raw.to_u64()].effect
+  self.alloc_expr(CoreExprNode {
+    tag = CE_RECORD_PROJ, flags = CEFLAG_PS_KEY, aux = 0u16, a = target.raw, b = field.raw, c = 0u32,
+    effect = eff, repr, region, span
+  })?
+
+pub def CoreArena.expr_record_update_closed(
+  mut self : CoreArena,
+  target : CoreExprId,
+  copy_fields : [CoreLabel],
+  updates : [CoreFieldEntry],
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let cr = self.push_label_list(copy_fields)?
+  let ur = self.push_field_list(updates)?
+  let idx = checked_u32(self.update_descs.len(), "CoreArena.expr_record_update_closed")?
+  self.update_descs.push(CoreRecordUpdateDesc { target, is_closed = true, copy_fields = cr, updates = ur })
+  let flags = self.exprs[target.raw.to_u64()].effect.flags
+  let i : u64 = 0
+  while i < updates.len
+    let uidx = updates[i].value.raw.to_u64()
+    if uidx < self.exprs.len() then flags = flags.union(self.exprs[uidx].effect.flags)
+    i += 1
+  let eff = EffectSummary { flags, provenance = .PsImmutable, latent = .PureValue }
+  self.alloc_expr(CoreExprNode {
+    tag = CE_RECORD_UPDATE_CLOSED, flags = 0u8, aux = 0u16, a = idx, b = 0u32, c = 0u32,
+    effect = eff, repr, region, span
+  })?
+
+pub def CoreArena.expr_record_update_open(
+  mut self : CoreArena,
+  target : CoreExprId,
+  updates : [CoreFieldEntry],
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let ur = self.push_field_list(updates)?
+  let idx = checked_u32(self.update_descs.len(), "CoreArena.expr_record_update_open")?
+  self.update_descs.push(CoreRecordUpdateDesc { target, is_closed = false, copy_fields = SliceRange.empty(), updates = ur })
+  let flags = self.exprs[target.raw.to_u64()].effect.flags
+  let i : u64 = 0
+  while i < updates.len
+    let uidx = updates[i].value.raw.to_u64()
+    if uidx < self.exprs.len() then flags = flags.union(self.exprs[uidx].effect.flags)
+    i += 1
+  let eff = EffectSummary { flags, provenance = .PsImmutable, latent = .PureValue }
+  let cflags : u8 = if flags.is_pure() then CEFLAG_PURE_ANNOT else 0u8
+  self.alloc_expr(CoreExprNode {
+    tag = CE_RECORD_UPDATE_OPEN, flags = cflags, aux = 0u16, a = idx, b = 0u32, c = 0u32,
+    effect = eff, repr, region, span
+  })?
+
+pub def CoreArena.expr_dict_lit(
+  mut self : CoreArena,
+  class_module, class_name : CoreTextId,
+  dict_params : [CoreVarId],
+  members : [CoreFieldEntry],
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let pr = self.push_var_list(dict_params)?
+  let mr = self.push_field_list(members)?
+  let idx = checked_u32(self.dict_descs.len(), "CoreArena.expr_dict_lit")?
+  self.dict_descs.push(CoreDictLitDesc { class_module, class_name, dict_params = pr, members = mr })
+  let flags = EffectFlags.empty()
+  if dict_params.len == 0 then
+    let i : u64 = 0
+    while i < members.len
+      let midx = members[i].value.raw.to_u64()
+      if midx < self.exprs.len() then flags = flags.union(self.exprs[midx].effect.flags)
+      i += 1
+  let eff = EffectSummary { flags, provenance = .PsImmutable, latent = .PureValue }
+  self.alloc_expr(CoreExprNode {
+    tag = CE_DICT_LIT, flags = 0u8, aux = 0u16, a = idx, b = 0u32, c = 0u32,
+    effect = eff, repr = .Canonical, region, span
+  })?
+
+pub def CoreArena.expr_dict_proj(
+  mut self : CoreArena,
+  dict_expr : CoreExprId,
+  member_name : CoreTextId,
+  is_superclass_thunk : bool = false,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let eff = self.exprs[dict_expr.raw.to_u64()].effect
+  let cflags : u8 = (if is_superclass_thunk then CEFLAG_SUPERCLASS_THUNK else 0u8) | (if eff.flags.is_pure() then CEFLAG_PURE_ANNOT else 0u8)
+  self.alloc_expr(CoreExprNode {
+    tag = CE_DICT_PROJ, flags = cflags, aux = 0u16, a = dict_expr.raw, b = member_name.raw, c = 0u32,
+    effect = eff, repr, region, span
+  })?
+
+pub def CoreArena.expr_coerce(
+  mut self : CoreArena,
+  expr : CoreExprId,
+  source_repr, target_repr : ReprKind,
+  nested_depth : u8 = 0u8,
+  constraint_id : u32 = 0u32,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let idx = checked_u32(self.coerce_descs.len(), "CoreArena.expr_coerce")?
+  self.coerce_descs.push(CoreCoerceDesc { expr, source_repr, target_repr, nested_depth, constraint_id })
+  let eff = self.exprs[expr.raw.to_u64()].effect
+  self.alloc_expr(CoreExprNode {
+    tag = CE_COERCE, flags = 0u8, aux = 0u16, a = idx, b = 0u32, c = 0u32,
+    effect = eff, repr = target_repr, region, span
+  })?
+
+pub def CoreArena.expr_materialize(
+  mut self : CoreArena,
+  expr : CoreExprId,
+  from_repr, to_repr : ReprKind,
+  boundary : RegionBoundaryKind,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let idx = checked_u32(self.mat_descs.len(), "CoreArena.expr_materialize")?
+  self.mat_descs.push(CoreMaterializeDesc { expr, from_repr, to_repr, boundary })
+  let eff = self.exprs[expr.raw.to_u64()].effect
+  self.alloc_expr(CoreExprNode {
+    tag = CE_MATERIALIZE, flags = 0u8, aux = 0u16, a = idx, b = 0u32, c = 0u32,
+    effect = eff, repr = to_repr, region, span
+  })?
+
+pub def CoreArena.expr_lazy_thunk(
+  mut self : CoreArena,
+  var_id : CoreVarId,
+  orig_name : CoreTextId,
+  init_expr : CoreExprId,
+  line_number : u32 = 0u32,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let idx = checked_u32(self.lazy_descs.len(), "CoreArena.expr_lazy_thunk")?
+  self.lazy_descs.push(CoreLazyDesc { var_id, orig_name, init_expr, line_number })
+  -- Creating a `$runtime_lazy` thunk is pure; forcing it evaluates `init_expr`.
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LAZY_THUNK, flags = CEFLAG_PURE_ANNOT, aux = 0u16, a = idx, b = 0u32, c = 0u32,
+    effect = EffectSummary.pure(), repr, region, span
+  })?
+
+pub def CoreArena.expr_lazy_force(
+  mut self : CoreArena,
+  var_id : CoreVarId,
+  orig_name : CoreTextId,
+  line_number : u32 = 0u32,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  let idx = checked_u32(self.lazy_descs.len(), "CoreArena.expr_lazy_force")?
+  self.lazy_descs.push(CoreLazyDesc { var_id, orig_name, init_expr = INVALID_CORE_EXPR, line_number })
+  -- Forcing a lazy thunk can throw ReferenceError if cyclic.
+  self.alloc_expr(CoreExprNode {
+    tag = CE_LAZY_FORCE, flags = 0u8, aux = 0u16, a = idx, b = 0u32, c = 0u32,
+    effect = EffectSummary.may_throw_only(), repr, region, span
+  })?
+
+pub def CoreArena.expr_pattern_failure(
+  mut self : CoreArena,
+  message : CoreTextId,
+  repr : ReprKind = .Canonical,
+  region : RegionId = PUBLIC_REGION,
+  span : Span = NO_CORE_SPAN
+) -> CoreExprId
+  fails InternalError =
+  self.alloc_expr(CoreExprNode {
+    tag = CE_FAIL, flags = 0u8, aux = 0u16, a = message.raw, b = 0u32, c = 0u32,
+    effect = EffectSummary.may_throw_only(), repr, region, span
+  })?
+
+-- ============================================================================
+-- 9. `OptFactSummary` Cost & Canonical Serialization for `bpurs_cache`
+-- ============================================================================
+
+--- Compute bounded AST node cost of `expr` (for `OptFactSummary.inline_cost`).
+pub def compute_expr_cost(arena : CoreArena, expr : CoreExprId, cap : u16 = 1000u16) -> u16 =
+  let work : Vec CoreExprId = Vec.with_capacity(16)
+  work.push(expr)
+  let cost : u16 = 0u16
+  while not work.is_empty()
+    if cost >= cap then return cap
+    case work.try_pop() of
+      .None -> break
+      .Some(eid) ->
+        let idx = eid.raw.to_u64()
+        if idx >= arena.exprs.len() then continue
+        cost += 1u16
+        let node = arena.exprs[idx]
+        case node.tag of
+          7u8 -> -- CE_PRIM_OP
+            let d = arena.prim_descs[node.a.to_u64()]
+            push_expr_slice(arena, d.args, mut work)
+          8u8 -> -- CE_APP
+            work.push(CoreExprId(node.a))
+            work.push(CoreExprId(node.b))
+          9u8 -> -- CE_UNCURRIED_APP
+            work.push(CoreExprId(node.a))
+            push_expr_slice(arena, SliceRange { start = node.b, len = node.c }, mut work)
+          10u8 -> work.push(CoreExprId(node.b)) -- CE_LAM
+          11u8 -> work.push(CoreExprId(node.c)) -- CE_UNCURRIED_LAM
+          12u8 -> -- CE_LET
+            work.push(arena.binds[node.a.to_u64()].expr)
+            work.push(CoreExprId(node.b))
+          13u8 -> -- CE_LET_REC
+            let bs = node.a.to_u64()
+            let blen = node.b.to_u64()
+            let i : u64 = 0
+            while i < blen
+              work.push(arena.binds[bs + i].expr)
+              i += 1
+            work.push(CoreExprId(node.c))
+          14u8 -> -- CE_JOIN
+            let j = arena.joins[node.a.to_u64()]
+            if j.body != INVALID_CORE_EXPR then work.push(j.body)
+            work.push(CoreExprId(node.b))
+          15u8 -> -- CE_JUMP
+            push_expr_slice(arena, SliceRange { start = node.b, len = node.c }, mut work)
+          16u8 -> -- CE_CASE
+            let d = arena.case_descs[node.a.to_u64()]
+            work.push(d.scrutinee)
+            let as_ = d.alts.start.to_u64()
+            let alen = d.alts.len.to_u64()
+            let i : u64 = 0
+            while i < alen
+              work.push(arena.alts[as_ + i].branch.body)
+              i += 1
+            if d.default_branch != INVALID_CORE_EXPR then work.push(d.default_branch)
+          17u8 -> -- CE_CTOR_APP
+            push_expr_slice(arena, arena.ctor_descs[node.a.to_u64()].args, mut work)
+          18u8 -> -- CE_ARRAY_LIT
+            push_expr_slice(arena, SliceRange { start = node.a, len = node.b }, mut work)
+          19u8 -> -- CE_RECORD_LIT
+            let fs = node.a.to_u64()
+            let flen = node.b.to_u64()
+            let i : u64 = 0
+            while i < flen
+              work.push(arena.field_lists[fs + i].value)
+              i += 1
+          20u8 -> work.push(CoreExprId(node.a)) -- CE_RECORD_PROJ
+          21u8 -> -- CE_RECORD_UPDATE_CLOSED
+            let d = arena.update_descs[node.a.to_u64()]
+            work.push(d.target)
+            let us = d.updates.start.to_u64()
+            let ulen = d.updates.len.to_u64()
+            let i : u64 = 0
+            while i < ulen
+              work.push(arena.field_lists[us + i].value)
+              i += 1
+          22u8 -> -- CE_RECORD_UPDATE_OPEN
+            let d = arena.update_descs[node.a.to_u64()]
+            work.push(d.target)
+            let us = d.updates.start.to_u64()
+            let ulen = d.updates.len.to_u64()
+            let i : u64 = 0
+            while i < ulen
+              work.push(arena.field_lists[us + i].value)
+              i += 1
+          23u8 -> -- CE_DICT_LIT
+            let d = arena.dict_descs[node.a.to_u64()]
+            let ms = d.members.start.to_u64()
+            let mlen = d.members.len.to_u64()
+            let i : u64 = 0
+            while i < mlen
+              work.push(arena.field_lists[ms + i].value)
+              i += 1
+          24u8 -> work.push(CoreExprId(node.a)) -- CE_DICT_PROJ
+          25u8 -> work.push(arena.coerce_descs[node.a.to_u64()].expr) -- CE_COERCE
+          26u8 -> work.push(arena.mat_descs[node.a.to_u64()].expr) -- CE_MATERIALIZE
+          27u8 -> work.push(arena.lazy_descs[node.a.to_u64()].init_expr) -- CE_LAZY_THUNK
+          _    -> ()
+  cost
+
+def push_expr_slice(arena : CoreArena, r : SliceRange, mut work : Vec CoreExprId) =
+  let s = r.start.to_u64()
+  let len = r.len.to_u64()
+  let i : u64 = 0
+  while i < len and s + i < arena.expr_lists.len()
+    work.push(arena.expr_lists[s + i])
+    i += 1
+
+--- Compute outer lambda arity of a Core expression (`Lam` spine or `UncurriedLam`).
+pub def core_expr_arity(arena : CoreArena, expr : CoreExprId) -> u16 =
+  let cur = expr
+  let arity : u16 = 0u16
+  let steps : u16 = 0u16
+  while steps < 256u16
+    let idx = cur.raw.to_u64()
+    if idx >= arena.exprs.len() then break
+    let node = arena.exprs[idx]
+    if node.tag == CE_LAM then
+      arity += 1u16
+      cur = CoreExprId(node.b)
+    else if node.tag == CE_UNCURRIED_LAM then
+      arity += node.aux
+      break
+    else
+      break
+    steps += 1u16
+  arity
+
+--- Serialize an `OptFactSummary` into deterministic canonical bytes (never using process-local
+--- IDs — only canonical UTF-8 names & fixed-width LE integers) ready for `bpurs_cache.OptBindingFact`
+--- hashing and `.psmi` `OptFactsSection` storage!
+pub def encode_opt_fact_summary_bytes(arena : CoreArena, fact : OptFactSummary) -> Bytes =
+  let out = Bytes.with_capacity(64)
+  let name_s = arena.resolve_text(fact.name)
+  push_u32_le(mut out, name_s.len().to_u32())
+  out.push_str(name_s)
+  push_u16_le(mut out, fact.arity)
+  push_u16_le(mut out, fact.effect.flags.bits())
+  out.push_byte(fact.effect.provenance.to_u8())
+  out.push_byte(fact.effect.latent.to_u8())
+  out.push_byte(fact.repr.to_tag())
+  case fact.repr of
+    .UncurriedFn { arity } -> push_u16_le(mut out, arity)
+    _ -> push_u16_le(mut out, 0u16)
+  out.push_byte(fact.directive.to_tag())
+  case fact.directive of
+    .Arity(n) -> push_u16_le(mut out, n)
+    _         -> push_u16_le(mut out, 0u16)
+  push_u16_le(mut out, fact.inline_cost)
+  out.push_byte(if fact.unfolding_candidate is .Some(_) then 1u8 else 0u8)
+  push_u32_le(mut out, fact.private_helper_deps.len().to_u32())
+  let i : u64 = 0
+  while i < fact.private_helper_deps.len()
+    let dep_s = arena.resolve_text(fact.private_helper_deps[i])
+    push_u32_le(mut out, dep_s.len().to_u32())
+    out.push_str(dep_s)
+    i += 1
+  out
+
+--- Canonical 32-byte BLAKE3 digest of an `OptFactSummary` (matches `bpurs_cache.Digest32`).
+pub def opt_fact_digest32(arena : CoreArena, fact : OptFactSummary) -> [u8; 32] =
+  let bytes = encode_opt_fact_summary_bytes(arena, fact)
+  blake3_bytes(bytes.view_of())
+
+@inline
+def push_u16_le(mut out : Bytes, v : u16) =
+  out.push_byte((v & 0xFFu16).to_u8())
+  out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+
+@inline
+def push_u32_le(mut out : Bytes, v : u32) =
+  out.push_byte((v & 0xFFu32).to_u8())
+  out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+  out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+  out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
