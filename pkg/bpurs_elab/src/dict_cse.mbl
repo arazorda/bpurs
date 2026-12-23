@@ -1,0 +1,479 @@
+--- Stock Dictionary CSE (`run_dict_cse`, PLAN.md §5.4 & §6.1).
+---
+--- Hoists repeated or in-function pure dictionary applications (e.g., `eq(dictEq)`,
+--- `show(dictShowMaybe(dictShowInt))`) to top-level bindings (`eq1`, `show1`, ...)
+--- BEFORE both Baseline JS and CoreFn emission, preserving `/* #__PURE__ */`!
+---
+--- Invariants:
+--- - Only hoists closed pure dictionary applications (no references to locally bound
+---   parameters, `let` bindings, or `case` binders, AND no references to bindings
+---   defined in a later topological group).
+--- - Deduplicates structurally identical dictionary applications across the module so
+---   `eq(dictEqInt)` appearing N times emits a single top-level `var eq1 = /* #__PURE__ */ ...`.
+--- - Preserves topological binding order: hoisted bindings are placed immediately before
+---   the earliest binding group that uses them (after all top-level deps they reference).
+module bpurs_elab
+
+import std.bytes (Bytes)
+import bpurs_base (InternalError)
+
+pub record DictCseStats
+  pub hoisted_count      : u32
+  pub replacements_count : u32
+  deriving Copy, Eq
+
+record HoistedDictEntry
+  key       : str
+  var_name  : ElabTextId
+  expr      : ElabExprId
+  min_group : u64 -- earliest top-level group index after all top-level deps
+
+record CseState
+  used_names : Vec ElabTextId
+  hoisted : Vec HoistedDictEntry
+  top_def_group : Vec (ElabTextId, u64)
+  current_mod : ElabTextId
+  replacements_count : u32
+
+def CseState.name_exists(self : CseState, tid : ElabTextId) -> bool =
+  let i : u64 = 0
+  let n = self.used_names.len()
+  while i < n
+    if self.used_names[i] == tid then return true
+    i += 1
+  false
+
+def CseState.alloc_fresh_name(mut self : CseState, mut arena : ElabArena, base : view str) -> ElabTextId
+  fails InternalError =
+  let clean_base : view str = if base.is_empty() then "dict" else base
+  let suffix : u64 = 1
+  loop
+    let candidate = "${clean_base}${suffix}"
+    let tid = arena.intern_text(candidate)?
+    if not self.name_exists(tid) then
+      self.used_names.push(tid)
+      return tid
+    suffix += 1
+
+def CseState.def_group_of(self : CseState, name : ElabTextId) -> Option u64 =
+  let i : u64 = 0
+  let n = self.top_def_group.len()
+  while i < n
+    if self.top_def_group[i].0 == name then return .Some(self.top_def_group[i].1)
+    i += 1
+  .None
+
+--- Check if `expr` is a closed pure dictionary application candidate for CSE hoisting.
+--- Must be an `EE_APP` flagged `EEFLAG_DICT_APP` (or whose head is a `Var`/`DictProj`
+--- with pure dict-app spine) with NO references to local shadowed variables and NO
+--- forward references to top-level bindings at or after `cur_group`.
+def is_hoistable_dict_app(
+  arena : ElabArena,
+  expr : ElabExprId,
+  shadowed : Vec ElabTextId,
+  st : CseState,
+  cur_group : u64
+) -> Option u64 =
+  let node = arena.exprs[expr.raw.to_u64()]
+  if node.tag != EE_APP then return .None
+  if (node.flags & EEFLAG_DICT_APP) == 0u8 then return .None
+  if not is_pure_top_level_expr(arena, expr) then return .None
+  -- Verify no local variable references and compute earliest safe placement group
+  let refs : Vec ElabTextId = Vec.new()
+  collect_expr_refs(arena, expr, st.current_mod, false, mut refs)
+  -- Also reject any direct `VarLocal` anywhere in the dict app
+  if contains_any_local_var(arena, expr) then return .None
+  let place_group : u64 = 0
+  let i : u64 = 0
+  while i < refs.len()
+    let r = refs[i]
+    if vec_contains_text(shadowed, r) then return .None
+    case st.def_group_of(r) of
+      .Some(dg) ->
+        if dg >= cur_group then return .None
+        if dg + 1 > place_group then place_group = dg + 1
+      .None -> ()
+    i += 1
+  .Some(place_group)
+
+def contains_any_local_var(arena : ElabArena, expr : ElabExprId) -> bool =
+  let work : Vec ElabExprId = Vec.with_capacity(8)
+  work.push(expr)
+  while not work.is_empty()
+    case work.try_pop() of
+      .None -> break
+      .Some(eid) ->
+        let node = arena.exprs[eid.raw.to_u64()]
+        case node.tag of
+          7u8 ->
+            if elab_var_kind_from_u8(node.aux) == .VarLocal then return true
+          9u8 ->
+            work.push(ElabExprId(node.a))
+            work.push(ElabExprId(node.b))
+          12u8 -> work.push(ElabExprId(node.a))
+          15u8 -> work.push(ElabExprId(node.a))
+          _    -> ()
+  false
+
+--- Build a canonical structural key string for deduplicating identical dict applications.
+def canonical_expr_key(arena : ElabArena, expr : ElabExprId) -> str =
+  let out = Bytes.with_capacity(64)
+  write_expr_key(arena, expr, 0u32, mut out)
+  out.into_str_lossy()
+
+def write_expr_key(arena : ElabArena, expr : ElabExprId, depth : u32, mut out : Bytes) =
+  if depth > 64u32 then
+    out.push_str("#DEEP")
+    return ()
+  let node = arena.exprs[expr.raw.to_u64()]
+  case node.tag of
+    0u8 ->
+      out.push_str("I:")
+      out.push_i64(node.a.to_i32().to_i64())
+    4u8 ->
+      out.push_str(if node.a != 0u32 then "B:1" else "B:0")
+    7u8 ->
+      out.push_str("V:")
+      out.push_u64(node.aux.to_u64())
+      out.push_byte(58u8)
+      if node.a != INVALID_ELAB_TEXT.raw then
+        out.push_str(arena.resolve_text(ElabTextId(node.a)))
+      out.push_byte(46u8)
+      out.push_str(arena.resolve_text(ElabTextId(node.b)))
+    9u8 ->
+      out.push_str("A(")
+      write_expr_key(arena, ElabExprId(node.a), depth + 1u32, mut out)
+      out.push_byte(44u8)
+      write_expr_key(arena, ElabExprId(node.b), depth + 1u32, mut out)
+      out.push_byte(41u8)
+    12u8 ->
+      out.push_str("P(")
+      write_expr_key(arena, ElabExprId(node.a), depth + 1u32, mut out)
+      out.push_byte(46u8)
+      if node.aux == 0u8 then out.push_str(arena.resolve_text(ElabTextId(node.b)))
+      else out.push_u64(node.b.to_u64())
+      out.push_byte(41u8)
+    15u8 ->
+      out.push_str("DP(")
+      write_expr_key(arena, ElabExprId(node.a), depth + 1u32, mut out)
+      out.push_byte(46u8)
+      out.push_str(arena.resolve_text(ElabTextId(node.b)))
+      out.push_byte(58u8)
+      out.push_u64(node.aux.to_u64())
+      out.push_byte(41u8)
+    _ ->
+      out.push_str("E#")
+      out.push_u64(expr.raw.to_u64())
+
+--- Extract a friendly base name for the hoisted binding from the head of a dict app
+--- (e.g. `Data.Eq.eq(dictEqInt)` -> `"eq"`, `dictShowMaybe(dictShowInt)` -> `"dictShowMaybe"`).
+def dict_app_base_name(arena : ElabArena, expr : ElabExprId) -> str =
+  let (head, _) = collect_app_spine(arena, expr)
+  let hnode = arena.exprs[head.raw.to_u64()]
+  case hnode.tag of
+    7u8  -> arena.resolve_text(ElabTextId(hnode.b)).to_owned()
+    15u8 -> arena.resolve_text(ElabTextId(hnode.b)).to_owned()
+    _    -> "dict"
+
+--- Rewrite `expr` in-place (creating replacement `VarTopLevel` nodes as needed), hoisting
+--- eligible dictionary applications when `inside_fn` is true (or when already hoisted).
+def rewrite_dict_cse_expr(
+  mut arena : ElabArena,
+  expr : ElabExprId,
+  inside_fn : bool,
+  cur_group : u64,
+  mut shadowed : Vec ElabTextId,
+  mut st : CseState,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  if depth > 256u32 then return expr
+  let node = arena.exprs[expr.raw.to_u64()]
+
+  -- Check if this expression itself is a hoistable dict application!
+  if inside_fn and node.tag == EE_APP and (node.flags & EEFLAG_DICT_APP) != 0u8 then
+    case is_hoistable_dict_app(arena, expr, shadowed, st, cur_group) of
+      .Some(min_group) ->
+        -- First rewrite nested dict-app arguments bottom-up so nested dicts also CSE cleanly!
+        let fn_rw = rewrite_dict_cse_expr(mut arena, ElabExprId(node.a), true, cur_group, mut shadowed, mut st, depth + 1u32)?
+        let arg_rw = rewrite_dict_cse_expr(mut arena, ElabExprId(node.b), true, cur_group, mut shadowed, mut st, depth + 1u32)?
+        arena.exprs[expr.raw.to_u64()].a = fn_rw.raw
+        arena.exprs[expr.raw.to_u64()].b = arg_rw.raw
+        let key = canonical_expr_key(arena, expr)
+        -- Look up existing hoisted entry
+        let hi : u64 = 0
+        while hi < st.hoisted.len()
+          if st.hoisted[hi].key == key then
+            st.replacements_count += 1u32
+            return arena.expr_var(.VarTopLevel, INVALID_ELAB_TEXT, st.hoisted[hi].var_name, 0u32, EEFLAG_PURE, node.span)?
+          hi += 1
+        let base = dict_app_base_name(arena, expr)
+        let fresh = st.alloc_fresh_name(mut arena, base)?
+        -- Ensure hoisted app keeps EEFLAG_PURE so `/* #__PURE__ */` is always emitted!
+        arena.exprs[expr.raw.to_u64()].flags = arena.exprs[expr.raw.to_u64()].flags | EEFLAG_PURE
+        -- Compute min_group again in case arg_rw references an already-hoisted binding
+        let place_g = min_group
+        st.hoisted.push(HoistedDictEntry { key, var_name = fresh, expr, min_group = place_g })
+        st.replacements_count += 1u32
+        return arena.expr_var(.VarTopLevel, INVALID_ELAB_TEXT, fresh, 0u32, EEFLAG_PURE, node.span)?
+      .None -> ()
+
+  case node.tag of
+    5u8 -> -- EE_LIT_ARRAY
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let i : u64 = 0
+      while i < len
+        let old_e = arena.expr_lists[s + i]
+        let new_e = rewrite_dict_cse_expr(mut arena, old_e, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+        arena.expr_lists[s + i] = new_e
+        i += 1
+    6u8 -> -- EE_LIT_OBJECT
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let i : u64 = 0
+      while i < len
+        let old_e = arena.field_lists[s + i].value
+        let new_e = rewrite_dict_cse_expr(mut arena, old_e, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+        arena.field_lists[s + i].value = new_e
+        i += 1
+    8u8 -> -- EE_ABS
+      let mark = shadowed.len()
+      shadowed.push(ElabTextId(node.a))
+      let new_body = rewrite_dict_cse_expr(mut arena, ElabExprId(node.b), true, cur_group, mut shadowed, mut st, depth + 1u32)?
+      shadowed.truncate(mark)
+      arena.exprs[expr.raw.to_u64()].b = new_body.raw
+    9u8 -> -- EE_APP
+      let new_fn = rewrite_dict_cse_expr(mut arena, ElabExprId(node.a), inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+      let new_arg = rewrite_dict_cse_expr(mut arena, ElabExprId(node.b), inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+      arena.exprs[expr.raw.to_u64()].a = new_fn.raw
+      arena.exprs[expr.raw.to_u64()].b = new_arg.raw
+    10u8 -> -- EE_LET
+      let mark = shadowed.len()
+      let gs = node.a.to_u64()
+      let glen = node.b.to_u64()
+      let gi : u64 = 0
+      while gi < glen
+        let grp = arena.bind_groups[gs + gi]
+        let bs = grp.binds.start.to_u64()
+        let blen = grp.binds.len.to_u64()
+        if grp.is_rec then
+          let bi : u64 = 0
+          while bi < blen
+            shadowed.push(arena.binds[bs + bi].name)
+            bi += 1
+          let bi2 : u64 = 0
+          while bi2 < blen
+            let old_e = arena.binds[bs + bi2].expr
+            let new_e = rewrite_dict_cse_expr(mut arena, old_e, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+            arena.binds[bs + bi2].expr = new_e
+            bi2 += 1
+        else
+          let bi : u64 = 0
+          while bi < blen
+            let old_e = arena.binds[bs + bi].expr
+            let new_e = rewrite_dict_cse_expr(mut arena, old_e, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+            arena.binds[bs + bi].expr = new_e
+            bi += 1
+          let bi2 : u64 = 0
+          while bi2 < blen
+            shadowed.push(arena.binds[bs + bi2].name)
+            bi2 += 1
+        gi += 1
+      let new_body = rewrite_dict_cse_expr(mut arena, ElabExprId(node.c), inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+      shadowed.truncate(mark)
+      arena.exprs[expr.raw.to_u64()].c = new_body.raw
+    11u8 -> -- EE_CASE
+      let desc = arena.case_descs[node.a.to_u64()]
+      let ss = desc.scrutinees.start.to_u64()
+      let slen = desc.scrutinees.len.to_u64()
+      let si : u64 = 0
+      while si < slen
+        let old_e = arena.expr_lists[ss + si]
+        let new_e = rewrite_dict_cse_expr(mut arena, old_e, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+        arena.expr_lists[ss + si] = new_e
+        si += 1
+      let as_ = desc.alts.start.to_u64()
+      let alen = desc.alts.len.to_u64()
+      let ai : u64 = 0
+      while ai < alen
+        let alt = arena.case_alts[as_ + ai]
+        let amark = shadowed.len()
+        let bs = alt.binders.start.to_u64()
+        let blen = alt.binders.len.to_u64()
+        let bi : u64 = 0
+        while bi < blen
+          collect_binder_names(arena, arena.binder_lists[bs + bi], mut shadowed)
+          bi += 1
+        if alt.is_guarded then
+          let gstart = alt.guards.start.to_u64()
+          let glen = alt.guards.len.to_u64()
+          let gi2 : u64 = 0
+          while gi2 < glen
+            let old_g = arena.guarded_exprs[gstart + gi2].guard
+            let old_b = arena.guarded_exprs[gstart + gi2].body
+            let new_g = rewrite_dict_cse_expr(mut arena, old_g, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+            let new_b = rewrite_dict_cse_expr(mut arena, old_b, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+            arena.guarded_exprs[gstart + gi2].guard = new_g
+            arena.guarded_exprs[gstart + gi2].body = new_b
+            gi2 += 1
+        else
+          let new_b = rewrite_dict_cse_expr(mut arena, alt.body, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+          arena.case_alts[as_ + ai].body = new_b
+        shadowed.truncate(amark)
+        ai += 1
+    12u8 -> -- EE_ACCESSOR
+      let new_r = rewrite_dict_cse_expr(mut arena, ElabExprId(node.a), inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+      arena.exprs[expr.raw.to_u64()].a = new_r.raw
+    13u8 -> -- EE_OBJECT_UPDATE
+      let desc_idx = node.a.to_u64()
+      let desc = arena.update_descs[desc_idx]
+      let new_t = rewrite_dict_cse_expr(mut arena, desc.target, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+      arena.update_descs[desc_idx].target = new_t
+      let us = desc.updates.start.to_u64()
+      let ulen = desc.updates.len.to_u64()
+      let ui : u64 = 0
+      while ui < ulen
+        let old_v = arena.field_lists[us + ui].value
+        let new_v = rewrite_dict_cse_expr(mut arena, old_v, inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+        arena.field_lists[us + ui].value = new_v
+        ui += 1
+    14u8 -> -- EE_DICT_CTOR
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let mark = shadowed.len()
+      let ps = desc.dict_params.start.to_u64()
+      let plen = desc.dict_params.len.to_u64()
+      let pi : u64 = 0
+      while pi < plen
+        shadowed.push(arena.text_lists[ps + pi])
+        pi += 1
+      let in_fn = inside_fn or plen > 0
+      let ms = desc.members.start.to_u64()
+      let mlen = desc.members.len.to_u64()
+      let mi : u64 = 0
+      while mi < mlen
+        let old_v = arena.field_lists[ms + mi].value
+        let new_v = rewrite_dict_cse_expr(mut arena, old_v, in_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+        arena.field_lists[ms + mi].value = new_v
+        mi += 1
+      shadowed.truncate(mark)
+    15u8 -> -- EE_DICT_PROJ
+      let new_d = rewrite_dict_cse_expr(mut arena, ElabExprId(node.a), inside_fn, cur_group, mut shadowed, mut st, depth + 1u32)?
+      arena.exprs[expr.raw.to_u64()].a = new_d.raw
+    _ -> ()
+  expr
+
+--- Run stock Dictionary CSE across `m`, hoisting pure closed dictionary applications
+--- to top-level `NonRec` bindings before both Baseline JS and CoreFn emission.
+pub def run_dict_cse(mut arena : ElabArena, mut m : ElabModule) -> DictCseStats
+  fails InternalError =
+  let st = CseState {
+    used_names = Vec.with_capacity(m.bind_groups.len() * 2 + 16),
+    hoisted = Vec.new(),
+    top_def_group = Vec.with_capacity(m.bind_groups.len() * 2),
+    current_mod = m.name,
+    replacements_count = 0u32
+  }
+  -- Record all existing top-level names (binds, data ctors, newtypes, foreigns) to prevent collisions
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let bname = arena.binds[bs + bi].name
+      st.used_names.push(bname)
+      st.top_def_group.push((bname, gi))
+      bi += 1
+    gi += 1
+  let di : u64 = 0
+  while di < m.data_types.len()
+    let ci : u64 = 0
+    while ci < m.data_types[di].ctors.len()
+      st.used_names.push(m.data_types[di].ctors[ci].name)
+      ci += 1
+    di += 1
+  let ni : u64 = 0
+  while ni < m.newtypes.len()
+    st.used_names.push(m.newtypes[ni].ctor_name)
+    ni += 1
+  let fi : u64 = 0
+  while fi < m.foreigns.len()
+    st.used_names.push(m.foreigns[fi].name)
+    fi += 1
+
+  -- Walk all top-level binding groups in order
+  let shadowed : Vec ElabTextId = Vec.new()
+  let gi2 : u64 = 0
+  while gi2 < m.bind_groups.len()
+    let grp = m.bind_groups[gi2]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let old_e = arena.binds[bs + bi].expr
+      let new_e = rewrite_dict_cse_expr(mut arena, old_e, false, gi2, mut shadowed, mut st, 0u32)?
+      arena.binds[bs + bi].expr = new_e
+      bi += 1
+    gi2 += 1
+
+  let hoisted_count = st.hoisted.len().to_u32()
+  if hoisted_count == 0u32 then
+    return DictCseStats { hoisted_count = 0u32, replacements_count = 0u32 }
+
+  -- Interleave hoisted bindings immediately before their earliest safe placement group
+  -- (preserving exact dependency order for both JS and CoreFn!).
+  let old_count = m.bind_groups.len()
+  let new_groups : Vec ElabBindGroup = Vec.with_capacity(old_count + st.hoisted.len())
+  let emitted : Vec bool = Vec.with_capacity(st.hoisted.len())
+  let ei : u64 = 0
+  while ei < st.hoisted.len()
+    emitted.push(false)
+    ei += 1
+
+  let g : u64 = 0
+  while g < old_count
+    -- Emit any hoisted entries whose `min_group <= g`
+    let hi : u64 = 0
+    while hi < st.hoisted.len()
+      if not emitted[hi] and st.hoisted[hi].min_group <= g then
+        let entry_name = st.hoisted[hi].var_name
+        let entry_expr = st.hoisted[hi].expr
+        let espan = arena.exprs[entry_expr.raw.to_u64()].span
+        let bind = ElabBind {
+          name = entry_name,
+          expr = entry_expr,
+          span = espan,
+          is_dict = true,
+          is_ctor = false,
+          is_hoisted_cse = true
+        }
+        let br = arena.push_binds([bind])?
+        new_groups.push(ElabBindGroup { is_rec = false, binds = br })
+        emitted[hi] = true
+      hi += 1
+    new_groups.push(m.bind_groups[g])
+    g += 1
+
+  -- Emit any remaining hoisted entries (defensive)
+  let hi2 : u64 = 0
+  while hi2 < st.hoisted.len()
+    if not emitted[hi2] then
+      let entry_name = st.hoisted[hi2].var_name
+      let entry_expr = st.hoisted[hi2].expr
+      let espan = arena.exprs[entry_expr.raw.to_u64()].span
+      let bind = ElabBind {
+        name = entry_name,
+        expr = entry_expr,
+        span = espan,
+        is_dict = true,
+        is_ctor = false,
+        is_hoisted_cse = true
+      }
+      let br = arena.push_binds([bind])?
+      new_groups.push(ElabBindGroup { is_rec = false, binds = br })
+    hi2 += 1
+
+  m.bind_groups = move new_groups
+  DictCseStats { hoisted_count, replacements_count = st.replacements_count }

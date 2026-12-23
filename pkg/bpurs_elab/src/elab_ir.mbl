@@ -1,0 +1,1124 @@
+--- Pre-Optimization Elaborated IR (`ElabArena`, `ElabModule`, expressions, binders,
+--- declarations, source-metadata sidecar, and top-level purity analysis).
+---
+--- Follows PLAN.md §4.4, §5.4, §6.1, §6.2:
+--- - Compact arena-allocated flat `Copy` nodes (`ElabExprNode`, `ElabBinderNode`) with
+---   deduplicated module-local `ElabTextId` pool and checked `SliceRange` sub-pools.
+--- - Syntax-independent (depends ONLY on `bpurs_base` and `bpurs_js`) so `bpurs_typecheck`
+---   lowers directly into `bpurs_elab`.
+--- - Distinguishes closed-row vs open-row `ObjectUpdate`, ADT vs Newtype constructors,
+---   typeclass dictionaries (`DictCtor`, `DictProj`), multi-scrutinee `Case` with guards
+---   and optional `Partial` fallback, and `/* #__PURE__ */` purity eligibility.
+module bpurs_elab
+
+import bpurs_base (Span, PsStrId, INVALID_PS_STR_ID, SliceRange, InternalError, checked_u32, checked_add_u32, hash_str_canonical)
+
+--- Typed index into `ElabArena.exprs`.
+pub newtype ElabExprId = u32 deriving Copy, Eq, Ord, Hash
+
+--- Typed index into `ElabArena.binders`.
+pub newtype ElabBinderId = u32 deriving Copy, Eq, Ord, Hash
+
+--- Typed index into `ElabArena.texts` (deduplicated module-local UTF-8 string pool).
+pub newtype ElabTextId = u32 deriving Copy, Eq, Ord, Hash
+
+--- Typed index into `ElabArena.binds`.
+pub newtype ElabBindId = u32 deriving Copy, Eq, Ord, Hash
+
+pub const INVALID_ELAB_EXPR : ElabExprId = ElabExprId(0xFFFFFFFFu32)
+pub const INVALID_ELAB_BINDER : ElabBinderId = ElabBinderId(0xFFFFFFFFu32)
+pub const INVALID_ELAB_TEXT : ElabTextId = ElabTextId(0xFFFFFFFFu32)
+pub const NO_ELAB_SPAN : Span = Span { start = 0xFFFFFFFFu32, end = 0xFFFFFFFFu32 }
+
+@inline
+pub def has_elab_span(span : Span) -> bool = span.start != 0xFFFFFFFFu32
+
+-- ============================================================================
+-- Expression Tags & Flags
+-- ============================================================================
+
+pub const EE_LIT_INT : u8 = 0u8
+pub const EE_LIT_NUM : u8 = 1u8
+pub const EE_LIT_CHAR : u8 = 2u8
+pub const EE_LIT_STR : u8 = 3u8
+pub const EE_LIT_BOOL : u8 = 4u8
+pub const EE_LIT_ARRAY : u8 = 5u8
+pub const EE_LIT_OBJECT : u8 = 6u8
+pub const EE_VAR : u8 = 7u8
+pub const EE_ABS : u8 = 8u8
+pub const EE_APP : u8 = 9u8
+pub const EE_LET : u8 = 10u8
+pub const EE_CASE : u8 = 11u8
+pub const EE_ACCESSOR : u8 = 12u8
+pub const EE_OBJECT_UPDATE : u8 = 13u8
+pub const EE_DICT_CTOR : u8 = 14u8
+pub const EE_DICT_PROJ : u8 = 15u8
+pub const EE_CONSTRUCTOR : u8 = 16u8
+
+--- Expression flags (bitmask in `ElabExprNode.flags`).
+pub const EEFLAG_PURE : u8 = 1u8
+pub const EEFLAG_DICT_APP : u8 = 2u8
+pub const EEFLAG_NEWTYPE : u8 = 4u8
+pub const EEFLAG_PARTIAL : u8 = 8u8
+
+--- Purity/dictionary classification for `EE_APP`.
+pub data ElabAppKind
+  = AppNormal
+  | AppPure
+  | AppDict
+  deriving Copy, Eq
+
+--- Constructor layout classification for `EB_CTOR` binders.
+pub data ElabCtorShape
+  = CtorSum
+  | CtorProduct
+  | CtorNewtype
+  deriving Copy, Eq
+
+--- Classification of a variable reference in Elaborated IR.
+pub data ElabVarKind
+  = VarLocal
+  | VarTopLevel
+  | VarImported
+  | VarForeign
+  | VarAdtCtor
+  | VarNewtypeCtor
+  deriving Copy, Eq
+
+@inline
+pub def ElabVarKind.to_u8(self : ElabVarKind) -> u8 =
+  case self of
+    .VarLocal       -> 0u8
+    .VarTopLevel    -> 1u8
+    .VarImported    -> 2u8
+    .VarForeign     -> 3u8
+    .VarAdtCtor     -> 4u8
+    .VarNewtypeCtor -> 5u8
+
+@inline
+pub def elab_var_kind_from_u8(v : u8) -> ElabVarKind =
+  case v of
+    0u8 -> .VarLocal
+    1u8 -> .VarTopLevel
+    2u8 -> .VarImported
+    3u8 -> .VarForeign
+    4u8 -> .VarAdtCtor
+    _   -> .VarNewtypeCtor
+
+-- ============================================================================
+-- Binder Tags
+-- ============================================================================
+
+pub const EB_WILDCARD : u8 = 0u8
+pub const EB_VAR : u8 = 1u8
+pub const EB_LIT_INT : u8 = 2u8
+pub const EB_LIT_NUM : u8 = 3u8
+pub const EB_LIT_CHAR : u8 = 4u8
+pub const EB_LIT_STR : u8 = 5u8
+pub const EB_LIT_BOOL : u8 = 6u8
+pub const EB_CTOR : u8 = 7u8
+pub const EB_NAMED : u8 = 8u8
+pub const EB_ARRAY : u8 = 9u8
+pub const EB_RECORD : u8 = 10u8
+
+-- ============================================================================
+-- Packed Arena Nodes & Descriptors
+-- ============================================================================
+
+--- Packed flat expression node (24 bytes, `Copy`, zero heap pointers).
+pub record ElabExprNode
+  pub tag   : u8
+  pub flags : u8
+  pub aux   : u8
+  pub pad   : u8
+  pub a     : u32
+  pub b     : u32
+  pub c     : u32
+  pub span  : Span
+  deriving Copy, Eq
+
+--- Packed flat binder node (20 bytes, `Copy`, zero heap pointers).
+pub record ElabBinderNode
+  pub tag  : u8
+  pub aux  : u8
+  pub pad0 : u8
+  pub pad1 : u8
+  pub a    : u32
+  pub b    : u32
+  pub span : Span
+  deriving Copy, Eq
+
+--- Record/dictionary field entry (`key -> expr`). Supports both UTF-8 text and `PsStrId` lone surrogates.
+pub record ElabFieldEntry
+  pub key_text : ElabTextId
+  pub key_ps   : PsStrId
+  pub value    : ElabExprId
+  pub use_ps   : bool
+  deriving Copy, Eq
+
+--- Record field label (used for closed-row copy lists in `ObjectUpdate`).
+pub record ElabLabel
+  pub key_text : ElabTextId
+  pub key_ps   : PsStrId
+  pub use_ps   : bool
+  deriving Copy, Eq
+
+--- Record pattern binder field entry.
+pub record ElabFieldBinder
+  pub key_text : ElabTextId
+  pub key_ps   : PsStrId
+  pub binder   : ElabBinderId
+  pub use_ps   : bool
+  deriving Copy, Eq
+
+--- Guarded branch inside a `Case` alternative.
+pub record ElabGuardedExpr
+  pub guard : ElabExprId
+  pub body  : ElabExprId
+  pub span  : Span
+  deriving Copy, Eq
+
+--- Single alternative in a multi-scrutinee `Case` expression.
+pub record ElabCaseAlt
+  pub binders    : SliceRange -- into `arena.binder_lists`
+  pub is_guarded : bool
+  pub body       : ElabExprId -- used when `not is_guarded`
+  pub guards     : SliceRange -- into `arena.guarded_exprs`, used when `is_guarded`
+  pub span       : Span
+  deriving Copy, Eq
+
+--- Descriptor for `EE_CASE`.
+pub record ElabCaseDesc
+  pub scrutinees : SliceRange -- into `arena.expr_lists`
+  pub alts       : SliceRange -- into `arena.case_alts`
+  pub is_partial : bool
+  deriving Copy, Eq
+
+--- Descriptor for `EE_OBJECT_UPDATE`, explicitly distinguishing closed-row vs open-row updates.
+pub record ElabObjectUpdateDesc
+  pub target      : ElabExprId
+  pub is_closed   : bool
+  pub copy_fields : SliceRange -- into `arena.label_lists` (unchanged fields when `is_closed`)
+  pub updates     : SliceRange -- into `arena.field_lists` (updated field assignments)
+  deriving Copy, Eq
+
+--- Descriptor for `EE_DICT_CTOR` (typeclass dictionary construction).
+pub record ElabDictCtorDesc
+  pub class_module : ElabTextId
+  pub class_name   : ElabTextId
+  pub dict_params  : SliceRange -- into `arena.text_lists`
+  pub members      : SliceRange -- into `arena.field_lists`
+  deriving Copy, Eq
+
+--- Descriptor for `EE_CONSTRUCTOR` (ADT or Newtype constructor definition expression).
+pub record ElabCtorExprDesc
+  pub type_name  : ElabTextId
+  pub ctor_name  : ElabTextId
+  pub arity      : u32
+  pub is_newtype : bool
+  pub fields     : SliceRange -- into `arena.text_lists` (e.g. `value0`, `value1`)
+  deriving Copy, Eq
+
+--- Descriptor for `EB_CTOR` (constructor pattern binder).
+pub record ElabCtorBinderDesc
+  pub module_name : ElabTextId -- INVALID_ELAB_TEXT for current module
+  pub type_name   : ElabTextId
+  pub ctor_name   : ElabTextId
+  pub tag         : u32
+  pub arity       : u32
+  pub is_newtype  : bool
+  pub is_product  : bool
+  pub sub_binders : SliceRange -- into `arena.binder_lists`
+  deriving Copy, Eq
+
+--- A single value binding (top-level or inside `Let`).
+pub record ElabBind
+  pub name           : ElabTextId
+  pub expr           : ElabExprId
+  pub span           : Span
+  pub is_dict        : bool
+  pub is_ctor        : bool
+  pub is_hoisted_cse : bool
+  deriving Copy, Eq
+
+--- A logical `NonRec` or `Rec` binding group (preserved intact for CoreFn).
+pub record ElabBindGroup
+  pub is_rec : bool
+  pub binds  : SliceRange -- into `arena.binds`
+  deriving Copy, Eq
+
+-- ============================================================================
+-- Module-Level Declarations & Source-Metadata Sidecar (for Docs & CoreFn)
+-- ============================================================================
+
+--- Source comment preserved for `corefn.json`.
+pub data ElabComment
+  = LineComment str
+  | BlockComment str
+  deriving Eq
+
+--- Data constructor metadata (for JS ABI, CoreFn, and Docs).
+pub record ElabCtor
+  pub name        : ElabTextId
+  pub tag         : u32
+  pub arity       : u32
+  pub field_types : Vec str
+  pub doc         : Option str
+  pub span        : Span
+
+--- Algebraic data type declaration.
+pub record ElabDataType
+  pub name      : ElabTextId
+  pub type_args : Vec str
+  pub roles     : Vec str
+  pub ctors     : Vec ElabCtor
+  pub doc       : Option str
+  pub span      : Span
+
+--- Newtype declaration (erased payload + identity constructor function, NO `.create`).
+pub record ElabNewtype
+  pub name         : ElabTextId
+  pub type_args    : Vec str
+  pub ctor_name    : ElabTextId
+  pub wrapped_type : str
+  pub doc          : Option str
+  pub span         : Span
+
+--- Foreign import value declaration.
+pub record ElabForeign
+  pub name     : ElabTextId
+  pub type_sig : str
+  pub doc      : Option str
+  pub span     : Span
+
+--- Module import declaration.
+pub record ElabImport
+  pub module_name : ElabTextId
+  pub alias       : ElabTextId -- INVALID_ELAB_TEXT means canonical `module_name_to_js`
+  pub span        : Span
+  deriving Copy, Eq
+
+--- Local module export entry.
+pub record ElabExport
+  pub name       : ElabTextId
+  pub is_ctor    : bool
+  pub is_foreign : bool
+  deriving Copy, Eq
+
+--- Re-export of a symbol from another module.
+pub record ElabReExport
+  pub source_module : ElabTextId
+  pub name          : ElabTextId
+  deriving Copy, Eq
+
+--- High-level declaration sum type (convenience wrapper for callers).
+pub data ElabDecl
+  = DeclData ElabDataType
+  | DeclNewtype ElabNewtype
+  | DeclValue ElabBind
+  | DeclForeign ElabForeign
+
+--- Kind of child declaration in `docs.json`.
+pub data ElabDocChildKind
+  = DocDataCtor { args : Vec str }
+  | DocClassMember { type_sig : str }
+  | DocInstance { type_sig : str }
+  deriving Eq
+
+--- Child declaration in `docs.json` (constructor, class member, or instance).
+pub record ElabDocChild
+  pub title    : str
+  pub comments : Option str
+  pub kind     : ElabDocChildKind
+  pub span     : Span
+
+--- Kind of top-level declaration in `docs.json`.
+pub data ElabDocDeclKind
+  = DocValue { type_sig : str }
+  | DocData { is_newtype : bool, type_args : Vec str, roles : Vec str }
+  | DocTypeSynonym { type_args : Vec str, rhs_type : str }
+  | DocTypeClass { type_args : Vec str, superclasses : Vec str }
+  | DocExternData { kind_sig : str }
+  deriving Eq
+
+--- Single documentation entry preserving user declaration order & signatures (`docs.json`).
+pub record ElabDocDecl
+  pub title    : str
+  pub comments : Option str
+  pub kind     : ElabDocDeclKind
+  pub kind_sig : Option str
+  pub children : Vec ElabDocChild
+  pub span     : Span
+
+--- Source-metadata sidecar (PLAN.md §6.1) carrying module path, doc comments,
+--- declaration order, user type signatures, and source comments.
+pub record ElabSourceMeta
+  pub module_path : str
+  pub module_doc  : Option str
+  pub comments    : Vec ElabComment
+  pub doc_decls   : Vec ElabDocDecl
+  pub module_span : Span
+
+pub def ElabSourceMeta.empty(module_path : str = "") -> ElabSourceMeta =
+  ElabSourceMeta {
+    module_path = module_path.clone(),
+    module_doc = .None,
+    comments = Vec.new(),
+    doc_decls = Vec.new(),
+    module_span = NO_ELAB_SPAN
+  }
+
+--- Complete pre-optimization Elaborated Module feeding Baseline JS, CoreFn, and Docs.
+pub record ElabModule
+  pub name        : ElabTextId
+  pub imports     : Vec ElabImport
+  pub exports     : Vec ElabExport
+  pub re_exports  : Vec ElabReExport
+  pub foreigns    : Vec ElabForeign
+  pub data_types  : Vec ElabDataType
+  pub newtypes    : Vec ElabNewtype
+  pub bind_groups : Vec ElabBindGroup
+  pub source_meta : ElabSourceMeta
+
+pub def ElabModule.new(name : ElabTextId, module_path : str = "") -> ElabModule =
+  ElabModule {
+    name,
+    imports = Vec.new(),
+    exports = Vec.new(),
+    re_exports = Vec.new(),
+    foreigns = Vec.new(),
+    data_types = Vec.new(),
+    newtypes = Vec.new(),
+    bind_groups = Vec.new(),
+    source_meta = ElabSourceMeta.empty(module_path)
+  }
+
+pub def ElabModule.add_decl(mut self : ElabModule, mut arena : ElabArena, move decl : ElabDecl)
+  fails InternalError =
+  case decl of
+    .DeclData(dt)    -> self.data_types.push(move dt)
+    .DeclNewtype(nt) -> self.newtypes.push(move nt)
+    .DeclForeign(f)  -> self.foreigns.push(move f)
+    .DeclValue(b) ->
+      let r = arena.push_binds([b])?
+      self.bind_groups.push(ElabBindGroup { is_rec = false, binds = r })
+
+-- ============================================================================
+-- Compact Arena (`ElabArena`)
+-- ============================================================================
+
+const ELAB_EMPTY_BUCKET : u32 = 0xFFFFFFFFu32
+
+pub record ElabArena
+  pub exprs : Vec ElabExprNode
+  pub binders : Vec ElabBinderNode
+  pub f64s : Vec f64
+  pub binds : Vec ElabBind
+  pub bind_groups : Vec ElabBindGroup
+  pub case_descs : Vec ElabCaseDesc
+  pub case_alts : Vec ElabCaseAlt
+  pub guarded_exprs : Vec ElabGuardedExpr
+  pub update_descs : Vec ElabObjectUpdateDesc
+  pub dict_descs : Vec ElabDictCtorDesc
+  pub ctor_descs : Vec ElabCtorExprDesc
+  pub ctor_binders : Vec ElabCtorBinderDesc
+  pub expr_lists : Vec ElabExprId
+  pub binder_lists : Vec ElabBinderId
+  pub text_lists : Vec ElabTextId
+  pub field_lists : Vec ElabFieldEntry
+  pub label_lists : Vec ElabLabel
+  pub field_binders : Vec ElabFieldBinder
+  texts : Vec str
+  text_hashes : Vec u64
+  text_buckets : Vec u32
+
+pub def ElabArena.new() -> ElabArena = ElabArena.with_capacity(128, 64)
+
+pub def ElabArena.with_capacity(expr_cap, binder_cap : u64) -> ElabArena =
+  let bcap = elab_next_pow2(if expr_cap < 32 then 64 else expr_cap)
+  let buckets : Vec u32 = Vec.with_capacity(bcap)
+  let i : u64 = 0
+  while i < bcap
+    buckets.push(ELAB_EMPTY_BUCKET)
+    i += 1
+  ElabArena {
+    exprs = Vec.with_capacity(expr_cap),
+    binders = Vec.with_capacity(binder_cap),
+    f64s = Vec.with_capacity(16),
+    binds = Vec.with_capacity(32),
+    bind_groups = Vec.with_capacity(32),
+    case_descs = Vec.with_capacity(16),
+    case_alts = Vec.with_capacity(32),
+    guarded_exprs = Vec.with_capacity(16),
+    update_descs = Vec.with_capacity(16),
+    dict_descs = Vec.with_capacity(16),
+    ctor_descs = Vec.with_capacity(16),
+    ctor_binders = Vec.with_capacity(16),
+    expr_lists = Vec.with_capacity(expr_cap),
+    binder_lists = Vec.with_capacity(binder_cap),
+    text_lists = Vec.with_capacity(64),
+    field_lists = Vec.with_capacity(32),
+    label_lists = Vec.with_capacity(32),
+    field_binders = Vec.with_capacity(16),
+    texts = Vec.with_capacity(64),
+    text_hashes = Vec.with_capacity(64),
+    text_buckets = move buckets
+  }
+
+def elab_next_pow2(n : u64) -> u64 =
+  let p : u64 = 16
+  while p < n
+    p = p << 1u64
+  p
+
+--- Intern a UTF-8 identifier/module name into `ElabArena`. Zero heap allocs on cache hit.
+pub def ElabArena.intern_text(mut self : ElabArena, s : view str) -> ElabTextId
+  fails InternalError =
+  let h = hash_str_canonical(s)
+  if (self.texts.len() + 1) * 10 >= self.text_buckets.len() * 7 then
+    self.grow_text_buckets()
+  let mask = self.text_buckets.len() - 1
+  let slot = h & mask
+  loop
+    let idx = self.text_buckets[slot]
+    if idx == ELAB_EMPTY_BUCKET then
+      let raw = checked_u32(self.texts.len(), "ElabArena.intern_text")?
+      self.texts.push(s.to_owned())
+      self.text_hashes.push(h)
+      self.text_buckets[slot] = raw
+      return ElabTextId(raw)
+    let ui = idx.to_u64()
+    if self.text_hashes[ui] == h and self.texts[ui] == s then
+      return ElabTextId(idx)
+    slot = (slot + 1) & mask
+
+def ElabArena.grow_text_buckets(mut self : ElabArena) =
+  let new_cap = self.text_buckets.len() * 2
+  let nb : Vec u32 = Vec.with_capacity(new_cap)
+  let i : u64 = 0
+  while i < new_cap
+    nb.push(ELAB_EMPTY_BUCKET)
+    i += 1
+  let mask = new_cap - 1
+  let ei : u64 = 0
+  let en = self.texts.len()
+  while ei < en
+    let slot = self.text_hashes[ei] & mask
+    while nb[slot] != ELAB_EMPTY_BUCKET
+      slot = (slot + 1) & mask
+    nb[slot] = ei.to_u32()
+    ei += 1
+  self.text_buckets = move nb
+
+@inline
+pub def ElabArena.resolve_text(self : ElabArena, id : ElabTextId) -> view str from self =
+  let idx = id.raw.to_u64()
+  if idx < self.texts.len() then self.texts.get_view(idx) ?? ""
+  else ""
+
+-- ============================================================================
+-- Checked Sub-Pool Allocation Helpers
+-- ============================================================================
+
+pub def ElabArena.push_expr_list(mut self : ElabArena, items : [ElabExprId]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.expr_lists.len(), "ElabArena.push_expr_list start")?
+  let len = checked_u32(items.len, "ElabArena.push_expr_list len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_expr_list end")?
+  let i : u64 = 0
+  while i < items.len
+    self.expr_lists.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def ElabArena.push_binder_list(mut self : ElabArena, items : [ElabBinderId]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.binder_lists.len(), "ElabArena.push_binder_list start")?
+  let len = checked_u32(items.len, "ElabArena.push_binder_list len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_binder_list end")?
+  let i : u64 = 0
+  while i < items.len
+    self.binder_lists.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def ElabArena.push_text_list(mut self : ElabArena, items : [ElabTextId]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.text_lists.len(), "ElabArena.push_text_list start")?
+  let len = checked_u32(items.len, "ElabArena.push_text_list len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_text_list end")?
+  let i : u64 = 0
+  while i < items.len
+    self.text_lists.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def ElabArena.push_field_list(mut self : ElabArena, items : [ElabFieldEntry]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.field_lists.len(), "ElabArena.push_field_list start")?
+  let len = checked_u32(items.len, "ElabArena.push_field_list len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_field_list end")?
+  let i : u64 = 0
+  while i < items.len
+    self.field_lists.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def ElabArena.push_label_list(mut self : ElabArena, items : [ElabLabel]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.label_lists.len(), "ElabArena.push_label_list start")?
+  let len = checked_u32(items.len, "ElabArena.push_label_list len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_label_list end")?
+  let i : u64 = 0
+  while i < items.len
+    self.label_lists.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def ElabArena.push_field_binders(mut self : ElabArena, items : [ElabFieldBinder]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.field_binders.len(), "ElabArena.push_field_binders start")?
+  let len = checked_u32(items.len, "ElabArena.push_field_binders len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_field_binders end")?
+  let i : u64 = 0
+  while i < items.len
+    self.field_binders.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def ElabArena.push_binds(mut self : ElabArena, items : [ElabBind]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.binds.len(), "ElabArena.push_binds start")?
+  let len = checked_u32(items.len, "ElabArena.push_binds len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_binds end")?
+  let i : u64 = 0
+  while i < items.len
+    self.binds.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def ElabArena.push_bind_groups(mut self : ElabArena, items : [ElabBindGroup]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.bind_groups.len(), "ElabArena.push_bind_groups start")?
+  let len = checked_u32(items.len, "ElabArena.push_bind_groups len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_bind_groups end")?
+  let i : u64 = 0
+  while i < items.len
+    self.bind_groups.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def ElabArena.push_case_alts(mut self : ElabArena, items : [ElabCaseAlt]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.case_alts.len(), "ElabArena.push_case_alts start")?
+  let len = checked_u32(items.len, "ElabArena.push_case_alts len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_case_alts end")?
+  let i : u64 = 0
+  while i < items.len
+    self.case_alts.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+pub def ElabArena.push_guarded_exprs(mut self : ElabArena, items : [ElabGuardedExpr]) -> SliceRange
+  fails InternalError =
+  let start = checked_u32(self.guarded_exprs.len(), "ElabArena.push_guarded_exprs start")?
+  let len = checked_u32(items.len, "ElabArena.push_guarded_exprs len")?
+  let _end = checked_add_u32(start, len, "ElabArena.push_guarded_exprs end")?
+  let i : u64 = 0
+  while i < items.len
+    self.guarded_exprs.push(items[i])
+    i += 1
+  SliceRange { start, len }
+
+-- ============================================================================
+-- Field & Label Constructors
+-- ============================================================================
+
+pub def ElabArena.field_utf8(mut self : ElabArena, key : view str, value : ElabExprId) -> ElabFieldEntry
+  fails InternalError =
+  let tid = self.intern_text(key)?
+  ElabFieldEntry { key_text = tid, key_ps = INVALID_PS_STR_ID, value, use_ps = false }
+
+@inline
+pub def elab_field_ps(key : PsStrId, value : ElabExprId) -> ElabFieldEntry =
+  ElabFieldEntry { key_text = INVALID_ELAB_TEXT, key_ps = key, value, use_ps = true }
+
+pub def ElabArena.label_utf8(mut self : ElabArena, key : view str) -> ElabLabel
+  fails InternalError =
+  let tid = self.intern_text(key)?
+  ElabLabel { key_text = tid, key_ps = INVALID_PS_STR_ID, use_ps = false }
+
+@inline
+pub def elab_label_ps(key : PsStrId) -> ElabLabel =
+  ElabLabel { key_text = INVALID_ELAB_TEXT, key_ps = key, use_ps = true }
+
+pub def ElabArena.field_binder_utf8(mut self : ElabArena, key : view str, binder : ElabBinderId) -> ElabFieldBinder
+  fails InternalError =
+  let tid = self.intern_text(key)?
+  ElabFieldBinder { key_text = tid, key_ps = INVALID_PS_STR_ID, binder, use_ps = false }
+
+@inline
+pub def elab_field_binder_ps(key : PsStrId, binder : ElabBinderId) -> ElabFieldBinder =
+  ElabFieldBinder { key_text = INVALID_ELAB_TEXT, key_ps = key, binder, use_ps = true }
+
+-- ============================================================================
+-- Expression Builders
+-- ============================================================================
+
+def ElabArena.alloc_expr(mut self : ElabArena, node : ElabExprNode) -> ElabExprId
+  fails InternalError =
+  let raw = checked_u32(self.exprs.len(), "ElabArena.alloc_expr")?
+  self.exprs.push(node)
+  ElabExprId(raw)
+
+pub def ElabArena.expr_int(mut self : ElabArena, val : i32, span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  self.alloc_expr(ElabExprNode { tag = EE_LIT_INT, flags = EEFLAG_PURE, aux = 0u8, pad = 0u8, a = val.to_u32(), b = 0u32, c = 0u32, span })?
+
+pub def ElabArena.expr_num(mut self : ElabArena, val : f64, span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  let idx = checked_u32(self.f64s.len(), "ElabArena.expr_num")?
+  self.f64s.push(val)
+  self.alloc_expr(ElabExprNode { tag = EE_LIT_NUM, flags = EEFLAG_PURE, aux = 0u8, pad = 0u8, a = idx, b = 0u32, c = 0u32, span })?
+
+pub def ElabArena.expr_char(mut self : ElabArena, code_point : u32, span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  self.alloc_expr(ElabExprNode { tag = EE_LIT_CHAR, flags = EEFLAG_PURE, aux = 0u8, pad = 0u8, a = code_point, b = 0u32, c = 0u32, span })?
+
+pub def ElabArena.expr_str(mut self : ElabArena, ps_str : PsStrId, span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  self.alloc_expr(ElabExprNode { tag = EE_LIT_STR, flags = EEFLAG_PURE, aux = 0u8, pad = 0u8, a = ps_str.raw, b = 0u32, c = 0u32, span })?
+
+pub def ElabArena.expr_bool(mut self : ElabArena, val : bool, span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  let b : u32 = if val then 1u32 else 0u32
+  self.alloc_expr(ElabExprNode { tag = EE_LIT_BOOL, flags = EEFLAG_PURE, aux = 0u8, pad = 0u8, a = b, b = 0u32, c = 0u32, span })?
+
+pub def ElabArena.expr_array(mut self : ElabArena, elems : [ElabExprId], span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  let r = self.push_expr_list(elems)?
+  self.alloc_expr(ElabExprNode { tag = EE_LIT_ARRAY, flags = 0u8, aux = 0u8, pad = 0u8, a = r.start, b = r.len, c = 0u32, span })?
+
+pub def ElabArena.expr_object(mut self : ElabArena, fields : [ElabFieldEntry], span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  let r = self.push_field_list(fields)?
+  self.alloc_expr(ElabExprNode { tag = EE_LIT_OBJECT, flags = 0u8, aux = 0u8, pad = 0u8, a = r.start, b = r.len, c = 0u32, span })?
+
+pub def ElabArena.expr_var(
+  mut self : ElabArena,
+  kind : ElabVarKind,
+  module_name : ElabTextId,
+  ident : ElabTextId,
+  arity : u32 = 0u32,
+  flags : u8 = EEFLAG_PURE,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  self.alloc_expr(ElabExprNode { tag = EE_VAR, flags, aux = kind.to_u8(), pad = 0u8, a = module_name.raw, b = ident.raw, c = arity, span })?
+
+pub def ElabArena.expr_local_var(mut self : ElabArena, name : view str, span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  let tid = self.intern_text(name)?
+  self.expr_var(.VarLocal, INVALID_ELAB_TEXT, tid, 0u32, EEFLAG_PURE, span)?
+
+pub def ElabArena.expr_top_var(mut self : ElabArena, name : view str, span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  let tid = self.intern_text(name)?
+  self.expr_var(.VarTopLevel, INVALID_ELAB_TEXT, tid, 0u32, EEFLAG_PURE, span)?
+
+pub def ElabArena.expr_imported_var(mut self : ElabArena, mod_name, ident : view str, span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  let mid = self.intern_text(mod_name)?
+  let iid = self.intern_text(ident)?
+  self.expr_var(.VarImported, mid, iid, 0u32, EEFLAG_PURE, span)?
+
+pub def ElabArena.expr_foreign_var(mut self : ElabArena, ident : view str, span : Span = NO_ELAB_SPAN) -> ElabExprId
+  fails InternalError =
+  let iid = self.intern_text(ident)?
+  self.expr_var(.VarForeign, INVALID_ELAB_TEXT, iid, 0u32, EEFLAG_PURE, span)?
+
+pub def ElabArena.expr_adt_ctor_var(
+  mut self : ElabArena,
+  module_name : ElabTextId,
+  ctor_name : ElabTextId,
+  arity : u32,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  self.expr_var(.VarAdtCtor, module_name, ctor_name, arity, EEFLAG_PURE, span)?
+
+pub def ElabArena.expr_newtype_ctor_var(
+  mut self : ElabArena,
+  module_name : ElabTextId,
+  ctor_name : ElabTextId,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  self.expr_var(.VarNewtypeCtor, module_name, ctor_name, 1u32, EEFLAG_PURE | EEFLAG_NEWTYPE, span)?
+
+pub def ElabArena.expr_abs(
+  mut self : ElabArena,
+  param : ElabTextId,
+  body : ElabExprId,
+  is_newtype : bool = false,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let flags = EEFLAG_PURE | (if is_newtype then EEFLAG_NEWTYPE else 0u8)
+  self.alloc_expr(ElabExprNode { tag = EE_ABS, flags, aux = 0u8, pad = 0u8, a = param.raw, b = body.raw, c = 0u32, span })?
+
+pub def ElabArena.expr_app(
+  mut self : ElabArena,
+  fn_expr, arg_expr : ElabExprId,
+  kind : ElabAppKind = .AppNormal,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let flags : u8 = case kind of
+    .AppNormal -> 0u8
+    .AppPure   -> EEFLAG_PURE
+    .AppDict   -> EEFLAG_PURE | EEFLAG_DICT_APP
+  self.alloc_expr(ElabExprNode { tag = EE_APP, flags, aux = 0u8, pad = 0u8, a = fn_expr.raw, b = arg_expr.raw, c = 0u32, span })?
+
+pub def ElabArena.expr_let(
+  mut self : ElabArena,
+  groups : [ElabBindGroup],
+  body : ElabExprId,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let r = self.push_bind_groups(groups)?
+  self.alloc_expr(ElabExprNode { tag = EE_LET, flags = 0u8, aux = 0u8, pad = 0u8, a = r.start, b = r.len, c = body.raw, span })?
+
+pub def ElabArena.expr_case(
+  mut self : ElabArena,
+  scrutinees : [ElabExprId],
+  alts : [ElabCaseAlt],
+  is_partial : bool = false,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let sr = self.push_expr_list(scrutinees)?
+  let ar = self.push_case_alts(alts)?
+  let desc_idx = checked_u32(self.case_descs.len(), "ElabArena.expr_case desc")?
+  self.case_descs.push(ElabCaseDesc { scrutinees = sr, alts = ar, is_partial })
+  let flags : u8 = if is_partial then EEFLAG_PARTIAL else 0u8
+  self.alloc_expr(ElabExprNode { tag = EE_CASE, flags, aux = 0u8, pad = 0u8, a = desc_idx, b = 0u32, c = 0u32, span })?
+
+pub def ElabArena.expr_accessor_utf8(
+  mut self : ElabArena,
+  record_expr : ElabExprId,
+  field : view str,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let tid = self.intern_text(field)?
+  self.alloc_expr(ElabExprNode { tag = EE_ACCESSOR, flags = 0u8, aux = 0u8, pad = 0u8, a = record_expr.raw, b = tid.raw, c = 0u32, span })?
+
+pub def ElabArena.expr_accessor_ps(
+  mut self : ElabArena,
+  record_expr : ElabExprId,
+  field : PsStrId,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  self.alloc_expr(ElabExprNode { tag = EE_ACCESSOR, flags = 0u8, aux = 1u8, pad = 0u8, a = record_expr.raw, b = field.raw, c = 0u32, span })?
+
+--- Closed-row record update (all unchanged fields are statically known in `copy_fields`).
+pub def ElabArena.expr_object_update_closed(
+  mut self : ElabArena,
+  target : ElabExprId,
+  copy_fields : [ElabLabel],
+  updates : [ElabFieldEntry],
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let cr = self.push_label_list(copy_fields)?
+  let ur = self.push_field_list(updates)?
+  let idx = checked_u32(self.update_descs.len(), "ElabArena.expr_object_update_closed")?
+  self.update_descs.push(ElabObjectUpdateDesc { target, is_closed = true, copy_fields = cr, updates = ur })
+  self.alloc_expr(ElabExprNode { tag = EE_OBJECT_UPDATE, flags = 0u8, aux = 1u8, pad = 0u8, a = idx, b = 0u32, c = 0u32, span })?
+
+--- Open-row record update (row tail is polymorphic; emits stock own-property copy loop in JS).
+pub def ElabArena.expr_object_update_open(
+  mut self : ElabArena,
+  target : ElabExprId,
+  updates : [ElabFieldEntry],
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let ur = self.push_field_list(updates)?
+  let idx = checked_u32(self.update_descs.len(), "ElabArena.expr_object_update_open")?
+  self.update_descs.push(ElabObjectUpdateDesc { target, is_closed = false, copy_fields = SliceRange.empty(), updates = ur })
+  self.alloc_expr(ElabExprNode { tag = EE_OBJECT_UPDATE, flags = 0u8, aux = 0u8, pad = 0u8, a = idx, b = 0u32, c = 0u32, span })?
+
+pub def ElabArena.expr_dict_ctor(
+  mut self : ElabArena,
+  class_module, class_name : ElabTextId,
+  dict_params : [ElabTextId],
+  members : [ElabFieldEntry],
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let pr = self.push_text_list(dict_params)?
+  let mr = self.push_field_list(members)?
+  let idx = checked_u32(self.dict_descs.len(), "ElabArena.expr_dict_ctor")?
+  self.dict_descs.push(ElabDictCtorDesc { class_module, class_name, dict_params = pr, members = mr })
+  self.alloc_expr(ElabExprNode { tag = EE_DICT_CTOR, flags = EEFLAG_PURE, aux = 0u8, pad = 0u8, a = idx, b = 0u32, c = 0u32, span })?
+
+pub def ElabArena.expr_dict_proj(
+  mut self : ElabArena,
+  dict_expr : ElabExprId,
+  member_name : ElabTextId,
+  is_superclass_thunk : bool = false,
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let aux : u8 = if is_superclass_thunk then 1u8 else 0u8
+  self.alloc_expr(ElabExprNode { tag = EE_DICT_PROJ, flags = EEFLAG_PURE, aux, pad = 0u8, a = dict_expr.raw, b = member_name.raw, c = 0u32, span })?
+
+pub def ElabArena.expr_constructor(
+  mut self : ElabArena,
+  type_name, ctor_name : ElabTextId,
+  arity : u32,
+  is_newtype : bool,
+  fields : [ElabTextId],
+  span : Span = NO_ELAB_SPAN
+) -> ElabExprId
+  fails InternalError =
+  let fr = self.push_text_list(fields)?
+  let idx = checked_u32(self.ctor_descs.len(), "ElabArena.expr_constructor")?
+  self.ctor_descs.push(ElabCtorExprDesc { type_name, ctor_name, arity, is_newtype, fields = fr })
+  let flags = EEFLAG_PURE | (if is_newtype then EEFLAG_NEWTYPE else 0u8)
+  self.alloc_expr(ElabExprNode { tag = EE_CONSTRUCTOR, flags, aux = 0u8, pad = 0u8, a = idx, b = 0u32, c = 0u32, span })?
+
+-- ============================================================================
+-- Binder Builders
+-- ============================================================================
+
+def ElabArena.alloc_binder(mut self : ElabArena, node : ElabBinderNode) -> ElabBinderId
+  fails InternalError =
+  let raw = checked_u32(self.binders.len(), "ElabArena.alloc_binder")?
+  self.binders.push(node)
+  ElabBinderId(raw)
+
+pub def ElabArena.binder_wildcard(mut self : ElabArena, span : Span = NO_ELAB_SPAN) -> ElabBinderId
+  fails InternalError =
+  self.alloc_binder(ElabBinderNode { tag = EB_WILDCARD, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = 0u32, b = 0u32, span })?
+
+pub def ElabArena.binder_var(mut self : ElabArena, name : ElabTextId, span : Span = NO_ELAB_SPAN) -> ElabBinderId
+  fails InternalError =
+  self.alloc_binder(ElabBinderNode { tag = EB_VAR, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = name.raw, b = 0u32, span })?
+
+pub def ElabArena.binder_int(mut self : ElabArena, val : i32, span : Span = NO_ELAB_SPAN) -> ElabBinderId
+  fails InternalError =
+  self.alloc_binder(ElabBinderNode { tag = EB_LIT_INT, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = val.to_u32(), b = 0u32, span })?
+
+pub def ElabArena.binder_num(mut self : ElabArena, val : f64, span : Span = NO_ELAB_SPAN) -> ElabBinderId
+  fails InternalError =
+  let idx = checked_u32(self.f64s.len(), "ElabArena.binder_num")?
+  self.f64s.push(val)
+  self.alloc_binder(ElabBinderNode { tag = EB_LIT_NUM, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = idx, b = 0u32, span })?
+
+pub def ElabArena.binder_char(mut self : ElabArena, code_point : u32, span : Span = NO_ELAB_SPAN) -> ElabBinderId
+  fails InternalError =
+  self.alloc_binder(ElabBinderNode { tag = EB_LIT_CHAR, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = code_point, b = 0u32, span })?
+
+pub def ElabArena.binder_str(mut self : ElabArena, ps_str : PsStrId, span : Span = NO_ELAB_SPAN) -> ElabBinderId
+  fails InternalError =
+  self.alloc_binder(ElabBinderNode { tag = EB_LIT_STR, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = ps_str.raw, b = 0u32, span })?
+
+pub def ElabArena.binder_bool(mut self : ElabArena, val : bool, span : Span = NO_ELAB_SPAN) -> ElabBinderId
+  fails InternalError =
+  let b : u32 = if val then 1u32 else 0u32
+  self.alloc_binder(ElabBinderNode { tag = EB_LIT_BOOL, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = b, b = 0u32, span })?
+
+pub def ElabArena.binder_ctor(
+  mut self : ElabArena,
+  module_name, type_name, ctor_name : ElabTextId,
+  tag, arity : u32,
+  shape : ElabCtorShape,
+  sub_binders : [ElabBinderId],
+  span : Span = NO_ELAB_SPAN
+) -> ElabBinderId
+  fails InternalError =
+  let sr = self.push_binder_list(sub_binders)?
+  let idx = checked_u32(self.ctor_binders.len(), "ElabArena.binder_ctor")?
+  let is_newtype = shape == .CtorNewtype
+  let is_product = shape == .CtorProduct
+  self.ctor_binders.push(ElabCtorBinderDesc {
+    module_name,
+    type_name,
+    ctor_name,
+    tag,
+    arity,
+    is_newtype,
+    is_product,
+    sub_binders = sr
+  })
+  self.alloc_binder(ElabBinderNode { tag = EB_CTOR, aux = if is_newtype then 1u8 else 0u8, pad0 = 0u8, pad1 = 0u8, a = idx, b = 0u32, span })?
+
+pub def ElabArena.binder_named(
+  mut self : ElabArena,
+  name : ElabTextId,
+  inner : ElabBinderId,
+  span : Span = NO_ELAB_SPAN
+) -> ElabBinderId
+  fails InternalError =
+  self.alloc_binder(ElabBinderNode { tag = EB_NAMED, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = name.raw, b = inner.raw, span })?
+
+pub def ElabArena.binder_array(mut self : ElabArena, elems : [ElabBinderId], span : Span = NO_ELAB_SPAN) -> ElabBinderId
+  fails InternalError =
+  let r = self.push_binder_list(elems)?
+  self.alloc_binder(ElabBinderNode { tag = EB_ARRAY, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = r.start, b = r.len, span })?
+
+pub def ElabArena.binder_record(mut self : ElabArena, fields : [ElabFieldBinder], span : Span = NO_ELAB_SPAN) -> ElabBinderId
+  fails InternalError =
+  let r = self.push_field_binders(fields)?
+  self.alloc_binder(ElabBinderNode { tag = EB_RECORD, aux = 0u8, pad0 = 0u8, pad1 = 0u8, a = r.start, b = r.len, span })?
+
+-- ============================================================================
+-- Case Alternative Builders
+-- ============================================================================
+
+pub def ElabArena.alt_unguarded(
+  mut self : ElabArena,
+  binders : [ElabBinderId],
+  body : ElabExprId,
+  span : Span = NO_ELAB_SPAN
+) -> ElabCaseAlt
+  fails InternalError =
+  let br = self.push_binder_list(binders)?
+  ElabCaseAlt { binders = br, is_guarded = false, body, guards = SliceRange.empty(), span }
+
+pub def ElabArena.alt_guarded(
+  mut self : ElabArena,
+  binders : [ElabBinderId],
+  guards : [ElabGuardedExpr],
+  span : Span = NO_ELAB_SPAN
+) -> ElabCaseAlt
+  fails InternalError =
+  let br = self.push_binder_list(binders)?
+  let gr = self.push_guarded_exprs(guards)?
+  ElabCaseAlt { binders = br, is_guarded = true, body = INVALID_ELAB_EXPR, guards = gr, span }
+
+-- ============================================================================
+-- Purity Analysis (`/* #__PURE__ */` Tagging, PLAN.md §6.2)
+-- ============================================================================
+
+--- Collect the head and curried argument spine of `EE_APP` (`f a0 a1 ... aN`).
+pub def collect_app_spine(arena : ElabArena, expr : ElabExprId) -> (ElabExprId, Vec ElabExprId) =
+  let rev_args : Vec ElabExprId = Vec.new()
+  let cur = expr
+  loop
+    let node = arena.exprs[cur.raw.to_u64()]
+    if node.tag == EE_APP then
+      rev_args.push(ElabExprId(node.b))
+      cur = ElabExprId(node.a)
+    else
+      break
+  -- Reverse args in place
+  let n = rev_args.len()
+  if n > 1 then
+    let lo : u64 = 0
+    let hi = n - 1
+    while lo < hi
+      rev_args.swap(lo, hi)
+      lo += 1
+      hi -= 1
+  (cur, move rev_args)
+
+--- Collect all outer curried `EE_ABS` parameters and inner body.
+pub def collect_abs_params(arena : ElabArena, expr : ElabExprId) -> (Vec ElabTextId, ElabExprId) =
+  let params : Vec ElabTextId = Vec.new()
+  let cur = expr
+  loop
+    let node = arena.exprs[cur.raw.to_u64()]
+    if node.tag == EE_ABS then
+      params.push(ElabTextId(node.a))
+      cur = ElabExprId(node.b)
+    else
+      break
+  (move params, cur)
+
+--- Returns true iff `expr` is pure at top level (no observable side effects, no throw,
+--- safe to annotate with `/* #__PURE__ */` for tree-shaking by bun/esbuild/rollup/terser).
+--- Bounded iterative traversal (zero recursion stack overflow risk).
+pub def is_pure_top_level_expr(arena : ElabArena, expr : ElabExprId) -> bool =
+  let work : Vec ElabExprId = Vec.with_capacity(8)
+  work.push(expr)
+  let steps : u32 = 0u32
+  while not work.is_empty()
+    steps += 1u32
+    if steps > 4096u32 then return false
+    case work.try_pop() of
+      .None -> break
+      .Some(cur) ->
+        let node = arena.exprs[cur.raw.to_u64()]
+        case node.tag of
+          0u8 -> () -- EE_LIT_INT
+          1u8 -> () -- EE_LIT_NUM
+          2u8 -> () -- EE_LIT_CHAR
+          3u8 -> () -- EE_LIT_STR
+          4u8 -> () -- EE_LIT_BOOL
+          5u8 -> -- EE_LIT_ARRAY
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.expr_lists[s + i])
+              i += 1
+          6u8 -> -- EE_LIT_OBJECT
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.field_lists[s + i].value)
+              i += 1
+          7u8 -> () -- EE_VAR
+          8u8 -> () -- EE_ABS (creating a closure is always pure)
+          9u8 -> -- EE_APP
+            let (head, args) = collect_app_spine(arena, cur)
+            let head_node = arena.exprs[head.raw.to_u64()]
+            let is_ctor_app = head_node.tag == EE_VAR and (elab_var_kind_from_u8(head_node.aux) == .VarAdtCtor or elab_var_kind_from_u8(head_node.aux) == .VarNewtypeCtor)
+            let is_flagged_pure = (node.flags & (EEFLAG_PURE | EEFLAG_DICT_APP)) != 0u8
+            let is_dict_head = head_node.tag == EE_DICT_CTOR or head_node.tag == EE_DICT_PROJ
+            if not is_ctor_app and not is_flagged_pure and not is_dict_head then
+              return false
+            work.push(head)
+            let i : u64 = 0
+            while i < args.len()
+              work.push(args[i])
+              i += 1
+          12u8 -> -- EE_ACCESSOR
+            work.push(ElabExprId(node.a))
+          13u8 -> -- EE_OBJECT_UPDATE
+            let desc = arena.update_descs[node.a.to_u64()]
+            work.push(desc.target)
+            let s = desc.updates.start.to_u64()
+            let len = desc.updates.len.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.field_lists[s + i].value)
+              i += 1
+          14u8 -> -- EE_DICT_CTOR
+            let desc = arena.dict_descs[node.a.to_u64()]
+            if desc.dict_params.is_empty() then
+              let s = desc.members.start.to_u64()
+              let len = desc.members.len.to_u64()
+              let i : u64 = 0
+              while i < len
+                work.push(arena.field_lists[s + i].value)
+                i += 1
+          15u8 -> -- EE_DICT_PROJ
+            work.push(ElabExprId(node.a))
+          16u8 -> () -- EE_CONSTRUCTOR
+          _    -> return false
+  true
+
+--- Returns true iff `expr` is both top-level pure AND lowers to a JS call/new/IIFE
+--- that benefits from `/* #__PURE__ */` tree-shaking annotation.
+pub def expr_needs_pure_annotation(arena : ElabArena, expr : ElabExprId) -> bool =
+  let node = arena.exprs[expr.raw.to_u64()]
+  let is_call_like = node.tag == EE_APP or node.tag == EE_DICT_PROJ or (node.tag == EE_OBJECT_UPDATE and not arena.update_descs[node.a.to_u64()].is_closed)
+  is_call_like and is_pure_top_level_expr(arena, expr)
