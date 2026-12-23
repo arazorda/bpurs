@@ -1,0 +1,765 @@
+--- Complete Compiler-Solved Constraint Set (PLAN.md §5.3):
+--- - `Prim.Row`: `Cons`, `Lacks`, `Union` (left-biased + reverse subtraction from both ends), `Nub`
+--- - `Prim.RowList.RowToList` (stable UTF-16 code-unit order)
+--- - `Prim.Symbol`: `Compare` (UTF-16 units via `PsStrInterner.cmp_utf16`), `Cons` (decoded Unicode
+---   code point via `PsStrInterner.uncons_codepoint`), forward & reverse `Append`
+--- - `Prim.Int`: `Add`, `Mul`, contextual `Compare`, `ToString` (arbitrary-precision `BigInt`)
+--- - `Prim.Boolean` (`True`/`False`), `Prim.Ordering` (`LT`/`EQ`/`GT`), `Prim.Partial`
+--- - `Data.Symbol.IsSymbol`, `Data.Reflectable.Reflectable` (`Int`/`Symbol`/`Boolean`/`Ordering`)
+--- - `Prim.TypeError`: `Fail` (custom error diagnostic) and `Warn` (custom warning diagnostic)
+module bpurs_typecheck
+
+import bpurs_base (BigInt, DiagBag, DiagCode, PsStrId, Span)
+import std.sync (Shared)
+
+--- Outcome of attempting to discharge a constraint via the compiler-solved `Prim.*` solver.
+pub data PrimSolveResult
+  = PrimNotApplicable
+  | PrimSolved { ev : EvidenceId }
+  | PrimDeferred
+  | PrimFailed { code : DiagCode, msg : str }
+  | PrimTypeErr { err : TypeError }
+  deriving Eq
+
+--- Resolve the canonical qualified class name `(module_name, class_name)` for a `TypeConRef`.
+pub def resolve_class_qual_name(
+  ctx : CheckCtx,
+  kenv : KindEnv,
+  con : TypeConRef
+) -> Option (str, str) =
+  -- 1. Check `kenv.classes` (covers both local classes & imported classes like `Data.Symbol.IsSymbol`).
+  let ci : u64 = 0u64
+  while ci < kenv.classes.len()
+    if kenv.classes[ci].con_ref == con then
+      return .Some((kenv.classes[ci].module_name.clone(), kenv.classes[ci].name.clone()))
+    ci += 1u64
+  -- 2. Check `LocalCon` symbolic name (`Prim.Row.Cons`, `Prim.Symbol.Append`, etc.).
+  case con of
+    .LocalCon { name } ->
+      case ctx.syms.resolve(name) of
+        .Some(v) ->
+          let s = v.to_owned()
+          -- Split at last `.`
+          let dot_ix : Option u64 = .None
+          let i : u64 = 0u64
+          while i < s.len()
+            if s.byte(i) == 46u8 then dot_ix = .Some(i)
+            i += 1u64
+          case dot_ix of
+            .Some(idx) ->
+              let mod_part = s[0..idx].clone()
+              let name_part = s[(idx + 1u64)..s.len()].clone()
+              .Some((move mod_part, move name_part))
+            .None -> .Some((kenv.module_name.clone(), move s))
+        .None -> .None
+    .ForeignType { .. } -> .None
+
+def make_prim_ev(
+  mut ctx : CheckCtx,
+  class_con : TypeConRef,
+  tag : str
+) -> EvidenceId
+  fails TypeError =
+  let sym = ctx.intern_sym(tag)?
+  let empty_ev : [EvidenceId; 0] = []
+  let args = ctx.commit_ev_slice(empty_ev)?
+  ctx.alloc_evidence(EvidenceTerm.EvDict {
+    class_con,
+    instance_name = sym,
+    args
+  })?
+
+def alloc_prim_ordering_ty(mut ctx : CheckCtx, ord : Ordering) -> LocalTypeId
+  fails TypeError =
+  let ord_sym = ctx.intern_sym("Prim.Ordering.Ordering")?
+  let ord_kind = ctx.alloc_local_con(ord_sym, ctx.kind_type)?
+  let tag_sym = case ord of
+    .Less    -> ctx.intern_sym("Prim.Ordering.LT")?
+    .Equal   -> ctx.intern_sym("Prim.Ordering.EQ")?
+    .Greater -> ctx.intern_sym("Prim.Ordering.GT")?
+  ctx.alloc_local_con(tag_sym, ord_kind)?
+
+def try_extract_type_string(mut ctx : CheckCtx, tid : LocalTypeId) -> Option PsStrId
+  fails TypeError =
+  let r = expand_synonym_head(mut ctx, tid, 0u32)?
+  case ctx.types[r.raw.to_u64()] of
+    .TypeLevelString { str_id } -> .Some(str_id)
+    _ -> .None
+
+def try_extract_type_int(mut ctx : CheckCtx, tid : LocalTypeId) -> Option BigInt
+  fails TypeError =
+  let r = expand_synonym_head(mut ctx, tid, 0u32)?
+  case ctx.types[r.raw.to_u64()] of
+    .TypeLevelInt { int_id } -> .Some(ctx.type_ints[int_id.raw.to_u64()].clone())
+    _ -> .None
+
+def is_prim_con_named(ctx : CheckCtx, tid : LocalTypeId, full_name : view str) -> bool =
+  let r = ctx.deref_readonly(tid)
+  case ctx.types[r.raw.to_u64()] of
+    .TypeCon { con = .LocalCon { name }, .. } ->
+      case ctx.syms.resolve(name) of
+        .Some(v) -> v == full_name
+        .None    -> false
+    _ -> false
+
+def unify_prim_output(mut ctx : CheckCtx, a, b : LocalTypeId) -> Option TypeError
+  fails TypeError =
+  case try unify_types(mut ctx, a, b) of
+    .Ok(()) -> .None
+    .Err(.DepthLimitExceeded { limit }) -> fail TypeError.DepthLimitExceeded { limit }
+    .Err(.WorkLimitExceeded { limit }) -> fail TypeError.WorkLimitExceeded { limit }
+    .Err(.Internal { err }) -> fail TypeError.Internal { err = err.clone() }
+    .Err(e) -> .Some(move e)
+
+--- Render a `Prim.TypeError.Doc` type expression into a human-readable message string.
+pub def render_type_error_doc(
+  mut ctx : CheckCtx,
+  doc_ty : LocalTypeId,
+  depth : u32
+) -> str
+  fails TypeError =
+  if depth >= ctx.depth_limit then return "<doc>"
+  let r = expand_synonym_head(mut ctx, doc_ty, depth)?
+  -- Unwind `TypeApp` spine
+  let head = r
+  let args_rev : Vec LocalTypeId = Vec.new()
+  let steps : u32 = 0u32
+  while steps < ctx.depth_limit
+    let h = ctx.deref(head)
+    case ctx.types[h.raw.to_u64()] of
+      .TypeApp { func, arg } ->
+        args_rev.push(arg)
+        head = func
+        steps += 1u32
+      _ ->
+        head = h
+        break
+  let args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(args_rev.len())
+  let i = args_rev.len()
+  while i > 0u64
+    i -= 1u64
+    args.push(args_rev[i])
+
+  if is_prim_con_named(ctx, head, "Prim.TypeError.Text") and args.len() == 1u64 then
+    case try_extract_type_string(mut ctx, args[0])? of
+      .Some(sid) ->
+        case ctx.ps_strings.as_utf8(sid) of
+          .Some(v) -> return v.to_owned()
+          .None    -> return ctx.ps_strings.escape_js_str(sid)
+      .None -> return "<symbol>"
+  if is_prim_con_named(ctx, head, "Prim.TypeError.QuoteLabel") and args.len() == 1u64 then
+    case try_extract_type_string(mut ctx, args[0])? of
+      .Some(sid) ->
+        case ctx.ps_strings.as_utf8(sid) of
+          .Some(v) -> return v.to_owned()
+          .None    -> return ctx.ps_strings.escape_js_str(sid)
+      .None -> return "<label>"
+  if is_prim_con_named(ctx, head, "Prim.TypeError.Quote") and args.len() == 1u64 then
+    return format_type_brief(ctx, args[0], 0u32)
+  if is_prim_con_named(ctx, head, "Prim.TypeError.Beside") and args.len() == 2u64 then
+    let l = render_type_error_doc(mut ctx, args[0], depth + 1u32)?
+    let rt = render_type_error_doc(mut ctx, args[1], depth + 1u32)?
+    return "${l}${rt}"
+  if is_prim_con_named(ctx, head, "Prim.TypeError.Above") and args.len() == 2u64 then
+    let t = render_type_error_doc(mut ctx, args[0], depth + 1u32)?
+    let b = render_type_error_doc(mut ctx, args[1], depth + 1u32)?
+    return "${t}\n    ${b}"
+  format_type_brief(ctx, r, 0u32)
+
+def format_type_brief(ctx : CheckCtx, tid : LocalTypeId, depth : u32) -> str =
+  if depth >= 16u32 then return "..."
+  let r = ctx.deref_readonly(tid)
+  case ctx.types[r.raw.to_u64()] of
+    .TypeCon { con = .LocalCon { name }, .. } ->
+      case ctx.syms.resolve(name) of
+        .Some(v) -> v.to_owned()
+        .None    -> "T#${r.raw}"
+    .TypeCon { con = .ForeignType { iface, ty }, .. } ->
+      "Foreign(${iface.raw}:${ty.raw})"
+    .TypeLevelString { str_id } ->
+      ctx.ps_strings.escape_js_str(str_id)
+    .TypeLevelInt { int_id } ->
+      ctx.type_ints[int_id.raw.to_u64()].to_decimal_str()
+    .TypeApp { func, arg } ->
+      let f = format_type_brief(ctx, func, depth + 1u32)
+      let a = format_type_brief(ctx, arg, depth + 1u32)
+      "(${f} ${a})"
+    .Fun { dom, cod } ->
+      let d = format_type_brief(ctx, dom, depth + 1u32)
+      let c = format_type_brief(ctx, cod, depth + 1u32)
+      "(${d} -> ${c})"
+    .Skolem { name, .. } ->
+      case ctx.syms.resolve(name) of
+        .Some(v) -> v.to_owned()
+        .None    -> "sk#${r.raw}"
+    .BoundVar { name, .. } ->
+      case ctx.syms.resolve(name) of
+        .Some(v) -> v.to_owned()
+        .None    -> "bv#${r.raw}"
+    .Meta { id } -> "?${id.raw}"
+    _ -> "Type#${r.raw}"
+
+--- Attempt to solve a single constraint using the complete PureScript `0.15.17` compiler-solved
+--- constraint set. Note: callers MUST check lexical `givens` BEFORE calling this function so
+--- contextual givens (`Warn`, `Compare`, `Partial`, `Row.*`, etc.) always take precedence!
+pub def try_solve_prim_constraint(
+  mut ctx : CheckCtx,
+  kenv : KindEnv,
+  deps : Vec (Shared ModuleInterface),
+  cid : ConstraintId,
+  span : Span,
+  mut diags : DiagBag
+) -> PrimSolveResult
+  fails TypeError =
+  let c = ctx.constraints[cid.raw.to_u64()]
+  let class_con = c.class_con
+  let qual_opt = resolve_class_qual_name(ctx, kenv, class_con)
+  let (mod_name, cls_name) = case qual_opt of
+    .Some(pair) -> pair
+    .None       -> return .PrimNotApplicable
+
+  let args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(c.args.len.to_u64())
+  let ai : u32 = 0u32
+  while ai < c.args.len
+    args.push(ctx.deref(ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()]))
+    ai += 1u32
+
+  -- 1. `Prim.Partial` — ONLY solved by lexical givens (never globally)!
+  if mod_name == "Prim" and cls_name == "Partial" then
+    return .PrimFailed {
+      code = .NoInstanceFound,
+      msg = "  A case expression could not be determined to cover all inputs (missing Prim.Partial constraint).\n"
+    }
+
+  -- 2. `Prim.TypeError.Fail` & `Prim.TypeError.Warn`
+  if mod_name == "Prim.TypeError" then
+    if cls_name == "Fail" and args.len() == 1u64 then
+      let rendered = render_type_error_doc(mut ctx, args[0], 0u32)?
+      return .PrimFailed {
+        code = .NoInstanceFound,
+        msg = "  Custom error:\n\n    ${rendered}\n"
+      }
+    if cls_name == "Warn" and args.len() == 1u64 then
+      let rendered = render_type_error_doc(mut ctx, args[0], 0u32)?
+      emit_tc_warning(
+        kenv,
+        .Custom("UserDefinedWarning"),
+        span,
+        "  A custom warning occurred while solving type class constraints:\n\n    ${rendered}\n",
+        mut diags
+      )
+      let ev = make_prim_ev(mut ctx, class_con, "Prim.TypeError.Warn")?
+      return .PrimSolved { ev }
+
+  -- 3. `Prim.Row` (`Cons`, `Lacks`, `Union`, `Nub`)
+  if mod_name == "Prim.Row" then
+    return solve_prim_row(mut ctx, class_con, cls_name, args.view_of())?
+
+  -- 4. `Prim.RowList.RowToList`
+  if mod_name == "Prim.RowList" and cls_name == "RowToList" and args.len() == 2u64 then
+    return solve_row_to_list(mut ctx, class_con, args[0], args[1])?
+
+  -- 5. `Prim.Symbol` (`Compare`, `Cons`, `Append`)
+  if mod_name == "Prim.Symbol" then
+    return solve_prim_symbol(mut ctx, class_con, cls_name, args.view_of())?
+
+  -- 6. `Prim.Int` (`Add`, `Mul`, `Compare`, `ToString`)
+  if mod_name == "Prim.Int" then
+    return solve_prim_int(mut ctx, class_con, cls_name, args.view_of())?
+
+  -- 7. `Data.Symbol.IsSymbol`
+  if mod_name == "Data.Symbol" and cls_name == "IsSymbol" and args.len() == 1u64 then
+    case try_extract_type_string(mut ctx, args[0])? of
+      .Some(sid) ->
+        let escaped = ctx.ps_strings.escape_js_str(sid)
+        let ev = make_prim_ev(mut ctx, class_con, "IsSymbol:${escaped}")?
+        return .PrimSolved { ev }
+      .None -> return .PrimDeferred
+
+  -- 8. `Data.Reflectable.Reflectable` (`Int`, `Symbol`, `Boolean`, `Ordering`)
+  if mod_name == "Data.Reflectable" and cls_name == "Reflectable" and args.len() == 2u64 then
+    return solve_reflectable(mut ctx, kenv, deps, class_con, args[0], args[1])?
+
+  .PrimNotApplicable
+
+-- =============================================================================
+-- `Prim.Row`: `Cons`, `Lacks`, `Union`, `Nub`
+-- =============================================================================
+
+def solve_prim_row(
+  mut ctx : CheckCtx,
+  class_con : TypeConRef,
+  cls_name : view str,
+  args : [LocalTypeId]
+) -> PrimSolveResult
+  fails TypeError =
+  if cls_name == "Cons" and args.len == 4u64 then
+    case try_extract_type_string(mut ctx, args[0])? of
+      .None -> return .PrimDeferred
+      .Some(label) ->
+        let row_kind = infer_row_elem_kind(mut ctx, args[1], args[2], args[3])?
+        case row_cons(mut ctx, label, args[1], args[2], args[3], row_kind)? of
+          .Solved ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Row.Cons")?
+            return .PrimSolved { ev }
+          .Deferred         -> return .PrimDeferred
+          .Conflict { err } -> return .PrimTypeErr { err = move err }
+
+  if cls_name == "Lacks" and args.len == 2u64 then
+    case try_extract_type_string(mut ctx, args[0])? of
+      .None -> return .PrimDeferred
+      .Some(label) ->
+        case row_lacks(mut ctx, label, args[1])? of
+          .Solved ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Row.Lacks")?
+            return .PrimSolved { ev }
+          .Deferred         -> return .PrimDeferred
+          .Conflict { err } -> return .PrimTypeErr { err = move err }
+
+  if cls_name == "Union" and args.len == 3u64 then
+    -- Empty-right identity shortcut (`Union left () union` -> `left ~ union`)
+    case normalize_row_type(mut ctx, args[1], 0u32)? of
+      .Some(r_norm) ->
+        if r_norm.tail is .Closed and r_norm.fields.is_empty() then
+          case unify_prim_output(mut ctx, args[0], args[2])? of
+            .None ->
+              let ev = make_prim_ev(mut ctx, class_con, "Prim.Row.Union")?
+              return .PrimSolved { ev }
+            .Some(e) -> return .PrimTypeErr { err = move e }
+      .None -> ()
+    case row_union(mut ctx, args[0], args[1], args[2])? of
+      .Solved ->
+        let ev = make_prim_ev(mut ctx, class_con, "Prim.Row.Union")?
+        return .PrimSolved { ev }
+      .Deferred         -> return .PrimDeferred
+      .Conflict { err } -> return .PrimTypeErr { err = move err }
+
+  if cls_name == "Nub" and args.len == 2u64 then
+    case row_nub(mut ctx, args[0], args[1])? of
+      .Solved ->
+        let ev = make_prim_ev(mut ctx, class_con, "Prim.Row.Nub")?
+        return .PrimSolved { ev }
+      .Deferred         -> return .PrimDeferred
+      .Conflict { err } -> return .PrimTypeErr { err = move err }
+
+  .PrimNotApplicable
+
+def infer_row_elem_kind(
+  mut ctx : CheckCtx,
+  field_ty : LocalTypeId,
+  tail_ty : LocalTypeId,
+  out_ty : LocalTypeId
+) -> LocalTypeId
+  fails TypeError =
+  case normalize_row_type(mut ctx, out_ty, 0u32)? of
+    .Some(n) -> return n.kind
+    .None    -> ()
+  case normalize_row_type(mut ctx, tail_ty, 0u32)? of
+    .Some(n) -> return n.kind
+    .None    -> ()
+  infer_local_type_kind(ctx, field_ty)
+
+-- =============================================================================
+-- `Prim.RowList.RowToList` (Stable UTF-16 Code-Unit Order)
+-- =============================================================================
+
+def solve_row_to_list(
+  mut ctx : CheckCtx,
+  class_con : TypeConRef,
+  row_ty : LocalTypeId,
+  list_ty : LocalTypeId
+) -> PrimSolveResult
+  fails TypeError =
+  case normalize_row_type(mut ctx, row_ty, 0u32)? of
+    .None -> .PrimDeferred
+    .Some(norm) ->
+      case norm.tail of
+        .Open { .. } -> .PrimDeferred
+        .Closed ->
+          -- `norm.fields` is ALREADY stably sorted by exact UTF-16 code-unit order!
+          let elem_k = norm.kind
+          let rl_sym = ctx.intern_sym("Prim.RowList.RowList")?
+          let rl_kind = ctx.alloc_kind_fun(ctx.kind_type, ctx.kind_type)?
+          let rl_con = ctx.alloc_local_con(rl_sym, rl_kind)?
+          let rl_k = ctx.alloc_type_app(rl_con, elem_k)?
+
+          let nil_sym = ctx.intern_sym("Prim.RowList.Nil")?
+          let cur = ctx.alloc_local_con(nil_sym, rl_k)?
+
+          let cons_sym = ctx.intern_sym("Prim.RowList.Cons")?
+          let c_k2 = ctx.alloc_kind_fun(rl_k, rl_k)?
+          let c_k1 = ctx.alloc_kind_fun(elem_k, c_k2)?
+          let c_fk = ctx.alloc_kind_fun(ctx.kind_symbol, c_k1)?
+          let cons_con = ctx.alloc_local_con(cons_sym, c_fk)?
+
+          let i = norm.fields.len()
+          while i > 0u64
+            i -= 1u64
+            let f = norm.fields[i]
+            let lbl_ty = ctx.alloc_type_string(f.label)?
+            let app1 = ctx.alloc_type_app(cons_con, lbl_ty)?
+            let app2 = ctx.alloc_type_app(app1, f.ty)?
+            cur = ctx.alloc_type_app(app2, cur)?
+
+          case unify_prim_output(mut ctx, cur, list_ty)? of
+            .None ->
+              let ev = make_prim_ev(mut ctx, class_con, "Prim.RowList.RowToList")?
+              .PrimSolved { ev }
+            .Some(e) -> .PrimTypeErr { err = move e }
+
+-- =============================================================================
+-- `Prim.Symbol`: `Compare` (UTF-16), `Cons` (Unicode Code Point), `Append` (Fwd/Rev)
+-- =============================================================================
+
+def solve_prim_symbol(
+  mut ctx : CheckCtx,
+  class_con : TypeConRef,
+  cls_name : view str,
+  args : [LocalTypeId]
+) -> PrimSolveResult
+  fails TypeError =
+  if cls_name == "Compare" and args.len == 3u64 then
+    let l_opt = try_extract_type_string(mut ctx, args[0])?
+    let r_opt = try_extract_type_string(mut ctx, args[1])?
+    case (l_opt, r_opt) of
+      (.Some(ls), .Some(rs)) ->
+        -- Exact UTF-16 code-unit comparison (U+FF00 > U+10000)!
+        let ord = ctx.ps_strings.cmp_utf16(ls, rs)
+        let ord_ty = alloc_prim_ordering_ty(mut ctx, ord)?
+        case unify_prim_output(mut ctx, ord_ty, args[2])? of
+          .None ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Symbol.Compare")?
+            return .PrimSolved { ev }
+          .Some(e) -> return .PrimTypeErr { err = move e }
+      _ -> return .PrimDeferred
+
+  if cls_name == "Cons" and args.len == 3u64 then
+    let h_opt = try_extract_type_string(mut ctx, args[0])?
+    let t_opt = try_extract_type_string(mut ctx, args[1])?
+    let s_opt = try_extract_type_string(mut ctx, args[2])?
+
+    -- Direction 1: Forward (`head` & `tail` concrete -> validate single code point & append)
+    case (h_opt, t_opt) of
+      (.Some(hs), .Some(ts)) ->
+        let uncons_h = case try ctx.ps_strings.uncons_codepoint(hs) of
+          .Ok(u)  -> u
+          .Err(e) -> fail TypeError.Internal { err = move e }
+        case uncons_h of
+          .None ->
+            return .PrimFailed {
+              code = .NoInstanceFound,
+              msg = "  Prim.Symbol.Cons head symbol must be a single Unicode code point, got empty symbol.\n"
+            }
+          .Some(u) ->
+            if ctx.ps_strings.utf16_len(u.tail) != 0u64 then
+              return .PrimFailed {
+                code = .NoInstanceFound,
+                msg = "  Prim.Symbol.Cons head symbol must be a single Unicode code point.\n"
+              }
+            let joined = case try ctx.ps_strings.append(hs, ts) of
+              .Ok(j)  -> j
+              .Err(e) -> fail TypeError.Internal { err = move e }
+            let joined_ty = ctx.alloc_type_string(joined)?
+            case unify_prim_output(mut ctx, joined_ty, args[2])? of
+              .None ->
+                let ev = make_prim_ev(mut ctx, class_con, "Prim.Symbol.Cons")?
+                return .PrimSolved { ev }
+              .Some(e) -> return .PrimTypeErr { err = move e }
+      _ -> ()
+
+    -- Direction 2: Reverse (`symbol` concrete -> decode leading Unicode code point!)
+    case s_opt of
+      .Some(ss) ->
+        let uncons_s = case try ctx.ps_strings.uncons_codepoint(ss) of
+          .Ok(u)  -> u
+          .Err(e) -> fail TypeError.Internal { err = move e }
+        case uncons_s of
+          .None ->
+            return .PrimFailed {
+              code = .NoInstanceFound,
+              msg = "  Cannot uncons empty symbol in Prim.Symbol.Cons.\n"
+            }
+          .Some(u) ->
+            let h_ty = ctx.alloc_type_string(u.head)?
+            let t_ty = ctx.alloc_type_string(u.tail)?
+            case unify_prim_output(mut ctx, h_ty, args[0])? of
+              .Some(e) -> return .PrimTypeErr { err = move e }
+              .None    -> ()
+            case unify_prim_output(mut ctx, t_ty, args[1])? of
+              .Some(e) -> return .PrimTypeErr { err = move e }
+              .None    -> ()
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Symbol.Cons")?
+            return .PrimSolved { ev }
+      .None -> return .PrimDeferred
+
+  if cls_name == "Append" and args.len == 3u64 then
+    let l_opt = try_extract_type_string(mut ctx, args[0])?
+    let r_opt = try_extract_type_string(mut ctx, args[1])?
+    let o_opt = try_extract_type_string(mut ctx, args[2])?
+
+    -- Direction 1: Forward (`left` & `right` concrete)
+    case (l_opt, r_opt) of
+      (.Some(ls), .Some(rs)) ->
+        let joined = case try ctx.ps_strings.append(ls, rs) of
+          .Ok(j)  -> j
+          .Err(e) -> fail TypeError.Internal { err = move e }
+        let out_ty = ctx.alloc_type_string(joined)?
+        case unify_prim_output(mut ctx, out_ty, args[2])? of
+          .None ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Symbol.Append")?
+            return .PrimSolved { ev }
+          .Some(e) -> return .PrimTypeErr { err = move e }
+      _ -> ()
+
+    -- Direction 2: Reverse from left (`left` & `appended` concrete -> `strip_prefix`)
+    case (l_opt, o_opt) of
+      (.Some(ls), .Some(os)) ->
+        let stripped = case try ctx.ps_strings.strip_prefix(os, ls) of
+          .Ok(opt) -> opt
+          .Err(e)  -> fail TypeError.Internal { err = move e }
+        case stripped of
+          .Some(rs) ->
+            let r_ty = ctx.alloc_type_string(rs)?
+            case unify_prim_output(mut ctx, r_ty, args[1])? of
+              .None ->
+                let ev = make_prim_ev(mut ctx, class_con, "Prim.Symbol.Append")?
+                return .PrimSolved { ev }
+              .Some(e) -> return .PrimTypeErr { err = move e }
+          .None ->
+            return .PrimFailed {
+              code = .NoInstanceFound,
+              msg = "  Prim.Symbol.Append prefix mismatch.\n"
+            }
+      _ -> ()
+
+    -- Direction 3: Reverse from right (`right` & `appended` concrete -> `strip_suffix`)
+    case (r_opt, o_opt) of
+      (.Some(rs), .Some(os)) ->
+        let stripped = case try ctx.ps_strings.strip_suffix(os, rs) of
+          .Ok(opt) -> opt
+          .Err(e)  -> fail TypeError.Internal { err = move e }
+        case stripped of
+          .Some(ls) ->
+            let l_ty = ctx.alloc_type_string(ls)?
+            case unify_prim_output(mut ctx, l_ty, args[0])? of
+              .None ->
+                let ev = make_prim_ev(mut ctx, class_con, "Prim.Symbol.Append")?
+                return .PrimSolved { ev }
+              .Some(e) -> return .PrimTypeErr { err = move e }
+          .None ->
+            return .PrimFailed {
+              code = .NoInstanceFound,
+              msg = "  Prim.Symbol.Append suffix mismatch.\n"
+            }
+      _ -> ()
+
+    -- Identity shortcuts for empty symbol `""`:
+    case l_opt of
+      .Some(ls) ->
+        if ctx.ps_strings.utf16_len(ls) == 0u64 then
+          case unify_prim_output(mut ctx, args[1], args[2])? of
+            .None ->
+              let ev = make_prim_ev(mut ctx, class_con, "Prim.Symbol.Append")?
+              return .PrimSolved { ev }
+            .Some(e) -> return .PrimTypeErr { err = move e }
+      .None -> ()
+    case r_opt of
+      .Some(rs) ->
+        if ctx.ps_strings.utf16_len(rs) == 0u64 then
+          case unify_prim_output(mut ctx, args[0], args[2])? of
+            .None ->
+              let ev = make_prim_ev(mut ctx, class_con, "Prim.Symbol.Append")?
+              return .PrimSolved { ev }
+            .Some(e) -> return .PrimTypeErr { err = move e }
+      .None -> ()
+    case o_opt of
+      .Some(os) ->
+        if ctx.ps_strings.utf16_len(os) == 0u64 then
+          let empty_s = ctx.intern_label_utf8("")?
+          let empty_ty = ctx.alloc_type_string(empty_s)?
+          case unify_prim_output(mut ctx, empty_ty, args[0])? of
+            .Some(e) -> return .PrimTypeErr { err = move e }
+            .None    -> ()
+          case unify_prim_output(mut ctx, empty_ty, args[1])? of
+            .Some(e) -> return .PrimTypeErr { err = move e }
+            .None    -> ()
+          let ev = make_prim_ev(mut ctx, class_con, "Prim.Symbol.Append")?
+          return .PrimSolved { ev }
+      .None -> ()
+
+    return .PrimDeferred
+
+  .PrimNotApplicable
+
+-- =============================================================================
+-- `Prim.Int`: `Add` (Fwd/Rev), `Mul`, `Compare`, `ToString` (using `BigInt`)
+-- =============================================================================
+
+def solve_prim_int(
+  mut ctx : CheckCtx,
+  class_con : TypeConRef,
+  cls_name : view str,
+  args : [LocalTypeId]
+) -> PrimSolveResult
+  fails TypeError =
+  if cls_name == "Add" and args.len == 3u64 then
+    let l_opt = try_extract_type_int(mut ctx, args[0])?
+    let r_opt = try_extract_type_int(mut ctx, args[1])?
+    let s_opt = try_extract_type_int(mut ctx, args[2])?
+    case (l_opt, r_opt) of
+      (.Some(lv), .Some(rv)) ->
+        let sum_ty = ctx.alloc_type_int(lv.add(rv))?
+        case unify_prim_output(mut ctx, sum_ty, args[2])? of
+          .None ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Int.Add")?
+            return .PrimSolved { ev }
+          .Some(e) -> return .PrimTypeErr { err = move e }
+      _ -> ()
+    case (l_opt, s_opt) of
+      (.Some(lv), .Some(sv)) ->
+        let r_ty = ctx.alloc_type_int(sv.sub(lv))?
+        case unify_prim_output(mut ctx, r_ty, args[1])? of
+          .None ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Int.Add")?
+            return .PrimSolved { ev }
+          .Some(e) -> return .PrimTypeErr { err = move e }
+      _ -> ()
+    case (r_opt, s_opt) of
+      (.Some(rv), .Some(sv)) ->
+        let l_ty = ctx.alloc_type_int(sv.sub(rv))?
+        case unify_prim_output(mut ctx, l_ty, args[0])? of
+          .None ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Int.Add")?
+            return .PrimSolved { ev }
+          .Some(e) -> return .PrimTypeErr { err = move e }
+      _ -> ()
+    return .PrimDeferred
+
+  if cls_name == "Mul" and args.len == 3u64 then
+    let l_opt = try_extract_type_int(mut ctx, args[0])?
+    let r_opt = try_extract_type_int(mut ctx, args[1])?
+    case (l_opt, r_opt) of
+      (.Some(lv), .Some(rv)) ->
+        let prod_ty = ctx.alloc_type_int(lv.mul(rv))?
+        case unify_prim_output(mut ctx, prod_ty, args[2])? of
+          .None ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Int.Mul")?
+            return .PrimSolved { ev }
+          .Some(e) -> return .PrimTypeErr { err = move e }
+      _ -> return .PrimDeferred
+
+  if cls_name == "Compare" and args.len == 3u64 then
+    let l_opt = try_extract_type_int(mut ctx, args[0])?
+    let r_opt = try_extract_type_int(mut ctx, args[1])?
+    case (l_opt, r_opt) of
+      (.Some(lv), .Some(rv)) ->
+        let ord = BigInt.cmp(lv, rv)
+        let ord_ty = alloc_prim_ordering_ty(mut ctx, ord)?
+        case unify_prim_output(mut ctx, ord_ty, args[2])? of
+          .None ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Int.Compare")?
+            return .PrimSolved { ev }
+          .Some(e) -> return .PrimTypeErr { err = move e }
+      _ -> return .PrimDeferred
+
+  if cls_name == "ToString" and args.len == 2u64 then
+    case try_extract_type_int(mut ctx, args[0])? of
+      .Some(v) ->
+        let dec = v.to_decimal_str()
+        let sid = ctx.intern_label_utf8(dec)?
+        let s_ty = ctx.alloc_type_string(sid)?
+        case unify_prim_output(mut ctx, s_ty, args[1])? of
+          .None ->
+            let ev = make_prim_ev(mut ctx, class_con, "Prim.Int.ToString")?
+            return .PrimSolved { ev }
+          .Some(e) -> return .PrimTypeErr { err = move e }
+      .None -> return .PrimDeferred
+
+  .PrimNotApplicable
+
+-- =============================================================================
+-- `Data.Reflectable.Reflectable` (`Int`, `Symbol`, `Boolean`, `Ordering`)
+-- =============================================================================
+
+def lookup_data_ordering_type(
+  mut ctx : CheckCtx,
+  kenv : KindEnv,
+  deps : Vec (Shared ModuleInterface)
+) -> Option LocalTypeId
+  fails TypeError =
+  -- Check local `Data.Ordering` module first
+  if kenv.module_name == "Data.Ordering" then
+    let i : u64 = 0u64
+    while i < kenv.type_decls.len()
+      if kenv.type_decls[i].name == "Ordering" then
+        return .Some(ctx.alloc_type(TypeNode.TypeCon {
+          con = kenv.type_decls[i].con_ref,
+          kind = ctx.kind_type
+        })?)
+      i += 1u64
+  -- Check imported `Data.Ordering` in `deps`
+  case find_dep_iface(deps, "Data.Ordering") of
+    .Some(iface_ix) ->
+      case find_dep_con_node_by_name(deps, iface_ix, "Ordering") of
+        .Some(tid) ->
+          return .Some(ctx.alloc_foreign_con(iface_ix, tid, ctx.kind_type)?)
+        .None -> .None
+    .None -> .None
+
+def solve_reflectable(
+  mut ctx : CheckCtx,
+  kenv : KindEnv,
+  deps : Vec (Shared ModuleInterface),
+  class_con : TypeConRef,
+  val_ty : LocalTypeId,
+  out_ty : LocalTypeId
+) -> PrimSolveResult
+  fails TypeError =
+  let v = expand_synonym_head(mut ctx, val_ty, 0u32)?
+  case ctx.types[v.raw.to_u64()] of
+    .TypeLevelInt { int_id } ->
+      let n = ctx.type_ints[int_id.raw.to_u64()].clone()
+      if n.to_i32_checked() is .None then
+        return .PrimFailed {
+          code = .NoInstanceFound,
+          msg = "  Cannot reflect type-level Int ${n.to_decimal_str()} outside 32-bit Int range.\n"
+        }
+      case unify_prim_output(mut ctx, kenv.prim.t_int, out_ty)? of
+        .None ->
+          let ev = make_prim_ev(mut ctx, class_con, "Reflectable:Int:${n.to_decimal_str()}")?
+          .PrimSolved { ev }
+        .Some(e) -> .PrimTypeErr { err = move e }
+    .TypeLevelString { str_id } ->
+      case unify_prim_output(mut ctx, kenv.prim.t_string, out_ty)? of
+        .None ->
+          let escaped = ctx.ps_strings.escape_js_str(str_id)
+          let ev = make_prim_ev(mut ctx, class_con, "Reflectable:Symbol:${escaped}")?
+          .PrimSolved { ev }
+        .Some(e) -> .PrimTypeErr { err = move e }
+    .TypeCon { con = .LocalCon { name }, .. } ->
+      let cname : str = case ctx.syms.resolve(name) of
+        .Some(s) -> s.to_owned()
+        .None    -> ""
+      if cname == "Prim.Boolean.True" or cname == "Prim.Boolean.False" then
+        case unify_prim_output(mut ctx, kenv.prim.t_boolean, out_ty)? of
+          .None ->
+            let ev = make_prim_ev(mut ctx, class_con, "Reflectable:${cname}")?
+            return .PrimSolved { ev }
+          .Some(e) -> return .PrimTypeErr { err = move e }
+      if cname == "Prim.Ordering.LT" or cname == "Prim.Ordering.EQ" or cname == "Prim.Ordering.GT" then
+        case lookup_data_ordering_type(mut ctx, kenv, deps)? of
+          .Some(ord_ty) ->
+            case unify_prim_output(mut ctx, ord_ty, out_ty)? of
+              .None ->
+                let ev = make_prim_ev(mut ctx, class_con, "Reflectable:${cname}")?
+                return .PrimSolved { ev }
+              .Some(e) -> return .PrimTypeErr { err = move e }
+          .None ->
+            -- Fallback if `Data.Ordering` is not imported: allow `out_ty` if already concrete/meta.
+            let ev = make_prim_ev(mut ctx, class_con, "Reflectable:${cname}")?
+            return .PrimSolved { ev }
+      -- Not a built-in reflectable kind -> fall through to normal user instances!
+      .PrimNotApplicable
+    .Meta { .. } -> .PrimDeferred
+    .Skolem { .. } -> .PrimNotApplicable
+    _ -> .PrimNotApplicable

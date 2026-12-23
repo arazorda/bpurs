@@ -1,0 +1,1114 @@
+--- Role Inference, Explicit `type role` Validation, Constructor Visibility Tracking,
+--- and Dedicated Inert-Set `Coercible` Solver (PLAN.md §5.3 & §8).
+---
+--- Covers:
+--- - Role inference fixpoint (`Phantom < Representational < Nominal`), nominal default for
+---   `foreign import data`, nominal arguments under unknown higher-kinded constructors,
+---   explicit `type role` validation (`RoleMismatch`, `RoleDeclarationArityMismatch`,
+---   `DuplicateRoleDeclaration`).
+--- - Newtype constructor visibility across local declarations, explicit/open/qualified/hiding
+---   imports, and transitive re-exports — recording every coercion-used constructor in
+---   `env.coercion_used_ctors` so post-typecheck unused-import lint retains it!
+--- - Dedicated inert-set `Coercible` solver with separate given/wanted constraints,
+---   canonicalization, rewriting, reprocessing, higher-kinded partial constructors,
+---   nominal args under unknown constructors, representational decomposition, phantom args,
+---   recursive newtype cycle termination, and multiset row/record coercions.
+module bpurs_typecheck
+
+import bpurs_base (DiagBag, SymInterner)
+import bpurs_resolve (ResolvedModule)
+import bpurs_syntax (TypeRole)
+import std.sync (Shared)
+
+-- =============================================================================
+-- Role Lattice (`Phantom < Representational < Nominal`)
+-- =============================================================================
+
+@inline
+def role_rank(r : TypeRole) -> u8 =
+  case r of
+    .RolePhantom          -> 0u8
+    .RoleRepresentational -> 1u8
+    .RoleNominal          -> 2u8
+
+@inline
+pub def role_join(a, b : TypeRole) -> TypeRole =
+  if role_rank(a) >= role_rank(b) then a else b
+
+--- Role composition: how an `ambient` role applied to a parameter of role `param` behaves.
+--- `Nominal` demands nominal equality of the entire subterm, so `Nominal` dominates all!
+@inline
+pub def role_compose(ambient, param : TypeRole) -> TypeRole =
+  case ambient of
+    .RolePhantom          -> .RolePhantom
+    .RoleNominal          -> .RoleNominal
+    .RoleRepresentational -> param
+
+def role_to_str(r : TypeRole) -> str =
+  case r of
+    .RolePhantom          -> "phantom"
+    .RoleRepresentational -> "representational"
+    .RoleNominal          -> "nominal"
+
+-- =============================================================================
+-- Importing Dependency Type Roles, Newtype Inners & Constructor Visibility
+-- =============================================================================
+
+--- Check whether constructor `(orig_mod, type_name, ctor_name)` is visible in the current
+--- module via any import in `resolved.imports`, respecting `resolved.hidden_ctors`,
+--- qualified imports (`import M as Q`), `hiding` imports, and transitive re-exports!
+--- Returns `.Some(via_module)` if visible, `.None` if hidden/unavailable.
+pub def check_imported_ctor_visibility(
+  resolved : ResolvedModule,
+  deps : Vec (Shared ModuleInterface),
+  orig_mod : view str,
+  type_name : view str,
+  ctor_name : view str
+) -> Option str =
+  if orig_mod == resolved.module_name then
+    return .Some(resolved.module_name.clone())
+
+  let ii : u64 = 0u64
+  while ii < resolved.imports.len()
+    let imp = resolved.imports[ii]
+    case find_dep_iface(deps, imp.module_name) of
+      .Some(dep_ix) ->
+        let exported_by_imp : bool = deps[dep_ix.raw.to_u64()].with \mi ->
+          let found = false
+          let vi : u64 = 0u64
+          while vi < mi.arena.exported_ctor_vis.len()
+            let cv = mi.arena.exported_ctor_vis[vi]
+            if cv.parent_module == orig_mod and cv.parent_type == type_name and cv.ctor_name == ctor_name then
+              found = true
+              break
+            vi += 1u64
+          -- Fallback for manually constructed interfaces without `exported_ctor_vis`:
+          -- check `mi.arena.ctors` when `mi.module_name == orig_mod`.
+          if not found and mi.arena.exported_ctor_vis.is_empty() and mi.module_name == orig_mod then
+            let ci : u64 = 0u64
+            while ci < mi.arena.ctors.len()
+              let c = mi.arena.ctors[ci]
+              if mi.arena.strings[c.name_ix.raw.to_u64()] == ctor_name then
+                found = true
+                break
+              ci += 1u64
+          found
+        if exported_by_imp then
+          -- An open import (`not imp.has_list`) brings ALL exported ctors of `imp.module_name` into scope!
+          if not imp.has_list then
+            return .Some(imp.module_name.clone())
+          -- For selective / hiding imports, check whether `resolved.hidden_ctors` hid this ctor from `imp.module_name`.
+          let is_hidden = false
+          let hi : u64 = 0u64
+          while hi < resolved.hidden_ctors.len()
+            let hc = resolved.hidden_ctors[hi]
+            if hc.type_origin.module_name == orig_mod and hc.type_origin.name == type_name and hc.ctor_name == ctor_name and hc.from_module == imp.module_name then
+              is_hidden = true
+              break
+            hi += 1u64
+          if not is_hidden then
+            return .Some(imp.module_name.clone())
+      .None -> ()
+    ii += 1u64
+  .None
+
+--- Populate `kenv.imported_types` with roles, foreign flags, newtype inner representations,
+--- and constructor visibility for every type declaration in `deps`.
+pub def import_dep_type_infos(
+  resolved : ResolvedModule,
+  deps : Vec (Shared ModuleInterface),
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx
+) fails TypeError =
+  let di : u64 = 0u64
+  while di < deps.len()
+    let iface_ix = InterfaceIx(di.to_u32())
+    let (mod_name, n_tds) : (str, u64) = deps[di].with \mi -> (mi.module_name.clone(), mi.arena.type_decls.len())
+    let ti : u64 = 0u64
+    while ti < n_tds
+      let (tname, node_id, is_foreign, roles_vec, is_nt, ctor_name, nt_inner_opt) : (str, InterfaceTypeId, bool, Vec TypeRole, bool, str, Option PromotedNewtypeInner) =
+        deps[di].with \mi ->
+          let td = mi.arena.type_decls[ti]
+          let tn = mi.arena.strings[td.name_ix.raw.to_u64()].clone()
+          let nid = if ti < mi.arena.type_decl_nodes.len() then
+            InterfaceTypeId(mi.arena.type_decl_nodes[ti].raw)
+          else
+            InterfaceTypeId(ti.to_u32())
+          let is_f = if ti < mi.arena.type_decl_is_foreign.len() then mi.arena.type_decl_is_foreign[ti] else false
+          let rv : Vec TypeRole = Vec.new()
+          if ti < mi.arena.type_decl_roles.len() then
+            let rr = mi.arena.type_decl_roles[ti]
+            let ri : u32 = 0u32
+            while ri < rr.len
+              rv.push(mi.arena.type_role_pool[rr.start.to_u64() + ri.to_u64()])
+              ri += 1u32
+          let is_n = false
+          let cn = ""
+          if td.ctors.len == 1u32 then
+            let c = mi.arena.ctors[td.ctors.start.to_u64()]
+            if c.is_newtype then
+              is_n = true
+              cn = mi.arena.strings[c.name_ix.raw.to_u64()].clone()
+          let nti : Option PromotedNewtypeInner = if ti < mi.arena.type_decl_newtype_inner.len() then mi.arena.type_decl_newtype_inner[ti] else Option.None @PromotedNewtypeInner
+          (move tn, nid, is_f, move rv, is_n, move cn, nti)
+
+      let con_ref = TypeConRef.ForeignType { iface = iface_ix, ty = node_id }
+      let (vis, via) : (bool, str) = if is_nt then
+        case check_imported_ctor_visibility(resolved, deps, mod_name, tname, ctor_name) of
+          .Some(vm) -> (true, move vm)
+          .None     -> (false, "")
+      else
+        (false, "")
+
+      let nt_params : Vec SynParam = Vec.new()
+      let nt_inner : Option LocalTypeId = .None
+      case nt_inner_opt of
+        .Some(pni) ->
+          let p_params : Vec PromotedSynParam = deps[di].with \mi ->
+            let out : Vec PromotedSynParam = Vec.with_capacity @PromotedSynParam(pni.params.len.to_u64())
+            let pi : u32 = 0u32
+            while pi < pni.params.len
+              out.push(mi.arena.syn_param_pool[pni.params.start.to_u64() + pi.to_u64()])
+              pi += 1u32
+            move out
+          let remap : Vec BinderRemap = Vec.with_capacity @BinderRemap(p_params.len())
+          let pi : u64 = 0u64
+          while pi < p_params.len()
+            let p = p_params[pi]
+            let pname = ctx.intern_sym(deps[di].with \mi -> mi.arena.strings[p.name_ix.raw.to_u64()].clone())?
+            let pk = import_promoted_type_with_remap(deps, iface_ix, p.kind, mut remap, mut ctx)?
+            let (nb, nbv) = ctx.fresh_binder(pname, pk, .Invisible)?
+            remap.push(BinderRemap { old_id = p.binder, new_ty = nbv })
+            nt_params.push(SynParam { binder = nb, name = pname, kind = pk })
+            pi += 1u64
+          let l_inner = import_promoted_type_with_remap(deps, iface_ix, pni.inner, mut remap, mut ctx)?
+          nt_inner = .Some(l_inner)
+        .None -> ()
+
+      kenv.imported_types.push(ImportedTypeInfo {
+        module_name = mod_name.clone(),
+        name = move tname,
+        con_ref,
+        is_newtype = is_nt,
+        is_foreign,
+        ctor_name = move ctor_name,
+        ctor_visible = vis,
+        via_module = move via,
+        roles = move roles_vec,
+        nt_params = move nt_params,
+        nt_inner
+      })
+      ti += 1u64
+    di += 1u64
+
+-- =============================================================================
+-- Role Lookup & Role Inference + `type role` Declaration Validation
+-- =============================================================================
+
+--- Look up the effective role list for any `TypeConRef` (`Prim.*`, local, or imported).
+pub def lookup_con_roles(kenv : KindEnv, con : TypeConRef) -> Vec TypeRole =
+  -- 1. Built-in `Prim` roles
+  if con == kenv.prim.con_function then
+    return [.RoleRepresentational, .RoleRepresentational]
+  if con == kenv.prim.con_array or con == kenv.prim.con_record then
+    return [.RoleRepresentational]
+  if con == kenv.prim.con_int or con == kenv.prim.con_number or con == kenv.prim.con_string or con == kenv.prim.con_char or con == kenv.prim.con_boolean then
+    return Vec.new()
+  -- 2. Local type declarations
+  let i : u64 = 0u64
+  while i < kenv.type_decls.len()
+    if kenv.type_decls[i].con_ref == con then
+      return kenv.type_decls[i].roles.clone()
+    i += 1u64
+  -- 3. Imported type declarations
+  let j : u64 = 0u64
+  while j < kenv.imported_types.len()
+    if kenv.imported_types[j].con_ref == con then
+      return kenv.imported_types[j].roles.clone()
+    j += 1u64
+  Vec.new()
+
+--- Count the number of type parameters from a declaration's kind `forall ks. k1 -> ... -> kn -> Type`.
+def count_kind_arity(ctx : CheckCtx, kind_ty : LocalTypeId) -> u64 =
+  let cur = ctx.deref_readonly(kind_ty)
+  let steps : u32 = 0u32
+  while steps < ctx.depth_limit
+    case ctx.types[cur.raw.to_u64()] of
+      .Forall { body, .. } ->
+        cur = ctx.deref_readonly(body)
+        steps += 1u32
+      _ -> break
+  let arity : u64 = 0u64
+  while steps < ctx.depth_limit
+    case ctx.types[cur.raw.to_u64()] of
+      .KindFun { cod, .. } ->
+        arity += 1u64
+        cur = ctx.deref_readonly(cod)
+        steps += 1u32
+      _ -> break
+  arity
+
+--- Infer roles for all local `data`, `newtype`, and `foreign import data` declarations via
+--- fixpoint iteration, then validate all explicit `ResDeclTypeRole` declarations!
+pub def infer_and_check_roles(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) fails TypeError =
+  -- 1. Initialize roles: `RolePhantom` for `data`/`newtype`, `RoleNominal` for `foreign import data`.
+  let i : u64 = 0u64
+  while i < kenv.type_decls.len()
+    if not kenv.type_decls[i].is_synonym and not kenv.type_decls[i].is_class then
+      let arity = if kenv.type_decls[i].is_foreign then
+        count_kind_arity(ctx, kenv.type_decls[i].kind)
+      else
+        kenv.type_decls[i].param_binders.len()
+      let init_role : TypeRole = if kenv.type_decls[i].is_foreign then .RoleNominal else .RolePhantom
+      let rv : Vec TypeRole = Vec.with_capacity @TypeRole(arity)
+      let k : u64 = 0u64
+      while k < arity
+        rv.push(init_role)
+        k += 1u64
+      kenv.type_decls[i].roles = move rv
+    i += 1u64
+
+  -- 2. Apply explicit `type role` declarations on `foreign import data` BEFORE fixpoint so
+  --    local `data` types referencing a foreign type see its declared role!
+  let di : u64 = 0u64
+  while di < resolved.decls.len()
+    case resolved.decls[di] of
+      .ResDeclTypeRole { name, roles, .. } ->
+        let tname = res_sym_str(syms, name)
+        let ti : u64 = 0u64
+        while ti < kenv.type_decls.len()
+          if kenv.type_decls[ti].name == tname and kenv.type_decls[ti].is_foreign then
+            if roles.len() == kenv.type_decls[ti].roles.len() then
+              kenv.type_decls[ti].roles = roles.clone()
+            break
+          ti += 1u64
+      _ -> ()
+    di += 1u64
+
+  -- 3. Fixpoint role inference across all local `data` & `newtype` declarations!
+  let max_iters : u32 = 64u32
+  let iter : u32 = 0u32
+  while iter < max_iters
+    let changed = false
+    let ti : u64 = 0u64
+    while ti < kenv.type_decls.len()
+      if not kenv.type_decls[ti].is_synonym and not kenv.type_decls[ti].is_class and not kenv.type_decls[ti].is_foreign then
+        let params = kenv.type_decls[ti].param_binders.clone()
+        let cur_roles = kenv.type_decls[ti].roles.clone()
+        let cfi : u64 = 0u64
+        while cfi < kenv.type_decls[ti].ctor_fields.len()
+          let fi : u64 = 0u64
+          while fi < kenv.type_decls[ti].ctor_fields[cfi].len()
+            let fty = kenv.type_decls[ti].ctor_fields[cfi][fi]
+            walk_type_for_roles(kenv, mut ctx, fty, .RoleRepresentational, params.view_of(), mut cur_roles, 0u32)?
+            fi += 1u64
+          cfi += 1u64
+        let ri : u64 = 0u64
+        while ri < cur_roles.len()
+          if cur_roles[ri] != kenv.type_decls[ti].roles[ri] then
+            kenv.type_decls[ti].roles[ri] = cur_roles[ri]
+            changed = true
+          ri += 1u64
+      ti += 1u64
+    if not changed then break
+    iter += 1u32
+
+  -- 4. Validate ALL explicit `ResDeclTypeRole` declarations (`DuplicateRoleDeclaration`,
+  --    `RoleDeclarationArityMismatch`, `RoleMismatch`).
+  let seen_role_decls : Vec str = Vec.new()
+  let rdi : u64 = 0u64
+  while rdi < resolved.decls.len()
+    case resolved.decls[rdi] of
+      .ResDeclTypeRole { name, roles, span } ->
+        let tname = res_sym_str(syms, name)
+        -- Duplicate check
+        let dup = false
+        let si : u64 = 0u64
+        while si < seen_role_decls.len()
+          if seen_role_decls[si] == tname then
+            dup = true
+            break
+          si += 1u64
+        if dup then
+          emit_tc_error(
+            kenv,
+            .Custom("DuplicateRoleDeclaration"),
+            span,
+            "  Duplicate role declaration for ${tname}.\n",
+            mut diags
+          )
+        else
+          seen_role_decls.push(tname.clone())
+          let found_ix : Option u64 = .None
+          let ti : u64 = 0u64
+          while ti < kenv.type_decls.len()
+            if kenv.type_decls[ti].name == tname and not kenv.type_decls[ti].is_synonym and not kenv.type_decls[ti].is_class then
+              found_ix = .Some(ti)
+              break
+            ti += 1u64
+          case found_ix of
+            .None ->
+              emit_tc_error(
+                kenv,
+                .Custom("UnsupportedRoleDeclaration"),
+                span,
+                "  Role declaration for ${tname} is not supported (type not declared as data/newtype/foreign data in this module).\n",
+                mut diags
+              )
+            .Some(ti) ->
+              let expected_len = kenv.type_decls[ti].roles.len()
+              if roles.len() != expected_len then
+                emit_tc_error(
+                  kenv,
+                  .Custom("RoleDeclarationArityMismatch"),
+                  span,
+                  "  The type ${tname} expects ${expected_len} argument(s) but its role declaration lists ${roles.len()} role(s).\n",
+                  mut diags
+                )
+              else if kenv.type_decls[ti].is_foreign then
+                kenv.type_decls[ti].roles = roles.clone()
+              else
+                -- For `data` / `newtype`: declared role MUST be >= inferred role (`Phantom < Rep < Nom`)!
+                let ok_all = true
+                let ri : u64 = 0u64
+                while ri < expected_len
+                  let inf_r = kenv.type_decls[ti].roles[ri]
+                  let dec_r = roles[ri]
+                  if role_rank(dec_r) < role_rank(inf_r) then
+                    ok_all = false
+                    emit_tc_error(
+                      kenv,
+                      .Custom("RoleMismatch"),
+                      span,
+                      "  Role mismatch for type ${tname} parameter #${ri}: annotation says ${role_to_str(dec_r)} but ${role_to_str(inf_r)} is required.\n",
+                      mut diags
+                    )
+                  ri += 1u64
+                if ok_all then
+                  kenv.type_decls[ti].roles = roles.clone()
+      _ -> ()
+    rdi += 1u64
+
+def walk_type_for_roles(
+  kenv : KindEnv,
+  mut ctx : CheckCtx,
+  ty : LocalTypeId,
+  ambient : TypeRole,
+  params : [SynParam],
+  mut roles : Vec TypeRole,
+  depth : u32
+) fails TypeError =
+  if depth >= ctx.depth_limit then return
+  if ambient == .RolePhantom then return
+  let r = expand_synonym_head(mut ctx, ty, depth)?
+  case ctx.types[r.raw.to_u64()] of
+    .BoundVar { id, .. } ->
+      let i : u64 = 0u64
+      while i < params.len
+        if params[i].binder == id then
+          roles[i] = role_join(roles[i], ambient)
+          return
+        i += 1u64
+    .Fun { dom, cod } ->
+      walk_type_for_roles(kenv, mut ctx, dom, ambient, params, mut roles, depth + 1u32)?
+      walk_type_for_roles(kenv, mut ctx, cod, ambient, params, mut roles, depth + 1u32)?
+    .Row { row_id } ->
+      walk_row_for_roles(kenv, mut ctx, row_id, ambient, params, mut roles, depth + 1u32)?
+    .Record { row_id } ->
+      walk_row_for_roles(kenv, mut ctx, row_id, ambient, params, mut roles, depth + 1u32)?
+    .Forall { body, .. } ->
+      walk_type_for_roles(kenv, mut ctx, body, ambient, params, mut roles, depth + 1u32)?
+    .Constrained { body, .. } ->
+      walk_type_for_roles(kenv, mut ctx, body, ambient, params, mut roles, depth + 1u32)?
+    .TypeApp { .. } ->
+      -- Unwind spine `head a0 ... a_{m-1}`
+      let (head, args) = unwind_type_app_spine(mut ctx, r)?
+      case ctx.types[head.raw.to_u64()] of
+        .TypeCon { con, .. } ->
+          let con_roles = lookup_con_roles(kenv, con)
+          let ai : u64 = 0u64
+          while ai < args.len()
+            let pr : TypeRole = if ai < con_roles.len() then con_roles[ai] else .RoleNominal
+            let child_role = role_compose(ambient, pr)
+            walk_type_for_roles(kenv, mut ctx, args[ai], child_role, params, mut roles, depth + 1u32)?
+            ai += 1u64
+        _ ->
+          -- Unknown higher-kinded constructor (`f a`): `f` gets `ambient`, ALL args get `RoleNominal`!
+          walk_type_for_roles(kenv, mut ctx, head, ambient, params, mut roles, depth + 1u32)?
+          let ai : u64 = 0u64
+          while ai < args.len()
+            walk_type_for_roles(kenv, mut ctx, args[ai], .RoleNominal, params, mut roles, depth + 1u32)?
+            ai += 1u64
+    .KindApp { func, .. } ->
+      walk_type_for_roles(kenv, mut ctx, func, ambient, params, mut roles, depth + 1u32)?
+    _ -> ()
+
+def walk_row_for_roles(
+  kenv : KindEnv,
+  mut ctx : CheckCtx,
+  rid : RowId,
+  ambient : TypeRole,
+  params : [SynParam],
+  mut roles : Vec TypeRole,
+  depth : u32
+) fails TypeError =
+  let norm = normalize_row_id(mut ctx, rid, depth + 1u32)?
+  let i : u64 = 0u64
+  while i < norm.fields.len()
+    walk_type_for_roles(kenv, mut ctx, norm.fields[i].ty, ambient, params, mut roles, depth + 1u32)?
+    i += 1u64
+  case norm.tail of
+    .Closed        -> ()
+    .Open { tail } -> walk_type_for_roles(kenv, mut ctx, tail, ambient, params, mut roles, depth + 1u32)?
+
+pub def unwind_type_app_spine(mut ctx : CheckCtx, root : LocalTypeId) -> (LocalTypeId, Vec LocalTypeId)
+  fails TypeError =
+  let head = expand_synonym_head(mut ctx, root, 0u32)?
+  let rev : Vec LocalTypeId = Vec.new()
+  let steps : u32 = 0u32
+  while steps < ctx.depth_limit
+    let h = expand_synonym_head(mut ctx, head, 0u32)?
+    case ctx.types[h.raw.to_u64()] of
+      .TypeApp { func, arg } ->
+        rev.push(arg)
+        head = func
+        steps += 1u32
+      _ ->
+        head = h
+        break
+  let args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(rev.len())
+  let i = rev.len()
+  while i > 0u64
+    i -= 1u64
+    args.push(rev[i])
+  (head, move args)
+
+-- =============================================================================
+-- Newtype Lookup & Unwrapping (Local + Imported with Constructor Visibility!)
+-- =============================================================================
+
+pub record NewtypeUnwrapResult
+  pub inner_ty    : LocalTypeId
+  pub type_module : str
+  pub type_name   : str
+  pub ctor_name   : str
+  pub via_module  : str
+
+--- Attempt to unwrap a saturated newtype application `N a1 ... ak` if AND ONLY IF its
+--- constructor is visible in the current module!
+pub def try_unwrap_visible_newtype(
+  kenv : KindEnv,
+  mut ctx : CheckCtx,
+  ty : LocalTypeId
+) -> Option NewtypeUnwrapResult
+  fails TypeError =
+  let (head, args) = unwind_type_app_spine(mut ctx, ty)?
+  let con = case ctx.types[head.raw.to_u64()] of
+    .TypeCon { con = c, .. } -> c
+    _ -> return .None
+
+  -- 1. Check local newtypes (constructor is ALWAYS visible in defining module!)
+  let i : u64 = 0u64
+  while i < kenv.type_decls.len()
+    let td = kenv.type_decls[i]
+    if td.con_ref == con and td.is_newtype then
+      case td.newtype_inner of
+        .Some(raw_inner) ->
+          if args.len() == td.param_binders.len() then
+            let bs : Vec BinderId = Vec.with_capacity @BinderId(td.param_binders.len())
+            let bi : u64 = 0u64
+            while bi < td.param_binders.len()
+              bs.push(td.param_binders[bi].binder)
+              bi += 1u64
+            let inst = subst_many(mut ctx, raw_inner, bs.view_of(), args.view_of(), 0u32)?
+            let cname = if not td.ctors.is_empty() then td.ctors[0].name.clone() else td.name.clone()
+            return .Some(NewtypeUnwrapResult {
+              inner_ty = inst,
+              type_module = kenv.module_name.clone(),
+              type_name = td.name.clone(),
+              ctor_name = move cname,
+              via_module = kenv.module_name.clone()
+            })
+        .None -> ()
+      return .None
+    i += 1u64
+
+  -- 2. Check imported newtypes (strictly gated on `ctor_visible`!)
+  let j : u64 = 0u64
+  while j < kenv.imported_types.len()
+    let it = kenv.imported_types[j]
+    if it.con_ref == con and it.is_newtype then
+      if not it.ctor_visible then return .None
+      case it.nt_inner of
+        .Some(raw_inner) ->
+          if args.len() == it.nt_params.len() then
+            let bs : Vec BinderId = Vec.with_capacity @BinderId(it.nt_params.len())
+            let bi : u64 = 0u64
+            while bi < it.nt_params.len()
+              bs.push(it.nt_params[bi].binder)
+              bi += 1u64
+            let inst = subst_many(mut ctx, raw_inner, bs.view_of(), args.view_of(), 0u32)?
+            return .Some(NewtypeUnwrapResult {
+              inner_ty = inst,
+              type_module = it.module_name.clone(),
+              type_name = it.name.clone(),
+              ctor_name = it.ctor_name.clone(),
+              via_module = it.via_module.clone()
+            })
+        .None -> ()
+      return .None
+    j += 1u64
+  .None
+
+def record_coercion_used_ctor(mut used : Vec CoercionUsedCtor, u : NewtypeUnwrapResult) =
+  let i : u64 = 0u64
+  while i < used.len()
+    if used[i].type_module == u.type_module and used[i].type_name == u.type_name and used[i].ctor_name == u.ctor_name then
+      return
+    i += 1u64
+  used.push(CoercionUsedCtor {
+    type_module = u.type_module.clone(),
+    type_name = u.type_name.clone(),
+    ctor_name = u.ctor_name.clone(),
+    via_module = u.via_module.clone()
+  })
+
+-- =============================================================================
+-- Dedicated Inert-Set `Coercible` Solver (Separate Givens/Wanteds + Rewriting)
+-- =============================================================================
+
+pub data CoercibleOutcome
+  = CoercibleSolved { ev : EvidenceId }
+  | CoercibleDeferred
+  | CoercibleFailed { msg : str }
+  | CoercibleBudgetExceeded
+  deriving Eq
+
+record CoercibleEq
+  lhs : LocalTypeId
+  rhs : LocalTypeId
+  deriving Copy, Eq
+
+record CoercibleWork
+  lhs        : LocalTypeId
+  rhs        : LocalTypeId
+  unwraps    : u32
+  seen_start : u32
+  seen_len   : u32
+  deriving Copy
+
+--- Structural non-mutating equality of two dereferenced types (used for reflexivity & inert matching).
+pub def types_struct_eq(mut ctx : CheckCtx, a_raw, b_raw : LocalTypeId, depth : u32) -> bool
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let a = expand_synonym_head(mut ctx, a_raw, depth + 1u32)?
+  let b = expand_synonym_head(mut ctx, b_raw, depth + 1u32)?
+  if a == b then return true
+  let na = ctx.types[a.raw.to_u64()]
+  let nb = ctx.types[b.raw.to_u64()]
+  case (na, nb) of
+    (.Meta { id = ma }, .Meta { id = mb }) -> ma == mb
+    (.Skolem { id = sa, .. }, .Skolem { id = sb, .. }) -> sa == sb
+    (.BoundVar { id = ba, .. }, .BoundVar { id = bb, .. }) -> ba == bb
+    (.TypeCon { con = ca, .. }, .TypeCon { con = cb, .. }) -> ca == cb
+    (.TypeLevelString { str_id = sa }, .TypeLevelString { str_id = sb }) -> sa == sb
+    (.TypeLevelInt { int_id = ia }, .TypeLevelInt { int_id = ib }) ->
+      ctx.type_ints[ia.raw.to_u64()].eq(ctx.type_ints[ib.raw.to_u64()])
+    (.TypeApp { func = fa, arg = aa }, .TypeApp { func = fb, arg = ab }) ->
+      types_struct_eq(mut ctx, fa, fb, depth + 1u32)? and types_struct_eq(mut ctx, aa, ab, depth + 1u32)?
+    (.KindApp { func = fa, kind_arg = ka }, .KindApp { func = fb, kind_arg = kb }) ->
+      types_struct_eq(mut ctx, fa, fb, depth + 1u32)? and types_struct_eq(mut ctx, ka, kb, depth + 1u32)?
+    (.Fun { dom = da, cod = ca }, .Fun { dom = db, cod = cb }) ->
+      types_struct_eq(mut ctx, da, db, depth + 1u32)? and types_struct_eq(mut ctx, ca, cb, depth + 1u32)?
+    (.Row { row_id = ra }, .Row { row_id = rb }) ->
+      rows_struct_eq(mut ctx, ra, rb, depth + 1u32)?
+    (.Record { row_id = ra }, .Record { row_id = rb }) ->
+      rows_struct_eq(mut ctx, ra, rb, depth + 1u32)?
+    (.KindType, .KindType) -> true
+    (.KindRow, .KindRow) -> true
+    (.KindSymbol, .KindSymbol) -> true
+    (.KindInt, .KindInt) -> true
+    (.KindConstraint, .KindConstraint) -> true
+    (.KindFun { dom = da, cod = ca }, .KindFun { dom = db, cod = cb }) ->
+      types_struct_eq(mut ctx, da, db, depth + 1u32)? and types_struct_eq(mut ctx, ca, cb, depth + 1u32)?
+    _ -> false
+
+def rows_struct_eq(mut ctx : CheckCtx, ra, rb : RowId, depth : u32) -> bool
+  fails TypeError =
+  let na = normalize_row_id(mut ctx, ra, depth + 1u32)?
+  let nb = normalize_row_id(mut ctx, rb, depth + 1u32)?
+  if na.fields.len() != nb.fields.len() then return false
+  let i : u64 = 0u64
+  while i < na.fields.len()
+    if ctx.ps_strings.cmp_utf16(na.fields[i].label, nb.fields[i].label) != .Equal then return false
+    if not types_struct_eq(mut ctx, na.fields[i].ty, nb.fields[i].ty, depth + 1u32)? then return false
+    i += 1u64
+  case (na.tail, nb.tail) of
+    (.Closed, .Closed) -> true
+    (.Open { tail = ta }, .Open { tail = tb }) -> types_struct_eq(mut ctx, ta, tb, depth + 1u32)?
+    _ -> false
+
+def type_contains_meta(mut ctx : CheckCtx, ty : LocalTypeId, depth : u32) -> bool
+  fails TypeError =
+  if depth >= ctx.depth_limit then return false
+  let r = expand_synonym_head(mut ctx, ty, depth + 1u32)?
+  case ctx.types[r.raw.to_u64()] of
+    .Meta { .. } -> true
+    .TypeApp { func, arg } ->
+      type_contains_meta(mut ctx, func, depth + 1u32)? or type_contains_meta(mut ctx, arg, depth + 1u32)?
+    .KindApp { func, kind_arg } ->
+      type_contains_meta(mut ctx, func, depth + 1u32)? or type_contains_meta(mut ctx, kind_arg, depth + 1u32)?
+    .Fun { dom, cod } ->
+      type_contains_meta(mut ctx, dom, depth + 1u32)? or type_contains_meta(mut ctx, cod, depth + 1u32)?
+    .Row { row_id } -> row_contains_meta(mut ctx, row_id, depth + 1u32)?
+    .Record { row_id } -> row_contains_meta(mut ctx, row_id, depth + 1u32)?
+    .Forall { body, .. } -> type_contains_meta(mut ctx, body, depth + 1u32)?
+    .Constrained { body, .. } -> type_contains_meta(mut ctx, body, depth + 1u32)?
+    _ -> false
+
+def row_contains_meta(mut ctx : CheckCtx, rid : RowId, depth : u32) -> bool
+  fails TypeError =
+  let n = normalize_row_id(mut ctx, rid, depth + 1u32)?
+  let i : u64 = 0u64
+  while i < n.fields.len()
+    if type_contains_meta(mut ctx, n.fields[i].ty, depth + 1u32)? then return true
+    i += 1u64
+  case n.tail of
+    .Closed        -> false
+    .Open { tail } -> type_contains_meta(mut ctx, tail, depth + 1u32)?
+
+def is_coercible_class_con(ctx : CheckCtx, kenv : KindEnv, con : TypeConRef) -> bool =
+  case resolve_class_qual_name(ctx, kenv, con) of
+    .Some((m, n)) -> m == "Prim.Coerce" and n == "Coercible"
+    .None         -> false
+
+--- Build the canonical inert set of given `Coercible` equations from `env.givens`,
+--- decomposing given equalities (e.g. `Coercible (Maybe a) (Maybe b)` -> `Coercible a b`)
+--- and unwrapping visible newtypes on givens so rewriting is complete!
+def build_given_coercible_inert(
+  kenv : KindEnv,
+  givens : Vec GivenConstraint,
+  mut ctx : CheckCtx,
+  mut used_ctors : Vec CoercionUsedCtor
+) -> Vec CoercibleEq
+  fails TypeError =
+  let work : Vec CoercibleEq = Vec.new()
+  let gi : u64 = 0u64
+  while gi < givens.len()
+    let g = givens[gi]
+    if is_coercible_class_con(ctx, kenv, g.class_con) and g.args.len() == 2u64 then
+      work.push(CoercibleEq { lhs = g.args[0], rhs = g.args[1] })
+    gi += 1u64
+
+  let inert : Vec CoercibleEq = Vec.new()
+  let steps : u64 = 0u64
+  let max_given_steps : u64 = 1024u64
+  while not work.is_empty() and steps < max_given_steps
+    steps += 1u64
+    let top = work.len() - 1u64
+    let item = work[top]
+    work.truncate(top)
+    let lhs = expand_synonym_head(mut ctx, item.lhs, 0u32)?
+    let rhs = expand_synonym_head(mut ctx, item.rhs, 0u32)?
+    if types_struct_eq(mut ctx, lhs, rhs, 0u32)? then continue
+
+    -- Unwrap visible newtypes on givens (1 step at a time, guarded by inert dedup).
+    case try_unwrap_visible_newtype(kenv, mut ctx, lhs)? of
+      .Some(u) ->
+        if not types_struct_eq(mut ctx, u.inner_ty, lhs, 0u32)? then
+          record_coercion_used_ctor(mut used_ctors, u)
+          work.push(CoercibleEq { lhs = u.inner_ty, rhs })
+          continue
+      .None -> ()
+    case try_unwrap_visible_newtype(kenv, mut ctx, rhs)? of
+      .Some(u) ->
+        if not types_struct_eq(mut ctx, u.inner_ty, rhs, 0u32)? then
+          record_coercion_used_ctor(mut used_ctors, u)
+          work.push(CoercibleEq { lhs, rhs = u.inner_ty })
+          continue
+      .None -> ()
+
+    -- Decompose identical constructors on givens (e.g. `Coercible (Array a) (Array b)` -> `Coercible a b`).
+    let (hl, al) = unwind_type_app_spine(mut ctx, lhs)?
+    let (hr, ar) = unwind_type_app_spine(mut ctx, rhs)?
+    if types_struct_eq(mut ctx, hl, hr, 0u32)? and al.len() == ar.len() and not al.is_empty() then
+      case ctx.types[hl.raw.to_u64()] of
+        .TypeCon { con, .. } ->
+          let roles = lookup_con_roles(kenv, con)
+          let ai : u64 = 0u64
+          while ai < al.len()
+            let r : TypeRole = if ai < roles.len() then roles[ai] else .RoleNominal
+            if r == .RoleRepresentational then
+              work.push(CoercibleEq { lhs = al[ai], rhs = ar[ai] })
+            ai += 1u64
+          continue
+        _ -> ()
+
+    -- Orient canonically (skolem on LHS if possible) and insert into `inert` if not duplicate.
+    let (ol, or_t) = orient_coercible_eq(ctx, lhs, rhs)
+    let exists = false
+    let ii : u64 = 0u64
+    while ii < inert.len()
+      if types_struct_eq(mut ctx, inert[ii].lhs, ol, 0u32)? and types_struct_eq(mut ctx, inert[ii].rhs, or_t, 0u32)? then
+        exists = true
+        break
+      ii += 1u64
+    if not exists then
+      inert.push(CoercibleEq { lhs = ol, rhs = or_t })
+  move inert
+
+def orient_coercible_eq(ctx : CheckCtx, lhs, rhs : LocalTypeId) -> (LocalTypeId, LocalTypeId) =
+  let nl = ctx.types[lhs.raw.to_u64()]
+  let nr = ctx.types[rhs.raw.to_u64()]
+  case (nl, nr) of
+    (.Skolem { id = sl, .. }, .Skolem { id = sr, .. }) ->
+      if sl.raw <= sr.raw then (lhs, rhs) else (rhs, lhs)
+    (.Skolem { .. }, _) -> (lhs, rhs)
+    (_, .Skolem { .. }) -> (rhs, lhs)
+    _ -> (lhs, rhs)
+
+def given_inert_matches(
+  mut ctx : CheckCtx,
+  inert : Vec CoercibleEq,
+  lhs : LocalTypeId,
+  rhs : LocalTypeId
+) -> bool
+  fails TypeError =
+  let i : u64 = 0u64
+  while i < inert.len()
+    let g = inert[i]
+    if (types_struct_eq(mut ctx, g.lhs, lhs, 0u32)? and types_struct_eq(mut ctx, g.rhs, rhs, 0u32)?)
+      or (types_struct_eq(mut ctx, g.lhs, rhs, 0u32)? and types_struct_eq(mut ctx, g.rhs, lhs, 0u32)?) then
+      return true
+    i += 1u64
+  false
+
+--- Rewrite `ty` once using `given_inert` (oriented `g.lhs -> g.rhs`) if `ty == g.lhs`.
+def rewrite_by_given_inert(
+  mut ctx : CheckCtx,
+  inert : Vec CoercibleEq,
+  ty : LocalTypeId
+) -> Option LocalTypeId
+  fails TypeError =
+  let i : u64 = 0u64
+  while i < inert.len()
+    if types_struct_eq(mut ctx, inert[i].lhs, ty, 0u32)? then
+      return .Some(inert[i].rhs)
+    i += 1u64
+  .None
+
+def is_rigid_non_var(ctx : CheckCtx, ty : LocalTypeId) -> bool =
+  case ctx.types[ty.raw.to_u64()] of
+    .TypeCon { .. } -> true
+    .Fun { .. } -> true
+    .Row { .. } -> true
+    .Record { .. } -> true
+    .TypeLevelString { .. } -> true
+    .TypeLevelInt { .. } -> true
+    _ -> false
+
+def seen_pair_contains(
+  mut ctx : CheckCtx,
+  seen_pool : Vec CoercibleEq,
+  start : u32,
+  len : u32,
+  lhs : LocalTypeId,
+  rhs : LocalTypeId
+) -> bool
+  fails TypeError =
+  let i : u32 = 0u32
+  while i < len
+    let p = seen_pool[start.to_u64() + i.to_u64()]
+    if types_struct_eq(mut ctx, p.lhs, lhs, 0u32)? and types_struct_eq(mut ctx, p.rhs, rhs, 0u32)? then
+      return true
+    i += 1u32
+  false
+
+--- Solve a single wanted `Prim.Coerce.Coercible lhs rhs` constraint using the dedicated
+--- inert-set algorithm (canonicalization, given rewriting, decomposition, visible newtype
+--- unwrapping with cycle termination, and reprocessing upon nominal unifications!).
+pub def solve_coercible_constraint(
+  kenv : KindEnv,
+  givens : Vec GivenConstraint,
+  mut ctx : CheckCtx,
+  class_con : TypeConRef,
+  lhs_init : LocalTypeId,
+  rhs_init : LocalTypeId,
+  mut used_ctors : Vec CoercionUsedCtor,
+  max_steps : u64 = 4096u64
+) -> CoercibleOutcome
+  fails TypeError =
+  let snap = ctx.snapshot()?
+  let given_inert = build_given_coercible_inert(kenv, givens, mut ctx, mut used_ctors)?
+
+  let seen_pool : Vec CoercibleEq = Vec.new()
+  let work : Vec CoercibleWork = [CoercibleWork {
+    lhs = lhs_init,
+    rhs = rhs_init,
+    unwraps = 0u32,
+    seen_start = 0u32,
+    seen_len = 0u32
+  }]
+  let wanted_inert : Vec CoercibleWork = Vec.new()
+  let steps : u64 = 0u64
+  let made_unification = false
+
+  loop
+    while not work.is_empty()
+      if steps >= max_steps then
+        ctx.rollback(snap)
+        return .CoercibleBudgetExceeded
+      steps += 1u64
+      let top = work.len() - 1u64
+      let item = work[top]
+      work.truncate(top)
+
+      let lhs = expand_synonym_head(mut ctx, item.lhs, 0u32)?
+      let rhs = expand_synonym_head(mut ctx, item.rhs, 0u32)?
+
+      -- 1. Reflexivity
+      if types_struct_eq(mut ctx, lhs, rhs, 0u32)? then continue
+
+      -- 2. Direct match against `given_inert` (either direction!)
+      if given_inert_matches(mut ctx, given_inert, lhs, rhs)? then continue
+
+      -- 3. Rewrite LHS or RHS using `given_inert`
+      case rewrite_by_given_inert(mut ctx, given_inert, lhs)? of
+        .Some(nl) ->
+          if not seen_pair_contains(mut ctx, seen_pool, item.seen_start, item.seen_len, nl, rhs)? then
+            let (ns, nl_len) = extend_seen(mut seen_pool, item.seen_start, item.seen_len, lhs, rhs)
+            work.push(CoercibleWork { lhs = nl, rhs, unwraps = item.unwraps, seen_start = ns, seen_len = nl_len })
+            continue
+        .None -> ()
+      case rewrite_by_given_inert(mut ctx, given_inert, rhs)? of
+        .Some(nr) ->
+          if not seen_pair_contains(mut ctx, seen_pool, item.seen_start, item.seen_len, lhs, nr)? then
+            let (ns, nl_len) = extend_seen(mut seen_pool, item.seen_start, item.seen_len, lhs, rhs)
+            work.push(CoercibleWork { lhs, rhs = nr, unwraps = item.unwraps, seen_start = ns, seen_len = nl_len })
+            continue
+        .None -> ()
+
+      -- 4. Visible Newtype Unwrapping (with recursive newtype cycle termination!)
+      let max_unwraps : u32 = 32u32
+      let unwrapped = false
+      if item.unwraps < max_unwraps and not seen_pair_contains(mut ctx, seen_pool, item.seen_start, item.seen_len, lhs, rhs)? then
+        case try_unwrap_visible_newtype(kenv, mut ctx, lhs)? of
+          .Some(u) ->
+            record_coercion_used_ctor(mut used_ctors, u)
+            let (ns, nlen) = extend_seen(mut seen_pool, item.seen_start, item.seen_len, lhs, rhs)
+            work.push(CoercibleWork {
+              lhs = u.inner_ty,
+              rhs,
+              unwraps = item.unwraps + 1u32,
+              seen_start = ns,
+              seen_len = nlen
+            })
+            unwrapped = true
+          .None ->
+            case try_unwrap_visible_newtype(kenv, mut ctx, rhs)? of
+              .Some(u) ->
+                record_coercion_used_ctor(mut used_ctors, u)
+                let (ns, nlen) = extend_seen(mut seen_pool, item.seen_start, item.seen_len, lhs, rhs)
+                work.push(CoercibleWork {
+                  lhs,
+                  rhs = u.inner_ty,
+                  unwraps = item.unwraps + 1u32,
+                  seen_start = ns,
+                  seen_len = nlen
+                })
+                unwrapped = true
+              .None -> ()
+      if unwrapped then continue
+
+      -- 5. Function Decomposition (`Fun d1 c1 ~R Fun d2 c2`)
+      let nl = ctx.types[lhs.raw.to_u64()]
+      let nr = ctx.types[rhs.raw.to_u64()]
+      case (nl, nr) of
+        (.Fun { dom = d1, cod = c1 }, .Fun { dom = d2, cod = c2 }) ->
+          work.push(CoercibleWork { lhs = d1, rhs = d2, unwraps = 0u32, seen_start = item.seen_start, seen_len = item.seen_len })
+          work.push(CoercibleWork { lhs = c1, rhs = c2, unwraps = 0u32, seen_start = item.seen_start, seen_len = item.seen_len })
+          continue
+        _ -> ()
+
+      -- 6. Row & Record Decomposition (`Record r1 ~R Record r2` / `Row r1 ~R Row r2`)
+      let row_pair : Option (RowId, RowId) = case (nl, nr) of
+        (.Record { row_id = r1 }, .Record { row_id = r2 }) -> .Some((r1, r2))
+        (.Row { row_id = r1 }, .Row { row_id = r2 }) -> .Some((r1, r2))
+        _ -> .None
+      case row_pair of
+        .Some((r1, r2)) ->
+          let n1 = normalize_row_id(mut ctx, r1, 0u32)?
+          let n2 = normalize_row_id(mut ctx, r2, 0u32)?
+          case try unify_kinds(mut ctx, n1.kind, n2.kind) of
+            .Ok(()) -> ()
+            .Err(_) ->
+              ctx.rollback(snap)
+              return .CoercibleFailed { msg = "  Cannot coerce rows with incompatible kinds.\n" }
+          -- Match sorted fields in exact duplicate order!
+          let only1 : Vec RowField = Vec.new()
+          let only2 : Vec RowField = Vec.new()
+          let i1 : u64 = 0u64
+          let i2 : u64 = 0u64
+          while i1 < n1.fields.len() and i2 < n2.fields.len()
+            let f1 = n1.fields[i1]
+            let f2 = n2.fields[i2]
+            case ctx.ps_strings.cmp_utf16(f1.label, f2.label) of
+              .Equal ->
+                work.push(CoercibleWork { lhs = f1.ty, rhs = f2.ty, unwraps = 0u32, seen_start = item.seen_start, seen_len = item.seen_len })
+                i1 += 1u64
+                i2 += 1u64
+              .Less ->
+                only1.push(f1)
+                i1 += 1u64
+              .Greater ->
+                only2.push(f2)
+                i2 += 1u64
+          while i1 < n1.fields.len()
+            only1.push(n1.fields[i1])
+            i1 += 1u64
+          while i2 < n2.fields.len()
+            only2.push(n2.fields[i2])
+            i2 += 1u64
+          if only1.is_empty() and only2.is_empty() then
+            case (n1.tail, n2.tail) of
+              (.Closed, .Closed) -> continue
+              (.Open { tail = t1 }, .Open { tail = t2 }) ->
+                work.push(CoercibleWork { lhs = t1, rhs = t2, unwraps = 0u32, seen_start = item.seen_start, seen_len = item.seen_len })
+                continue
+              (.Open { tail = t1 }, .Closed) ->
+                let (_, empty_r) = ctx.alloc_empty_row(n1.kind)?
+                work.push(CoercibleWork { lhs = t1, rhs = empty_r, unwraps = 0u32, seen_start = item.seen_start, seen_len = item.seen_len })
+                continue
+              (.Closed, .Open { tail = t2 }) ->
+                let (_, empty_r) = ctx.alloc_empty_row(n2.kind)?
+                work.push(CoercibleWork { lhs = empty_r, rhs = t2, unwraps = 0u32, seen_start = item.seen_start, seen_len = item.seen_len })
+                continue
+          else
+            -- Unmatched fields: if either side has an open meta tail, defer; if both closed or rigid tails -> FAIL!
+            let has_meta_tail1 = case n1.tail of
+              .Open { tail = t } -> type_contains_meta(mut ctx, t, 0u32)?
+              .Closed -> false
+            let has_meta_tail2 = case n2.tail of
+              .Open { tail = t } -> type_contains_meta(mut ctx, t, 0u32)?
+              .Closed -> false
+            let has_meta_tail = has_meta_tail1 or has_meta_tail2
+            if has_meta_tail then
+              wanted_inert.push(item)
+              continue
+            ctx.rollback(snap)
+            return .CoercibleFailed { msg = "  Cannot coerce rows with mismatched labels.\n" }
+        .None -> ()
+
+      -- 7. Type Constructor & Higher-Kinded Application Spine Decomposition!
+      --    Handles:
+      --    - Partial constructors (`Either Age ~R Either Int`)
+      --    - Representational / Nominal / Phantom roles
+      --    - Nominal args under unknown constructors (`f Age ~R f Int` -> `Age ~N Int` -> FAILS!)
+      --    - Higher-kinded variable heads (`f a ~R g b` -> `f ~R g` & `a ~N b`)
+      let (hl, al) = unwind_type_app_spine(mut ctx, lhs)?
+      let (hr, ar) = unwind_type_app_spine(mut ctx, rhs)?
+
+      if not al.is_empty() or not ar.is_empty() then
+        if types_struct_eq(mut ctx, hl, hr, 0u32)? and al.len() == ar.len() then
+          case ctx.types[hl.raw.to_u64()] of
+            .TypeCon { con, .. } ->
+              let roles = lookup_con_roles(kenv, con)
+              let ok_nom = true
+              let ai : u64 = 0u64
+              while ai < al.len()
+                let pr : TypeRole = if ai < roles.len() then roles[ai] else .RoleNominal
+                case pr of
+                  .RolePhantom -> ()
+                  .RoleRepresentational ->
+                    work.push(CoercibleWork { lhs = al[ai], rhs = ar[ai], unwraps = 0u32, seen_start = item.seen_start, seen_len = item.seen_len })
+                  .RoleNominal ->
+                    case try unify_types(mut ctx, al[ai], ar[ai]) of
+                      .Ok(()) -> made_unification = true
+                      .Err(_) ->
+                        ok_nom = false
+                        break
+                ai += 1u64
+              if not ok_nom then
+                ctx.rollback(snap)
+                return .CoercibleFailed { msg = "  Cannot coerce nominal type parameter.\n" }
+              continue
+            _ ->
+              -- Unknown higher-kinded constructor (`f a ~R f b`): ALL args are STRICTLY `RoleNominal`!
+              let ok_nom = true
+              let ai : u64 = 0u64
+              while ai < al.len()
+                case try unify_types(mut ctx, al[ai], ar[ai]) of
+                  .Ok(()) -> made_unification = true
+                  .Err(_) ->
+                    ok_nom = false
+                    break
+                ai += 1u64
+              if not ok_nom then
+                ctx.rollback(snap)
+                return .CoercibleFailed { msg = "  Cannot coerce arguments under unknown type constructor.\n" }
+              continue
+        else if al.len() == ar.len() and not (is_rigid_non_var(ctx, hl) and is_rigid_non_var(ctx, hr)) then
+          -- Higher-kinded decomposition (`f a ~R g b` -> `f ~R g` and `a ~N b`) when at least one head is non-rigid!
+          let ok_nom = true
+          let ai : u64 = 0u64
+          while ai < al.len()
+            case try unify_types(mut ctx, al[ai], ar[ai]) of
+              .Ok(()) -> made_unification = true
+              .Err(_) ->
+                ok_nom = false
+                break
+            ai += 1u64
+          if not ok_nom then
+            ctx.rollback(snap)
+            return .CoercibleFailed { msg = "  Cannot coerce arguments under higher-kinded type constructors.\n" }
+          work.push(CoercibleWork { lhs = hl, rhs = hr, unwraps = 0u32, seen_start = item.seen_start, seen_len = item.seen_len })
+          continue
+
+      -- 8. Cannot reduce further: defer into `wanted_inert` if either side contains an unbound meta,
+      --    otherwise FAIL immediately!
+      if type_contains_meta(mut ctx, lhs, 0u32)? or type_contains_meta(mut ctx, rhs, 0u32)? then
+        wanted_inert.push(item)
+      else
+        ctx.rollback(snap)
+        return .CoercibleFailed {
+          msg = "  No type class instance was found for Prim.Coerce.Coercible (${format_type_brief(ctx, lhs, 0u32)}) (${format_type_brief(ctx, rhs, 0u32)}).\n"
+        }
+
+    -- Reprocess `wanted_inert` if any nominal unification made progress!
+    if made_unification and not wanted_inert.is_empty() then
+      made_unification = false
+      let wi : u64 = 0u64
+      while wi < wanted_inert.len()
+        work.push(wanted_inert[wi])
+        wi += 1u64
+      wanted_inert.clear()
+    else
+      break
+
+  if not wanted_inert.is_empty() then
+    ctx.rollback(snap)
+    return .CoercibleDeferred
+
+  let ev = make_prim_ev(mut ctx, class_con, "Prim.Coerce.Coercible")?
+  .CoercibleSolved { ev }
+
+def extend_seen(
+  mut pool : Vec CoercibleEq,
+  start : u32,
+  len : u32,
+  lhs : LocalTypeId,
+  rhs : LocalTypeId
+) -> (u32, u32) =
+  let new_start = pool.len().to_u32()
+  let i : u32 = 0u32
+  while i < len
+    pool.push(pool[start.to_u64() + i.to_u64()])
+    i += 1u32
+  pool.push(CoercibleEq { lhs, rhs })
+  (new_start, len + 1u32)
