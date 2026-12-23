@@ -1,0 +1,1587 @@
+--- Bidirectional Expression & Binder Type Inference, Local Generalization,
+--- Phase 2 Typeclass Dictionary Resolution, Typed Holes, and Record-Update
+--- Classification (PLAN.md §5.2, §5.3, §7 Phases 2 & 3A).
+module bpurs_typecheck
+
+import bpurs_base (
+  DiagBag,
+  FullSpan,
+  PsStrInterner,
+  SliceRange,
+  Span,
+  SymId,
+  SymInterner
+)
+
+import bpurs_resolve (
+  RES_BINDER_ARRAY,
+  RES_BINDER_BOOL,
+  RES_BINDER_CHAR,
+  RES_BINDER_CON,
+  RES_BINDER_INT,
+  RES_BINDER_NAMED,
+  RES_BINDER_NUMBER,
+  RES_BINDER_RECORD,
+  RES_BINDER_STRING,
+  RES_BINDER_TYPED,
+  RES_BINDER_VAR,
+  RES_BINDER_WILDCARD,
+  RES_EXPR_APP,
+  RES_EXPR_ARRAY,
+  RES_EXPR_BOOL,
+  RES_EXPR_CASE,
+  RES_EXPR_CHAR,
+  RES_EXPR_CON,
+  RES_EXPR_HOLE,
+  RES_EXPR_INT,
+  RES_EXPR_LAMBDA,
+  RES_EXPR_LET,
+  RES_EXPR_NUMBER,
+  RES_EXPR_RECORD,
+  RES_EXPR_REC_ACCESS,
+  RES_EXPR_REC_UPDATE,
+  RES_EXPR_STRING,
+  RES_EXPR_TYPED,
+  RES_EXPR_VAR,
+  RES_EXPR_VTA,
+  RES_TYPE_WILDCARD,
+  ResolvedModule,
+  ResolvedQual
+)
+
+import bpurs_syntax (AstGuarded, BinderId as AstBinderId, ExprId, TypeId)
+import std.sync (Shared)
+
+-- =============================================================================
+-- Inference Environment, Constraints, Instances, Holes & Record Updates
+-- =============================================================================
+
+pub record ModuleValEntry
+  pub name       : str
+  pub res_sym    : SymId
+  pub ctx_sym    : SymId
+  pub scheme     : LocalTypeId
+  pub is_foreign : bool
+  pub had_sig    : bool
+
+pub record LocalValBinding
+  pub res_sym : SymId
+  pub name    : str
+  pub scheme  : LocalTypeId
+  pub span    : Span
+  pub used    : bool
+
+pub record InstanceInfo
+  pub module_name : str
+  pub name        : str
+  pub ctx_sym     : SymId
+  pub class_con   : TypeConRef
+  pub binders     : Vec (BinderId, LocalTypeId) -- `(binder_id, kind)`
+  pub constraints : Vec ConstraintId
+  pub kind_args   : Vec LocalTypeId
+  pub args        : Vec LocalTypeId
+  pub is_derive   : bool
+  pub is_newtype  : bool
+
+pub record GivenConstraint
+  pub class_con : TypeConRef
+  pub args      : Vec LocalTypeId
+  pub ev_id     : EvidenceId
+  pub level     : u32
+
+pub record WantedConstraint
+  pub cid     : ConstraintId
+  pub ev_id   : EvidenceId
+  pub expr_id : ExprId
+  pub span    : Span
+  pub level   : u32
+  deriving Copy, Eq
+
+pub record PendingRecUpdate
+  pub expr_id       : ExprId
+  pub result_row_id : RowId
+  deriving Copy, Eq
+
+pub record HoleCandidateSnapshot
+  pub name   : str
+  pub scheme : LocalTypeId
+
+pub record ExprHoleSite
+  pub name       : str
+  pub ty         : LocalTypeId
+  pub span       : Span
+  pub local_snap : Vec HoleCandidateSnapshot
+
+pub record InferEnv
+  pub module_values : Vec ModuleValEntry
+  pub local_scopes : Vec (Vec LocalValBinding)
+  pub ty_scopes : Vec TyVarBinding
+  pub instances : Vec InstanceInfo
+  pub givens : Vec GivenConstraint
+  pub wanted : Vec WantedConstraint
+  pub expr_types : Vec (Option LocalTypeId)
+  pub expr_evidence : Vec (ExprId, EvidenceId)
+  pub pending_rec_updates : Vec PendingRecUpdate
+  pub expr_holes : Vec ExprHoleSite
+  pub next_ev_var : u32
+
+pub def InferEnv.new(expr_count : u64) -> InferEnv =
+  let et : Vec (Option LocalTypeId) = Vec.with_capacity @(Option LocalTypeId)(expr_count)
+  let i : u64 = 0u64
+  while i < expr_count
+    et.push(.None)
+    i += 1u64
+  InferEnv {
+    module_values = Vec.new(),
+    local_scopes = Vec.new(),
+    ty_scopes = Vec.new(),
+    instances = Vec.new(),
+    givens = Vec.new(),
+    wanted = Vec.new(),
+    expr_types = move et,
+    expr_evidence = Vec.new(),
+    pending_rec_updates = Vec.new(),
+    expr_holes = Vec.new(),
+    next_ev_var = 1u32
+  }
+
+def record_expr_ty(mut env : InferEnv, eid : ExprId, ty : LocalTypeId) =
+  let idx = eid.raw.to_u64()
+  if idx < env.expr_types.len() then
+    env.expr_types[idx] = .Some(ty)
+
+def name_starts_with_underscore(s : view str) -> bool =
+  not s.is_empty() and s.byte(0) == 95u8
+
+-- =============================================================================
+-- Lexical Value Scope Management (with `ShadowedName` & `UnusedName` Lint!)
+-- =============================================================================
+
+pub def push_local_scope(mut env : InferEnv) =
+  env.local_scopes.push(Vec.new())
+
+pub def pop_local_scope_and_lint(
+  mut env : InferEnv,
+  kenv : KindEnv,
+  mut diags : DiagBag
+) =
+  if env.local_scopes.is_empty() then return
+  let top_ix = env.local_scopes.len() - 1u64
+  let bi : u64 = 0u64
+  while bi < env.local_scopes[top_ix].len()
+    let b = env.local_scopes[top_ix][bi]
+    if not b.used and not name_starts_with_underscore(b.name) then
+      emit_tc_warning(
+        kenv,
+        .UnusedName,
+        b.span,
+        "  Name ${b.name} was introduced but not used.\n",
+        mut diags
+      )
+    bi += 1u64
+  let _ = env.local_scopes.try_pop()
+
+def has_enclosing_local(env : InferEnv, name : view str) -> bool =
+  let i = env.local_scopes.len()
+  while i > 0u64
+    i -= 1u64
+    let j : u64 = 0u64
+    while j < env.local_scopes[i].len()
+      if env.local_scopes[i][j].name == name then return true
+      j += 1u64
+  false
+
+def bind_local_var(
+  mut env : InferEnv,
+  res_sym : SymId,
+  move name : str,
+  scheme : LocalTypeId,
+  span : Span,
+  check_shadow : bool,
+  kenv : KindEnv,
+  mut diags : DiagBag
+) =
+  if check_shadow and not name_starts_with_underscore(name) and has_enclosing_local(env, name) then
+    emit_tc_warning(
+      kenv,
+      .ShadowedName,
+      span,
+      "  Name ${name} was shadowed.\n",
+      mut diags
+    )
+  if not env.local_scopes.is_empty() then
+    let top = env.local_scopes.len() - 1u64
+    env.local_scopes[top].push(LocalValBinding {
+      res_sym,
+      name = move name,
+      scheme,
+      span,
+      used = false
+    })
+
+def lookup_and_mark_local(mut env : InferEnv, res_sym : SymId) -> Option LocalTypeId =
+  let i = env.local_scopes.len()
+  while i > 0u64
+    i -= 1u64
+    let j = env.local_scopes[i].len()
+    while j > 0u64
+      j -= 1u64
+      if env.local_scopes[i][j].res_sym == res_sym then
+        env.local_scopes[i][j].used = true
+        return .Some(env.local_scopes[i][j].scheme)
+  .None
+
+def update_local_scheme(mut env : InferEnv, res_sym : SymId, new_scheme : LocalTypeId) =
+  if env.local_scopes.is_empty() then return
+  let top = env.local_scopes.len() - 1u64
+  let j = env.local_scopes[top].len()
+  while j > 0u64
+    j -= 1u64
+    if env.local_scopes[top][j].res_sym == res_sym then
+      env.local_scopes[top][j].scheme = new_scheme
+      return
+
+-- =============================================================================
+-- Value & Constructor Lookup (Local Module + `deps : Vec (Shared ModuleInterface)`)
+-- =============================================================================
+
+def lookup_module_or_dep_value(
+  q : ResolvedQual,
+  syms : SymInterner,
+  deps : Vec (Shared ModuleInterface),
+  kenv : KindEnv,
+  env : InferEnv,
+  mut ctx : CheckCtx
+) -> Option LocalTypeId
+  fails TypeError =
+  let mod_s = res_sym_str(syms, q.module_sym)
+  let name_s = res_sym_str(syms, q.name_sym)
+
+  -- 1. Current module values & class members
+  if mod_s == kenv.module_name then
+    let i : u64 = 0u64
+    while i < env.module_values.len()
+      if env.module_values[i].name == name_s then
+        return .Some(env.module_values[i].scheme)
+      i += 1u64
+    let ci : u64 = 0u64
+    while ci < kenv.classes.len()
+      if kenv.classes[ci].is_local then
+        let mi : u64 = 0u64
+        while mi < kenv.classes[ci].members.len()
+          if kenv.classes[ci].members[mi].name == name_s then
+            return .Some(kenv.classes[ci].members[mi].scheme)
+          mi += 1u64
+      ci += 1u64
+    return .None
+
+  -- 2. Imported module values & class members from `deps`
+  case find_dep_iface(deps, mod_s) of
+    .Some(iface_ix) ->
+      let val_pid : Option PromotedTypeId = deps[iface_ix.raw.to_u64()].with \mi ->
+        let vi : u64 = 0u64
+        while vi < mi.arena.values.len()
+          let v = mi.arena.values[vi]
+          if mi.arena.strings[v.name_ix.raw.to_u64()] == name_s then
+            return .Some(v.scheme)
+          vi += 1u64
+        .None
+      case val_pid of
+        .Some(pid) ->
+          return .Some(import_promoted_type(deps, iface_ix, pid, mut ctx)?)
+        .None -> ()
+      -- Also check imported classes in `kenv.classes` for class members from `mod_s`!
+      let ci : u64 = 0u64
+      while ci < kenv.classes.len()
+        if kenv.classes[ci].module_name == mod_s then
+          let mi : u64 = 0u64
+          while mi < kenv.classes[ci].members.len()
+            if kenv.classes[ci].members[mi].name == name_s then
+              return .Some(kenv.classes[ci].members[mi].scheme)
+            mi += 1u64
+        ci += 1u64
+      .None
+    .None -> .None
+
+def lookup_ctor_scheme(
+  q : ResolvedQual,
+  syms : SymInterner,
+  deps : Vec (Shared ModuleInterface),
+  kenv : KindEnv,
+  mut ctx : CheckCtx
+) -> Option (LocalTypeId, u32)
+  fails TypeError =
+  let mod_s = res_sym_str(syms, q.module_sym)
+  let name_s = res_sym_str(syms, q.name_sym)
+
+  -- 1. Current module data/newtype constructors
+  if mod_s == kenv.module_name then
+    let ti : u64 = 0u64
+    while ti < kenv.type_decls.len()
+      let ci : u64 = 0u64
+      while ci < kenv.type_decls[ti].ctors.len()
+        let c = kenv.type_decls[ti].ctors[ci]
+        if c.name == name_s then
+          return .Some((c.scheme, c.arity))
+        ci += 1u64
+      ti += 1u64
+    return .None
+
+  -- 2. Imported module constructors from `deps`
+  case find_dep_iface(deps, mod_s) of
+    .Some(iface_ix) ->
+      let found : Option (PromotedTypeId, u32) = deps[iface_ix.raw.to_u64()].with \mi ->
+        let ci : u64 = 0u64
+        while ci < mi.arena.ctors.len()
+          let c = mi.arena.ctors[ci]
+          if mi.arena.strings[c.name_ix.raw.to_u64()] == name_s then
+            return .Some((c.ty, c.arity))
+          ci += 1u64
+        .None
+      case found of
+        .Some((pid, arity)) ->
+          let lty = import_promoted_type(deps, iface_ix, pid, mut ctx)?
+          .Some((lty, arity))
+        .None -> .None
+    .None -> .None
+
+-- =============================================================================
+-- Quantifier & Constraint Instantiation (Supporting VTAs `@T` / `@_` + Normal Calls)
+-- =============================================================================
+
+--- Instantiate leading `Forall` quantifiers (both `Invisible` and `Visible` when
+--- `inst_visible == true`) and emit wanted constraints for any leading `Constrained`s!
+def instantiate_for_use(
+  mut ctx : CheckCtx,
+  mut env : InferEnv,
+  poly_ty : LocalTypeId,
+  inst_visible : bool,
+  expr_id : ExprId,
+  span : Span
+) -> LocalTypeId
+  fails TypeError =
+  let cur = poly_ty
+  let steps : u32 = 0u32
+  loop
+    if steps >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+    cur = expand_synonym_head(mut ctx, cur, steps)?
+    let node = ctx.types[cur.raw.to_u64()]
+    case node of
+      .Forall { binder, kind, visibility, body, .. } ->
+        if visibility == .Visible and not inst_visible then
+          break cur
+        let (_, m) = ctx.fresh_meta(kind)?
+        cur = subst_binder(mut ctx, body, binder, m, steps + 1u32)?
+        steps += 1u32
+      .Constrained { constraint, body } ->
+        if not inst_visible then
+          -- When preserving visible quantifiers (for VTA), still discharge constraints that
+          -- sit BEFORE a visible quantifier (e.g. `forall @a. Reflect a => forall @b. ...`)!
+          let (wcid, weid) = clone_constraint_as_wanted(mut ctx, constraint, span)?
+          env.wanted.push(WantedConstraint {
+            cid = wcid,
+            ev_id = weid,
+            expr_id,
+            span,
+            level = ctx.current_level
+          })
+          env.expr_evidence.push((expr_id, weid))
+          cur = body
+          steps += 1u32
+        else
+          let (wcid, weid) = clone_constraint_as_wanted(mut ctx, constraint, span)?
+          env.wanted.push(WantedConstraint {
+            cid = wcid,
+            ev_id = weid,
+            expr_id,
+            span,
+            level = ctx.current_level
+          })
+          env.expr_evidence.push((expr_id, weid))
+          cur = body
+          steps += 1u32
+      _ -> break cur
+
+def clone_constraint_as_wanted(
+  mut ctx : CheckCtx,
+  orig_cid : ConstraintId,
+  span : Span
+) -> (ConstraintId, EvidenceId)
+  fails TypeError =
+  let orig = ctx.constraints[orig_cid.raw.to_u64()]
+  let kargs : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(orig.kind_args.len.to_u64())
+  let ki : u32 = 0u32
+  while ki < orig.kind_args.len
+    kargs.push(ctx.type_slices.pool[orig.kind_args.start.to_u64() + ki.to_u64()])
+    ki += 1u32
+  let args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(orig.args.len.to_u64())
+  let ai : u32 = 0u32
+  while ai < orig.args.len
+    args.push(ctx.type_slices.pool[orig.args.start.to_u64() + ai.to_u64()])
+    ai += 1u32
+  let fs_opt : Option FullSpan = case orig.span of
+    .Some(fs) -> .Some(FullSpan.new(fs.source, span))
+    .None     -> .None
+  ctx.alloc_constraint(orig.class_con, kargs.view_of(), args.view_of(), fs_opt)?
+
+-- =============================================================================
+-- Phase 2 Typeclass Given Expansion (Superclasses) & Dictionary Solver
+-- =============================================================================
+
+--- Add a given constraint + dictionary `ev_id` to `env.givens` AND recursively expand
+--- all of its class superclasses via `EvSuperclass` projections!
+pub def add_given_with_superclasses(
+  kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  class_con : TypeConRef,
+  move args : Vec LocalTypeId,
+  ev_id : EvidenceId,
+  depth : u32
+) fails TypeError =
+  if depth >= 16u32 then return
+  env.givens.push(GivenConstraint {
+    class_con,
+    args = args.clone(),
+    ev_id,
+    level = ctx.current_level
+  })
+  -- Find class definition in `kenv.classes` to expand superclasses.
+  let ci : u64 = 0u64
+  while ci < kenv.classes.len()
+    if kenv.classes[ci].con_ref == class_con then
+      let n_params = kenv.classes[ci].type_params.len()
+      if n_params == args.len() then
+        let binders : Vec BinderId = Vec.with_capacity @BinderId(n_params)
+        let pi : u64 = 0u64
+        while pi < n_params
+          binders.push(kenv.classes[ci].type_params[pi].binder)
+          pi += 1u64
+        let si : u64 = 0u64
+        while si < kenv.classes[ci].superclasses.len()
+          let sc = ctx.constraints[kenv.classes[ci].superclasses[si].raw.to_u64()]
+          let sc_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(sc.args.len.to_u64())
+          let ai : u32 = 0u32
+          while ai < sc.args.len
+            let raw_a = ctx.type_slices.pool[sc.args.start.to_u64() + ai.to_u64()]
+            let inst_a = subst_many(mut ctx, raw_a, binders.view_of(), args.view_of(), 0u32)?
+            sc_args.push(inst_a)
+            ai += 1u32
+          let sup_ev = ctx.alloc_evidence(EvidenceTerm.EvSuperclass {
+            dict = ev_id,
+            superclass_con = sc.class_con,
+            index = si.to_u32()
+          })?
+          add_given_with_superclasses(kenv, mut env, mut ctx, sc.class_con, move sc_args, sup_ev, depth + 1u32)?
+          si += 1u64
+      return
+    ci += 1u64
+
+--- Try to solve a single wanted constraint `cid` against `env.givens` and `env.instances`
+--- (supporting ground instances, parameterized instances with prerequisites like `Eq (Maybe a)`
+--- and `Eq (Pair a b)`, and superclass projections like `Ring a => Semiring a`).
+pub def try_solve_constraint(
+  mut ctx : CheckCtx,
+  env : InferEnv,
+  cid : ConstraintId,
+  depth : u32
+) -> Option EvidenceId
+  fails TypeError =
+  if depth >= 24u32 then return .None
+  let c = ctx.constraints[cid.raw.to_u64()]
+  let w_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(c.args.len.to_u64())
+  let ai : u32 = 0u32
+  while ai < c.args.len
+    w_args.push(ctx.deref(ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()]))
+    ai += 1u32
+
+  -- 1. Check lexical `givens` (innermost first, including expanded superclasses!).
+  let gi = env.givens.len()
+  while gi > 0u64
+    gi -= 1u64
+    let g = env.givens[gi]
+    if g.class_con == c.class_con and g.args.len() == w_args.len() then
+      let snap = ctx.snapshot()?
+      let matched = true
+      let k : u64 = 0u64
+      while k < w_args.len()
+        case try unify_types(mut ctx, g.args[k], w_args[k]) of
+          .Ok(()) -> ()
+          .Err(_) ->
+            matched = false
+            break
+        k += 1u64
+      if matched then
+        return .Some(g.ev_id)
+      ctx.rollback(snap)
+
+  -- 2. Check available instances (local + imported from `deps`).
+  let ii : u64 = 0u64
+  while ii < env.instances.len()
+    let inst = env.instances[ii]
+    if inst.class_con == c.class_con and inst.args.len() == w_args.len() then
+      let snap = ctx.snapshot()?
+      -- Instantiate instance binders with fresh metas.
+      let b_ids : Vec BinderId = Vec.with_capacity @BinderId(inst.binders.len())
+      let b_metas : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(inst.binders.len())
+      let bi : u64 = 0u64
+      while bi < inst.binders.len()
+        let (bid, bk) = inst.binders[bi]
+        let (_, m) = ctx.fresh_meta(bk)?
+        b_ids.push(bid)
+        b_metas.push(m)
+        bi += 1u64
+      -- Match instance head args against wanted args.
+      let head_ok = true
+      let k : u64 = 0u64
+      while k < w_args.len()
+        let inst_arg = subst_many(mut ctx, inst.args[k], b_ids.view_of(), b_metas.view_of(), 0u32)?
+        case try unify_types(mut ctx, inst_arg, w_args[k]) of
+          .Ok(()) -> ()
+          .Err(_) ->
+            head_ok = false
+            break
+        k += 1u64
+      if head_ok then
+        -- Recursively solve all prerequisite constraints (e.g. `Eq a` for `Eq (Maybe a)`).
+        let sub_evs : Vec EvidenceId = Vec.with_capacity @EvidenceId(inst.constraints.len())
+        let prereqs_ok = true
+        let pi : u64 = 0u64
+        while pi < inst.constraints.len()
+          let pc = ctx.constraints[inst.constraints[pi].raw.to_u64()]
+          let p_kargs : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(pc.kind_args.len.to_u64())
+          let pki : u32 = 0u32
+          while pki < pc.kind_args.len
+            let raw_k = ctx.type_slices.pool[pc.kind_args.start.to_u64() + pki.to_u64()]
+            p_kargs.push(subst_many(mut ctx, raw_k, b_ids.view_of(), b_metas.view_of(), 0u32)?)
+            pki += 1u32
+          let p_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(pc.args.len.to_u64())
+          let pai : u32 = 0u32
+          while pai < pc.args.len
+            let raw_a = ctx.type_slices.pool[pc.args.start.to_u64() + pai.to_u64()]
+            p_args.push(subst_many(mut ctx, raw_a, b_ids.view_of(), b_metas.view_of(), 0u32)?)
+            pai += 1u32
+          let (sub_cid, _) = ctx.alloc_constraint(pc.class_con, p_kargs.view_of(), p_args.view_of(), pc.span)?
+          case try_solve_constraint(mut ctx, env, sub_cid, depth + 1u32)? of
+            .Some(sev) -> sub_evs.push(sev)
+            .None ->
+              prereqs_ok = false
+              break
+          pi += 1u64
+        if prereqs_ok then
+          let ev_slice = ctx.commit_ev_slice(sub_evs.view_of())?
+          let dict_ev = ctx.alloc_evidence(EvidenceTerm.EvDict {
+            class_con = inst.class_con,
+            instance_name = inst.ctx_sym,
+            args = ev_slice
+          })?
+          return .Some(dict_ev)
+      ctx.rollback(snap)
+    ii += 1u64
+
+  .None
+
+--- Solve all wanted constraints in `env.wanted[mark..]` (returning any unsolved ones).
+pub def solve_wanted_since(
+  mut ctx : CheckCtx,
+  mut env : InferEnv,
+  mark : u64
+) -> Vec WantedConstraint
+  fails TypeError =
+  let unsolved : Vec WantedConstraint = Vec.new()
+  let i = mark
+  while i < env.wanted.len()
+    let w = env.wanted[i]
+    case try_solve_constraint(mut ctx, env, w.cid, 0u32)? of
+      .Some(ev) -> ctx.resolve_evidence(w.ev_id, ev)
+      .None     -> unsolved.push(w)
+    i += 1u64
+  env.wanted.truncate(mark)
+  move unsolved
+
+def constraint_mentions_meta_above(
+  mut ctx : CheckCtx,
+  cid : ConstraintId,
+  min_level : u32
+) -> bool
+  fails TypeError =
+  let c = ctx.constraints[cid.raw.to_u64()]
+  let km : Vec MetaId = Vec.new()
+  let tm : Vec MetaId = Vec.new()
+  let ai : u32 = 0u32
+  while ai < c.args.len
+    let a = ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()]
+    collect_generalizable_metas(mut ctx, a, min_level, mut km, mut tm)?
+    ai += 1u32
+  not km.is_empty() or not tm.is_empty()
+
+-- =============================================================================
+-- Bidirectional Checking of Binders (`check_binder`)
+-- =============================================================================
+
+pub def check_binder(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  bid : AstBinderId,
+  expected_ty : LocalTypeId,
+  mut kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let arena = resolved.arena
+  let node = arena.binder(bid)
+  let sp = arena.binder_span(bid)
+
+  if node.tag == RES_BINDER_WILDCARD then
+    return
+
+  if node.tag == RES_BINDER_VAR then
+    let sym = SymId(node.a)
+    let name = res_sym_str(syms, sym)
+    bind_local_var(mut env, sym, move name, expected_ty, sp, true, kenv, mut diags)
+    return
+
+  if node.tag == RES_BINDER_NAMED then
+    let sym = SymId(node.a)
+    let name = res_sym_str(syms, sym)
+    bind_local_var(mut env, sym, move name, expected_ty, sp, true, kenv, mut diags)
+    check_binder(resolved, syms, strs, deps, AstBinderId(node.b), expected_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    return
+
+  if node.tag == RES_BINDER_INT then
+    -- In pattern position, `-2147483648` IS valid (`neg = 1`, `val = 2147483648` -> `-2147483648`)!
+    let raw_v = arena.ints[node.b.to_u64()].clone()
+    let val = if node.a != 0u32 then raw_v.negate() else move raw_v
+    if val.to_i32_checked() is .None then
+      emit_tc_error(kenv, .Custom("IntOutOfRange"), sp, "  Int literal is out of 32-bit signed range.\n", mut diags)
+    case try unify_types(mut ctx, kenv.prim.t_int, expected_ty) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    return
+
+  if node.tag == RES_BINDER_NUMBER then
+    case try unify_types(mut ctx, kenv.prim.t_number, expected_ty) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    return
+
+  if node.tag == RES_BINDER_STRING then
+    case try unify_types(mut ctx, kenv.prim.t_string, expected_ty) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    return
+
+  if node.tag == RES_BINDER_CHAR then
+    case try unify_types(mut ctx, kenv.prim.t_char, expected_ty) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    return
+
+  if node.tag == RES_BINDER_BOOL then
+    case try unify_types(mut ctx, kenv.prim.t_boolean, expected_ty) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    return
+
+  if node.tag == RES_BINDER_CON then
+    let ex = node.a.to_u64()
+    let q = arena.names[arena.extra[ex].to_u64()]
+    let ar = SliceRange { start = arena.extra[ex + 1u64], len = arena.extra[ex + 2u64] }
+    let arg_ids = arena.slice_u32(ar)
+    case lookup_ctor_scheme(q, syms, deps, kenv, mut ctx)? of
+      .Some((c_scheme, arity)) ->
+        if arg_ids.len != arity.to_u64() then
+          let cname = res_sym_str(syms, q.name_sym)
+          emit_tc_error(
+            kenv,
+            .Custom("IncorrectConstructorArity"),
+            sp,
+            "  Constructor ${cname} expects ${arity} argument(s), got ${arg_ids.len}.\n",
+            mut diags
+          )
+        let inst = instantiate_invisible(mut ctx, c_scheme)?
+        -- Peel `arity` argument types from `t1 -> t2 -> ... -> Ret`.
+        let arg_tys : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(arg_ids.len)
+        let cur = inst
+        let i : u64 = 0u64
+        while i < arg_ids.len
+          cur = expand_synonym_head(mut ctx, cur, 0u32)?
+          case ctx.types[cur.raw.to_u64()] of
+            .Fun { dom, cod } ->
+              arg_tys.push(dom)
+              cur = cod
+            _ ->
+              let (_, dm) = ctx.fresh_meta(ctx.kind_type)?
+              arg_tys.push(dm)
+          i += 1u64
+        -- Unify constructor return type with `expected_ty` BEFORE checking sub-binders!
+        case try unify_types(mut ctx, cur, expected_ty) of
+          .Ok(()) -> ()
+          .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+        let j : u64 = 0u64
+        while j < arg_ids.len
+          check_binder(resolved, syms, strs, deps, AstBinderId(arg_ids[j]), arg_tys[j], mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+          j += 1u64
+      .None ->
+        let cname = res_sym_str(syms, q.name_sym)
+        emit_tc_error(kenv, .UnknownName, sp, "  Unknown data constructor ${cname}\n", mut diags)
+    return
+
+  if node.tag == RES_BINDER_ARRAY then
+    let ar = SliceRange { start = node.a, len = node.b }
+    let elem_ids = arena.slice_u32(ar)
+    let (_, elem_ty) = ctx.fresh_meta(ctx.kind_type)?
+    let arr_ty = ctx.alloc_type_app(kenv.prim.t_array, elem_ty)?
+    case try unify_types(mut ctx, arr_ty, expected_ty) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    let i : u64 = 0u64
+    while i < elem_ids.len
+      check_binder(resolved, syms, strs, deps, AstBinderId(elem_ids[i]), elem_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+      i += 1u64
+    return
+
+  if node.tag == RES_BINDER_RECORD then
+    let rr = SliceRange { start = node.a, len = node.b }
+    let fids = arena.slice_u32(rr)
+    let row_fields : Vec RowField = Vec.with_capacity @RowField(fids.len)
+    let sub_binders : Vec (AstBinderId, LocalTypeId) = Vec.with_capacity @(AstBinderId, LocalTypeId)(fids.len)
+    let i : u64 = 0u64
+    while i < fids.len
+      let rf = arena.rec_fields[fids[i].to_u64()]
+      let lbl = label_to_ctx_ps_str(syms, strs, rf.label, mut ctx)?
+      let (_, fty) = ctx.fresh_meta(ctx.kind_type)?
+      row_fields.push(RowField { label = lbl, ty = fty })
+      sub_binders.push((AstBinderId(rf.value_id), fty))
+      i += 1u64
+    let row_k = ctx.alloc_row_kind(ctx.kind_type)?
+    let (_, tail_ty) = ctx.fresh_meta(row_k)?
+    let (rid, _) = ctx.alloc_row(ctx.kind_type, row_fields.view_of(), .Open { tail = tail_ty }, false)?
+    let rec_ty = ctx.alloc_record(rid)?
+    case try unify_types(mut ctx, rec_ty, expected_ty) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    let j : u64 = 0u64
+    while j < sub_binders.len()
+      let (sb, fty) = sub_binders[j]
+      check_binder(resolved, syms, strs, deps, sb, fty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+      j += 1u64
+    return
+
+  if node.tag == RES_BINDER_TYPED then
+    let opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
+    let (ann_ty, _) = lower_type(arena, syms, strs, deps, TypeId(node.b), .Some(ctx.kind_type), opts, mut env.ty_scopes, mut kenv, mut ctx, mut diags)?
+    case try unify_types(mut ctx, ann_ty, expected_ty) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    check_binder(resolved, syms, strs, deps, AstBinderId(node.a), ann_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    return
+
+-- =============================================================================
+-- Bidirectional Expression Type Inference (`infer_expr`, `check_expr`)
+-- =============================================================================
+
+--- Infer the type of `eid`, instantiating all quantifiers and emitting wanted constraints.
+pub def infer_expr(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  eid : ExprId,
+  mut kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) -> LocalTypeId
+  fails TypeError =
+  let ty = infer_expr_core(resolved, syms, strs, deps, eid, true, mut kenv, mut env, mut ctx, mut diags, depth)?
+  record_expr_ty(mut env, eid, ty)
+  ty
+
+--- Infer the type of `eid` preserving leading `Visible` quantifiers (for VTA `f @T`).
+def infer_expr_poly(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  eid : ExprId,
+  mut kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) -> LocalTypeId
+  fails TypeError =
+  let ty = infer_expr_core(resolved, syms, strs, deps, eid, false, mut kenv, mut env, mut ctx, mut diags, depth)?
+  record_expr_ty(mut env, eid, ty)
+  ty
+
+--- Check expression `eid` against `expected_ty` (bidirectional, supporting Rank-N
+--- skolemization, given constraints, lambda/case/let/annotated propagation, and
+--- exact `subsumes` + skolem escape checks!).
+pub def check_expr(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  eid : ExprId,
+  expected_ty : LocalTypeId,
+  mut kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let arena = resolved.arena
+  let sp = arena.expr_span(eid)
+  let exp_res = case try expand_synonym_head(mut ctx, expected_ty, 0u32) of
+    .Ok(t) -> t
+    .Err(e) ->
+      emit_type_err(kenv, e, sp, mut diags)
+      expected_ty
+  let exp_node = ctx.types[exp_res.raw.to_u64()]
+
+  -- 1. Skolemize leading `Forall` (both Invisible & Visible) on `expected_ty`!
+  case exp_node of
+    .Forall { binder, name, kind, visibility, body } ->
+      let sk_scope = ctx.push_scope()?
+      let (_, sk_ty) = ctx.fresh_skolem(sk_scope, name, kind)?
+      let body_sk = subst_binder(mut ctx, body, binder, sk_ty, 0u32)?
+      -- Also bring the skolemized type variable into `env.ty_scopes` for scoped type vars!
+      let saved_tv_len = env.ty_scopes.len()
+      let tv_name_str : str = case ctx.syms.resolve(name) of
+        .Some(v) -> v.to_owned()
+        .None    -> ""
+      case syms.lookup(tv_name_str) of
+        .Some(rsym) ->
+          env.ty_scopes.push(TyVarBinding {
+            res_sym = rsym,
+            binder,
+            bv_ty = sk_ty,
+            kind,
+            visibility,
+            ctx_sym = name
+          })
+        .None -> ()
+      let chk_res = try check_expr(resolved, syms, strs, deps, eid, body_sk, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)
+      env.ty_scopes.truncate(saved_tv_len)
+      ctx.pop_scope()
+      case chk_res of
+        .Err(e) -> fail e
+        .Ok(()) -> ()
+      case try check_skolem_escape_for_scope(mut ctx, exp_res, sk_scope) of
+        .Ok(()) -> ()
+        .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+      record_expr_ty(mut env, eid, exp_res)
+      return
+    .Constrained { constraint, body } ->
+      let c = ctx.constraints[constraint.raw.to_u64()]
+      let c_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(c.args.len.to_u64())
+      let ai : u32 = 0u32
+      while ai < c.args.len
+        c_args.push(ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()])
+        ai += 1u32
+      let ev_id_num = env.next_ev_var
+      env.next_ev_var += 1u32
+      let ev_name = ctx.intern_sym("dict${ev_id_num}")?
+      let given_ev = ctx.alloc_evidence(EvidenceTerm.EvVar { id = ev_id_num, name = ev_name })?
+      let saved_givens = env.givens.len()
+      let wanted_mark = env.wanted.len()
+      add_given_with_superclasses(kenv, mut env, mut ctx, c.class_con, move c_args, given_ev, 0u32)?
+      check_expr(resolved, syms, strs, deps, eid, body, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+      -- Try to solve wanted constraints emitted inside this constrained scope while `given_ev` is in scope!
+      let remaining = solve_wanted_since(mut ctx, mut env, wanted_mark)?
+      let ri : u64 = 0u64
+      while ri < remaining.len()
+        env.wanted.push(remaining[ri])
+        ri += 1u64
+      env.givens.truncate(saved_givens)
+      record_expr_ty(mut env, eid, exp_res)
+      return
+    _ -> ()
+
+  let node = arena.expr(eid)
+
+  -- 2. Bidirectional `RES_EXPR_LAMBDA` against `Fun { dom, cod }`!
+  if node.tag == RES_EXPR_LAMBDA then
+    let ex = node.a.to_u64()
+    let br = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+    let bids = arena.slice_u32(br)
+    push_local_scope(mut env)
+    let cur_ty = exp_res
+    let i : u64 = 0u64
+    while i < bids.len
+      cur_ty = case try expand_synonym_head(mut ctx, cur_ty, 0u32) of
+        .Ok(t) -> t
+        .Err(e) ->
+          emit_type_err(kenv, e, sp, mut diags)
+          cur_ty
+      case ctx.types[cur_ty.raw.to_u64()] of
+        .Fun { dom, cod } ->
+          check_binder(resolved, syms, strs, deps, AstBinderId(bids[i]), dom, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+          cur_ty = cod
+        _ ->
+          let (_, dm) = ctx.fresh_meta(ctx.kind_type)?
+          let (_, cm) = ctx.fresh_meta(ctx.kind_type)?
+          let ft = ctx.alloc_fun(dm, cm)?
+          case try unify_types(mut ctx, ft, cur_ty) of
+            .Ok(()) -> ()
+            .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+          check_binder(resolved, syms, strs, deps, AstBinderId(bids[i]), dm, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+          cur_ty = cm
+      i += 1u64
+    check_expr(resolved, syms, strs, deps, ExprId(node.b), cur_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    pop_local_scope_and_lint(mut env, kenv, mut diags)
+    record_expr_ty(mut env, eid, exp_res)
+    return
+
+  -- 3. Bidirectional `RES_EXPR_LET` propagating `expected_ty` to body!
+  if node.tag == RES_EXPR_LET then
+    let ex = node.a.to_u64()
+    let lr = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+    let lbids = arena.slice_u32(lr)
+    push_local_scope(mut env)
+    check_let_bindings(resolved, syms, strs, deps, lbids, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    check_expr(resolved, syms, strs, deps, ExprId(node.b), exp_res, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    pop_local_scope_and_lint(mut env, kenv, mut diags)
+    record_expr_ty(mut env, eid, exp_res)
+    return
+
+  -- 4. Bidirectional `RES_EXPR_CASE` propagating `expected_ty` to every branch RHS!
+  if node.tag == RES_EXPR_CASE then
+    check_case_expr(resolved, syms, strs, deps, eid, exp_res, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    record_expr_ty(mut env, eid, exp_res)
+    return
+
+  -- 5. Typed hole `?hole` in check mode adopts `expected_ty` directly!
+  if node.tag == RES_EXPR_HOLE then
+    let hname = res_sym_str(syms, SymId(node.a))
+    let snap_locals = snapshot_local_candidates(env)
+    env.expr_holes.push(ExprHoleSite {
+      name = move hname,
+      ty = exp_res,
+      span = sp,
+      local_snap = move snap_locals
+    })
+    record_expr_ty(mut env, eid, exp_res)
+    return
+
+  -- 6. Fallback: infer `eid` and check `inferred <= exp_res` via exact `subsumes`!
+  let inferred = infer_expr_core(resolved, syms, strs, deps, eid, true, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+  case try subsumes(mut ctx, inferred, exp_res) of
+    .Ok(sub_res) ->
+      let ci : u64 = 0u64
+      while ci < sub_res.emitted_constraints.len()
+        let wcid = sub_res.emitted_constraints[ci]
+        let weid = sub_res.emitted_evidence[ci]
+        env.wanted.push(WantedConstraint {
+          cid = wcid,
+          ev_id = weid,
+          expr_id = eid,
+          span = sp,
+          level = ctx.current_level
+        })
+        env.expr_evidence.push((eid, weid))
+        ci += 1u64
+    .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+  record_expr_ty(mut env, eid, exp_res)
+
+def snapshot_local_candidates(env : InferEnv) -> Vec HoleCandidateSnapshot =
+  let out : Vec HoleCandidateSnapshot = Vec.new()
+  let i = env.local_scopes.len()
+  while i > 0u64
+    i -= 1u64
+    let j = env.local_scopes[i].len()
+    while j > 0u64
+      j -= 1u64
+      let b = env.local_scopes[i][j]
+      if not name_starts_with_underscore(b.name) then
+        out.push(HoleCandidateSnapshot { name = b.name.clone(), scheme = b.scheme })
+  move out
+
+def infer_expr_core(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  eid : ExprId,
+  inst_visible : bool,
+  mut kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) -> LocalTypeId
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let arena = resolved.arena
+  let node = arena.expr(eid)
+  let sp = arena.expr_span(eid)
+
+  -- Literals
+  if node.tag == RES_EXPR_INT then
+    -- Exact PureScript 0.15.17 expression Int32 range check:
+    -- `-2147483648` in expression position is `negate 2147483648`, so the positive literal
+    -- magnitude itself must fit in signed 32-bit `Int` (`<= 2147483647`), otherwise emit
+    -- `IntOutOfRange` at the numeric literal span (excluding any leading `-`).
+    let raw_v = arena.ints[node.b.to_u64()].clone()
+    if raw_v.to_i32_checked() is .None then
+      let err_sp = if node.a != 0u32 and sp.start + 1u32 <= sp.end then
+        Span.new(sp.start + 1u32, sp.end)
+      else
+        sp
+      emit_tc_error(kenv, .Custom("IntOutOfRange"), err_sp, "  Int literal is out of 32-bit signed range.\n", mut diags)
+    return kenv.prim.t_int
+
+  if node.tag == RES_EXPR_NUMBER then return kenv.prim.t_number
+  if node.tag == RES_EXPR_CHAR then return kenv.prim.t_char
+  if node.tag == RES_EXPR_STRING then return kenv.prim.t_string
+  if node.tag == RES_EXPR_BOOL then return kenv.prim.t_boolean
+
+  if node.tag == RES_EXPR_ARRAY then
+    let ar = SliceRange { start = node.a, len = node.b }
+    let eids = arena.slice_u32(ar)
+    let (_, elem_ty) = ctx.fresh_meta(ctx.kind_type)?
+    let i : u64 = 0u64
+    while i < eids.len
+      check_expr(resolved, syms, strs, deps, ExprId(eids[i]), elem_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+      i += 1u64
+    return ctx.alloc_type_app(kenv.prim.t_array, elem_ty)?
+
+  if node.tag == RES_EXPR_RECORD then
+    let rr = SliceRange { start = node.a, len = node.b }
+    let fids = arena.slice_u32(rr)
+    let fields : Vec RowField = Vec.with_capacity @RowField(fids.len)
+    let i : u64 = 0u64
+    while i < fids.len
+      let rf = arena.rec_fields[fids[i].to_u64()]
+      let lbl = label_to_ctx_ps_str(syms, strs, rf.label, mut ctx)?
+      let fty = infer_expr(resolved, syms, strs, deps, ExprId(rf.value_id), mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+      fields.push(RowField { label = lbl, ty = fty })
+      i += 1u64
+    let (rid, _) = ctx.alloc_row(ctx.kind_type, fields.view_of(), .Closed, false)?
+    return ctx.alloc_record(rid)?
+
+  if node.tag == RES_EXPR_VAR then
+    let q = arena.names[node.a.to_u64()]
+    if q.is_local then
+      case lookup_and_mark_local(mut env, q.name_sym) of
+        .Some(sch) ->
+          return instantiate_for_use(mut ctx, mut env, sch, inst_visible, eid, sp)?
+        .None ->
+          let vname = res_sym_str(syms, q.name_sym)
+          emit_tc_error(kenv, .UnknownName, sp, "  Unknown value ${vname}\n", mut diags)
+          let (_, m) = ctx.fresh_meta(ctx.kind_type)?
+          return m
+    else
+      case lookup_module_or_dep_value(q, syms, deps, kenv, env, mut ctx)? of
+        .Some(sch) ->
+          return instantiate_for_use(mut ctx, mut env, sch, inst_visible, eid, sp)?
+        .None ->
+          let vname = res_sym_str(syms, q.name_sym)
+          emit_tc_error(kenv, .UnknownName, sp, "  Unknown value ${vname}\n", mut diags)
+          let (_, m) = ctx.fresh_meta(ctx.kind_type)?
+          return m
+
+  if node.tag == RES_EXPR_CON then
+    let q = arena.names[node.a.to_u64()]
+    case lookup_ctor_scheme(q, syms, deps, kenv, mut ctx)? of
+      .Some((sch, _arity)) ->
+        return instantiate_for_use(mut ctx, mut env, sch, inst_visible, eid, sp)?
+      .None ->
+        let cname = res_sym_str(syms, q.name_sym)
+        emit_tc_error(kenv, .UnknownName, sp, "  Unknown data constructor ${cname}\n", mut diags)
+        let (_, m) = ctx.fresh_meta(ctx.kind_type)?
+        return m
+
+  if node.tag == RES_EXPR_VTA then
+    -- Visible Type Application `f @T` / `f @_`!
+    let fn_ty_raw = infer_expr_poly(resolved, syms, strs, deps, ExprId(node.a), mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    let fn_ty = instantiate_for_use(mut ctx, mut env, fn_ty_raw, false, eid, sp)?
+    let arg_tid = TypeId(node.b)
+    let arg_node = arena.ty(arg_tid)
+    let arg_sp = arena.type_span(arg_tid)
+    let head_res = case try expand_synonym_head(mut ctx, fn_ty, 0u32) of
+      .Ok(t)  -> t
+      .Err(_) -> fn_ty
+    case ctx.types[head_res.raw.to_u64()] of
+      .Forall { binder, kind, visibility = .Visible, body, .. } ->
+        let ty_arg : LocalTypeId = if arg_node.tag == RES_TYPE_WILDCARD then
+          -- VTA wildcard `@_` MUST NOT emit `WildcardInferredType`!
+          let (_, m) = ctx.fresh_meta(kind)?
+          m
+        else
+          let opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
+          let (lt, _) = lower_type(arena, syms, strs, deps, arg_tid, .Some(kind), opts, mut env.ty_scopes, mut kenv, mut ctx, mut diags)?
+          lt
+        let applied = subst_binder(mut ctx, body, binder, ty_arg, 0u32)?
+        if inst_visible then
+          return instantiate_for_use(mut ctx, mut env, applied, true, eid, sp)?
+        else
+          return applied
+      _ ->
+        emit_type_err(kenv, TypeError.VisibilityMismatch { lhs = .Invisible, rhs = .Visible }, arg_sp, mut diags)
+        return head_res
+
+  if node.tag == RES_EXPR_APP then
+    let fn_eid = ExprId(node.a)
+    let arg_eid = ExprId(node.b)
+    let fn_ty_raw = infer_expr(resolved, syms, strs, deps, fn_eid, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    let fn_ty = instantiate_for_use(mut ctx, mut env, fn_ty_raw, true, fn_eid, arena.expr_span(fn_eid))?
+    let fn_res = case try expand_synonym_head(mut ctx, fn_ty, 0u32) of
+      .Ok(t) -> t
+      .Err(e) ->
+        emit_type_err(kenv, e, sp, mut diags)
+        fn_ty
+    case ctx.types[fn_res.raw.to_u64()] of
+      .Fun { dom, cod } ->
+        -- Bidirectional argument checking (handles Rank-N lambdas & signatures!).
+        check_expr(resolved, syms, strs, deps, arg_eid, dom, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+        if inst_visible then
+          return instantiate_for_use(mut ctx, mut env, cod, true, eid, sp)?
+        else
+          return cod
+      _ ->
+        let arg_ty = infer_expr(resolved, syms, strs, deps, arg_eid, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+        let (_, ret_ty) = ctx.fresh_meta(ctx.kind_type)?
+        let expected_fn = ctx.alloc_fun(arg_ty, ret_ty)?
+        case try unify_types(mut ctx, fn_res, expected_fn) of
+          .Ok(()) -> ()
+          .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+        return ret_ty
+
+  if node.tag == RES_EXPR_LAMBDA then
+    let ex = node.a.to_u64()
+    let br = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+    let bids = arena.slice_u32(br)
+    push_local_scope(mut env)
+    let dom_tys : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(bids.len)
+    let i : u64 = 0u64
+    while i < bids.len
+      let (_, dm) = ctx.fresh_meta(ctx.kind_type)?
+      check_binder(resolved, syms, strs, deps, AstBinderId(bids[i]), dm, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+      dom_tys.push(dm)
+      i += 1u64
+    let body_ty = infer_expr(resolved, syms, strs, deps, ExprId(node.b), mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    pop_local_scope_and_lint(mut env, kenv, mut diags)
+    let res = body_ty
+    let ri = dom_tys.len()
+    while ri > 0u64
+      ri -= 1u64
+      res = ctx.alloc_fun(dom_tys[ri], res)?
+    return res
+
+  if node.tag == RES_EXPR_LET then
+    let ex = node.a.to_u64()
+    let lr = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+    let lbids = arena.slice_u32(lr)
+    push_local_scope(mut env)
+    check_let_bindings(resolved, syms, strs, deps, lbids, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    let body_ty = infer_expr(resolved, syms, strs, deps, ExprId(node.b), mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    pop_local_scope_and_lint(mut env, kenv, mut diags)
+    return body_ty
+
+  if node.tag == RES_EXPR_CASE then
+    let (_, res_ty) = ctx.fresh_meta(ctx.kind_type)?
+    check_case_expr(resolved, syms, strs, deps, eid, res_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    return res_ty
+
+  if node.tag == RES_EXPR_REC_ACCESS then
+    let base_ty = infer_expr(resolved, syms, strs, deps, ExprId(node.a), mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    let lbl = label_to_ctx_ps_str(syms, strs, arena.labels[node.b.to_u64()], mut ctx)?
+    let (_, field_ty) = ctx.fresh_meta(ctx.kind_type)?
+    let row_k = ctx.alloc_row_kind(ctx.kind_type)?
+    let (_, tail_ty) = ctx.fresh_meta(row_k)?
+    let fields : [RowField; 1] = [RowField { label = lbl, ty = field_ty }]
+    let (rid, _) = ctx.alloc_row(ctx.kind_type, fields, .Open { tail = tail_ty }, false)?
+    let expected_rec = ctx.alloc_record(rid)?
+    case try unify_types(mut ctx, base_ty, expected_rec) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    return field_ty
+
+  if node.tag == RES_EXPR_REC_UPDATE then
+    let base_ty = infer_expr(resolved, syms, strs, deps, ExprId(node.a), mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    let ex = node.b.to_u64()
+    let ur = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+    let uids = arena.slice_u32(ur)
+    let in_fields : Vec RowField = Vec.with_capacity @RowField(uids.len)
+    let out_fields : Vec RowField = Vec.with_capacity @RowField(uids.len)
+    let i : u64 = 0u64
+    while i < uids.len
+      let ru = arena.rec_updates[uids[i].to_u64()]
+      let lbl = label_to_ctx_ps_str(syms, strs, ru.label, mut ctx)?
+      let (_, old_ty) = ctx.fresh_meta(ctx.kind_type)?
+      let new_ty = infer_expr(resolved, syms, strs, deps, ru.expr, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+      in_fields.push(RowField { label = lbl, ty = old_ty })
+      out_fields.push(RowField { label = lbl, ty = new_ty })
+      i += 1u64
+    let row_k = ctx.alloc_row_kind(ctx.kind_type)?
+    let (_, rest_tail) = ctx.fresh_meta(row_k)?
+    let (in_rid, _) = ctx.alloc_row(ctx.kind_type, in_fields.view_of(), .Open { tail = rest_tail }, false)?
+    let in_rec = ctx.alloc_record(in_rid)?
+    case try unify_types(mut ctx, base_ty, in_rec) of
+      .Ok(()) -> ()
+      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+    let (out_rid, _) = ctx.alloc_row(ctx.kind_type, out_fields.view_of(), .Open { tail = rest_tail }, false)?
+    let out_rec = ctx.alloc_record(out_rid)?
+    -- Record for post-inference ClosedUpdate vs OpenUpdate classification!
+    env.pending_rec_updates.push(PendingRecUpdate { expr_id = eid, result_row_id = out_rid })
+    return out_rec
+
+  if node.tag == RES_EXPR_TYPED then
+    let opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
+    let (ann_ty, _) = lower_type(arena, syms, strs, deps, TypeId(node.b), .Some(ctx.kind_type), opts, mut env.ty_scopes, mut kenv, mut ctx, mut diags)?
+    check_expr(resolved, syms, strs, deps, ExprId(node.a), ann_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    return ann_ty
+
+  if node.tag == RES_EXPR_HOLE then
+    let hname = res_sym_str(syms, SymId(node.a))
+    let (_, hole_ty) = ctx.fresh_meta(ctx.kind_type)?
+    let snap_locals = snapshot_local_candidates(env)
+    env.expr_holes.push(ExprHoleSite {
+      name = move hname,
+      ty = hole_ty,
+      span = sp,
+      local_snap = move snap_locals
+    })
+    return hole_ty
+
+  -- `RES_EXPR_ERROR` / `RES_EXPR_SECTION`
+  let (_, m) = ctx.fresh_meta(ctx.kind_type)?
+  m
+
+-- =============================================================================
+-- `case` Expression Checking (Multi-Scrutinee + Guards + Pattern Guards)
+-- =============================================================================
+
+def check_case_expr(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  eid : ExprId,
+  expected_ty : LocalTypeId,
+  mut kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) fails TypeError =
+  let arena = resolved.arena
+  let node = arena.expr(eid)
+  let ex = node.a.to_u64()
+  let sr = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+  let br = SliceRange { start = arena.extra[ex + 2u64], len = arena.extra[ex + 3u64] }
+  let sids = arena.slice_u32(sr)
+  let scrut_tys : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(sids.len)
+  let si : u64 = 0u64
+  while si < sids.len
+    let sty = infer_expr(resolved, syms, strs, deps, ExprId(sids[si]), mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    scrut_tys.push(sty)
+    si += 1u64
+  let cbids = arena.slice_u32(br)
+  let bi : u64 = 0u64
+  while bi < cbids.len
+    let cb = arena.case_branches[cbids[bi].to_u64()]
+    push_local_scope(mut env)
+    let pbids = arena.slice_u32(cb.binders)
+    let pi : u64 = 0u64
+    while pi < pbids.len and pi < scrut_tys.len()
+      check_binder(resolved, syms, strs, deps, AstBinderId(pbids[pi]), scrut_tys[pi], mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+      pi += 1u64
+    check_guarded(resolved, syms, strs, deps, cb.guarded, expected_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    pop_local_scope_and_lint(mut env, kenv, mut diags)
+    bi += 1u64
+
+def check_guarded(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  guarded : AstGuarded,
+  expected_ty : LocalTypeId,
+  mut kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) fails TypeError =
+  let arena = resolved.arena
+  case guarded of
+    .AstUnguarded(rhs) ->
+      check_expr(resolved, syms, strs, deps, rhs, expected_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+    .AstGuardedBranches(gr) ->
+      let gbids = arena.slice_u32(gr)
+      let bi : u64 = 0u64
+      while bi < gbids.len
+        let gb = arena.guarded_branches[gbids[bi].to_u64()]
+        push_local_scope(mut env)
+        let gids = arena.slice_u32(gb.guards)
+        let gi : u64 = 0u64
+        while gi < gids.len
+          let g = arena.guards[gids[gi].to_u64()]
+          case g.kind of
+            .AstGuardExpr(ge) ->
+              check_expr(resolved, syms, strs, deps, ge, kenv.prim.t_boolean, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+            .AstGuardPattern { binder, expr } ->
+              let ety = infer_expr(resolved, syms, strs, deps, expr, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+              check_binder(resolved, syms, strs, deps, binder, ety, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+          gi += 1u64
+        check_expr(resolved, syms, strs, deps, gb.rhs, expected_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+        pop_local_scope_and_lint(mut env, kenv, mut diags)
+        bi += 1u64
+
+-- =============================================================================
+-- `let` Binding Group Checking (SCC Local Generalization + Polymorphic Recursion)
+-- =============================================================================
+
+def check_let_bindings(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  bind_ids : [u32],
+  mut kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) fails TypeError =
+  let arena = resolved.arena
+  let groups = analyze_let_binding_groups(arena, syms, resolved.module_name, bind_ids)
+
+  -- Pass 1: Pre-bind ALL explicitly-typed `let` bindings so polymorphic & mutual recursion work!
+  let i : u64 = 0u64
+  while i < bind_ids.len
+    let lb = arena.let_binds[bind_ids[i].to_u64()]
+    case lb.kind of
+      .ResLetValue { name, sig = .Some(sig_ast), .. } ->
+        let opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
+        let (sch, _) = lower_type(arena, syms, strs, deps, sig_ast, .Some(ctx.kind_type), opts, mut env.ty_scopes, mut kenv, mut ctx, mut diags)?
+        let nstr = res_sym_str(syms, name)
+        bind_local_var(mut env, name, move nstr, sch, lb.span, true, kenv, mut diags)
+      _ -> ()
+    i += 1u64
+
+  -- Pass 2: Process SCC groups (untyped inferred SCCs first, then explicitly-typed bindings).
+  let gi : u64 = 0u64
+  while gi < groups.len()
+    case groups[gi] of
+      .InferredGroup { indices, is_recursive } ->
+        let outer_level = ctx.current_level
+        let _gen_scope = ctx.push_scope()?
+        let wanted_mark = env.wanted.len()
+
+        -- Pre-bind all value bindings in this SCC with monomorphic metas at `outer_level + 1`.
+        let pre_metas : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(indices.len())
+        let pi : u64 = 0u64
+        while pi < indices.len()
+          let lb = arena.let_binds[bind_ids[indices[pi].to_u64()].to_u64()]
+          let (_, m) = ctx.fresh_meta(ctx.kind_type)?
+          pre_metas.push(m)
+          case lb.kind of
+            .ResLetValue { name, .. } ->
+              let nstr = res_sym_str(syms, name)
+              bind_local_var(mut env, name, move nstr, m, lb.span, true, kenv, mut diags)
+            .ResLetPattern { .. } -> ()
+          pi += 1u64
+
+        -- Infer every binding in this SCC.
+        let pat_syms : Vec SymId = Vec.new()
+        let bi : u64 = 0u64
+        while bi < indices.len()
+          let lb = arena.let_binds[bind_ids[indices[bi].to_u64()].to_u64()]
+          case lb.kind of
+            .ResLetValue { expr, .. } ->
+              let ety = infer_expr(resolved, syms, strs, deps, expr, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+              case try unify_types(mut ctx, pre_metas[bi], ety) of
+                .Ok(()) -> ()
+                .Err(e) -> emit_type_err(kenv, e, lb.span, mut diags)
+            .ResLetPattern { binder, expr } ->
+              let ety = infer_expr(resolved, syms, strs, deps, expr, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+              check_binder(resolved, syms, strs, deps, binder, ety, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+              collect_binder_bound_syms(arena, binder, mut pat_syms)
+          bi += 1u64
+
+        -- Solve constraints emitted inside this SCC.
+        let remaining = solve_wanted_since(mut ctx, mut env, wanted_mark)?
+        let gen_constraints : Vec ConstraintId = Vec.new()
+        let ri : u64 = 0u64
+        while ri < remaining.len()
+          let w = remaining[ri]
+          let touches_gen = constraint_mentions_meta_above(mut ctx, w.cid, outer_level)?
+          if touches_gen then
+            if is_recursive then
+              -- Phase 3A invariant: reject inferred recursive groups with unresolved generalized constraints!
+              emit_tc_error(
+                kenv,
+                .NoInstanceFound,
+                w.span,
+                "  No type class instance found for inferred recursive binding group (add an explicit type signature).\n",
+                mut diags
+              )
+            else
+              let ev_id_num = env.next_ev_var
+              env.next_ev_var += 1u32
+              let ev_name = ctx.intern_sym("dict${ev_id_num}")?
+              let ev_var = ctx.alloc_evidence(EvidenceTerm.EvVar { id = ev_id_num, name = ev_name })?
+              ctx.resolve_evidence(w.ev_id, ev_var)
+              gen_constraints.push(w.cid)
+          else
+            env.wanted.push(w)
+          ri += 1u64
+
+        ctx.pop_scope()
+
+        -- Generalize each value binding in this SCC (PolyKinds + type metas at `level > outer_level`)!
+        let ui : u64 = 0u64
+        while ui < indices.len()
+          let lb = arena.let_binds[bind_ids[indices[ui].to_u64()].to_u64()]
+          case lb.kind of
+            .ResLetValue { name, .. } ->
+              let base_ty = ctx.deref(pre_metas[ui])
+              let with_cons = base_ty
+              let ci = gen_constraints.len()
+              while ci > 0u64
+                ci -= 1u64
+                with_cons = ctx.alloc_constrained(gen_constraints[ci], with_cons)?
+              let gen_scheme = generalize_polykind_metas(mut ctx, with_cons, outer_level, true)?
+              update_local_scheme(mut env, name, gen_scheme)
+            .ResLetPattern { .. } -> ()
+          ui += 1u64
+
+      .ExplicitTyped { index } ->
+        let lb = arena.let_binds[bind_ids[index.to_u64()].to_u64()]
+        case lb.kind of
+          .ResLetValue { name, expr, .. } ->
+            let declared_opt = lookup_local_scheme_no_mark(env, name)
+            case declared_opt of
+              .Some(sch) ->
+                check_expr(resolved, syms, strs, deps, expr, sch, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+              .None ->
+                let _ = infer_expr(resolved, syms, strs, deps, expr, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+          _ -> ()
+    gi += 1u64
+
+def lookup_local_scheme_no_mark(env : InferEnv, res_sym : SymId) -> Option LocalTypeId =
+  let i = env.local_scopes.len()
+  while i > 0u64
+    i -= 1u64
+    let j = env.local_scopes[i].len()
+    while j > 0u64
+      j -= 1u64
+      if env.local_scopes[i][j].res_sym == res_sym then
+        return .Some(env.local_scopes[i][j].scheme)
+  .None
+
+-- =============================================================================
+-- Post-Inference Typed Hole Candidate Search & Wildcard Warnings
+-- =============================================================================
+
+--- Emit `HoleInferredType` diagnostics for all `?hole` expressions with speculative
+--- in-scope candidate search (using transactional `snapshot()` / `rollback()`!).
+pub def report_typed_holes(
+  kenv : KindEnv,
+  env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) fails TypeError =
+  let hi : u64 = 0u64
+  while hi < env.expr_holes.len()
+    let h = env.expr_holes[hi]
+    let target = ctx.deref(h.ty)
+    let matches : Vec str = Vec.new()
+
+    -- Search captured lexical locals first
+    let li : u64 = 0u64
+    while li < h.local_snap.len()
+      if candidate_fits_hole(mut ctx, h.local_snap[li].scheme, target)? then
+        push_unique_str_hole(mut matches, h.local_snap[li].name)
+      li += 1u64
+
+    -- Search module-level values
+    let mi : u64 = 0u64
+    while mi < env.module_values.len()
+      if candidate_fits_hole(mut ctx, env.module_values[mi].scheme, target)? then
+        push_unique_str_hole(mut matches, env.module_values[mi].name)
+      mi += 1u64
+
+    let msg = if matches.is_empty() then
+      "  Hole '${h.name}' has inferred type #${target.raw}.\n"
+    else
+      let cand_list = join_str_comma(matches)
+      "  Hole '${h.name}' has inferred type #${target.raw}. In-scope candidates: ${cand_list}\n"
+    emit_tc_error(kenv, .HoleInferredType, h.span, msg, mut diags)
+    hi += 1u64
+
+  -- Also report any type-level `?h` holes.
+  let thi : u64 = 0u64
+  while thi < kenv.type_holes.len()
+    let th = kenv.type_holes[thi]
+    let target = ctx.deref(th.ty)
+    emit_tc_error(
+      kenv,
+      .HoleInferredType,
+      th.span,
+      "  Type hole '${th.name}' has inferred type #${target.raw}.\n",
+      mut diags
+    )
+    thi += 1u64
+
+def candidate_fits_hole(mut ctx : CheckCtx, cand_scheme : LocalTypeId, hole_ty : LocalTypeId) -> bool
+  fails TypeError =
+  let snap = ctx.snapshot()?
+  let inst = case try instantiate_invisible(mut ctx, cand_scheme) of
+    .Ok(t) -> t
+    .Err(_) ->
+      ctx.rollback(snap)
+      return false
+  let ok = case try unify_types(mut ctx, inst, hole_ty) of
+    .Ok(()) -> true
+    .Err(_) -> false
+  ctx.rollback(snap)
+  ok
+
+def push_unique_str_hole(mut xs : Vec str, s : view str) =
+  let i : u64 = 0u64
+  while i < xs.len()
+    if xs[i] == s then return
+    i += 1u64
+  xs.push(s.to_owned())
+
+def join_str_comma(xs : Vec str) -> str =
+  if xs.is_empty() then return ""
+  let out = xs[0].clone()
+  let i : u64 = 1u64
+  while i < xs.len()
+    out = "${out}, ${xs[i]}"
+    i += 1u64
+  move out
+
+--- Emit `WildcardInferredType` warnings for every normal type wildcard `_`
+--- (never triggered by VTA `@_`!).
+pub def report_wildcard_warnings(
+  kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) =
+  let wi : u64 = 0u64
+  while wi < kenv.wildcards.len()
+    let w = kenv.wildcards[wi]
+    let resolved = ctx.deref(w.ty)
+    emit_tc_warning(
+      kenv,
+      .WildcardInferredType,
+      w.span,
+      "  Wildcard type definition has the inferred type #${resolved.raw}\n",
+      mut diags
+    )
+    wi += 1u64
