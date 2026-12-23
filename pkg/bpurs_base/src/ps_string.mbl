@@ -1,0 +1,485 @@
+--- `PsString` interner: UTF-8 fast path + UTF-16 lone-surrogate slow path.
+---
+--- Matches PureScript `0.15.17` (`Language.PureScript.PSString`):
+--- - Valid Unicode strings (no lone surrogates `0xD800..0xDFFF`) take the UTF-8 fast path.
+--- - Strings containing any lone surrogate take the UTF-16 `Vec u16` slow path.
+--- - Exact UTF-16 code-unit lexicographic compare (`Prim.Symbol.Compare`, `RowToList`),
+---   including surrogate-boundary ordering where U+FF00 > U+10000 because 0xFF00 > 0xD800.
+--- - Unicode scalar/code-point head/tail decoding (`Prim.Symbol.Cons`, reverse `Prim.Symbol.Append`).
+--- - JS string literal escaping matching PureScript `0.15.17`.
+module bpurs_base
+
+import std.bytes (Bytes)
+
+const PS_UTF16_BIT : u32 = 0x80000000u32
+const PS_IDX_MASK : u32 = 0x7FFFFFFFu32
+const PS_EMPTY_BUCKET : u32 = 0xFFFFFFFFu32
+
+--- Decoded head/tail result for `Prim.Symbol.Cons`.
+pub record PsUncons
+  pub head : PsStrId
+  pub tail : PsStrId
+  pub head_code_point : u32
+  deriving Copy, Eq
+
+--- Interner for PureScript strings (`PsStrId`).
+--- - Fast path: `PsStrId` with bit 31 clear indexes `utf8_entries`.
+--- - Slow path: `PsStrId` with bit 31 set indexes `utf16_entries` (guaranteed to contain >=1 lone surrogate).
+pub record PsStrInterner
+  utf8_entries  : Vec str
+  utf8_hashes   : Vec u64
+  utf8_buckets  : Vec u32
+  utf16_entries : Vec (Vec u16)
+  utf16_hashes  : Vec u64
+  utf16_buckets : Vec u32
+
+pub def PsStrInterner.new() -> PsStrInterner = PsStrInterner.with_capacity(64)
+
+pub def PsStrInterner.with_capacity(expected : u64) -> PsStrInterner =
+  let u8_cap = ps_next_pow2(if expected < 16 then 32 else expected * 2)
+  let u8_b : Vec u32 = Vec.with_capacity(u8_cap)
+  let i : u64 = 0
+  while i < u8_cap
+    u8_b.push(PS_EMPTY_BUCKET)
+    i += 1
+  let u16_b : Vec u32 = Vec.with_capacity(16)
+  let j : u64 = 0
+  while j < 16
+    u16_b.push(PS_EMPTY_BUCKET)
+    j += 1
+  PsStrInterner {
+    utf8_entries = Vec.with_capacity(expected),
+    utf8_hashes = Vec.with_capacity(expected),
+    utf8_buckets = move u8_b,
+    utf16_entries = Vec.new(),
+    utf16_hashes = Vec.new(),
+    utf16_buckets = move u16_b
+  }
+
+def ps_next_pow2(n : u64) -> u64 =
+  let p : u64 = 16
+  while p < n
+    p = p << 1u64
+  p
+
+@inline
+pub def PsStrId.is_utf16_slow(self : PsStrId) -> bool = (self.raw & PS_UTF16_BIT) != 0u32
+
+@inline
+pub def is_high_surrogate(u : u16) -> bool = u >= 0xD800u16 and u <= 0xDBFFu16
+
+@inline
+pub def is_low_surrogate(u : u16) -> bool = u >= 0xDC00u16 and u <= 0xDFFFu16
+
+@inline
+pub def is_surrogate(u : u16) -> bool = u >= 0xD800u16 and u <= 0xDFFFu16
+
+--- Check whether a slice of UTF-16 code units contains any unpaired (lone) surrogate.
+pub def has_lone_surrogate(units : [u16]) -> bool =
+  let i : u64 = 0
+  let n = units.len
+  while i < n
+    let u = units[i]
+    if is_high_surrogate(u) then
+      if i + 1 < n and is_low_surrogate(units[i + 1]) then i += 2
+      else return true
+    else if is_low_surrogate(u) then
+      return true
+    else
+      i += 1
+  false
+
+--- Intern a valid UTF-8 string on the fast path. Cache hits perform zero heap allocations.
+pub def PsStrInterner.intern_utf8(mut self : PsStrInterner, s : view str) -> PsStrId
+  fails InternalError =
+  let h = hash_str_as_utf16_canonical(s)
+  if (self.utf8_entries.len() + 1) * 10 >= self.utf8_buckets.len() * 7 then
+    self.grow_utf8_buckets()
+  let mask = self.utf8_buckets.len() - 1
+  let slot = h & mask
+  loop
+    let idx = self.utf8_buckets[slot]
+    if idx == PS_EMPTY_BUCKET then
+      let raw = checked_u32(self.utf8_entries.len(), "PsStrInterner.intern_utf8")?
+      if (raw & PS_UTF16_BIT) != 0u32 then
+        fail InternalError.new("bpurs_base.ps_string", "UTF-8 string table exceeds 2^31 entries")
+      self.utf8_entries.push(s.to_owned())
+      self.utf8_hashes.push(h)
+      self.utf8_buckets[slot] = raw
+      return PsStrId(raw)
+    let ui = idx.to_u64()
+    if self.utf8_hashes[ui] == h and self.utf8_entries[ui] == s then
+      return PsStrId(idx)
+    slot = (slot + 1) & mask
+
+--- Intern arbitrary UTF-16 code units. Automatically uses the UTF-8 fast path when no
+--- lone surrogates are present, or the UTF-16 slow path when any lone surrogate exists.
+pub def PsStrInterner.intern_utf16(mut self : PsStrInterner, units : [u16]) -> PsStrId
+  fails InternalError =
+  if not has_lone_surrogate(units) then
+    let s = utf16_well_formed_to_utf8(units)
+    return self.intern_utf8(s)?
+  let h = hash_utf16_units(units)
+  if (self.utf16_entries.len() + 1) * 10 >= self.utf16_buckets.len() * 7 then
+    self.grow_utf16_buckets()
+  let mask = self.utf16_buckets.len() - 1
+  let slot = h & mask
+  loop
+    let idx = self.utf16_buckets[slot]
+    if idx == PS_EMPTY_BUCKET then
+      let raw = checked_u32(self.utf16_entries.len(), "PsStrInterner.intern_utf16")?
+      if (raw & PS_UTF16_BIT) != 0u32 then
+        fail InternalError.new("bpurs_base.ps_string", "UTF-16 string table exceeds 2^31 entries")
+      let owned : Vec u16 = Vec.with_capacity(units.len)
+      let i : u64 = 0
+      while i < units.len
+        owned.push(units[i])
+        i += 1
+      self.utf16_entries.push(move owned)
+      self.utf16_hashes.push(h)
+      self.utf16_buckets[slot] = raw
+      return PsStrId(raw | PS_UTF16_BIT)
+    let ui = idx.to_u64()
+    if self.utf16_hashes[ui] == h and utf16_slice_eq(self.utf16_entries[ui].view_of(), units) then
+      return PsStrId(idx | PS_UTF16_BIT)
+    slot = (slot + 1) & mask
+
+def utf16_slice_eq(a, b : [u16]) -> bool =
+  if a.len != b.len then return false
+  let i : u64 = 0
+  while i < a.len
+    if a[i] != b[i] then return false
+    i += 1
+  true
+
+def utf16_well_formed_to_utf8(units : [u16]) -> str =
+  let buf = Bytes.with_capacity(units.len)
+  let i : u64 = 0
+  let n = units.len
+  while i < n
+    let u = units[i]
+    let cp : u32 = if is_high_surrogate(u) and i + 1 < n and is_low_surrogate(units[i + 1]) then
+      let hi = (u.to_u32() - 0xD800u32) << 10u32
+      let lo = units[i + 1].to_u32() - 0xDC00u32
+      i += 2
+      0x10000u32 + hi + lo
+    else
+      i += 1
+      u.to_u32()
+    push_utf8_scalar(cp, mut buf)
+  buf.to_str() ?? ""
+
+def push_utf8_scalar(cp : u32, mut out : Bytes) =
+  if cp < 0x80u32 then
+    out.push_byte(cp.to_u8())
+  else if cp < 0x800u32 then
+    out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+  else if cp < 0x10000u32 then
+    out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+    out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+  else
+    out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+    out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+    out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+
+def PsStrInterner.grow_utf8_buckets(mut self : PsStrInterner) =
+  let new_cap = self.utf8_buckets.len() * 2
+  let nb : Vec u32 = Vec.with_capacity(new_cap)
+  let i : u64 = 0
+  while i < new_cap
+    nb.push(PS_EMPTY_BUCKET)
+    i += 1
+  let mask = new_cap - 1
+  let ei : u64 = 0
+  while ei < self.utf8_entries.len()
+    let slot = self.utf8_hashes[ei] & mask
+    while nb[slot] != PS_EMPTY_BUCKET
+      slot = (slot + 1) & mask
+    nb[slot] = ei.to_u32()
+    ei += 1
+  self.utf8_buckets = move nb
+
+def PsStrInterner.grow_utf16_buckets(mut self : PsStrInterner) =
+  let new_cap = self.utf16_buckets.len() * 2
+  let nb : Vec u32 = Vec.with_capacity(new_cap)
+  let i : u64 = 0
+  while i < new_cap
+    nb.push(PS_EMPTY_BUCKET)
+    i += 1
+  let mask = new_cap - 1
+  let ei : u64 = 0
+  while ei < self.utf16_entries.len()
+    let slot = self.utf16_hashes[ei] & mask
+    while nb[slot] != PS_EMPTY_BUCKET
+      slot = (slot + 1) & mask
+    nb[slot] = ei.to_u32()
+    ei += 1
+  self.utf16_buckets = move nb
+
+--- Borrow UTF-8 fast-path string if `id` contains no lone surrogates. Zero allocations.
+pub def PsStrInterner.as_utf8(self : PsStrInterner, id : PsStrId) -> Option (view str) from self =
+  if id.is_utf16_slow() then .None
+  else self.utf8_entries.get_view((id.raw & PS_IDX_MASK).to_u64())
+
+--- Borrow UTF-16 slow-path code units if `id` contains lone surrogates. Zero allocations.
+pub def PsStrInterner.as_utf16_slow(self : PsStrInterner, id : PsStrId) -> Option [u16] from self =
+  if not id.is_utf16_slow() then .None
+  else
+    let idx = (id.raw & PS_IDX_MASK).to_u64()
+    if idx < self.utf16_entries.len() then .Some(self.utf16_entries[idx].view_of())
+    else .None
+
+--- Convert any `PsStrId` into its exact sequence of UTF-16 code units.
+pub def PsStrInterner.to_utf16_vec(self : PsStrInterner, id : PsStrId) -> Vec u16 =
+  if id.is_utf16_slow() then
+    let idx = (id.raw & PS_IDX_MASK).to_u64()
+    if idx < self.utf16_entries.len() then self.utf16_entries[idx].clone() else Vec.new()
+  else
+    case self.as_utf8(id) of
+      .Some(s) -> utf8_to_utf16_vec(s)
+      .None    -> Vec.new()
+
+pub def utf8_to_utf16_vec(s : view str) -> Vec u16 =
+  let out : Vec u16 = Vec.with_capacity(s.len())
+  let n = s.len()
+  let i : u64 = 0
+  while i < n
+    let b0 = s.byte(i)
+    if b0 < 0x80u8 then
+      out.push(b0.to_u16())
+      i += 1
+    else if b0 < 0xE0u8 and i + 1 < n then
+      let cp = ((b0.to_u32() & 0x1Fu32) << 6u32) | (s.byte(i + 1).to_u32() & 0x3Fu32)
+      out.push(cp.to_u16())
+      i += 2
+    else if b0 < 0xF0u8 and i + 2 < n then
+      let cp = (((b0.to_u32() & 0x0Fu32) << 12u32) | ((s.byte(i + 1).to_u32() & 0x3Fu32) << 6u32) | (s.byte(i + 2).to_u32() & 0x3Fu32))
+      out.push(cp.to_u16())
+      i += 3
+    else if i + 3 < n then
+      let cp = (((b0.to_u32() & 0x07u32) << 18u32) | ((s.byte(i + 1).to_u32() & 0x3Fu32) << 12u32) | ((s.byte(i + 2).to_u32() & 0x3Fu32) << 6u32) | (s.byte(i + 3).to_u32() & 0x3Fu32))
+      let adj = cp - 0x10000u32
+      out.push((0xD800u32 + (adj >> 10u32)).to_u16())
+      out.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+      i += 4
+    else
+      out.push(b0.to_u16())
+      i += 1
+  out
+
+--- Number of UTF-16 code units in `id`. Zero allocations.
+pub def PsStrInterner.utf16_len(self : PsStrInterner, id : PsStrId) -> u64 =
+  if id.is_utf16_slow() then
+    let idx = (id.raw & PS_IDX_MASK).to_u64()
+    if idx < self.utf16_entries.len() then self.utf16_entries[idx].len() else 0
+  else
+    case self.as_utf8(id) of
+      .Some(s) ->
+        let count : u64 = 0
+        let i : u64 = 0
+        let n = s.len()
+        while i < n
+          let b = s.byte(i)
+          if (b & 0xC0u8) != 0x80u8 then
+            if b >= 0xF0u8 then count += 2 else count += 1
+          i += 1
+        count
+      .None -> 0
+
+--- Canonical UTF-16 byte-stream hash (identical across fast UTF-8 and slow UTF-16 paths).
+pub def PsStrInterner.canonical_hash(self : PsStrInterner, id : PsStrId) -> Option u64 =
+  let idx = (id.raw & PS_IDX_MASK).to_u64()
+  if id.is_utf16_slow() then
+    if idx < self.utf16_hashes.len() then .Some(self.utf16_hashes[idx]) else .None
+  else
+    if idx < self.utf8_hashes.len() then .Some(self.utf8_hashes[idx]) else .None
+
+--- Cursor helper yielding the next UTF-16 code unit from either fast UTF-8 or slow UTF-16.
+record Utf16Cursor
+  byte_pos    : u64
+  pending_low : u16
+  deriving Copy
+
+def next_utf16_from_utf8(s : view str, mut cur : Utf16Cursor) -> Option u16 =
+  if cur.pending_low != 0u16 then
+    let lo = cur.pending_low
+    cur.pending_low = 0u16
+    return .Some(lo)
+  let n = s.len()
+  if cur.byte_pos >= n then return .None
+  let i = cur.byte_pos
+  let b0 = s.byte(i)
+  if b0 < 0x80u8 then
+    cur.byte_pos = i + 1
+    .Some(b0.to_u16())
+  else if b0 < 0xE0u8 and i + 1 < n then
+    let cp = ((b0.to_u32() & 0x1Fu32) << 6u32) | (s.byte(i + 1).to_u32() & 0x3Fu32)
+    cur.byte_pos = i + 2
+    .Some(cp.to_u16())
+  else if b0 < 0xF0u8 and i + 2 < n then
+    let cp = (((b0.to_u32() & 0x0Fu32) << 12u32) | ((s.byte(i + 1).to_u32() & 0x3Fu32) << 6u32) | (s.byte(i + 2).to_u32() & 0x3Fu32))
+    cur.byte_pos = i + 3
+    .Some(cp.to_u16())
+  else if i + 3 < n then
+    let cp = (((b0.to_u32() & 0x07u32) << 18u32) | ((s.byte(i + 1).to_u32() & 0x3Fu32) << 12u32) | ((s.byte(i + 2).to_u32() & 0x3Fu32) << 6u32) | (s.byte(i + 3).to_u32() & 0x3Fu32))
+    let adj = cp - 0x10000u32
+    cur.byte_pos = i + 4
+    cur.pending_low = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+    .Some((0xD800u32 + (adj >> 10u32)).to_u16())
+  else
+    cur.byte_pos = i + 1
+    .Some(b0.to_u16())
+
+def PsStrInterner.next_unit(self : PsStrInterner, id : PsStrId, mut cur : Utf16Cursor) -> Option u16 =
+  if id.is_utf16_slow() then
+    let idx = (id.raw & PS_IDX_MASK).to_u64()
+    if idx >= self.utf16_entries.len() then return .None
+    if cur.byte_pos >= self.utf16_entries[idx].len() then return .None
+    let u = self.utf16_entries[idx][cur.byte_pos]
+    cur.byte_pos += 1
+    .Some(u)
+  else
+    case self.as_utf8(id) of
+      .Some(s) -> next_utf16_from_utf8(s, mut cur)
+      .None    -> .None
+
+--- Exact UTF-16 code-unit lexicographic comparison (`Prim.Symbol.Compare`, `RowToList`).
+--- Note: U+FF00 (`0xFF00`) > U+10000 (`0xD800, 0xDC00`) in UTF-16 order!
+--- Zero heap allocations.
+pub def PsStrInterner.cmp_utf16(self : PsStrInterner, a, b : PsStrId) -> Ordering =
+  if a == b then return .Equal
+  let ca = Utf16Cursor { byte_pos = 0, pending_low = 0u16 }
+  let cb = Utf16Cursor { byte_pos = 0, pending_low = 0u16 }
+  loop
+    let ua = self.next_unit(a, mut ca)
+    let ub = self.next_unit(b, mut cb)
+    case (ua, ub) of
+      (.None, .None)    -> return .Equal
+      (.None, .Some(_)) -> return .Less
+      (.Some(_), .None) -> return .Greater
+      (.Some(x), .Some(y)) ->
+        if x < y then return .Less
+        else if x > y then return .Greater
+
+--- Decode the leading Unicode code point (or lone surrogate) and tail (`Prim.Symbol.Cons`).
+--- Returns `.None` for the empty string.
+pub def PsStrInterner.uncons_codepoint(mut self : PsStrInterner, id : PsStrId) -> Option PsUncons
+  fails InternalError =
+  if not id.is_utf16_slow() then
+    let idx = (id.raw & PS_IDX_MASK).to_u64()
+    let s = self.utf8_entries[idx].clone()
+    if s.is_empty() then return .None
+    let b0 = s.byte(0)
+    let step : u64 = if b0 < 0x80u8 then 1
+    else if b0 < 0xE0u8 then 2
+    else if b0 < 0xF0u8 then 3
+    else 4
+    let cp : u32 = if step == 1 then b0.to_u32()
+    else if step == 2 then ((b0.to_u32() & 0x1Fu32) << 6u32) | (s.byte(1).to_u32() & 0x3Fu32)
+    else if step == 3 then (((b0.to_u32() & 0x0Fu32) << 12u32) | ((s.byte(1).to_u32() & 0x3Fu32) << 6u32) | (s.byte(2).to_u32() & 0x3Fu32))
+    else (((b0.to_u32() & 0x07u32) << 18u32) | ((s.byte(1).to_u32() & 0x3Fu32) << 12u32) | ((s.byte(2).to_u32() & 0x3Fu32) << 6u32) | (s.byte(3).to_u32() & 0x3Fu32))
+    let head_view : view str = s[0..step]
+    let tail_view : view str = s[step..s.len()]
+    let head_id = self.intern_utf8(head_view)?
+    let tail_id = self.intern_utf8(tail_view)?
+    .Some(PsUncons { head = head_id, tail = tail_id, head_code_point = cp })
+  else
+    let idx = (id.raw & PS_IDX_MASK).to_u64()
+    let units = self.utf16_entries[idx].clone()
+    if units.is_empty() then return .None
+    let u0 = units[0]
+    let step : u64 = if is_high_surrogate(u0) and units.len() > 1 and is_low_surrogate(units[1]) then 2 else 1
+    let cp : u32 = if step == 2 then
+      0x10000u32 + ((u0.to_u32() - 0xD800u32) << 10u32) + (units[1].to_u32() - 0xDC00u32)
+    else
+      u0.to_u32()
+    let head_id = self.intern_utf16(units.view_of()[0..step])?
+    let tail_id = self.intern_utf16(units.view_of()[step..units.len()])?
+    .Some(PsUncons { head = head_id, tail = tail_id, head_code_point = cp })
+
+--- Forward `Prim.Symbol.Append`: concatenate `a` and `b` in UTF-16 code-unit space.
+--- Note: appending a trailing high surrogate and a leading low surrogate pairs them!
+pub def PsStrInterner.append(mut self : PsStrInterner, a, b : PsStrId) -> PsStrId
+  fails InternalError =
+  if not a.is_utf16_slow() and not b.is_utf16_slow() then
+    let ia = (a.raw & PS_IDX_MASK).to_u64()
+    let ib = (b.raw & PS_IDX_MASK).to_u64()
+    let sa = self.utf8_entries[ia].clone()
+    let sb = self.utf8_entries[ib].clone()
+    let joined = std.text.concat(sa, sb)
+    return self.intern_utf8(joined)?
+  let ua = self.to_utf16_vec(a)
+  let ub = self.to_utf16_vec(b)
+  let combined : Vec u16 = Vec.with_capacity(ua.len() + ub.len())
+  for u in ua
+    combined.push(u)
+  for u in ub
+    combined.push(u)
+  self.intern_utf16(combined.view_of())?
+
+--- Reverse `Prim.Symbol.Append` (given `prefix` and `full`, recover `suffix` if `full == prefix <> suffix`).
+pub def PsStrInterner.strip_prefix(mut self : PsStrInterner, full, prefix : PsStrId) -> Option PsStrId
+  fails InternalError =
+  let ufull = self.to_utf16_vec(full)
+  let upre = self.to_utf16_vec(prefix)
+  if upre.len() > ufull.len() then return .None
+  let i : u64 = 0
+  while i < upre.len()
+    if ufull[i] != upre[i] then return .None
+    i += 1
+  .Some(self.intern_utf16(ufull.view_of()[upre.len()..ufull.len()])?)
+
+--- Reverse `Prim.Symbol.Append` (given `suffix` and `full`, recover `prefix` if `full == prefix <> suffix`).
+pub def PsStrInterner.strip_suffix(mut self : PsStrInterner, full, suffix : PsStrId) -> Option PsStrId
+  fails InternalError =
+  let ufull = self.to_utf16_vec(full)
+  let usuf = self.to_utf16_vec(suffix)
+  if usuf.len() > ufull.len() then return .None
+  let split = ufull.len() - usuf.len()
+  let i : u64 = 0
+  while i < usuf.len()
+    if ufull[split + i] != usuf[i] then return .None
+    i += 1
+  .Some(self.intern_utf16(ufull.view_of()[0..split])?)
+
+--- Emit a double-quoted JavaScript string literal matching PureScript `0.15.17` escaping
+--- (`CodeGen/JS/Printer.hs`: escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\0`,
+--- ASCII controls, U+2028/U+2029, non-ASCII & lone surrogates as `\uXXXX`).
+pub def PsStrInterner.escape_js_into(self : PsStrInterner, id : PsStrId, mut out : Bytes) =
+  out.push_byte(34u8)
+  let cur = Utf16Cursor { byte_pos = 0, pending_low = 0u16 }
+  loop
+    case self.next_unit(id, mut cur) of
+      .None -> break
+      .Some(u) ->
+        if u == 34u16 then out.push_str("\\\"")
+        else if u == 92u16 then out.push_str("\\\\")
+        else if u == 8u16 then out.push_str("\\b")
+        else if u == 9u16 then out.push_str("\\t")
+        else if u == 10u16 then out.push_str("\\n")
+        else if u == 11u16 then out.push_str("\\v")
+        else if u == 12u16 then out.push_str("\\f")
+        else if u == 13u16 then out.push_str("\\r")
+        else if u >= 32u16 and u <= 126u16 then out.push_byte(u.to_u8())
+        else
+          out.push_str("\\u")
+          push_hex4(u, mut out)
+  out.push_byte(34u8)
+
+pub def PsStrInterner.escape_js_str(self : PsStrInterner, id : PsStrId) -> str =
+  let out = Bytes.with_capacity(32)
+  self.escape_js_into(id, mut out)
+  out.to_str() ?? "\"\""
+
+def push_hex4(u : u16, mut out : Bytes) =
+  out.push_byte(hex_digit_lower(((u >> 12u16) & 15u16).to_u8()))
+  out.push_byte(hex_digit_lower(((u >> 8u16) & 15u16).to_u8()))
+  out.push_byte(hex_digit_lower(((u >> 4u16) & 15u16).to_u8()))
+  out.push_byte(hex_digit_lower((u & 15u16).to_u8()))
+
+@inline
+def hex_digit_lower(nibble : u8) -> u8 =
+  if nibble < 10u8 then 48u8 + nibble else 87u8 + nibble
