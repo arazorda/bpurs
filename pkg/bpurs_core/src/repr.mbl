@@ -1,0 +1,288 @@
+--- Representation Regions, Physical Layouts & ABI Agreement (PLAN.md §6.2, §6.3, §6.5).
+---
+--- Governs Canonical vs. Specialized runtime representations:
+--- - Default builds (`CoreAbiMode.AbiCanonical`) require Canonical PureScript `0.15.17` JS
+---   layout at public exports, `foreign import`/`export`, `unsafeCoerce`, and cross-module
+---   boundaries.
+--- - `--abi=tagged-str` / `--abi=tagged-int` opt-in modes allow tagged ADT layouts at
+---   module/cross-module boundaries, while `foreign` and `unsafeCoerce` STILL require Canonical.
+--- - Specialized representations (`UncurriedFn`, `EnumSmi`, `NullableUnboxed`, `ScalarReplaced`)
+---   are permitted strictly inside proven closed `RegionId`s and MUST be materialized via
+---   `Materialize` before escaping to an external/incompatible boundary.
+--- - Representational equality (`Coercible` / newtypes) constrains physical layout agreement:
+---   e.g. `coerce :: Array (Maybe Age) -> Array (Maybe Int)` enforces identical element layout!
+module bpurs_core
+
+import bpurs_base (Span)
+
+-- ============================================================================
+-- 1. ABI Mode & Physical Representation Kinds (`ReprKind`)
+-- ============================================================================
+
+--- Module compilation ABI mode (mirrors `--abi=canonical|tagged-str|tagged-int`).
+pub data CoreAbiMode
+  = AbiCanonical
+  | AbiTaggedStr
+  | AbiTaggedInt
+  deriving Copy, Eq
+
+@inline
+pub def CoreAbiMode.to_u8(self : CoreAbiMode) -> u8 =
+  case self of
+    .AbiCanonical -> 0u8
+    .AbiTaggedStr -> 1u8
+    .AbiTaggedInt -> 2u8
+
+@inline
+pub def core_abi_mode_from_u8(v : u8) -> CoreAbiMode =
+  case v of
+    1u8 -> .AbiTaggedStr
+    2u8 -> .AbiTaggedInt
+    _   -> .AbiCanonical
+
+--- Physical JS runtime representation of a Core IR expression or binding.
+pub data ReprKind
+  = Canonical
+  | ErasedNewtype
+  | TaggedStr
+  | TaggedInt
+  | UncurriedFn { arity : u16 }
+  | EnumSmi -- Phase 6 Tier 2 hook: enum ADT as SMI integer tag
+  | NullableUnboxed -- Phase 6 Tier 2 hook: `Maybe a` as `null` / unboxed payload
+  | ScalarReplaced -- Phase 6 Tier 2 hook: CPR / SROA flattened tuple/step/either
+  deriving Copy, Eq
+
+--- Compact 1-byte representation tag (aligns with `bpurs_cache.OptBindingFact.rep_tag`).
+@inline
+pub def ReprKind.to_tag(self : ReprKind) -> u8 =
+  case self of
+    .Canonical -> 0u8
+    .ErasedNewtype -> 1u8
+    .TaggedStr -> 2u8
+    .TaggedInt -> 3u8
+    .UncurriedFn { .. } -> 4u8
+    .EnumSmi -> 5u8
+    .NullableUnboxed -> 6u8
+    .ScalarReplaced -> 7u8
+
+@inline
+pub def ReprKind.is_canonical(self : ReprKind) -> bool =
+  self == .Canonical
+
+--- True iff `self` has identical runtime layout to `Canonical` for a value payload
+--- (newtypes are erased at runtime in canonical PureScript JS).
+@inline
+pub def ReprKind.is_canonical_value_compatible(self : ReprKind) -> bool =
+  self == .Canonical or self == .ErasedNewtype
+
+--- True iff `self` is a region-specialized representation that MUST NOT escape unmaterialized
+--- to an external or canonical boundary.
+@inline
+pub def ReprKind.is_specialized(self : ReprKind) -> bool =
+  case self of
+    .Canonical -> false
+    .ErasedNewtype -> false
+    _ -> true
+
+--- True iff `self` is a Phase 6 Tier 2 specialized representation.
+@inline
+pub def ReprKind.is_tier2_specialized(self : ReprKind) -> bool =
+  case self of
+    .EnumSmi -> true
+    .NullableUnboxed -> true
+    .ScalarReplaced -> true
+    _ -> false
+
+--- Default ADT representation permitted by `abi`.
+@inline
+pub def default_adt_repr_for_abi(abi : CoreAbiMode) -> ReprKind =
+  case abi of
+    .AbiCanonical -> .Canonical
+    .AbiTaggedStr -> .TaggedStr
+    .AbiTaggedInt -> .TaggedInt
+
+-- ============================================================================
+-- 2. Representation Regions & Boundaries
+-- ============================================================================
+
+--- Module-local representation region identifier (`0` = public/external boundary region).
+pub newtype RegionId = u32 deriving Copy, Eq, Ord, Hash
+
+pub const PUBLIC_REGION : RegionId = RegionId(0u32)
+pub const INVALID_REGION : RegionId = RegionId(0xFFFFFFFFu32)
+
+--- Metadata describing a representation region inside a `CoreModule`.
+pub record RegionInfo
+  pub id           : RegionId
+  pub parent       : RegionId
+  pub is_closed    : bool -- true iff no unanalyzed escape path leaves this region
+  pub default_repr : ReprKind
+  deriving Copy, Eq
+
+pub def RegionInfo.public_root(abi : CoreAbiMode = .AbiCanonical) -> RegionInfo =
+  RegionInfo {
+    id = PUBLIC_REGION,
+    parent = PUBLIC_REGION,
+    is_closed = false,
+    default_repr = default_adt_repr_for_abi(abi)
+  }
+
+pub def RegionInfo.closed(id, parent : RegionId, default_repr : ReprKind = .Canonical) -> RegionInfo =
+  RegionInfo {
+    id,
+    parent,
+    is_closed = true,
+    default_repr
+  }
+
+--- Classification of boundaries where physical representations must agree or be materialized.
+pub data RegionBoundaryKind
+  = PublicExport
+  | ForeignImport
+  | ForeignExport
+  | UnsafeCoerce
+  | CrossModule
+  | ClosureCapture
+  | DictMember
+  | JoinEntry
+  | RecursiveCall
+  deriving Copy, Eq
+
+--- Explicit boundary crossing descriptor between two regions / representations.
+pub record RegionBoundary
+  pub from_region : RegionId
+  pub to_region   : RegionId
+  pub kind        : RegionBoundaryKind
+  pub source_repr : ReprKind
+  pub target_repr : ReprKind
+  deriving Copy, Eq
+
+--- Returns true iff `repr` is legal to cross `kind` under `abi` WITHOUT further materialization.
+pub def repr_allowed_at_boundary(
+  repr : ReprKind,
+  kind : RegionBoundaryKind,
+  abi : CoreAbiMode
+) -> bool =
+  case kind of
+    -- Foreign JS and `unsafeCoerce` ALWAYS require Canonical runtime layout!
+    .ForeignImport  -> repr.is_canonical_value_compatible()
+    .ForeignExport  -> repr.is_canonical_value_compatible()
+    .UnsafeCoerce   -> repr.is_canonical_value_compatible()
+    -- Public exports & cross-module calls respect `--abi`:
+    -- Canonical by default; TaggedStr/TaggedInt ONLY when opted in!
+    -- Region-internal optimizations (`UncurriedFn`, `EnumSmi`, `NullableUnboxed`, `ScalarReplaced`)
+    -- can NEVER escape unmaterialized across public/cross-module boundaries.
+    .PublicExport   -> repr_allowed_at_module_boundary(repr, abi)
+    .CrossModule    -> repr_allowed_at_module_boundary(repr, abi)
+    -- Dictionary fields are accessed polymorphically via canonical calling conventions.
+    .DictMember     -> repr_allowed_at_module_boundary(repr, abi)
+    -- Internal boundaries (`ClosureCapture`, `JoinEntry`, `RecursiveCall`) allow any
+    -- representation as long as producer and consumer agree identically!
+    .ClosureCapture -> true
+    .JoinEntry      -> true
+    .RecursiveCall  -> true
+
+@inline
+def repr_allowed_at_module_boundary(repr : ReprKind, abi : CoreAbiMode) -> bool =
+  case repr of
+    .Canonical -> true
+    .ErasedNewtype -> true
+    .TaggedStr -> abi == .AbiTaggedStr
+    .TaggedInt -> abi == .AbiTaggedInt
+    _ -> false
+
+--- Returns true iff `repr` is legal to specialize inside `region`.
+--- Closed internal regions may use specialized representations; open/public regions
+--- are restricted to module-boundary-compatible representations.
+pub def can_use_repr_in_region(
+  region : RegionInfo,
+  repr : ReprKind,
+  abi : CoreAbiMode
+) -> bool =
+  if region.is_closed then true
+  else repr_allowed_at_module_boundary(repr, abi)
+
+--- Returns true iff `boundary` satisfies representation agreement under `abi`
+--- (both target legality for `boundary.kind` and `source_repr` -> `target_repr` compatibility).
+pub def check_boundary_agreement(boundary : RegionBoundary, abi : CoreAbiMode) -> bool =
+  if not repr_allowed_at_boundary(boundary.target_repr, boundary.kind, abi) then
+    return false
+  case boundary.kind of
+    .PublicExport   -> boundary.source_repr == boundary.target_repr or (boundary.source_repr.is_canonical_value_compatible() and boundary.target_repr.is_canonical_value_compatible())
+    .CrossModule    -> boundary.source_repr == boundary.target_repr or (boundary.source_repr.is_canonical_value_compatible() and boundary.target_repr.is_canonical_value_compatible())
+    .ForeignImport  -> boundary.source_repr.is_canonical_value_compatible() and boundary.target_repr.is_canonical_value_compatible()
+    .ForeignExport  -> boundary.source_repr.is_canonical_value_compatible() and boundary.target_repr.is_canonical_value_compatible()
+    .UnsafeCoerce   -> boundary.source_repr.is_canonical_value_compatible() and boundary.target_repr.is_canonical_value_compatible()
+    .DictMember     -> boundary.source_repr == boundary.target_repr or (boundary.source_repr.is_canonical_value_compatible() and boundary.target_repr.is_canonical_value_compatible())
+    .ClosureCapture -> boundary.source_repr == boundary.target_repr
+    .JoinEntry      -> boundary.source_repr == boundary.target_repr
+    .RecursiveCall  -> boundary.source_repr == boundary.target_repr
+
+--- Returns true iff crossing `boundary` requires an explicit `Materialize` node
+--- (which is NEVER assumed zero-cost, PLAN.md §6.3!).
+pub def boundary_requires_materialization(boundary : RegionBoundary, abi : CoreAbiMode) -> bool =
+  if not repr_allowed_at_boundary(boundary.source_repr, boundary.kind, abi) then
+    return true
+  boundary.source_repr != boundary.target_repr and not (boundary.source_repr.is_canonical_value_compatible() and boundary.target_repr.is_canonical_value_compatible())
+
+--- Required target representation when materializing `from_repr` across `kind` under `abi`.
+pub def required_target_repr(
+  from_repr : ReprKind,
+  kind : RegionBoundaryKind,
+  abi : CoreAbiMode
+) -> ReprKind =
+  if repr_allowed_at_boundary(from_repr, kind, abi) then from_repr
+  else case kind of
+    .ForeignImport -> .Canonical
+    .ForeignExport -> .Canonical
+    .UnsafeCoerce -> .Canonical
+    .PublicExport -> default_adt_repr_for_abi(abi)
+    .CrossModule -> default_adt_repr_for_abi(abi)
+    .DictMember -> default_adt_repr_for_abi(abi)
+    _ -> .Canonical
+
+-- ============================================================================
+-- 3. `Coercible` Layout Agreement Tracking (PLAN.md §6.3)
+-- ============================================================================
+
+--- Tracks a `Coercible` / newtype coercion constraint between two representations.
+---
+--- CRITICAL (PLAN.md §6.3):
+--- `coerce :: Array (Maybe Age) -> Array (Maybe Int)` has `nested_depth >= 1` and
+--- enforces that both sides agree on physical element layout (`Maybe Age` cannot be
+--- `NullableUnboxed` while `Maybe Int` is `Canonical`!).
+pub record CoercibleConstraint
+  pub id : u32
+  pub source_region : RegionId
+  pub target_region : RegionId
+  pub source_repr : ReprKind
+  pub target_repr : ReprKind
+  pub nested_depth : u8 -- `0` = direct newtype wrap/unwrap; `>= 1` = nested under functor/container (e.g. `Array (Maybe Age)`)
+  pub span : Span
+  deriving Copy, Eq
+
+--- Returns true iff `source_repr` and `target_repr` have identical zero-cost runtime
+--- physical layout for a `Coercible` coercion at `nested_depth`.
+---
+--- Rules:
+--- 1. Identical representations (`source_repr == target_repr`) always agree.
+--- 2. `Canonical` <-> `ErasedNewtype` always agree because newtypes are erased at runtime
+---    (both at top level `Age -> Int` and inside containers `Array Age -> Array Int`).
+--- 3. ANY other mismatch (`NullableUnboxed` vs `Canonical`, `EnumSmi` vs `Canonical`,
+---    `TaggedStr` vs `Canonical`, `TaggedStr` vs `TaggedInt`, `UncurriedFn { arity = 2 }`
+---    vs `Canonical` or `UncurriedFn { arity = 3 }`, `ScalarReplaced` vs `Canonical`)
+---    is UNSOUND and REJECTED!
+pub def check_coercible_layout_agreement(c : CoercibleConstraint) -> bool =
+  reprs_coercible_compatible(c.source_repr, c.target_repr)
+
+--- Low-level physical layout compatibility check for zero-cost `Coerce`.
+@inline
+pub def reprs_coercible_compatible(source_repr, target_repr : ReprKind) -> bool =
+  if source_repr == target_repr then true
+  else source_repr.is_canonical_value_compatible() and target_repr.is_canonical_value_compatible()
+
+--- Check whether two representations are identical or value-equivalent at a join/merge site.
+@inline
+pub def reprs_agree(expected, actual : ReprKind) -> bool =
+  if expected == actual then true
+  else expected.is_canonical_value_compatible() and actual.is_canonical_value_compatible()
