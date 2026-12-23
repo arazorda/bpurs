@@ -1,313 +1,391 @@
-# `bpurs` — Architecture & Implementation Plan
+# `bpurs` — Architecture & Implementation Plan (Rev 2)
 
-> A clean-room, ultra-fast, low-memory, small-binary PureScript compiler written in **blood-ml** (targeting **Blood 0.0.20+**), designed for **100% compatibility with latest PureScript (`0.15.17`) projects** and **state-of-the-art JavaScript code generation**—matching `purs-backend-es` first, then surpassing it with type-directed optimizations.
+> A clean-room, ultra-fast, low-memory, small-binary PureScript compiler written in **blood-ml** (targeting **Blood 0.0.20+**), engineered for **100% compatibility with PureScript `0.15.17` projects** and **state-of-the-art JavaScript code generation**—establishing a reference-compatible executable baseline first, matching `purs-backend-es` in Tier 1, and surpassing it with formally verified, type-directed optimizations in Tier 2.
 
 ---
 
-## 1. Mission, Targets & Non-Goals
+## 1. Mission, Compatibility Contract & Measurable Targets
 
-### Core Goals
-1. **The fastest PureScript compiler ever built**: beat GHC `purs 0.15.17` (and `purs` + Node.js `purs-backend-es`) across clean compile time, incremental compile time, peak RSS, CPU usage, and binary size.
-2. **100% PureScript project compatibility**: any valid PureScript project that compiles and runs on latest PureScript (`0.15.17`, including Spago projects and real-world ecosystems like `prelude`, `aff`, `halogen`, `argonaut`, `spago`) compiles cleanly with `bpurs` and behaves identically at runtime.
-3. **Zero tie-in to Haskell's internals**: we do *not* mirror GHC `purs`'s `mtl` monad stacks, lazy structures, Haskell `serialise` `externs.cbor` hot path, or mandatory `corefn.json` round-trips.
-4. **Best-in-class JS output**:
-   * **Tier 1:** Match `purescript-backend-optimizer` / `purs-backend-es` optimizations directly inside the native compiler (no separate Node/V8 pass).
-   * **Tier 2:** Surpass `purs-backend-es` using full static type, row, role, and escape information preserved in our Typed Core IR.
+### 1.1 Core Goals
+1. **The fastest PureScript compiler ever built**: beat stock GHC `purs 0.15.17` (and `purs` + Node.js `purs-backend-es`) on clean build time, incremental build time, peak RSS, CPU usage, and binary size.
+2. **100% PureScript `0.15.17` project compatibility**: any valid PureScript project that compiles and executes on stock `purs 0.15.17` compiles cleanly with `bpurs` and behaves identically at runtime.
+3. **Zero tie-in to Haskell's internal architecture**: we do *not* mirror GHC `purs`'s `mtl` monad stacks, lazy thunks, or Haskell `serialise` `externs.cbor`. Native compilation uses our own compiler-owned binary interface format (`.psmi`) and avoids unnecessary JSON/CBOR serialization on the native hot path.
+4. **Tiered JS optimization**:
+   * **Baseline (Phase 2–3C)**: Reference-compatible ESM JS emitted directly from pre-optimization Elaborated IR, validated continuously against stock `purs 0.15.17`.
+   * **Tier 1 (Phase 5)**: Match `purescript-backend-optimizer` / `purs-backend-es` natively inside the compiler (no separate Node/V8 pass).
+   * **Tier 2 (Phase 6)**: Surpass `purs-backend-es` with formally verified, region-scoped representation & allocation optimizations that respect PureScript's exact FFI and coercion semantics.
 
-### Quantitative Targets (vs. GHC `purs 0.15.17` + `purs-backend-es`)
-| Metric | GHC `purs` (+ `purs-backend-es`) | `bpurs` Target |
+### 1.2 Compatibility Contract & Oracles
+* **Behavioral oracle**: **Stock PureScript `0.15.17`** is the authoritative oracle for language acceptance, error/warning semantics, and observable runtime behavior.
+* **Optimization & performance oracle**: **Pinned `purs-backend-es`** (`aristanetworks/purescript-backend-optimizer`) is the oracle for Tier 1 optimization coverage and runtime speed/bundle size.
+* **When `purs` and `purs-backend-es` disagree**: `purescript-backend-optimizer` explicitly operates under *Fast and Loose* semantics (assuming purity and totality, treating some evaluation-order/bottom differences as undefined). **Default `bpurs` builds prioritize `0.15.17` compatibility.** Transformations that relax observable behavior for unsafe code, divergence, exceptions, or evaluation order require explicit opt-in flags (e.g., `--fast-and-loose` / `--int-tags`) with clearly documented semantics.
+* **Public JS ABI vs. language semantics**:
+  * Every exported binding, `foreign import` call, `unsafeCoerce` site, and cross-module boundary without a proven specialized contract uses the **Canonical JS ABI** (§6.2).
+  * Observable unsafe behavior (`Effect.Unsafe.unsafePerformEffect`, `Debug.Trace`, `Foreign`, `Variant`, `unsafeCoerce`, exceptions, and non-termination) is modeled explicitly via independent effect/provenance analyses (§6.3) so default builds never silently miscompile real-world PureScript packages.
+
+### 1.3 Verified Local Baselines & Measurement Matrix
+Verified on this machine before Phase 0:
+* Stock `purs`: `0.15.17` (`/opt/homebrew/bin/purs`), binary size **148,715,584 bytes (~142 MiB)**.
+* `spago`: `1.0.6` (`/opt/homebrew/bin/spago`).
+* Runtimes: `node` (V8) and `bun` (JavaScriptCore).
+* Reference `blood-ml` binary (transpiler + formatter + converter + LSP): **~1.78 MiB**, linking only `/usr/lib/libSystem.B.dylib`.
+* `purs-backend-es`: **not yet installed on `PATH`**—will be pinned and installed reproducibly in Phase 0A along with its `backend-es/test-snapshots` corpus.
+
+All performance and size targets below are **engineering hypotheses to be measured** against pinned workloads in Phase 0A, separating:
+* **Native `bpurs compile`** vs. **Spago-compatible `bpurs compile --codegen corefn,docs,js,sourcemaps`**
+* **Cold filesystem** vs. **warm filesystem** vs. **persistent daemon/watch process**
+* **Edit classes**: no-op, private-body-only, interface-changing, instance-changing, role-changing, and FFI-only
+* **Worker counts**: 1, 2, 4, 8, and `N_cores`
+* **Metrics**: wall time, CPU time, peak RSS (`/usr/bin/time -l`), total bytes allocated & buffer copies (`blood profile --alloc`), output bytes written, stripped binary sections (`--opt 3`, `--opt z`, `--lto full`, `--pgo`), and generated JS startup, steady-state throughput, allocations, and minified+gzipped size on V8 and JSC.
+
+| Metric | Reference Baseline | `bpurs` Target (Hypothesis) |
 |---|---|---|
-| Clean build speed (200–500 modules) | ~15–60 s (+ 5–20 s `purs-backend-es`) | **10–50× faster** (~0.5–2 s) |
-| Incremental rebuild (1 module body edit) | ~1–4 s (often rebuilds dependents) | **<50 ms** (interface-hash cutoff) |
-| No-op incremental check | ~0.5–2 s | **<15 ms** |
-| Peak RSS (500 modules) | 1.5–6 GB (GC + retained ASTs) | **<150–250 MB** (phase-drop arenas) |
-| Distributable binary size | ~80–120 MB (+ Node/V8 for backend-es) | **~2–6 MB** single native binary (libc only) |
-| Generated JS perf & bundle size | Baseline (`purs-backend-es`) | **Parity in Tier 1; 15–40%+ faster / smaller in Tier 2** |
+| Clean build (200–500 modules, native mode) | Measured in Phase 0A (`purs` + `purs-backend-es`) | 10–50× faster wall time |
+| Incremental edit (private body, native mode) | Measured in Phase 0A | <50 ms warm process / minimal downstream work |
+| No-op check | Measured in Phase 0A | <15 ms persistent daemon; bounded fresh-process stat/manifest check |
+| Peak RSS (500 modules) | Measured in Phase 0A (typically 1.5–6 GB) | <150–250 MB (explicitly budgeted across all stores, §4.3) |
+| Stripped native binary size | ~142 MiB (`purs`) + Node/V8 (`backend-es`) | ~2–8 MiB single native binary (libc only) |
+| Generated JS perf & size | `purs-backend-es` baseline | Parity in Phase 5 (Tier 1); measurable wins per pass in Phase 6 (Tier 2) |
 
-### Explicit Non-Goals (Day 1)
-* **No `externs.cbor` on the hot path**: `bpurs` uses its own flat binary module interface format (`.psmi` via Blood `bind.Pack`).
-* **No mandatory `corefn.json`**: `--codegen corefn` is strictly opt-in for external backends (`purerl`, etc.), never serialized/deserialized during normal JS compilation.
-* **No legacy CommonJS FFI (`<= 0.14`)**: ESM (`0.15+`) FFI only.
-* **No `purs bundle`** (deprecated in `0.15`); instead we offer an optional native `--bundle --entry` whole-program ES bundler/optimizer in Phase 5.
+### 1.4 Explicit Non-Goals
+* **No `externs.cbor` on the hot path**: `bpurs` owns `.psmi` (§4.5).
+* **No legacy CommonJS FFI (`<= 0.14`)**: ESM (`0.15+`) only; recognized CommonJS FFI constructs produce compatibility diagnostics matching `0.15.17`.
+* **No `purs bundle`** (deprecated in `0.15`). Whole-program JS bundling is explicitly deferred to an independent milestone (Phase 7) because full JS ESM bundling (external npm imports, side effects, circular ESM edges, dynamic imports, live bindings, `import.meta`) is a separate problem from PureScript compilation.
 
 ---
 
 ## 2. Platform Ground Truth: Blood `0.0.20` & `blood-ml`
 
-Every architectural choice respects the verified properties and limits of stock Blood `0.0.20` and `blood-ml` (documented in `/Users/givigelashvili/Development/mlblood/FUTURE.md` and `/Users/givigelashvili/Development/mlblood/LIMITS.md`):
+Verified against stock Blood `0.0.20`, `blood guide` (`ownership`, `concurrency`, `perf`, `bytes`, `traps`), `/Users/givigelashvili/Development/mlblood/FUTURE.md`, and `/Users/givigelashvili/Development/mlblood/LIMITS.md`:
 
-### Strengths We Exploit
-* **Zero GC, zero hidden reference counting**: 24-byte `{ ptr, len, cap }` buffers; `str` stores ≤23 bytes inline; deterministic drops with no GC pauses.
-* **Compiler-friendly `std` primitives**: `std.arena.Arena<Id, T>`, `SlabArena`, `@derive(std.SoA)`, `std.IdSet`, `std.Worklist`, `std.BitSet`, `std.simd.u8x16`/`u8x32`, `std.hash.Blake3`/`WyHash`/`Xxh64`, `std.bytes.Bytes`, `bind.Pack`, `std.sys.Fs.mmap_ro_os`, `std.tasks.PoolTasks`, `std.sync.Atomic`, `std.sync.CachePadded`, `std.sync.Channel`, `std.json`, `std.sys.Net`/`Poll`/`Process`.
-* **Native LLVM backend + profiling**: `blood build --release --opt 3|z --lto full --pgo`, `--asan`/`--tsan`/`--ubsan`, `blood profile --lines --alloc --heap-live --static --against`, `blood bench`, `@overflow(wrap)`, `@inline`/`@cold`, `@budget(max_heap_allocs: 0)`.
-* **Tiny binaries**: `blood-ml` (transpiler + formatter + converter + LSP) is 1.8 MB linking only `/usr/lib/libSystem.B.dylib`.
+### 2.1 Capabilities We Leverage
+* **Zero GC, zero hidden RC**: 24-byte `{ ptr, len, cap }` buffers; `str` stores ≤23 bytes inline; deterministic drops.
+* **Stdlib building blocks**: `std.arena.Arena<Id, T>`, `SlabArena`, `@derive(std.SoA)`, `std.IdSet`, `std.Worklist`, `std.BitSet`, `std.simd.u8x16`/`u8x32`, `std.hash.Blake3`/`WyHash`/`Xxh64`, `std.bytes.Bytes`, `bind.Pack`, `std.tasks.PoolTasks`, `std.sync.Atomic`, `std.sync.CachePadded`, `std.sync.Channel`, `std.json`, `std.sys.Fs`/`Net`/`Poll`/`Process`.
+* **Build & profiling tooling**: `blood build --release --opt 3|z --lto full --pgo`, `--asan`/`--tsan`/`--ubsan`, `blood profile --lines --alloc --heap-live --static --against`, `blood bench`, `@overflow(wrap)`, `@inline`/`@cold`, `@budget(...)`.
 
-### Hard Constraints & Engineering Rules
-1. **Pre-alpha compiler (`0.0.20`, no stability before 1.0, ownership soundness gaps, experimental Windows)**:
-   * Pin Blood versions in CI; run sanitizer builds (`--asan`/`--tsan`/`--ubsan`) on every milestone; isolate OS/std hooks in `bpurs_base`.
+### 2.2 Hard Constraints & Architectural Rules
+1. **Pre-alpha stability & safety**: Blood `0.0.20` has no stability guarantee before 1.0, upstream accepts issues but no external PRs, Windows is experimental, and the ownership checker has known soundness gaps.
+   * *Rule:* Pin exact Blood version in CI; run `--asan`/`--tsan`/`--ubsan` suites continuously; wrap OS/std boundaries cleanly in `bpurs_base`.
 2. **No stored capturing closures (Rule 15), no `dyn` traits, no associated types, no HKTs**:
-   * Never port Haskell monads or closure-based traversals/backtracking.
-   * Use explicit mutable context structs (`mut ctx : CheckCtx`), flat `enum` worklists/frames, and an **undo-trail stack** for speculative unification & instance-chain matching.
-   * Use inline direct callbacks (`f : a -> b fails e`) only where Blood supports callback effect polymorphism.
-3. **No guaranteed tail-call optimization (TCO) & stack-overflow risk**:
-   * Real PureScript programs have deeply nested rows (`Cons ...` with hundreds of fields), large generated tables, and deep type-level recursion.
-   * Use named `loop go(...) = ...` for tail loops and explicit heap worklist stacks (`Vec Frame`) for deep tree/type traversals.
-4. **No recursive Blood enums for IRs & strict hidden-clone avoidance**:
-   * Blood recursive enum cells allocate uniquely owned heap nodes and deep-copy on `.clone()`.
-   * `Vec.get`, `Map.get`, `OrderedMap.get`, `std.json.Value.get`, and untyped `s[a..b]` **clone** on hit.
-   * **Rule**: Every IR node lives in a flat `std.arena.Arena<Id, T>` referenced by `u32` IDs; always use `get_view`/`at_view`/`v[i]`/`: view str`; enforce zero-alloc hot paths with `@budget(max_heap_allocs: 0)` test wrappers.
-5. **190-level resolve depth limit & release overflow checks**:
-   * Never emit giant `else if` chains; use `case` or lookup tables.
-   * Blood keeps integer overflow checks in `--release`; annotate hashers, SIMD scanners, bitsets, and proven-safe index loops with `@overflow(wrap)`.
-6. **Stdlib gaps required specifically for PureScript (built in `bpurs_base`)**:
-   * **Unicode `GeneralCategory`**: Blood `std.text` lacks full `Lu/Ll/Lt/Lm/Lo/Nd/Nl/No/Sm/Sc/Sk/So/Pc/Pd/Ps/Pe/Pi/Pf/Po/Zs` classification needed by PureScript's lexer → build a compressed 2-stage `const` lookup table (~10 KB) generated from `UnicodeData.txt`.
-   * **`PsString` (UTF-16 with lone surrogates)**: Blood `str` enforces valid UTF-8, while PureScript strings/symbols are UTF-16 code-unit sequences allowing unpaired surrogates (`"\xD800"`), with `Prim.Symbol.Compare` defined over UTF-16 code units → interned `PsStrId` backed by a UTF-8 fast path + slow `Vec u16` side table for unpaired surrogates + exact UTF-16 comparator.
-   * **Arbitrary-precision signed `BigInt`**: Required for `Int` literal range checks (including `-2147483648`), type-level `Prim.Int` (`Add`, `Mul`, `Compare`, `ToString`), and numeric literals → `data BigInt = Small i64 | Big { neg : bool, limbs : Vec u64 }` (zero-alloc fast path for 99.99% of values).
-   * **Glob matcher**: Haskell-compatible globbing (`**`, `*`, `?`, `[...]`, exclusions) on top of `pkg/walk` or `std.sys.Fs`.
-7. **`blood-ml` scaling at 50k–120k LOC**:
-   * Organize `bpurs` as a **Blood workspace** of small, decoupled packages so incremental translation and Blood's content-addressed checks remain sub-second.
-   * Benchmark `blood-ml` translation latency early; parallelize/cache unchanged `.mbl` files in `blood-ml` if workspace translation exceeds ~200 ms.
+   * *Rule:* Explicit mutable context structs, flat `enum` worklists/frames, explicit undo-trail stacks for speculative work, and inline direct callbacks (`f : a -> b fails e`) only at call sites.
+3. **No guaranteed TCO & stack-overflow hazards**:
+   * *Rule:* Use named `loop go(...)` for tail loops and explicit heap worklist stacks (`Vec Frame`) for AST, type, row, and Core traversals. Enforce explicit compiler recursion/depth budgets (§4.6).
+4. **Ownership & borrow-checker architecture** (critical in Blood `0.0.20`):
+   * An outstanding `view` into an arena blocks mutation of that arena → **copy small `Copy` descriptors/IDs** out of arenas before mutating or recursing.
+   * **Split `CheckCtx` into disjoint arena stores** (e.g., `types`, `metas`, `rows`, `constraints`, `evidence`, `trail`, `diags`) so borrowing one store does not block mutating another.
+   * **Separate immutable input arenas from mutable output arenas** for every transformation pass (`CST -> AST`, `AST -> Elaborated`, `Elaborated -> TypedCore`, `TypedCore -> TypedCore'`).
+   * **Never retain borrowed source slices (`view str`) inside long-lived summaries** (`ModSummary`, `.psmi`).
+   * **Never rely on `mmap_ro_os` for live user-edited files** without a safe snapshot policy (concurrent editor writes cause SIGBUS/torn reads); default to bounded `Fs.read` into owned `Bytes` buffers and reserve `mmap_ro_os` strictly for immutable/locked cache files or verified read-only snapshots.
+   * **Every `fork` handle must be joined on all paths** (including error paths), and channel cancellation must explicitly close channels so no worker hangs. Account for explicit synchronization costs in `Shared`/channels.
+   * **Hidden-clone discipline**: `Vec.get`, `Map.get`, `OrderedMap.get`, `std.json.Value.get`, and untyped `s[a..b]` clone on hit → use `get_view`/`at_view`/`v[i]`/`: view str`. Because allocation counters are thread-local and `@budget` inhibits inlining, run `@budget(max_heap_allocs: 0)` checks on private test wrappers *inside worker threads* as well as single-threaded tests.
+5. **190-level resolve depth limit & `@overflow(wrap)` safety**:
+   * Never emit deep `else if` chains; use `case` and lookup tables.
+   * Apply `@overflow(wrap)` **only** to hashers, SIMD scanners, and bitsets—**never** to arena offsets, lengths, `SliceRange` arithmetic, or bounds/narrowing logic (where Blood's checked arithmetic + explicit checked `u64 -> u32` narrowing catch bugs immediately).
+6. **Typed IDs vs. monomorphization bloat**:
+   * Do **not** abandon typed IDs globally. Keep typed IDs (`ExprId`, `TypeId`, `CoreId`, etc.) at API boundaries, and back large non-generic algorithms/containers with shared `u32` core implementations behind thin `@inline` typed wrappers. Audit symbol sizes regularly with `size`/`blood profile`.
+7. **`blood-ml` workspace translation behavior**:
+   * Per `/Users/givigelashvili/Development/mlblood/FUTURE.md:273`, `blood-ml` translates every workspace member together. Splitting packages gives clean architectural boundaries and Blood incremental check speed, but **does not automatically make `blood-ml` translation incremental**. Benchmark `blood-ml` translation latency in Phase 0B and add hash-skipped/parallel file translation to `blood-ml` if workspace translation exceeds ~200 ms.
+8. **PureScript-specific stdlib primitives (built in `bpurs_base`)**:
+   * **Unicode `GeneralCategory`**: compact 2-stage `const` lookup table (~10 KB) generated from `UnicodeData.txt` covering `Lu/Ll/Lt/Lm/Lo/Nd/Nl/No/Sm/Sc/Sk/So/Pc/Pd/Ps/Pe/Pi/Pf/Po/Zs` + exact PureScript lexer classification rules.
+   * **`PsString` (UTF-16 + lone surrogates)**: interned `PsStrId` with UTF-8 fast path for valid scalar sequences + slow `Vec u16` table for unpaired surrogates; exposes **both** exact UTF-16 code-unit ordering (for `Prim.Symbol.Compare` & `RowToList`) **and** Unicode scalar-value decoding (for `Prim.Symbol.Cons` & reverse `Prim.Symbol.Append`!).
+   * **Arbitrary-precision signed `BigInt`**: `data BigInt = Small i64 | Big { neg : bool, limbs : Vec u64 }` (zero-alloc fast path for `i64`-range integers; full exact arithmetic for `Prim.Int` and literal checks).
+   * **Glob matcher**: Haskell `Glob`-compatible matching (`**`, `*`, `?`, `[...]`, `--exclude-files`, `--source-globs-file`).
 
 ---
 
-## 3. Workspace & Package Architecture
+## 3. Workspace & Package Layout
 
 ```
 bpurs/
 ├── workspace.blood
 ├── PLAN.md
 ├── pkg/
-│   ├── bpurs_base/       # SymId interner, PsString, BigInt, Unicode table, Span, Arena/SliceRange, Glob, Diagnostics
-│   ├── bpurs_syntax/     # SIMD lexer, exact 0.15 CST layout state machine, parser, CST arena
-│   ├── bpurs_resolve/    # Module graph, imports/exports, value+type fixities, desugaring, ESM FFI export scanner
-│   ├── bpurs_typecheck/  # SCCs, PolyKinds, Union-Find + undo trail, Rank-N, multiset rows, instances, Prim.*, Roles/Coerce, derive, exhaustiveness
-│   ├── bpurs_core/       # Typed Core IR (ANF + join points + types + purity/escape lattice), .psmi binary cache (bind.Pack)
-│   ├── bpurs_opt/        # Tier 1 (purs-backend-es parity) + Tier 2 (type-directed JS opts) + whole-program pass
-│   ├── bpurs_js/         # Zero-alloc Bytes ESM emitter, TDZ ordering, JS escaping, VLQ v3 sourcemaps, optional corefn.json
-│   ├── bpurs_driver/     # PoolTasks parallel parse, interface-hash cutoff, lock-free dynamic DAG scheduler, async I/O
-│   └── bpurs_cli/        # Drop-in `purs` CLI (--version, compile, graph, --json-errors), Phase 5 ide/docs/repl
+│   ├── bpurs_base/       # Interners, PsString, BigInt, Unicode table, Span+SourceId, Arena+SliceScratch, Glob, PrimOps table, Diagnostics
+│   ├── bpurs_syntax/     # Header parser, SIMD lexer, exact 0.15.17 CST layout machine, transactional CST parser
+│   ├── bpurs_resolve/    # Module graph, imports/exports, value+type fixities, desugaring, 3-way ESM FFI scanner
+│   ├── bpurs_typecheck/  # SCCs, PolyKinds, transactional Unifier, Rank-N, multiset rows, constraint solver, Prim.*, Coercible, derive, compat exhaustiveness, unused-import lint
+│   ├── bpurs_elab/       # Pre-optimization Elaborated IR, runtime laziness/init analysis, baseline ESM emitter, CoreFn & Docs adapters
+│   ├── bpurs_cache/      # .psmi versioned sectioned binary format (bind.Pack), 6-fingerprint invalidation, atomic publication
+│   ├── bpurs_core/       # Optimized Typed Core IR (ANF + join points + orthogonal effect/rep analyses + IR verifier)
+│   ├── bpurs_opt/        # Phase 5 Tier 1 (purs-backend-es parity) + Phase 6 Tier 2 (verified representation opts & CPR/SROA)
+│   ├── bpurs_js/         # Direct Bytes ESM emitter, TDZ/lazy-init codegen, JS escaping, VLQ v3 sourcemaps
+│   ├── bpurs_driver/     # Incremental discovery, manifest check, coordinator-owned DAG + byte-budgeted worker pool
+│   └── bpurs_cli/        # Drop-in `purs` CLI (compile, graph, --version, Spago flags/streams), Phase 7 bundler/ide/docs/repl
 └── tests/
-    ├── compat/           # Official purescript passing/failing/warning corpus harness
-    ├── registry/         # PureScript Registry parse & build corpus scripts
-    └── bench/            # Compile-time, RSS, binary-size, and V8/JSC JS runtime benchmarks
+    ├── oracles/          # Pinned purs 0.15.17, purs-backend-es, spago 1.0.6, package-set harnesses
+    ├── compat/           # Official purescript passing/failing/warning + adversarial regression suite
+    ├── incremental/      # Randomized incremental == clean equivalence fuzzer
+    └── bench/            # Compile-time, RSS, binary-size, and V8/JSC runtime benchmarks
 ```
 
 ---
 
-## 4. End-to-End Pipeline & Memory Lifecycle
+## 4. End-to-End Pipeline, Memory Budget & Caching
 
-```
-.purs source files (std.sys.Fs.mmap_ro_os / Bytes)
-  │
-  │  [Stage 1: Embarrassingly parallel across all cores via PoolTasks]
-  │  SIMD ASCII fast-path lexer + exact CST layout + CST parser
-  ▼
-CST Arena (u32 IDs, 8B Spans, SliceRanges) ───────▶ DROP immediately after lowering
-  │
-  │  [Stage 2: Module header graph + interface-hash incremental check]
-  │  Fast skip via blake3/wyhash over (source, FFI exports, transitive dep hashes)
-  ▼
-Resolved AST Arena (imports/exports/fixities/desugaring) ──▶ DROP after typecheck
-  │
-  │  [Stage 3: Dynamic lock-free DAG scheduler via CachePadded<Atomic> in-degree]
-  │  Typecheck + Prim solvers + Derive + Exhaustiveness
-  ▼
-Typed Core IR (ANF + Join Points + Static Types + Purity/Escape Lattice)
-  │
-  ├─▶ Emit compact .psmi binary module interface (bind.Pack):
-  │     • Canonical API hash (types/exports/classes/instances/roles/fixities)
-  │     • Unfolding hash (inlineable Typed Core summaries for --release)
-  │     • Compact ModSummary stays resident in RAM for downstream modules
-  │
-  │  [Stage 4: Pipelined optimizer & async emission while downstream modules check]
-  ▼
-Optimizer (Tier 1: purs-backend-es parity → Tier 2: type-directed opts)
-  │                                                         ──▶ DROP module Core/Opt arenas
-  ▼
-Direct std.bytes.Bytes Emitter
-  ├─▶ Per-module ESM: output/<Mod>/{index.js, foreign.js, index.js.map}
-  ├─▶ Optional: --codegen corefn (output/<Mod>/corefn.json)
-  └─▶ Optional: --bundle --entry Main.main (whole-program single-file ESM)
+### 4.1 Incremental-First Pipeline Architecture
+To guarantee fast no-op builds and bounded peak RSS, **do not full-parse every file up front**:
+
+```text
+1. Discover files (globs, --source-globs-file, --exclude-files) & load previous build manifest
+                    ↓
+2. Identify changed source, FFI, and compiler/mode configuration (source + foreign + artifact fingerprints)
+                    ↓
+3. Header-parse ONLY changed modules (module name + imports) and update dependency DAG
+                    ↓
+4. Load required .psmi interface summaries lazily (header/API sections only in --dev; add consumed unfolding sections in --release)
+                    ↓
+5. Coordinator-owned DAG with byte-budgeted bounded worker queue (admission control by active bytes AND worker count)
+                    ↓
+6. Per ready module (disjoint arenas, immutable in -> mutable out):
+     Full CST parse → Resolve & Fixities → Typecheck & Compat Exhaustiveness
+     → Elaborated IR & Runtime Init Analysis → Unused-Import Lint
+     → Freeze .psmi (semantic, ABI, and optimization-fact fingerprints)
+     → Optional adapters (corefn.json / docs.json if requested by --codegen)
+     → Emit JS (Baseline from Elaborated IR in --dev; OR Typed Core → Tier 1/2 Opt → JS in --release)
+     → Atomic write outputs → DROP all module arenas (CST, AST, CheckCtx, Elab, Core, Opt)
 ```
 
-### Concrete Data-Oriented Layout Rules
-1. **Zero per-node `Vec` allocations**: A Blood `Vec` is 24 bytes + a heap allocation. Every variable-length child list (function args, case branches, record fields, row entries, type args) is stored in a shared arena pool (`Vec TypeId`, `Vec ExprId`, etc.), and AST/Type/Core nodes store only `SliceRange { start : u32, len : u32 }` (**8 bytes, `Copy`**).
-2. **Compact fixed-width IDs**: `SymId(u32)`, `PsStrId(u32)`, `ModId(u32)`, `ExprId(u32)`, `TypeId(u32)`, `CoreId(u32)`, `TyVarId(u32)`, `Span { start : u32, end : u32 }` (8 bytes). Line/column coordinates are computed lazily via binary search on a per-file `Vec u32` newline table **only** when formatting a diagnostic or emitting a source map.
-3. **Contention-free string interning**: Stage 1 workers use thread-local interners during parallel lex/parse, merged into a single read-only global interner before Stage 3 (or sharded by hash prefix), giving O(1) `u32` equality everywhere with zero lock contention.
-4. **Phase-drop RSS bound**: Peak memory is `O(worker_threads × single_module_arenas + compact_ModSummaries)` instead of `O(whole_project_ASTs)`.
-5. **Monomorphization discipline for binary size**: Keep generic container/algorithm instantiations tight (store raw `u32` internally in shared data structures rather than duplicating heavy generic algorithms across dozens of distinct newtype wrappers) and track binary sections with `size` / `blood profile`.
+* **Scheduling**: Start with a **coordinator-owned DAG + bounded worker queue** (`PoolTasks` + explicit work/result `Channel`s). This guarantees clean failure propagation, cancellation, deterministic diagnostic ordering, and byte-budgeted memory reclamation. Only move to lock-free atomic scheduling if profiling proves coordinator contention.
 
----
+### 4.2 Arena, `SliceRange` & Interner Contracts
+1. **`SliceRange` construction protocol (no nested interleaving)**:
+   * Appending parent and nested child lists (e.g., `f (g a b) (h c d)`) into one shared pool would interleave elements.
+   * **Contract**: Every arena exposing `SliceRange { start : u32, len : u32 }` provides a reusable **scratch stack with marks (`mark() -> u32`, `push(id)`, `commit(mark) -> SliceRange`)** that copies the contiguous slice from scratch into the pool upon commit (or reserves a known-length contiguous region directly). All `u64 -> u32` narrowings are bounds-checked (never wrapping).
+2. **Spans with explicit file ownership**:
+   * `Span { start : u32, end : u32 }` (8 bytes) is strictly local to a module/file; cross-module spans carry `FullSpan { source : SourceId, span : Span }` (12 bytes). Line/column coordinates are computed lazily via binary search on a per-file `Vec u32` line-start table.
+3. **Interner architecture (no frozen global merge barrier)**:
+   * PureScript compilation synthesizes new names during desugaring, dictionary generation, and `Prim.Symbol.Append`—a frozen global interner cannot serve those phases.
+   * **Contract**:
+     * Small immutable `const` table for keywords & `Prim`/well-known built-ins.
+     * **Module-local interners** on the hot path (zero cross-thread contention, dropped when the module finishes!).
+     * **Stable external identities** (`(ModPath, Namespace, CanonicalName)`) for exported symbols.
+     * Separately owned **shared interface string store** for promoted `ModSummary` strings.
+     * **Deterministic serialization**: persistent hashes and `.psmi` records hash canonical UTF-8/UTF-16 string contents, **never** process-local interner IDs.
 
-## 5. Deep Dive: Full PureScript `0.15.17` Compatibility
+### 4.3 Explicit Peak-RSS Accounting
+Every RSS budget measurement accounts for **all** live memory simultaneously:
+1. Active source file snapshots & FFI buffers (bounded by byte admission budget).
+2. Module-local & promoted interface string stores.
+3. Resident `ModSummary` interfaces + lazily loaded `.psmi` unfolding sections.
+4. Active per-worker typechecking scratch space, disjoint arenas, and undo trails.
+5. Optimizer worklists & bounded inlining expansion.
+6. Pending `std.bytes.Bytes` output buffers & in-flight writes.
+7. Worker thread stacks & retained `Vec`/`Bytes` pool capacity (explicitly trimmed/reused between modules).
 
-### 5.1 Lexer, CST Layout & Parser
-* **SIMD Lexer**: Borrow source bytes once (`let b : [u8] = src`). Scan ASCII whitespace, comments, string interiors, identifiers, and newline offsets with `std.simd.u8x16`/`u8x32` (`load_slice`, `in_range`, `bitmask`); branch to `@cold` slow path only on `b >= 0x80` or escapes.
-* **Exact Offside Layout State Machine**: Port PureScript `0.15`'s exact layout stack (`LytRoot`, `LytLet`, `LytLetStmt`, `LytWhere`, `LytOf`, `LytDo`, `LytAdo`, `LytCase`, `LytCaseBinders`, `LytCaseGuard`, `LytIf`, `LytThen`, `LytProperty`, `LytForall`, `LytDeclLhs`, `LytDeclGuard`, `in` unwinding, `|` guards vs ADT constructors, `,` in multi-scrutinee `case`, `::` inside `case`/`if`, comment trivia preservation).
-* **Full Syntax Coverage**: Qualified `M.do`/`M.ado`, record puns & nested record updates `{ r { a = 1, b { c = 2 } } }`, wildcard sections `_.foo.bar`, `as`-patterns, visible kind/type signatures, `type role`, `derive [newtype] instance`, `instance ... else instance ...`, separate value & type operator fixity tables (including imported/re-exported fixities and unary `-` precedence).
-* **Number & String Fidelity**: Exact `Int` 32-bit range validation (including `-2147483648` edge case), underscore separators, hex ints, IEEE-754 `f64` round-trip preservation, triple-quoted strings, char escapes, and unpaired UTF-16 surrogates in `PsString`.
+### 4.4 `.psmi` Binary Interface & 6-Fingerprint Invalidation
+`bind.Pack` is the serialization primitive inside a **versioned, independently readable sectioned container** (fixed header + section table + checksums + atomic temp-file rename + corruption fallback to full recompile).
 
-### 5.2 Typechecker, Constraint Solver & Linter (The Critical Path)
-Designed from the ground up for speed *and* exact `0.15.17` semantics:
-
-1. **SCC Dependency Analysis**: Tarjan SCC over type declarations (checking synonym cycles, grouping mutually recursive data/classes/synonyms) and value declarations (generalization boundaries; explicit signatures permit polymorphic recursion).
-2. **PolyKinds & Kind Inference**: Generalized kind signatures (`forall k. k -> Type`), kind variables, kind unification using the same flat Union-Find + undo trail as types.
-3. **Flat Union-Find + Undo Trail**:
-   * `Vec VarState` (`Unbound { level : u32, kind : TypeId } | Link TypeId`) + `Vec TrailEntry` for O(1) snapshot/rollback during speculative matching (instance chains, subsumption, row matching)—**zero cloning of substitution maps**.
-4. **Bidirectional Rank-N Type Checking & Subsumption**:
-   * Deep skolemization, skolem-escape checking via binding levels (fast O(1) level check instead of full free-var scans where possible!), deep instantiation, `forall` ordering/visibility.
-5. **Multiset Row Polymorphism**:
-   * PureScript rows allow **duplicate labels** (`(a :: Int, a :: String)` is valid; distinct labels are unordered, duplicate labels preserve order).
-   * Store row labels sorted by `SymId` (preserving relative order for identical `SymId`s) so row unification is an **O(n + m) linear merge** rather than quadratic search.
-6. **Indexed Typeclass Solver, Functional Dependencies & Instance Chains**:
-   * **Head-constructor discrimination tree**: Index in-scope instances by `(ClassId, HeadCtorTag)` + wildcard bucket → O(1) candidate retrieval instead of GHC `purs`'s linear scans.
-   * **3-valued matching (`Match | Apart | Unknown`) for `else` chains**: If an earlier arm returns `Unknown` due to unsolved unification variables, **defer** the constraint rather than falling through to `else`.
-   * **Fundeps**: Track covering sets and trigger bidirectional improvement + re-queuing of waiting constraints when unification variables resolve.
-   * **Ground constraint memoization**: Cache solved ground dictionaries per module (`Eq Int`, `Show String`, repeated `Row.Cons` / `Symbol.Append`).
-   * Orphan & overlap checks matching `0.15.17`.
-7. **Built-in `Prim.*` Solvers**:
-   * `Prim.Row`: `Cons`, `Lacks`, `Union`, `Nub` (respecting multiset duplicate labels!).
-   * `Prim.RowList`: `RowToList` (canonical UTF-16 label sort order!).
-   * `Prim.Symbol`: `Append`, `Compare` (UTF-16 code-unit order!), `Cons` (solving in all fundep directions!).
-   * `Prim.Int`: `Add`, `Mul`, `Compare`, `ToString` (arbitrary-precision `BigInt`!).
-   * `Prim.TypeError`: `Fail`, `Warn` (custom structured `Doc` error/warning rendering).
-   * `Prim.Coerce`: `Coercible` + **Role Inference** (`nominal`, `representational`, `phantom` fixed-point solver, `type role` annotations, newtype constructor visibility enforcement).
-8. **Deriving, Holes, Recursion & Exhaustiveness**:
-   * `derive instance` (`Eq`, `Eq1`, `Ord`, `Ord1`, `Functor`, `Generic`, `Newtype`) and `derive newtype instance` (arbitrary classes, eta-reduction, superclass/fundep handling).
-   * Typed holes (`?hole`) reporting inferred type + in-scope candidates; type wildcards (`_`).
-   * Strict value-recursion checker (`checkRecursion`: reject unguarded `x = x` / strict let cycles).
-   * Maranget pattern-match exhaustiveness & redundancy checker with `Partial` constraint awareness.
-
-### 5.3 Spago & Ecosystem Drop-In Surface
-* **CLI flags**: `--version` (report `0.15.17` compat string or `--purs-version` shim for Spago checks), `compile` (globs, `-o/--output`, `--sourcemaps`, `--json-errors`, `--codegen`, plus bpurs-native `--dev`, `--release`, `--bundle`, `--entry`, `--directives`), `graph` (exact module dependency JSON).
-* **Output layout**: `output/<ModuleName>/{index.js, foreign.js, index.js.map}` + `.psmi` cache.
-* **FFI `.js` verification**: Lightweight ESM scanner checking `export` declarations against `foreign import`s (missing export errors, unused export warnings).
-* **Phase 5 tooling**: `ide server`/`client` (reusing live in-memory arenas over `std.sys.Net`/`Poll` + `pkg/fuzzy` for sub-10 ms queries), `docs`, `repl` (via `std.sys.Process` + Node/Bun), `hierarchy`.
-
----
-
-## 6. Deep Dive: Typed Core IR & JS Optimizer
-
-### 6.1 Typed Core IR Design
-Unlike `purs`'s untyped `CoreFn`, `bpurs` lowers directly from the typechecker into **Typed Core**:
-* **ANF / Direct-Style with Join Points**: Simplifies inlining, CSE, loopification, and flat JS statement emission without nested IIFEs.
-* **Preserved Static Metadata**: Every binder and expression retains its `TypeId` (including closed vs. open row types, `Int` vs. `Number`, enum ADT tags, `newtype` vs. `data`, `Role` info), **arity**, and **escape status** (`LocalOnly`, `ModuleInternal`, `EscapesToForeignOrUnsafe`).
-* **Purity & Effect Lattice** (critical for soundness under aggressive optimization):
-  * `PureTotal`: provably terminating, no side effects (literals, constructors, primitive ops, pure projections) → freely hoist, CSE, DCE, duplicate if cheap.
-  * `PureMayDiverge`: pure PureScript function that may bottom out (`unsafeCrashWith`, infinite recursion) → under Fast-and-Loose semantics (matching `purs-backend-es`), eligible for DCE when unused, never duplicated inside loops without cost check.
-  * `OpaqueForeign`: `foreign import` without a purity/inline directive, `unsafePerformEffect`, `Debug.Trace` → **optimization barrier**: never duplicate, never drop if evaluated strictly, never reorder across other opaque calls.
-  * `EffectThunk` / `StThunk`: `Effect a` / `ST r a` computation → fuses sequentially (`bind`/`pure`/`map`/`apply`/`whileE`/`forE`) into imperative JS blocks while preserving exact execution order!
-
-### 6.2 FFI Boundary ABI Contract
-At every `foreign import` call, `unsafeCoerce` site, and exported JS boundary (unless specialized internal workers are called directly by another PureScript module):
-* `Effect a` ↔ `() => a`
-* `FnN` / `EffectFnN` ↔ `(a0, ..., aN) => r`
-* Curried `a -> b -> c` ↔ `a => b => c`
-* `Record` ↔ plain JS object with exact property keys
-* `Array` ↔ JS `Array`
-* `Int` ↔ 32-bit signed integer (`| 0` wraparound)
-* `Number` ↔ IEEE-754 `f64`
-* `String` ↔ JS UTF-16 string; `Char` ↔ 1-code-unit string; `Boolean` ↔ `bool`; `Unit` ↔ `undefined`
-* `newtype` ↔ erased inner representation (required by `Safe.Coerce` and `unsafeCoerce`)
-* *Strict compatibility guard*: Any ADT/type marked `EscapesToForeignOrUnsafe` keeps uniform, FFI-safe representation; representation transforms (Tier 2) apply only where statically proven safe (or cross a zero-cost boundary adapter when needed).
-
-### 6.3 Compilation Modes
-* **`--dev` (instant iteration)**: Minimal local cleanup + newtype erasure + basic TCO; `.psmi` stores API hash only so editing a function body never invalidates dependents.
-* **`--release` (default production, per-module ESM)**: Full Tier 1 (`purs-backend-es` parity) + safe cross-module Tier 2 using `.psmi` Typed Core unfoldings.
-* **`--bundle --entry Main.main` (maximum JS performance)**: Whole-program reachability, cross-module monomorphization & dead-dict-field stripping, full Tier 2 representation opts across the closed world, emitting a single tree-shaken ESM file.
-
-### 6.4 Tier 1 Passes (Matching `purs-backend-es`)
-1. **Newtype & `Coerce` Complete Erasure**: Erase all newtype constructors/matches and `coerce` to identity.
-2. **NbE-Style Partial Evaluation, Constant Folding & Inlining**:
-   * Normalize known pure applications, beta-reduce, fold primitive ops (`Int`/`Number`/`String`/`Boolean`), fold known-constructor `case` branches, inline small/single-use bindings and cross-module `.psmi` unfoldings, and honor `-- @inline` directives (`always`, `never`, `arity=N`, `export`).
-3. **Arity Analysis & Worker/Wrapper Uncurrying**:
-   * Emit uncurried fast workers (`foo$3(a, b, c)`) and saturate all known calls (intra- and cross-module via `.psmi` arity info); keep thin curried wrappers (`a => b => c => foo$3(a, b, c)`) only when exported or partially applied, and DCE unused wrappers.
-4. **Typeclass Dictionary Specialization & Devirtualization**:
-   * Inline concrete dictionaries (`Eq`, `Ord`, `Semiring`, `Ring`, `Functor`, `Applicative`, `Monad`, `Foldable`, `Semigroup`), eliminate dictionary object allocations, and specialize hot polymorphic combinators (`map`, `foldl`, `traverse`, `bind`).
-5. **`Effect` & `ST` Fusion + `STRef` Unboxing**:
-   * Collapse chains of `Effect`/`ST` `bind`/`pure`/`map`/`apply`/`untilE`/`whileE`/`forE`/`foreachE` into flat imperative JS statements (`const x = f(); const y = g(x); ...`), unboxing local `STRef`s from `{ value: x }` into plain JS `let x` locals.
-6. **Join-Point Loopification & TCO**:
-   * Compile self-tail-recursive functions and `MonadRec.tailRec` (`Loop`/`Done`) directly to `while (true)` loops.
-7. **Fast-and-Loose Purity-Safe DCE & Lambda Hoisting**:
-   * Remove dead local bindings, unused dict fields, dead branches, and hoist non-capturing closures to module top level.
-8. **Clean Modern ESM Emission + TDZ Safety + Source Maps**:
-   * Topological ordering of intra-module bindings to prevent JS `const` Temporal Dead Zone crashes; integer tags for constructors; direct `std.bytes.Bytes` emission + VLQ v3 source maps.
-
-### 6.5 Tier 2 Passes (Surpassing `purs-backend-es` Using Static Types)
-1. **Static Closed-Row Record Updates (Eliminate Object Spread)**:
-   * When `{ r { x = 1 } }` has a statically known closed row `{ a :: Int, b :: String, x :: Int }`, emit `{ a: r.a, b: r.b, x: 1 }` instead of `{ ...r, x: 1 }`—eliminating V8's slow generic `CopyDataProperties` spread loop. Fall back to `{ ...r, x: 1 }` only for open polymorphic rows.
-2. **Enum ADTs → Raw SMI Integers**:
-   * Nullary-only ADTs (`Ordering`, `Day`, finite state tags) compile to raw integers `0, 1, 2` (zero heap allocations, single-instruction `===` and jump-table `switch`).
-3. **Escape-Safe Nullable `Maybe` Unboxing**:
-   * When `Maybe T` has a statically non-nullable `T` (`Int`, `Number`, `String`, `Boolean`, `Record`, `Array`, non-nullable ADT) and does not escape to polymorphic/opaque FFI or `unsafeCoerce`: `Nothing` → `undefined`, `Just x` → `x` (zero object allocation!).
-4. **Constructed Product Result (CPR) & Scalar Replacement (SROA)**:
-   * Eliminate per-iteration `Tuple`/`Step`/`Either` allocations inside loops and local workers by carrying fields in flat JS `let` variables (massive speedup for `tailRec`, `StateT`, `ExceptT`, parsers, `foldM`).
-5. **Optimal Maranget Decision Trees + Flat Control Flow**:
-   * Compile multi-column pattern matches into minimum-test decision trees with shared join points (labeled blocks / `break`), avoiding nested IIFEs `(() => { ... })()` and redundant property reads.
-6. **V8 / JSC Hidden-Class (Shape) Consistency & `Int32` (`| 0`) Propagation**:
-   * Emit monomorphic object shapes (verified by V8 + JSC benchmarks, not guesswork) and propagate static `Int` ranges to drop redundant `| 0` ops while keeping every `Int` in V8's unboxed SMI path.
-7. **Whole-Program Bundle Mode (`--bundle --entry`)**:
-   * Closed-world reachability, cross-module monomorphization, dead export/wrapper removal, and single-file ESM output in one native Blood pass.
-
----
-
-## 7. Verification, Oracles & Benchmarks
-
-Local tools already available on this machine for continuous oracle testing:
-* `purs 0.15.17` (`/opt/homebrew/bin/purs`)
-* `spago` (`/opt/homebrew/bin/spago`)
-* `node` (V8) & `bun` (JavaScriptCore)
-
-### Continuous Compatibility Gates
-| Gate | Oracle / Corpus | Pass Criterion |
+| Fingerprint | Contents | Invalidation Scope |
 |---|---|---|
-| **Gate 1 (Syntax)** | Entire PureScript Registry + `purs graph` | 100% parse parity; byte-identical module dependency graph |
-| **Gate 2 (Typechecker)** | Official `purescript` compiler test suite (`passing`, `failing`, `warning`) | 100% passing tests accepted; 100% failing tests rejected with matching error category |
-| **Gate 3 (Runtime + FFI)** | `prelude`, `effect`, `aff`, `argonaut`, `codec`, `routing-duplex`, `halogen`, `spago` test suites | 100% tests pass on both Node (V8) and Bun (JSC) under `--dev`, `--release`, and `--bundle` |
-| **Gate 4 (Perf & Size)** | `blood profile --against`, `/usr/bin/time -l`, `blood bench`, V8/JSC JS benchmarks | Meet RSS, compile-time, binary-size, and JS runtime targets with zero-alloc `@budget` tests green |
+| **1. Source** | Source bytes + frontend-affecting flags | Reparse & recheck module |
+| **2. Semantic Interface** | Exported schemes, kinds, synonyms, data/newtype constructor visibility, roles, classes, instances, chains, fixities, re-export identities, and **transitive instance/re-export closure** | Recheck affected dependents |
+| **3. Runtime ABI** | Exported JS identifiers, worker signatures/arities, constructor encoding, dictionary layout, calling conventions | Regenerate affected consumers |
+| **4. Optimization Facts** | Per-binding unfolding, arity, effect/representation summaries, specialization facts (tracking private helper deps) | Re-optimize **only consumers that recorded reading a changed fact** |
+| **5. Foreign** | Complete foreign JS file bytes + FFI validation mode | Revalidate & re-emit (wider invalidation if foreign facts were consumed) |
+| **6. Artifacts** | Compiler/schema version, target mode (`--dev`/`--release`), directives, codegen flags, sourcemap/comment/prefix options | Regenerate requested output files |
+
+* **Fresh-process `--dev` rule**: `--dev` MUST write the full **Semantic Interface + Runtime ABI payload** to `.psmi` (not just hashes) so fresh compiler invocations recheck only edited modules without recompiling unchanged dependencies.
+* **Transitive unfolding tracking**: Every module records the exact set of `(DepMod, BindingId, OptFactHash)` entries it consumed during optimization. If `A.f` inlines into `B.g` and `B.g` inlines into `C.h`, changing `A.f` re-optimizes `B`, recomputes `B.g`'s optimization fact hash, and re-optimizes `C` *if and only if* `B.g`'s published fact changed.
+
+### 4.5 Explicit Compiler Resource Budgets
+Hard, configurable safeguards against pathological inputs (never unbounded stack or exponential blowup):
+* Max CST/AST/type nesting depth & lookahead backtrack budget.
+* Instance-solver depth, recursion fuel, and backtracking step limit.
+* Unfolding size cap, per-callsite inlining fuel, specialization count cap, and code-growth multiplier cap.
+* Exhaustiveness uncovered-case search cap (matching stock `purs`'s bounded search).
+* Byte-based worker admission ceiling.
 
 ---
 
-## 8. Phased Execution Roadmap
+## 5. Deep Dive: Full PureScript `0.15.17` Frontend & Type System
 
-### Phase 0 — Foundation, Workspace & Scale Validation (1–2 weeks)
-* Initialize Blood workspace + `blood-ml` build/test/CI pipeline (including `--asan`/`--tsan` checks and release binary-size baseline with `--opt 3|z --lto full`).
-* Implement `bpurs_base`: `SymId` interner, `PsString` (UTF-8 + UTF-16 surrogates), `BigInt` (`Small i64`), compressed Unicode `GeneralCategory` table, `Span` + newline table, `Arena` + `SliceRange` helpers, `Glob`.
-* Stress-test `blood-ml` translation latency on synthetic multi-package workspaces; fix any scaling bottlenecks in `blood-ml` early.
+### 5.1 Lexer, CST Layout, Parser & `0.15.17` Syntax Coverage
+* **Header parser**: Fast partial CST header parser matching `purs graph` semantics (module name, imports, duplicate-module & cycle detection).
+* **SIMD Lexer**: Borrow `[u8]` once; scan ASCII whitespace, comments, identifiers, string interiors, and newline offsets with `std.simd.u8x16`/`u8x32`; `@cold` slow path for `>= 0x80` Unicode classification, escapes, shebangs, CRLF, bare CR, and tabs.
+* **Exact `0.15.17` CST Layout Machine & Transactional Parser**:
+  * Full layout stack (`LytRoot`, `LytLet`, `LytLetStmt`, `LytWhere`, `LytOf`, `LytDo`, `LytAdo`, `LytCase`, `LytCaseBinders`, `LytCaseGuard`, `LytIf`, `LytThen`, `LytProperty`, `LytForall`, `LytDeclLhs`, `LytDeclGuard`, `in` unwinding, comment trivia).
+  * **Transactional parser checkpoints + arena rollback** for the unbounded-lookahead productions documented in `Parser.y` (ambiguous binder/expression prefixes in `do`/`ado`/guards; parenthesized class-head arguments distinguishing row syntax from kind annotations).
+  * **Full `0.15.17` syntax**:
+    * **Attached deriving clauses** (`data T = ... derive (Eq, Ord)` — coexisting with standalone instances, special `Generic`/`Newtype` handling, rejecting attached `derive newtype`).
+    * **Visible type applications**: `@Type`, `@_`, `forall @a.`, kinded visible binders, constructor & class-member VTAs.
+    * Separate value & type operator fixity tables (imported/re-exported fixities, unary `-` precedence), qualified `M.do`/`M.ado`, record puns & nested updates, wildcard sections `_.foo.bar`, `as`-patterns, class/instance method signatures, anonymous instances & generated instance names, type-level negative integers, partially applied type synonyms, `type role`, `instance ... else instance ...`, exact numeric literals & `PsString` surrogates.
 
-### Phase 1 — SIMD CST Lexer, Exact Layout Machine, Parser & `purs graph` (3–5 weeks)
-* Build `bpurs_syntax` + minimal `bpurs_driver` (parallel parse via `PoolTasks`) + `bpurs graph`.
-* **Exit Gate:** Parse 100% of the PureScript Registry with zero divergences vs. `purs 0.15.17`.
+### 5.2 Type-System Invariants (Day-One Representation)
+Represent all of the following distinctly from day one inside disjoint `CheckCtx` arenas:
+1. **Flexible metavariables**: `{ kind : TypeId, level : u32, state : Unbound | Link TypeId, rank : u8 }`.
+2. **Rigid skolems**: `{ scope : ScopeId, name : SymId, kind : TypeId }`.
+3. **Explicitly bound variables**: `{ name : SymId, kind : TypeId, visibility : Invisible | Visible }` preserving exact binder order.
+4. **Type application vs. Kind application** (distinct IR nodes!).
+5. **Constraints, dictionary evidence terms, and unresolved evidence holes**.
+6. **Type synonym definitions & instantiated expansions** (preserving synonym provenance for diagnostics, partial-application checks, and cycle detection).
+7. **Kinded empty rows & row tails**.
 
-### Phase 2 — Name Resolution, Fixities, Desugaring, FFI Scanner & `.psmi` Cache (3–4 weeks)
-* Build `bpurs_resolve` (imports/exports, value & type operator fixities, `do`/`ado`/record/section desugaring, minimal ESM FFI `export` scanner) and initial `.psmi` `bind.Pack` codec.
-* **Exit Gate:** Resolve & desugar 100% of the PureScript Registry; validate FFI export checks against `purs`.
+Key typechecker invariants:
+* **Skolem escape validation**: Keep a **complete escape-validation pass** across types, kinds, nested binders, and elaborated expressions (a scalar level check alone is insufficient for PolyKinds).
+* **Exact PureScript subsumption (`Subsumption.hs`)**: Distinguish subsumption that may insert dictionary applications from subsumption under function components and record fields where dictionary insertion is **prohibited**.
+* **Generalization & recursion**: Match PureScript's local binding generalization rules, explicitly typed polymorphic recursion, and rejection of inferred recursive groups with unresolved generalized constraints.
+* **Transactional speculative unification**:
+  * Snapshot is **O(1)**; rollback is **O(number of mutations since snapshot)**.
+  * Trail **all** speculative mutations: union-find links, ranks, path compression, levels, kind updates, fresh metavariables, speculative arena high-water marks, evidence holes & dictionary assignments, deferred constraints & wakeup queues, diagnostics/warnings, and speculative memos.
+  * Default to union-by-rank with limited path compression inside speculative transactions; benchmark whether trailed full path compression pays off.
+* **Multiset Rows**:
+  * Labels are arbitrary `PsString`s (including lone surrogates); interner IDs accelerate equality only and never define external order.
+  * Support **shared row prefixes / chunked representation with lazy normalization & versioned caching** to avoid quadratic rebuilding across long `Cons` chains.
+  * Open-row unification creates fresh shared tails with occurs checks and handles shared-tail unification explicitly.
+  * `Union` is left-biased (reverse solving subtracts duplicate labels from the right end); `Nub` keeps first occurrence; partially known `Union`/`Lacks` emit residual constraints; all row ops work at arbitrary row kinds.
 
-### Phase 3 — Typechecker, Constraint Solver, `Prim.*`, Derive & Exhaustiveness (8–14 weeks)
-* Build `bpurs_typecheck` incrementally:
-  1. SCCs + PolyKinds + basic HM unification (Union-Find + undo trail)
-  2. Bidirectional Rank-N subsumption + type synonyms + multiset rows
-  3. Typeclasses + head-constructor index + fundeps + 3-valued `else` instance chains
-  4. `Prim.Row`, `Prim.RowList`, `Prim.Symbol`, `Prim.Int`, `Prim.TypeError`, `Prim.Coerce` + Role inference
-  5. `derive` / `derive newtype`, typed holes, strict value-recursion check, Maranget exhaustiveness + `Partial`
-* **Exit Gate:** Official `purescript` compiler test suite (`passing`, `failing`, `warning`) passes.
+### 5.3 Dedicated Constraint-Solving Architecture
+1. **6-Step Instance Resolution (preserving full chain order)**:
+   1. **Candidate discovery** (output-sensitive index supporting nullary classes, wildcard heads, multiple determinants, kind arguments, and empty-determinant fundeps)
+   2. **Directional head matching**
+   3. **Apartness & repeated-variable consistency** (e.g. `Same t t "Y"` against rigid `t` and `Int` yields `Unknown` → defer, never fall through to `else`!)
+   4. **Fundep covering-set closure** (bidirectional improvement + re-queuing dependent constraints)
+   5. **Instance commitment** (once committed, a failing prerequisite **must fail**, never silently try the next `else` arm)
+   6. **Unification & subgoal resolution**
+2. **Orphan & overlap checks**: Covering-set-aware orphan checks (intersection of eligible modules across covering sets) and covering-set-aware apartness overlap checks.
+3. **No unconditional per-module ground dictionary memoization**: Dictionary evidence depends on local givens, superclass projections, warning propagation, and instance scope. Only cache globally closed evidence proven free of contextual dependencies.
+4. **Complete Compiler-Solved Constraint Set**:
+   * `Prim.Row` (`Cons`, `Lacks`, `Union`, `Nub`), `Prim.RowList` (`RowToList` in UTF-16 order)
+   * `Prim.Symbol` (`Append`, `Compare`, `Cons`):
+     * `Compare` operates on **UTF-16 code units**.
+     * `Cons` splits a **decoded Unicode code point** (not raw UTF-16 unit!).
+     * Forward `Append` may combine lone surrogates; reverse `Append` operates on decodable text.
+   * `Prim.Int` (`Add`, `Mul`, `Compare` with reflexivity/symmetry/transitivity and contextual numeric facts, `ToString`)
+   * `Prim.Boolean`, `Prim.Ordering`, `Prim.Partial`
+   * `Data.Symbol.IsSymbol` (generating runtime dictionaries)
+   * `Data.Reflectable.Reflectable` (`Int`, `Symbol`, `Boolean`, `Ordering`)
+   * `Prim.TypeError` (`Fail`, `Warn` with evidence propagation, custom `Doc` forms, and exact warning multiplicity)
+5. **Dedicated `Coercible` Solver**:
+   * Separate **given** and **wanted** constraints, canonicalization, inert sets, rewriting, and reprocessing when new givens arrive.
+   * Handles higher-kinded partially applied constructors, nominal arguments under unknown constructors, representational decomposition, phantom arguments, nominal defaults for `foreign import data`, newtype constructor visibility across qualified/hiding/re-export imports, recursive newtype termination, and row coercions beyond ordinary tail unification.
+   * **Unused-import linting runs AFTER typechecking** so constructors imported solely for `Coercible` evidence are recorded as used.
+6. **Full Deriving Coverage**:
+   * `Eq`, `Eq1`, `Ord`, `Ord1`, `Functor`, `Foldable`, `Traversable`, `Bifunctor`, `Bifoldable`, `Bitraversable`, `Contravariant`, `Profunctor`, `Generic`, `Newtype` (including variance-sensitive analysis and class selection), plus standalone `derive newtype instance`.
 
-### Phase 4 — Typed Core, Tier 1 Optimizer (`purs-backend-es` Parity) & ESM Emitter (4–6 weeks)
-* Build `bpurs_core`, `bpurs_opt` (Tier 1), `bpurs_js` (direct `Bytes` ESM emitter, TDZ ordering, VLQ v3 sourcemaps), full dynamic DAG scheduler + interface-hash incremental cutoff, and drop-in Spago CLI (`compile`, `--json-errors`, `--version`).
-* **Exit Gate:** Real-world ecosystem test suites (`prelude`, `aff`, `argonaut`, `halogen`, `spago`) compile via Spago and pass on Node & Bun; JS output matches `purs-backend-es` performance.
+### 5.4 Phase-Correct Exhaustiveness & Three-Stage Recursion
+* **Compatibility Exhaustiveness (during typechecking)**:
+  * Runs *before* value inference on alternatives/guards to insert `Partial` constraints where required, lowers pattern guards afterward, and matches stock `purs`'s conservative redundancy rules and bounded uncovered-case search.
+  * Kept strictly separate from backend decision-tree compilation in Phase 5/6.
+* **Three-Stage Recursion & Initialization**:
+  1. **SCC binding groups** for type inference & generalization.
+  2. **Immediate-dependency analysis** rejecting statically invalid strict value cycles (`x = x`).
+  3. **Runtime initialization analysis (`bpurs_elab`)**: delay/force analysis inserting **guarded memoized lazy initializers** (equivalent to `CoreFn/Laziness.hs`) wherever static declaration ordering cannot initialize mutually recursive bindings (including ordinary typeclass dictionaries such as `Effect`). Explicit initialization dependencies are preserved through Typed Core optimization, recomputed after inlining/specialization, and incorporate foreign JS ESM cycle edges.
 
-### Phase 5 — Tier 2 Type-Directed JS Opts, `--bundle`, Perf Tuning & Tooling (4–6 weeks)
-* Land Tier 2 passes (closed-row record updates, enum SMI ints, escape-safe nullable `Maybe` unboxing, CPR/SROA, decision trees, V8/JSC shape tuning, `Int32` propagation) + `--bundle --entry`.
-* Profile and optimize the compiler itself (SIMD tuning, PGO `--pgo`, `@budget` locks, binary size tuning).
-* Add `ide server` (live-arena incremental queries), `docs`, `repl`, `hierarchy`, and opt-in `--codegen corefn`.
+### 5.5 Spago `1.0.6`, CLI & 3-Way FFI Compatibility
+* **Spago CLI & Stream Contract**:
+  * `--version` (`0.15.17`), `compile`, `graph`
+  * `--codegen` comma-separated (`js`, `sourcemaps` [implicitly enables `js`], `corefn`, `docs`), `--json-errors`, `--source-globs-file`, `--exclude-files`, `--comments`, `--no-prefix`, `--verbose-errors`, `-o/--output`
+  * Exact output streams: `compile --json-errors` → diagnostics on **stdout**; `graph --json-errors` → diagnostics on **stderr**, dependency graph JSON on **stdout**.
+  * Emit ESM `package.json` (`{"type":"module"}`) in `output/`.
+  * CoreFn (`corefn.json`) and Docs (`docs.json`) are **optional adapters lowered directly from pre-optimization Elaborated IR** (never reconstructed from optimized ANF) and land in Phase 3C so Spago `1.0.6` works drop-in without slowing down native `bpurs compile`.
+* **3-Way ESM FFI Scanner**:
+  * Returns **`Validated | DefinitelyInvalid | Unrecognized`**.
+  * `DefinitelyInvalid`: recognized CommonJS (`exports.`, `module.exports`) or cleanly parsed ESM missing a required `foreign import` export.
+  * `Unrecognized`: unparsed modern JS syntax falls back to copying `foreign.js` verbatim without false missing-export errors (matching `purs 0.15.17`), preserving exact bytes & module initialization side effects, and **never** inferring purity from an incomplete JS parser.
 
 ---
 
-## 9. Specific Questions for Architecture Review
+## 6. Deep Dive: Elaborated IR, Typed Core & JS Optimization
 
-When reviewing this plan, please focus critically on:
-1. **Typechecker & `0.15.17` semantic traps**: Which subtle interactions (e.g., PolyKinds + fundeps + instance chains + `Coercible` roles + multiset duplicate row labels + `derive newtype` + wildcards/holes) are most likely to cause architectural rework if the IR/unifier isn't shaped for them from day 1?
-2. **Tier 2 JS representation safety**: Where could enum SMI ints, nullable `Maybe` unboxing, closed-row record updates, or CPR/SROA silently break real PureScript code using `unsafeCoerce`, `Variant`, `Foreign`, `Data.Generic.Rep`, polymorphic FFI, or `Effect.Unsafe`? How should the escape/representation boundary be formally specified?
-3. **`.psmi` unfolding invalidation & incremental builds**: What is the cleanest split between API hash and unfolding hash so `--dev` stays <50 ms while `--release` still gets full cross-module specialization without cascading full rebuilds?
-4. **Concurrency & memory architecture in Blood**: Are there hidden contention, lifetime/view, or monomorphization-bloat traps in the proposed arena + `SliceRange` + `PoolTasks` + sharded interner design?
-5. **Phase ordering & de-risking**: Are any dependencies between phases inverted (e.g., should Typed Core / simple JS emission land earlier alongside Phase 3 so runtime tests can execute during typechecker development)?
+### 6.1 Two Distinct Backend IRs
+1. **Elaborated IR (`bpurs_elab`) — Pre-Optimization**:
+   * Retains full constructor metadata, comments, spans, re-exports, foreign declarations, binding groups, inferred types, dictionary evidence, and runtime initialization edges.
+   * Powers: **Baseline ESM codegen** (Phase 2+), **CoreFn & Docs adapters** (Phase 3C), and serves as our internal correctness oracle for every optimization pass.
+2. **Optimized Typed Core (`bpurs_core`) — ANF + Join Points**:
+   * Lowers from Elaborated IR for Tier 1 & Tier 2 optimizations.
+   * Carries an internal **IR verifier** checking type/representation agreement, binding scoping, join-point validity, and initialization invariants after every pass in debug/test builds.
+
+### 6.2 Canonical JS ABI & Shared Primitive Semantics Table
+* **Canonical JS ABI** (externally observable across separately compiled modules, `foreign import` boundaries, `unsafeCoerce` sites, and module exports):
+  * `Effect a` ↔ `() => a`; `FnN` / `EffectFnN` ↔ `(a0, ..., aN) => r`; curried `a -> b` ↔ `a => b`
+  * `Record` ↔ plain JS object with exact property keys & order; `Array` ↔ JS `Array`
+  * `Int` ↔ JS number with exact `0.15.17` 32-bit semantics; `Number` ↔ IEEE-754 `f64`; `String` ↔ JS UTF-16; `Char` ↔ 1-code-unit string; `Boolean` ↔ `bool`; `Unit` ↔ `undefined`
+  * `newtype` ↔ erased inner canonical representation
+  * Baseline closed-row record updates emit direct object literals (already in stock `0.15.17`); open-row updates preserve stock own-property copy-loop semantics (testing `__proto__`, `constructor`, getters, proxies, computed labels, and nested updates against `0.15.17`).
+* **Shared Primitive Semantics Table (`bpurs_base`)** — single source of truth used by *both* constant folding and JS emission:
+  * **`Int` multiplication**: matches stock `purs` `(x * y) | 0` (NOT `Math.imul`! Verified in Node: `(2147483647 * 2147483647) | 0 === 0`, whereas `Math.imul(2147483647, 2147483647) === 1`).
+  * **`0.15.17` bitshifts**: exact `zshr` behavior including `zshr (-8) 0`, `zshr (-8) 32`, and negative shift counts.
+  * **Floating-point & division**: preserve `-0.0`, `NaN`, `±Infinity`, non-associativity, and `div`/`mod` edge cases.
+  * Note: pointer-compressed V8 uses signed **31-bit** SMIs, so `Int` optimizations target eliminating provably redundant `| 0` ops without assuming every 32-bit `Int` stays an unboxed SMI.
+
+### 6.3 Orthogonal Effect & Representation Analyses (Replacing Simple Escape/Purity Enums)
+
+#### Independent Effect Dimensions
+Never collapse calling convention, termination, and foreign uncertainty into one linear lattice. Track six orthogonal dimensions per expression/binding:
+1. **Evaluation effects & exceptions**: pure vs. may throw vs. mutates local `ST` vs. arbitrary foreign side effects.
+2. **Termination**: provably terminating vs. may diverge.
+3. **Allocation & observable identity**: whether allocation identity (`===`) can be observed.
+4. **External provenance & mutation**: PureScript-constructed immutable object vs. foreign/aliased/mutable object.
+5. **Latent invocation behavior**: separate **creating** an `Effect`/`ST` thunk or closure from **executing** it (re-running a thunk must replay effects while preserving construction-time sharing!).
+6. **Calling convention & physical representation**.
+
+* **Rule**: Separate soundness proofs govern **removal (DCE)**, **duplication (inlining/CSE)**, **speculation (hoisting)**, and **reordering**. `-- @inline` directives control **profitability only**, never purity.
+
+#### Canonical vs. Specialized Representation Analysis
+Static types alone do **not** establish physical representation safety (`Variant`, `Foreign`, `unsafeCoerce`, polymorphic containers, `Generic.Rep`, and `coerce :: Array (Maybe Age) -> Array (Maybe Int)` all break naive type-driven unboxing).
+
+* Every optimizable value has a **Canonical representation** (shared across module boundaries) and optional **Specialized representations** allowed strictly inside a **proven closed region** where all producers, consumers, aliases, and boundary conversions are known.
+* **Mandatory invariants** (checked by the IR verifier):
+  * Representation agreement at all control-flow joins, recursive calls, closure environments, dictionary boundaries, and coercion sites; unknown flows stay canonical.
+  * **Representational equality (`Coercible` / newtypes) constrains physical layout**: if `A` and `B` are representationally equal across a live `coerce`, any container/wrapper layout must agree on both sides!
+  * Boundary conversions are explicit IR ops (never assumed "zero-cost"—they may allocate or alter reference identity, so profitability & identity checks gate them).
+
+### 6.4 Tier 1 Passes — Matching `purs-backend-es` (Phase 5)
+Introduced one pass at a time behind differential tests against stock `0.15.17` and `purs-backend-es`'s snapshot corpus:
+1. **Newtype & `Coerce` complete erasure** (type + role directed).
+2. **Directive system**: `-- @inline` (`always`, `never`, `arity=N`, `export`), directive precedence, and dictionary-property directives.
+3. **Partial evaluation, constant folding & higher-order fusion** (using the shared primitive semantics table + orthogonal effect proofs).
+4. **Arity analysis & worker/wrapper uncurrying**: emit `f$N(...)` workers + curried wrappers for exports/partial apps; only fuse `f(a)(g())` → `f$2(a, g())` when `f(a)` is proven effect-free / closure-constructing only (or preserve explicit evaluation sequencing!).
+5. **Dictionary specialization & devirtualization**: specialize concrete evidence identities while preserving local given evidence, superclass projections, and recursive dictionary semantics.
+6. **`Effect` & `ST` fusion + uncurried `ST` + specialized foreign semantics**: flatten sequential `Effect`/`ST` binds/loops; unbox local `STRef`s **only** under proven non-escaping region & alias analysis (including closures).
+7. **Self & mutually recursive TCO + join-point loopification**: emit `while (true)` loops with **fresh per-iteration bindings for closure-captured loop variables** and simultaneous parameter updates.
+8. **Recursive binding initialization preservation**: recompute delay/force lazy initializers after inlining & specialization.
+9. **Proof-gated DCE, CSE & lambda hoisting**.
+10. **Modern ESM output**: string constructor tags by default (matching `purs-backend-es` default) + `--int-tags` opt-in, direct `std.bytes.Bytes` emission, VLQ v3 sourcemaps.
+
+### 6.5 Tier 2 Passes — Surpassing `purs-backend-es` (Phase 6)
+Each optimization ships individually with a formal verifier, adversarial tests, and measured V8/JSC + allocation evidence:
+1. **Region-proven Enum SMI integers**: nullary ADTs → integers where all uses in the region agree and canonical singleton identity is restored if observable.
+2. **Region-proven Nullable `Maybe` unboxing**: prove recursive sentinel exclusion for the *actual* payload representation (e.g., excluding `undefined` and nested unboxed `Maybe`) + representational-equality consistency under `coerce`.
+3. **CPR / Scalar Replacement (SROA) on `Tuple`/`Step`/`Either`**: require complete use/alias analysis, preserve strict sub-evaluations, and materialize at escape points.
+4. **Optimal Maranget Decision Trees + Flat Join-Point Control Flow**: minimize tag/field reads and eliminate nested IIFEs without changing compatibility exhaustiveness diagnostics.
+5. **V8 / JSC Shape Consistency & Range-Proven `Int32` Cleanup**: empirically benchmarked on V8 + JSC; remove only provably redundant `| 0` conversions without breaking `(x * y) | 0` overflow semantics.
+
+---
+
+## 7. Phased Execution Roadmap & De-Risking
+
+> Calendar durations are treated as engineering hypotheses to be refined after Phase 0A/0B measurements. **Key structural rule: execute generated JS early (Phase 2) so runtime semantics validate the typechecker continuously.**
+
+| Phase | Scope & Deliverables | Hard Exit Gate |
+|---|---|---|
+| **0A — Oracles & Baselines** | Pin `purs 0.15.17`, install & pin `purs-backend-es` (+ `backend-es/test-snapshots`), pin `spago 1.0.6`, Blood `0.0.20`, and compatible package sets. Build automated differential & benchmark harness. Record measured baselines (compile time, RSS, binary size, JS perf). | Reproducible oracle harness & baseline numbers checked into `tests/bench/` |
+| **0B — Blood & Core Spikes** | Build `bpurs_base` (`PsString`, `BigInt`, ~10 KB Unicode table, `Span+SourceId`, `Glob`, `PrimOps` table). Spike: `SliceRange` scratch-stack builder, transactional unifier with full trail, deterministic module-local + interface interner, `.psmi` sectioned codec, coordinator-owned byte-budgeted worker pool, Blood ownership & `blood-ml` workspace translation timing. | Pathological stress tests pass under `--asan`/`--tsan`; `@budget` hot paths green |
+| **1 — Frontend** | Header parser, SIMD lexer, exact `0.15.17` CST layout machine + transactional parser (incl. attached `derive`, VTAs, lookahead), resolution, value+type fixities, desugaring, 3-way FFI scanner. | Header parity vs. `purs graph`; full-CST & resolution differential parity vs. `purs 0.15.17` on pinned package sets |
+| **2 — Executable Vertical Slice** | Basic type inference, `bpurs_elab` (Elaborated IR), ADTs, records, closed-row updates, simple pattern matching, minimal baseline ESM emitter + FFI. | Small PureScript + FFI programs compile and match `purs 0.15.17` runtime output on Node & Bun |
+| **3A — Core Type System** | SCCs, PolyKinds, kind/type app split, full skolem escape check, bidirectional Rank-N with exact `Subsumption.hs` rules, synonyms, multiset rows (lazy normalization), visible type applications, local generalization, polymorphic recursion. | Upstream `0.15.17` positive & negative type-system tests pass + execute |
+| **3B — Evidence & Solvers** | 6-step instance solver, chains (`else`), fundeps, orphan/overlap checks, all `Prim.*`/`IsSymbol`/`Reflectable`/`Warn`/`Fail` solvers, dedicated inert-set `Coercible` + role inference, full variance-sensitive deriving + `derive newtype`. | Dictionary, superclass, coercion & deriving runtime tests match `0.15.17` |
+| **3C — Full Compatibility & Spago** | Compatibility exhaustiveness (`Partial`), runtime lazy initialization (`CoreFn/Laziness.hs` equiv.), post-typecheck unused-import lint, Spago `1.0.6` CLI/streams, CoreFn & Docs output adapters over Elaborated IR. | Official `0.15.17` compiler test suite (`passing`/`failing`/`warning`) + real Spago ecosystem builds (`prelude`, `aff`, `argonaut`, `codec`, `halogen`, `spago`) pass on Node & Bun |
+| **4 — Incremental & Parallel** | Full `.psmi` 6-fingerprint cache, transitive instance/re-export & consumer-fact invalidation, coordinator-owned byte-budgeted parallel DAG. | Randomized incremental equivalence fuzzer proves `incremental == clean` across all edit classes & worker counts |
+| **5 — Tier 1 (`purs-backend-es` Parity)** | `bpurs_core` + IR verifier + orthogonal effect analysis + Tier 1 passes landed one by one (`@inline` directives, NbE/fusion, uncurrying, dict spec, `Effect`/`ST` + `STRef`, mutual TCO, lazy-init preservation, DCE, `--int-tags`). | Zero regressions on full `0.15.17` + ecosystem suites; matches `purs-backend-es` snapshot corpus & runtime benchmarks |
+| **6 — Tier 2 (Surpassing `backend-es`)** | Canonical vs. Specialized representation analysis + verified enum SMI ints, nullable `Maybe` unboxing, CPR/SROA, decision trees, V8/JSC shape & `Int32` tuning, PGO & compiler perf/size polish. | Per-pass IR verifier + adversarial suite + measured V8/JSC & allocation wins |
+| **7 — Independent Tooling** | Native whole-program JS bundler (`--bundle --entry`), live-arena `ide server`/`client`, `docs`, `repl`, `hierarchy`. | Separate integration gates per tool |
+
+---
+
+## 8. Mandatory Adversarial Regression Suite
+
+Run continuously as each phase lands (tested across Node/V8, Bun/JSC, clean vs. incremental, and multiple worker counts):
+
+| Area | Required Adversarial Cases |
+|---|---|
+| **Syntax & `0.15.17`** | Attached `derive` + standalone coexist, attached `derive newtype` rejection, `@_` & `forall @a.`, ambiguous `do`/`ado`/guard prefixes, class-head row vs. kind lookahead, shebangs, CRLF/bare CR, lone-surrogate strings, `-2147483648` |
+| **Type Inference** | `SkolemEscapeKinds`, `PolykindGeneralizationLet`, `PolykindInstanceDispatch`, `Generalization1`/`2`, `VTAsClassHeads`, higher-rank constrained records/functions (no dict insertion), local generalization |
+| **Constraint Solver** | `InstanceChainSkolemUnknownMatch`, repeated vars (`Same t t "Y"`), empty fundep determinants, post-commitment subgoal failure (no fallback), contextual warnings/givens, `IsSymbol`/`Reflectable`, `Prim.Symbol.Cons` vs. `Compare` |
+| **Rows** | `RowUnion` duplicate-label reverse subtraction, `Nub` first-occurrence, open/shared tails, polymorphic row kinds, surrogate labels, 200+ field `Cons` chains |
+| **Coercion** | Hidden constructors, nominal foreign args, higher-kinded partial constructors, recursive newtypes, row coercions, `coerce :: Array (Maybe Age) -> Array (Maybe Int)`, unused-import retention for coercion-only constructors |
+| **Runtime & Init** | Recursive dictionaries (`Effect`), forced lazy-init cycles, `Partial` matches & guards, thunk construction vs. repeated execution, FFI ESM cycles, unrecognized vs. CommonJS FFI files |
+| **Representations** | `Just Nothing`, `Just undefined` via unsafe code, `Variant`, `Foreign`, `Generic.Rep` round trips, open-record `__proto__`/`constructor`/getters/proxies |
+| **Optimizer** | Closures capturing TCO loop vars across iterations, aliased/escaped `STRef`, intermediate work in `f(a)(g())`, strict unused expressions, `unsafePerformEffect` / `Debug.Trace` ordering |
+| **Numbers** | `(2147483647 * 2147483647) | 0` vs. `Math.imul`, `zshr (-8) 0` & `zshr (-8) 32`, negative shift counts, `-0.0`, `NaN`, `Infinity`, float non-associativity, `div`/`mod` |
+| **Incremental & Determinism** | Private helper edits, transitive instance/re-export edits, role changes, FFI body edits, deleted outputs, random module order, worker count `1` vs. `N`, cache hit vs. miss byte-identical outputs |
