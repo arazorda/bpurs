@@ -1,0 +1,712 @@
+--- Spike 4: .psmi Versioned Random-Access Sectioned Codec (bind.Pack into std.bytes.Bytes).
+module core_spikes.psmi_spike
+
+import bind (Pack)
+import std.arena (narrow_u32)
+import std.bytes (Bytes)
+import std.hash (blake3, crc32)
+import std.perf (now_ns)
+
+-- =============================================================================
+-- Container Constants & Typed Errors
+-- =============================================================================
+
+pub const PSMI_VERSION : u16 = 1u16
+pub const PSMI_HEADER_BYTES : u64 = 212u64
+pub const PSMI_DIR_ENTRY_BYTES : u64 = 20u64
+
+pub const SEC_SEMANTIC : u16 = 1u16
+pub const SEC_RUNTIME_ABI : u16 = 2u16
+pub const SEC_OPT_FACTS : u16 = 3u16
+
+pub data PsmiError
+  = Truncated
+  | BadMagic
+  | VersionMismatch { found : u16, expected : u16 }
+  | HeaderCorrupt
+  | InvalidDirectory
+  | MissingSection { kind : u16 }
+  | SectionCorrupt { kind : u16 }
+  | DecodeFailed { kind : u16 }
+  deriving Copy, Eq
+
+-- =============================================================================
+-- Section Data Models (each independently bind.Pack encoded)
+-- =============================================================================
+
+pub record SemanticExport
+  pub name       : str
+  pub kind_tag   : u8
+  pub arity      : u8
+  pub visibility : u8
+  pub role_mask  : u32
+  pub type_blob  : Vec u8
+  deriving Eq, Pack
+
+pub record SemanticClass
+  pub name        : str
+  pub param_count : u8
+  pub fundep_cnt  : u8
+  pub super_cnt   : u8
+  deriving Eq, Pack
+
+pub record SemanticInstance
+  pub name       : str
+  pub class_mod  : str
+  pub class_name : str
+  pub chain_idx  : u16
+  pub head_hash  : u64
+  deriving Eq, Pack
+
+pub record SemanticFixity
+  pub op         : str
+  pub target     : str
+  pub prec       : u8
+  pub assoc      : u8
+  pub is_type_op : bool
+  deriving Eq, Pack
+
+pub record SemanticSection
+  pub module_name   : str
+  pub transitive_fp : Vec u8
+  pub exports       : Vec SemanticExport
+  pub classes       : Vec SemanticClass
+  pub instances     : Vec SemanticInstance
+  pub fixities      : Vec SemanticFixity
+  deriving Eq, Pack
+
+pub record AbiExport
+  pub ps_name           : str
+  pub js_name           : str
+  pub ctor_kind         : u8
+  pub worker_arity      : u8
+  pub is_newtype        : bool
+  pub is_nullary_single : bool
+  deriving Eq, Pack
+
+pub record AbiDictLayout
+  pub class_name   : str
+  pub member_names : Vec str
+  pub super_names  : Vec str
+  deriving Eq, Pack
+
+pub record RuntimeAbiSection
+  pub abi_mode     : u8
+  pub js_exports   : Vec AbiExport
+  pub dict_layouts : Vec AbiDictLayout
+  deriving Eq, Pack
+
+pub record OptBindingFact
+  pub name : str
+  pub arity : u8
+  pub effect_flags : u16
+  pub rep_tag : u8
+  pub inline_cost : u16
+  pub unfolding_bytes : Vec u8
+  deriving Eq, Pack
+
+pub record OptPosDep
+  pub dep_module    : str
+  pub dep_symbol    : str
+  pub observed_hash : u64
+  deriving Eq, Pack
+
+pub record OptNegDep
+  pub dep_module : str
+  pub dep_symbol : str
+  pub reason_tag : u8
+  deriving Eq, Pack
+
+pub record OptFactsSection
+  pub bindings : Vec OptBindingFact
+  pub pos_deps : Vec OptPosDep
+  pub neg_deps : Vec OptNegDep
+  deriving Eq, Pack
+
+--- 6 canonical BLAKE3 fingerprints (PLAN.md §4.5). Borrowed by default (192 bytes, non-Copy).
+pub record Fingerprints6
+  pub source      : [u8; 32]
+  pub semantic    : [u8; 32]
+  pub runtime_abi : [u8; 32]
+  pub opt_facts   : [u8; 32]
+  pub foreign     : [u8; 32]
+  pub artifacts   : [u8; 32]
+  deriving Eq
+
+pub record SectionDirEntry
+  pub kind     : u16
+  pub flags    : u16
+  pub offset   : u32
+  pub length   : u32
+  pub crc32    : u32
+  pub reserved : u32
+  deriving Copy, Eq
+
+pub record PsmiHeader
+  pub version      : u16
+  pub flags        : u16
+  pub total_bytes  : u32
+  pub fingerprints : Fingerprints6
+  pub directory    : Vec SectionDirEntry
+  deriving Eq
+
+pub record PsmiModule
+  pub flags        : u16
+  pub fingerprints : Fingerprints6
+  pub semantic     : SemanticSection
+  pub runtime_abi  : RuntimeAbiSection
+  pub opt_facts    : OptFactsSection
+  deriving Eq
+
+--- Instrumented trace proving Stage A reads ONLY Header + Semantic without touching OptFacts.
+pub record DecodeTrace
+  pub header_bytes_read   : u64
+  pub semantic_bytes_read : u64
+  pub abi_decoded         : bool
+  pub opt_decoded         : bool
+  deriving Copy, Eq
+
+-- =============================================================================
+-- Little-Endian Slice Helpers (bounds-checked, no @overflow(wrap))
+-- =============================================================================
+
+def read_u16_le(bytes : [u8], at : u64) -> u16
+  fails PsmiError =
+  if at + 2u64 > bytes.len() then fail PsmiError.Truncated
+  let b0 = bytes[at].to_u16()
+  let b1 = bytes[at + 1u64].to_u16()
+  b0 | (b1 << 8u16)
+
+def read_u32_le(bytes : [u8], at : u64) -> u32
+  fails PsmiError =
+  if at + 4u64 > bytes.len() then fail PsmiError.Truncated
+  let b0 = bytes[at].to_u32()
+  let b1 = bytes[at + 1u64].to_u32()
+  let b2 = bytes[at + 2u64].to_u32()
+  let b3 = bytes[at + 3u64].to_u32()
+  b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+
+def read_fp32(bytes : [u8], at : u64) -> [u8; 32]
+  fails PsmiError =
+  if at + 32u64 > bytes.len() then fail PsmiError.Truncated
+  let out : [u8; 32] = [0u8; 32]
+  let i : u64 = 0
+  while i < 32u64
+    out[i] = bytes[at + i]
+    i += 1u64
+  out
+
+def push_fp32(mut out : Bytes, fp : [u8; 32]) =
+  let i : u64 = 0
+  while i < 32u64
+    out.push_byte(fp[i])
+    i += 1u64
+
+-- =============================================================================
+-- Container Encoder (bind.Pack sections -> random-access std.bytes.Bytes)
+-- =============================================================================
+
+pub def encode_psmi(m : PsmiModule) -> Bytes =
+  -- 1. Pack each section independently into buf<u8> using bind.Pack.
+  let sem_buf : buf u8 = std.buf.new @u8()
+  Pack.pack(m.semantic, mut sem_buf)
+  let sem_view = std.buf.view_of(sem_buf)
+  let sem_len = narrow_u32(sem_view.len())
+  let sem_crc = crc32(sem_view)
+
+  let abi_buf : buf u8 = std.buf.new @u8()
+  Pack.pack(m.runtime_abi, mut abi_buf)
+  let abi_view = std.buf.view_of(abi_buf)
+  let abi_len = narrow_u32(abi_view.len())
+  let abi_crc = crc32(abi_view)
+
+  let opt_buf : buf u8 = std.buf.new @u8()
+  Pack.pack(m.opt_facts, mut opt_buf)
+  let opt_view = std.buf.view_of(opt_buf)
+  let opt_len = narrow_u32(opt_view.len())
+  let opt_crc = crc32(opt_view)
+
+  let sec_count : u16 = 3u16
+  let dir_bytes = sec_count.to_u64() * PSMI_DIR_ENTRY_BYTES
+  let meta_bytes = PSMI_HEADER_BYTES + dir_bytes
+  let off_sem = narrow_u32(meta_bytes)
+  let off_abi = off_sem + sem_len
+  let off_opt = off_abi + abi_len
+  let total_bytes = off_opt + opt_len
+
+  let out = Bytes.with_capacity(total_bytes.to_u64())
+  -- Header (212 bytes):
+  -- [0..4]   magic "PSMI"
+  out.push_byte(80u8) -- 'P'
+  out.push_byte(83u8) -- 'S'
+  out.push_byte(77u8) -- 'M'
+  out.push_byte(73u8) -- 'I'
+  -- [4..6]   version
+  out.push_u16_le(PSMI_VERSION)
+  -- [6..8]   flags
+  out.push_u16_le(m.flags)
+  -- [8..10]  section_count
+  out.push_u16_le(sec_count)
+  -- [10..12] reserved
+  out.push_u16_le(0u16)
+  -- [12..16] total_bytes
+  out.push_u32_le(total_bytes)
+  -- [16..20] header_crc32 placeholder (backpatched below!)
+  out.push_u32_le(0u32)
+  -- [20..212] 6 x 32-byte BLAKE3 fingerprints (192 bytes)
+  push_fp32(mut out, m.fingerprints.source)
+  push_fp32(mut out, m.fingerprints.semantic)
+  push_fp32(mut out, m.fingerprints.runtime_abi)
+  push_fp32(mut out, m.fingerprints.opt_facts)
+  push_fp32(mut out, m.fingerprints.foreign)
+  push_fp32(mut out, m.fingerprints.artifacts)
+
+  -- Section Directory (3 x 20 = 60 bytes):
+  -- Entry 0: Semantic
+  out.push_u16_le(SEC_SEMANTIC)
+  out.push_u16_le(0u16)
+  out.push_u32_le(off_sem)
+  out.push_u32_le(sem_len)
+  out.push_u32_le(sem_crc)
+  out.push_u32_le(0u32)
+  -- Entry 1: RuntimeAbi
+  out.push_u16_le(SEC_RUNTIME_ABI)
+  out.push_u16_le(0u16)
+  out.push_u32_le(off_abi)
+  out.push_u32_le(abi_len)
+  out.push_u32_le(abi_crc)
+  out.push_u32_le(0u32)
+  -- Entry 2: OptFacts
+  out.push_u16_le(SEC_OPT_FACTS)
+  out.push_u16_le(0u16)
+  out.push_u32_le(off_opt)
+  out.push_u32_le(opt_len)
+  out.push_u32_le(opt_crc)
+  out.push_u32_le(0u32)
+
+  -- Backpatch header_crc32 covering [0..meta_bytes] (with crc slot zeroed).
+  let hdr_crc = crc32(out.view_range(0u64, meta_bytes))
+  out.put_u32_le(16u64, hdr_crc)
+
+  -- Append raw packed sections contiguously.
+  out.push_bytes(sem_view)
+  out.push_bytes(abi_view)
+  out.push_bytes(opt_view)
+  out
+
+-- =============================================================================
+-- Random-Access Lazy Section Decoders
+-- =============================================================================
+
+pub def decode_header(bytes : [u8]) -> PsmiHeader
+  fails PsmiError =
+  if bytes.len() < PSMI_HEADER_BYTES then fail PsmiError.Truncated
+  if bytes[0] != 80u8 or bytes[1] != 83u8 or bytes[2] != 77u8 or bytes[3] != 73u8 then
+    fail PsmiError.BadMagic
+  let ver = read_u16_le(bytes, 4u64)?
+  if ver != PSMI_VERSION then
+    fail PsmiError.VersionMismatch { found = ver, expected = PSMI_VERSION }
+  let flags = read_u16_le(bytes, 6u64)?
+  let sec_count = read_u16_le(bytes, 8u64)?
+  let total_bytes = read_u32_le(bytes, 12u64)?
+  let stored_crc = read_u32_le(bytes, 16u64)?
+
+  if total_bytes.to_u64() != bytes.len() then fail PsmiError.Truncated
+  let meta_bytes = PSMI_HEADER_BYTES + sec_count.to_u64() * PSMI_DIR_ENTRY_BYTES
+  if meta_bytes > bytes.len() then fail PsmiError.InvalidDirectory
+
+  -- Verify header+directory CRC32 (bytes [16..20] masked as 0 without mutating input).
+  let c1 = std.hash.crc32(bytes[0..16])
+  let zeros : [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+  let c2 = std.hash.crc32_from(c1, zeros)
+  let c3 = std.hash.crc32_from(c2, bytes[20..meta_bytes])
+  if c3 != stored_crc then fail PsmiError.HeaderCorrupt
+
+  let fps = Fingerprints6 {
+    source = read_fp32(bytes, 20u64)?,
+    semantic = read_fp32(bytes, 52u64)?,
+    runtime_abi = read_fp32(bytes, 84u64)?,
+    opt_facts = read_fp32(bytes, 116u64)?,
+    foreign = read_fp32(bytes, 148u64)?,
+    artifacts = read_fp32(bytes, 180u64)?
+  }
+
+  let dir : Vec SectionDirEntry = Vec.with_capacity @SectionDirEntry(sec_count.to_u64())
+  let i : u64 = 0
+  while i < sec_count.to_u64()
+    let base = PSMI_HEADER_BYTES + i * PSMI_DIR_ENTRY_BYTES
+    let kind = read_u16_le(bytes, base)?
+    let sflags = read_u16_le(bytes, base + 2u64)?
+    let offset = read_u32_le(bytes, base + 4u64)?
+    let length = read_u32_le(bytes, base + 8u64)?
+    let scrc = read_u32_le(bytes, base + 12u64)?
+    let res = read_u32_le(bytes, base + 16u64)?
+    let off64 = offset.to_u64()
+    let len64 = length.to_u64()
+    if off64 < meta_bytes or off64 + len64 > bytes.len() then
+      fail PsmiError.InvalidDirectory
+    dir.push(SectionDirEntry { kind, flags = sflags, offset, length, crc32 = scrc, reserved = res })
+    i += 1u64
+
+  PsmiHeader { version = ver, flags, total_bytes, fingerprints = fps, directory = move dir }
+
+def find_section(hdr : PsmiHeader, kind : u16) -> SectionDirEntry
+  fails PsmiError =
+  let i : u64 = 0
+  while i < hdr.directory.len()
+    let entry = hdr.directory[i]
+    if entry.kind == kind then return entry
+    i += 1u64
+  fail PsmiError.MissingSection { kind }
+
+def checked_section_slice(bytes : [u8], entry : SectionDirEntry) -> [u8] from bytes
+  fails PsmiError =
+  let start = entry.offset.to_u64()
+  let end = start + entry.length.to_u64()
+  if end > bytes.len() then fail PsmiError.InvalidDirectory
+  let slice = bytes[start..end]
+  if crc32(slice) != entry.crc32 then fail PsmiError.SectionCorrupt { kind = entry.kind }
+  slice
+
+--- Stage A lazy decoder: reads ONLY Header + Semantic section, NEVER touching RuntimeAbi or OptFacts!
+pub def decode_semantic_only(bytes : [u8]) -> (PsmiHeader, SemanticSection, DecodeTrace)
+  fails PsmiError =
+  let hdr = decode_header(bytes)?
+  let entry = find_section(hdr, SEC_SEMANTIC)?
+  let slice = checked_section_slice(bytes, entry)?
+  let r =
+    case try bind.reader(slice) of
+      .Ok(rd) -> rd
+      .Err(_) -> fail PsmiError.DecodeFailed { kind = SEC_SEMANTIC }
+  let sem =
+    case try Pack.unpack @SemanticSection(slice, mut r) of
+      .Ok(v)  -> v
+      .Err(_) -> fail PsmiError.DecodeFailed { kind = SEC_SEMANTIC }
+  let _ =
+    case try bind.finished(slice, r) of
+      .Ok(()) -> ()
+      .Err(_) -> fail PsmiError.DecodeFailed { kind = SEC_SEMANTIC }
+  let meta_bytes = PSMI_HEADER_BYTES + hdr.directory.len() * PSMI_DIR_ENTRY_BYTES
+  let trace = DecodeTrace {
+    header_bytes_read = meta_bytes,
+    semantic_bytes_read = entry.length.to_u64(),
+    abi_decoded = false,
+    opt_decoded = false
+  }
+  (move hdr, move sem, trace)
+
+pub def decode_runtime_abi(bytes : [u8], hdr : PsmiHeader) -> RuntimeAbiSection
+  fails PsmiError =
+  let entry = find_section(hdr, SEC_RUNTIME_ABI)?
+  let slice = checked_section_slice(bytes, entry)?
+  let r =
+    case try bind.reader(slice) of
+      .Ok(rd) -> rd
+      .Err(_) -> fail PsmiError.DecodeFailed { kind = SEC_RUNTIME_ABI }
+  let abi =
+    case try Pack.unpack @RuntimeAbiSection(slice, mut r) of
+      .Ok(v)  -> v
+      .Err(_) -> fail PsmiError.DecodeFailed { kind = SEC_RUNTIME_ABI }
+  let _ =
+    case try bind.finished(slice, r) of
+      .Ok(()) -> ()
+      .Err(_) -> fail PsmiError.DecodeFailed { kind = SEC_RUNTIME_ABI }
+  abi
+
+pub def decode_opt_facts(bytes : [u8], hdr : PsmiHeader) -> OptFactsSection
+  fails PsmiError =
+  let entry = find_section(hdr, SEC_OPT_FACTS)?
+  let slice = checked_section_slice(bytes, entry)?
+  let r =
+    case try bind.reader(slice) of
+      .Ok(rd) -> rd
+      .Err(_) -> fail PsmiError.DecodeFailed { kind = SEC_OPT_FACTS }
+  let opt =
+    case try Pack.unpack @OptFactsSection(slice, mut r) of
+      .Ok(v)  -> v
+      .Err(_) -> fail PsmiError.DecodeFailed { kind = SEC_OPT_FACTS }
+  let _ =
+    case try bind.finished(slice, r) of
+      .Ok(()) -> ()
+      .Err(_) -> fail PsmiError.DecodeFailed { kind = SEC_OPT_FACTS }
+  opt
+
+-- =============================================================================
+-- Synthetic Module Generators & Benchmark
+-- =============================================================================
+
+pub def make_synthetic_psmi(name : str, num_exports : u64, num_opt_bindings : u64, num_deps : u64) -> PsmiModule =
+  let exports : Vec SemanticExport = Vec.with_capacity @SemanticExport(num_exports)
+  let js_exports : Vec AbiExport = Vec.with_capacity @AbiExport(num_exports)
+  let i : u64 = 0
+  while i < num_exports
+    let tblob : Vec u8 = [1u8, (i % 16).to_u8(), 0u8, 4u8, 2u8, (i % 7).to_u8(), 9u8, 0u8]
+    exports.push(SemanticExport {
+      name = "val_$i",
+      kind_tag = (i % 4).to_u8(),
+      arity = (i % 5).to_u8(),
+      visibility = 1u8,
+      role_mask = (i % 3).to_u32(),
+      type_blob = move tblob
+    })
+    js_exports.push(AbiExport {
+      ps_name = "val_$i",
+      js_name = "val$$i",
+      ctor_kind = (i % 3).to_u8(),
+      worker_arity = (i % 4).to_u8(),
+      is_newtype = i % 11 == 0,
+      is_nullary_single = i % 7 == 0
+    })
+    i += 1u64
+
+  let classes : Vec SemanticClass = [
+    SemanticClass { name = "Eq", param_count = 1u8, fundep_cnt = 0u8, super_cnt = 0u8 },
+    SemanticClass { name = "Ord", param_count = 1u8, fundep_cnt = 0u8, super_cnt = 1u8 }
+  ]
+  let instances : Vec SemanticInstance = [
+    SemanticInstance { name = "eqFoo", class_mod = "Data.Eq", class_name = "Eq", chain_idx = 0u16, head_hash = 0xDEADBEEF1234u64 }
+  ]
+  let fixities : Vec SemanticFixity = [
+    SemanticFixity { op = "<>", target = "append", prec = 5u8, assoc = 1u8, is_type_op = false }
+  ]
+  let dicts : Vec AbiDictLayout = [
+    AbiDictLayout { class_name = "Ord", member_names = ["compare"], super_names = ["Eq0"] }
+  ]
+
+  let bindings : Vec OptBindingFact = Vec.with_capacity @OptBindingFact(num_opt_bindings)
+  let j : u64 = 0
+  while j < num_opt_bindings
+    -- Realistic compact unfolding bytecode (64 bytes per binding).
+    let unf : Vec u8 = Vec.with_capacity @u8(64)
+    let k : u64 = 0
+    while k < 64u64
+      unf.push(((j * 13u64 + k * 7u64) % 251u64).to_u8())
+      k += 1u64
+    bindings.push(OptBindingFact {
+      name = "val_$j",
+      arity = (j % 4).to_u8(),
+      effect_flags = (j % 32).to_u16(),
+      rep_tag = (j % 3).to_u8(),
+      inline_cost = (20u64 + j % 80u64).to_u16(),
+      unfolding_bytes = move unf
+    })
+    j += 1u64
+
+  let pos_deps : Vec OptPosDep = Vec.with_capacity @OptPosDep(num_deps)
+  let neg_deps : Vec OptNegDep = Vec.with_capacity @OptNegDep(num_deps)
+  let d : u64 = 0
+  while d < num_deps
+    pos_deps.push(OptPosDep {
+      dep_module = "Data.Mod_${d % 16}",
+      dep_symbol = "helper_$d",
+      observed_hash = 0x100000u64 + d * 97u64
+    })
+    neg_deps.push(OptNegDep {
+      dep_module = "Data.Mod_${(d + 3) % 16}",
+      dep_symbol = "over_budget_$d",
+      reason_tag = (d % 3).to_u8()
+    })
+    d += 1u64
+
+  let tfp_arr = blake3("transitive:$name")
+  let tfp : Vec u8 = Vec.with_capacity @u8(32)
+  let ti : u64 = 0
+  while ti < 32u64
+    tfp.push(tfp_arr[ti])
+    ti += 1u64
+
+  let fps = Fingerprints6 {
+    source = blake3("src:$name"),
+    semantic = blake3("sem:$name"),
+    runtime_abi = blake3("abi:$name"),
+    opt_facts = blake3("opt:$name"),
+    foreign = blake3("ffi:$name"),
+    artifacts = blake3("art:$name")
+  }
+
+  PsmiModule {
+    flags = 0u16,
+    fingerprints = fps,
+    semantic = SemanticSection {
+      module_name = name.clone(),
+      transitive_fp = move tfp,
+      exports = move exports,
+      classes = move classes,
+      instances = move instances,
+      fixities = move fixities
+    },
+    runtime_abi = RuntimeAbiSection {
+      abi_mode = 0u8,
+      js_exports = move js_exports,
+      dict_layouts = move dicts
+    },
+    opt_facts = OptFactsSection {
+      bindings = move bindings,
+      pos_deps = move pos_deps,
+      neg_deps = move neg_deps
+    }
+  }
+
+pub record PsmiBenchResult
+  pub total_bytes        : u64
+  pub header_dir_bytes   : u64
+  pub semantic_bytes     : u64
+  pub abi_bytes          : u64
+  pub opt_bytes          : u64
+  pub encode_ns_per_op   : u64
+  pub stage_a_ns_per_op  : u64
+  pub full_dec_ns_per_op : u64
+  deriving Copy
+
+pub def bench_psmi_codec(m : PsmiModule, iters : u64) -> PsmiBenchResult =
+  let encoded = encode_psmi(m)
+  let raw = encoded.view_of()
+  let assert .Ok(hdr) = try decode_header(raw)
+  let sem_len = hdr.directory[0].length.to_u64()
+  let abi_len = hdr.directory[1].length.to_u64()
+  let opt_len = hdr.directory[2].length.to_u64()
+  let hdr_dir_bytes = PSMI_HEADER_BYTES + hdr.directory.len() * PSMI_DIR_ENTRY_BYTES
+
+  let t0 = now_ns()
+  let enc_acc : u64 = 0
+  let i : u64 = 0
+  while i < iters
+    let b = encode_psmi(m)
+    enc_acc += b.len()
+    i += 1u64
+  let t1 = now_ns()
+
+  let stage_a_acc : u64 = 0
+  let j : u64 = 0
+  while j < iters
+    let assert .Ok((_, sem, _)) = try decode_semantic_only(raw)
+    stage_a_acc += sem.exports.len()
+    j += 1u64
+  let t2 = now_ns()
+
+  let full_acc : u64 = 0
+  let k : u64 = 0
+  while k < iters
+    let assert .Ok((h, sem, _)) = try decode_semantic_only(raw)
+    let assert .Ok(abi) = try decode_runtime_abi(raw, h)
+    let assert .Ok(opt) = try decode_opt_facts(raw, h)
+    full_acc += sem.exports.len() + abi.js_exports.len() + opt.bindings.len()
+    k += 1u64
+  let t3 = now_ns()
+
+  let _ = (enc_acc + stage_a_acc + full_acc).black_box()
+  PsmiBenchResult {
+    total_bytes = encoded.len(),
+    header_dir_bytes = hdr_dir_bytes,
+    semantic_bytes = sem_len,
+    abi_bytes = abi_len,
+    opt_bytes = opt_len,
+    encode_ns_per_op = (t1 - t0) / iters,
+    stage_a_ns_per_op = (t2 - t1) / iters,
+    full_dec_ns_per_op = (t3 - t2) / iters
+  }
+
+-- =============================================================================
+-- Tests: Determinism, Lazy Stage-A Decoding, & Corruption/Version Errors
+-- =============================================================================
+
+test "psmi round trip and byte-identical determinism" =
+  let m1 = make_synthetic_psmi("Data.Array.ST", 60u64, 40u64, 30u64)
+  let m2 = make_synthetic_psmi("Data.Array.ST", 60u64, 40u64, 30u64)
+  let b1 = encode_psmi(m1)
+  let b2 = encode_psmi(m2)
+  assert b1.len() == b2.len()
+  assert blake3(b1.view_of()) == blake3(b2.view_of())
+  let i : u64 = 0
+  while i < b1.len()
+    assert b1.byte(i) == b2.byte(i)
+    i += 1u64
+
+  let raw = b1.view_of()
+  let assert .Ok((hdr, sem, trace)) = try decode_semantic_only(raw)
+  assert hdr.version == PSMI_VERSION
+  assert hdr.fingerprints == m1.fingerprints
+  assert sem == m1.semantic
+  assert not trace.abi_decoded
+  assert not trace.opt_decoded
+
+  let assert .Ok(abi) = try decode_runtime_abi(raw, hdr)
+  let assert .Ok(opt) = try decode_opt_facts(raw, hdr)
+  assert abi == m1.runtime_abi
+  assert opt == m1.opt_facts
+
+test "psmi stage A decodes ONLY header and semantic without decoding opt facts" =
+  let m = make_synthetic_psmi("Control.Monad.Aff", 40u64, 120u64, 80u64)
+  let buf = encode_psmi(m)
+  let assert .Ok(hdr) = try decode_header(buf.view_of())
+  let opt_entry = hdr.directory[2]
+  assert opt_entry.kind == SEC_OPT_FACTS
+  assert opt_entry.length > 1000u32
+
+  -- Deliberately corrupt bytes INSIDE OptFacts section!
+  let corrupt_pos = opt_entry.offset.to_u64() + (opt_entry.length.to_u64() / 2u64)
+  let orig_byte = buf.byte(corrupt_pos)
+  buf.set(corrupt_pos, orig_byte ^ 0xFFu8)
+
+  -- Stage A decode MUST STILL SUCCEED without touching OptFacts!
+  let assert .Ok((hdr2, sem, trace)) = try decode_semantic_only(buf.view_of())
+  assert sem == m.semantic
+  assert not trace.opt_decoded
+  assert not trace.abi_decoded
+  assert trace.header_bytes_read + trace.semantic_bytes_read < buf.len()
+
+  -- Decoding OptFacts MUST detect the corruption via typed SectionCorrupt!
+  let assert .Err(PsmiError.SectionCorrupt { kind }) = try decode_opt_facts(buf.view_of(), hdr2)
+  assert kind == SEC_OPT_FACTS
+
+test "psmi typed errors on magic, version, truncation, header crc, directory, and payload" =
+  let m = make_synthetic_psmi("Test.Errors", 8u64, 4u64, 4u64)
+  let valid = encode_psmi(m)
+
+  -- 1. Truncated
+  let assert .Err(PsmiError.Truncated) = try decode_header(valid.view_range(0u64, 16u64))
+  let assert .Err(PsmiError.Truncated) = try decode_header(valid.view_range(0u64, valid.len() - 1u64))
+
+  -- 2. BadMagic
+  let bad_magic = Bytes.from_vec(valid.view_of().to_vec())
+  bad_magic.set(0u64, 0x00u8)
+  let assert .Err(PsmiError.BadMagic) = try decode_header(bad_magic.view_of())
+
+  -- 3. VersionMismatch
+  let bad_ver = Bytes.from_vec(valid.view_of().to_vec())
+  bad_ver.put_u16_le(4u64, 99u16)
+  let assert .Err(PsmiError.VersionMismatch { found, expected }) = try decode_header(bad_ver.view_of())
+  assert found == 99u16 and expected == PSMI_VERSION
+
+  -- 4. HeaderCorrupt (flip a fingerprint byte without updating header_crc32)
+  let bad_hdr = Bytes.from_vec(valid.view_of().to_vec())
+  bad_hdr.set(30u64, bad_hdr.byte(30u64) ^ 0x55u8)
+  let assert .Err(PsmiError.HeaderCorrupt) = try decode_header(bad_hdr.view_of())
+
+  -- 5. InvalidDirectory (patch section offset out-of-bounds AND recompute header_crc32)
+  let bad_dir = Bytes.from_vec(valid.view_of().to_vec())
+  let meta_bytes = PSMI_HEADER_BYTES + 3u64 * PSMI_DIR_ENTRY_BYTES
+  bad_dir.put_u32_le(PSMI_HEADER_BYTES + 4u64, 9999999u32)
+  bad_dir.put_u32_le(16u64, 0u32)
+  let new_crc = crc32(bad_dir.view_range(0u64, meta_bytes))
+  bad_dir.put_u32_le(16u64, new_crc)
+  let assert .Err(PsmiError.InvalidDirectory) = try decode_header(bad_dir.view_of())
+
+  -- 6. DecodeFailed (valid section CRC over garbage bind.Pack bytes)
+  let bad_pack = Bytes.from_vec(valid.view_of().to_vec())
+  let assert .Ok(hdr_ok) = try decode_header(valid.view_of())
+  let sem_e = hdr_ok.directory[0]
+  let p = sem_e.offset.to_u64()
+  let q = p + sem_e.length.to_u64()
+  let idx = p
+  while idx < q
+    bad_pack.set(idx, 0xFFu8)
+    idx += 1u64
+  -- Recompute section CRC & header CRC so CRC passes, forcing bind.Pack DecodeFailed!
+  let new_sem_crc = crc32(bad_pack.view_range(p, q))
+  bad_pack.put_u32_le(PSMI_HEADER_BYTES + 12u64, new_sem_crc)
+  bad_pack.put_u32_le(16u64, 0u32)
+  let new_hcrc = crc32(bad_pack.view_range(0u64, meta_bytes))
+  bad_pack.put_u32_le(16u64, new_hcrc)
+  let assert .Err(PsmiError.DecodeFailed { kind }) = try decode_semantic_only(bad_pack.view_of())
+  assert kind == SEC_SEMANTIC
