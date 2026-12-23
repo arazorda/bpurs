@@ -461,7 +461,7 @@ test "execute resolve-check validates topological resolution, target-gated FFI, 
       _ -> assert false
 
 test "execute_compile emits js sourcemap corefn docs copies foreign and invalidates stock cache-db" =
-  provide std.sys.Host
+  provide std.sys.Host, PoolTasks
     let tmp = std.test.TempDir.with_prefix("bpurs_drv_compile_")?
     defer std.test.TempDir.close_quiet(move tmp)
     let root = tmp.path()
@@ -542,3 +542,171 @@ test "execute_compile emits js sourcemap corefn docs copies foreign and invalida
     assert r_err.exit_code == 1u8
     let err_json = r_err.stdout_bytes.to_str() ?? ""
     assert err_json.contains("\"errorCode\":\"MissingFFIModule\"")
+
+-- =============================================================================
+-- 6. Phase 4 Incremental & Parallel `bpurs compile` + `.psmi` Bridge Tests
+-- =============================================================================
+
+test "phase4 incremental no-op, private body early cutoff, exported type invalidation, and --no-cache" =
+  provide std.sys.Host, PoolTasks
+    let tmp = std.test.TempDir.with_prefix("bpurs_p4_incr_")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let out_dir = "${root}/out"
+    Fs.make_dir_all("${root}/src")?
+
+    std.sys.write_text(
+      "${root}/src/Core.purs",
+      "module Core (add, (+), base) where\nforeign import add :: Int -> Int -> Int\ninfixl 6 add as +\nbase :: Int\nbase = 10\n"
+    )?
+    std.sys.write_text("${root}/src/Core.js", "export const add = a => b => (a + b) | 0;\n")?
+    std.sys.write_text(
+      "${root}/src/Mid.purs",
+      "module Mid (compute) where\nimport Core (base, (+))\nprivHelper :: Int -> Int\nprivHelper x = x + 1\ncompute :: Int -> Int\ncompute n = privHelper n + base\n"
+    )?
+    std.sys.write_text(
+      "${root}/src/Main.purs",
+      "module Main (ans) where\nimport Mid (compute)\nans :: Int\nans = compute 5\n"
+    )?
+
+    let flags = CommonFlags.default()
+    flags.globs = ["${root}/src/**/*.purs"]
+    flags.output_dir = out_dir.clone()
+    flags.codegen = CodegenTargets { js = true, sourcemaps = true, corefn = true, docs = true }
+    flags.json_errors = true
+
+    -- 1. Clean build compiles all 3 modules and writes `.psmi` + manifest.
+    let r1 = execute_compile(flags)
+    assert r1.exit_code == 0u8
+    assert r1.compiled_modules == 3
+    assert r1.skipped_modules == 0
+    assert Fs.exists("${out_dir}/bpurs-manifest.bin")?
+    assert Fs.exists("${out_dir}/Core/module.psmi")?
+    assert Fs.exists("${out_dir}/Mid/module.psmi")?
+    assert Fs.exists("${out_dir}/Main/module.psmi")?
+
+    -- 2. Immediate no-op rebuild compiles 0 modules and skips all 3!
+    let r2 = execute_compile(flags)
+    assert r2.exit_code == 0u8
+    assert r2.compiled_modules == 0
+    assert r2.skipped_modules == 3
+    assert r2.stderr_bytes.is_empty()
+
+    -- 3. Private helper & body-only edit in `Mid` triggers early cutoff: ONLY `Mid` compiles!
+    std.sys.write_text(
+      "${root}/src/Mid.purs",
+      "module Mid (compute) where\nimport Core (base, (+))\nprivHelper :: Int -> Int\nprivHelper x = x + 99\ncompute :: Int -> Int\ncompute n = privHelper n + base + 2\n"
+    )?
+    let r3 = execute_compile(flags)
+    assert r3.exit_code == 0u8
+    assert r3.compiled_modules == 1
+    assert r3.skipped_modules == 2
+    let err3 = r3.stderr_bytes.to_str() ?? ""
+    assert err3.contains("[1 of 1] Compiling Mid")
+
+    -- 4. Exported signature edit in `Mid` invalidates `Main` (fails with type error).
+    std.sys.write_text(
+      "${root}/src/Mid.purs",
+      "module Mid (compute) where\nimport Core (base, (+))\ncompute :: Int -> String\ncompute _ = \"changed\"\n"
+    )?
+    let r4 = execute_compile(flags)
+    assert r4.exit_code == 1u8
+    let out4 = r4.stdout_bytes.to_str() ?? ""
+    assert out4.contains("\"moduleName\":\"Main\"")
+
+    -- 5. Fix `Main` -> `Mid` was already committed on failed build, so ONLY `Main` compiles!
+    std.sys.write_text(
+      "${root}/src/Main.purs",
+      "module Main (ans) where\nimport Mid (compute)\nans :: String\nans = compute 5\n"
+    )?
+    let r5 = execute_compile(flags)
+    assert r5.exit_code == 0u8
+    assert r5.compiled_modules == 1
+    assert r5.skipped_modules == 2
+    let err5 = r5.stderr_bytes.to_str() ?? ""
+    assert err5.contains("[1 of 1] Compiling Main")
+
+    -- 6. `--no-cache` forces full clean rebuild of all 3 modules!
+    let nc_cmd = parse_cli_args(["compile", "--no-cache", "-j", "2", "${root}/src/**/*.purs"])?
+    case nc_cmd of
+      .CmdCompile(ncf) -> assert ncf.no_cache and ncf.jobs == 2
+      _ -> assert false
+    flags.no_cache = true
+    let r6 = execute_compile(flags)
+    assert r6.exit_code == 0u8
+    assert r6.compiled_modules == 3
+    assert r6.skipped_modules == 0
+
+test "phase4 crash-repair corrupted artifacts, partial-commit recovery, cache-db takeover, and jobs 1 vs 4 determinism" =
+  provide std.sys.Host, PoolTasks
+    let tmp = std.test.TempDir.with_prefix("bpurs_p4_fault_")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    Fs.make_dir_all("${root}/src")?
+
+    std.sys.write_text("${root}/src/A.purs", "module A where\nvalA :: Int\nvalA = 1\n")?
+    std.sys.write_text("${root}/src/B.purs", "module B where\nimport A (valA)\nvalB :: Int\nvalB = valA\n")?
+    std.sys.write_text("${root}/src/C.purs", "module C where\nimport A (valA)\nvalC :: Int\nvalC = valA\n")?
+    std.sys.write_text("${root}/src/D.purs", "module D where\nimport B (valB)\nimport C (valC)\nvalD :: Int\nvalD = \"broken\"\n")?
+
+    -- 1. Partial-commit recovery: A, B, C succeed while D fails -> fix D -> ONLY D compiles!
+    let out_p = "${root}/out_partial"
+    let fp = CommonFlags.default()
+    fp.globs = ["${root}/src/**/*.purs"]
+    fp.output_dir = out_p.clone()
+    fp.jobs = 2
+    fp.json_errors = true
+    let rp1 = execute_compile(fp)
+    assert rp1.exit_code == 1u8
+    assert Fs.exists("${out_p}/bpurs-manifest.bin")?
+
+    std.sys.write_text("${root}/src/D.purs", "module D where\nimport B (valB)\nimport C (valC)\nvalD :: Int\nvalD = valB\n")?
+    let rp2 = execute_compile(fp)
+    assert rp2.exit_code == 0u8
+    assert rp2.compiled_modules == 1
+    assert rp2.skipped_modules == 3
+
+    -- 2. Crash-repair: corrupt `B/index.js` and `C/module.psmi` -> repairs ONLY B and C!
+    std.sys.write_text("${out_p}/B/index.js", "// corrupted\n")?
+    std.sys.write_text("${out_p}/C/module.psmi", "BAD")?
+    let r_rep = execute_compile(fp)
+    assert r_rep.exit_code == 0u8
+    assert r_rep.compiled_modules == 2
+    assert r_rep.skipped_modules == 2
+
+    -- 3. Plant stock `cache-db.json` before a no-op build -> removed cleanly with 0 compiles!
+    std.sys.write_text("${out_p}/cache-db.json", "{}\n")?
+    let r_noop = execute_compile(fp)
+    assert r_noop.exit_code == 0u8
+    assert r_noop.compiled_modules == 0
+    assert not (Fs.exists("${out_p}/cache-db.json")?)
+
+    -- 4. Worker 1 vs 4 byte-identical determinism across JS, sourcemap, CoreFn, Docs, and `.psmi`!
+    let out_j1 = "${root}/out_j1"
+    let out_j4 = "${root}/out_j4"
+    let f1 = CommonFlags.default()
+    f1.globs = ["${root}/src/**/*.purs"]
+    f1.output_dir = out_j1.clone()
+    f1.codegen = CodegenTargets { js = true, sourcemaps = true, corefn = true, docs = true }
+    f1.jobs = 1
+    let rj1 = execute_compile(f1)
+    assert rj1.exit_code == 0u8
+
+    let f4 = CommonFlags.default()
+    f4.globs = ["${root}/src/**/*.purs"]
+    f4.output_dir = out_j4.clone()
+    f4.codegen = CodegenTargets { js = true, sourcemaps = true, corefn = true, docs = true }
+    f4.jobs = 4
+    let rj4 = execute_compile(f4)
+    assert rj4.exit_code == 0u8
+
+    assert rj1.stderr_bytes.view_of() == rj4.stderr_bytes.view_of()
+    let mods : Vec str = ["A", "B", "C", "D"]
+    let files : Vec str = ["index.js", "index.js.map", "corefn.json", "docs.json", "module.psmi"]
+    for m in mods
+      for f in files
+        let b1 = std.bytes.Bytes.new()
+        let b4 = std.bytes.Bytes.new()
+        Fs.read_into("${out_j1}/${m}/${f}", mut b1)?
+        Fs.read_into("${out_j4}/${m}/${f}", mut b4)?
+        assert b1.view_of() == b4.view_of()

@@ -1,25 +1,30 @@
---- End-to-End PureScript `0.15.17` Compilation Pipeline (`bpurs compile`, PLAN.md §4.1, §5.5, §7 Phase 2).
+--- Incremental, Parallel Two-Stage PureScript `0.15.17` Compilation Pipeline
+--- (`bpurs compile`, PLAN.md §4.1, §4.2, §4.5, §5.5, §7 Phase 4).
 ---
 --- Orchestrates:
---- 1. Source discovery (`Glob`, `--source-globs-file`, `-x`/`--exclude-files`, `+RTS` already stripped).
---- 2. Safe bounded source snapshotting + CST/AST parsing (`bpurs_syntax.parse_module`).
---- 3. Strict module graph (`DuplicateModule`, `CycleInModules`), topological resolution & desugaring,
----    and codegen-target-gated 3-way FFI validation (skipped cleanly when `js` is excluded!).
---- 4. Output directory prep: stock `cache-db.json` invalidation (`bpurs_cache.prepare_output_dir`)
----    and ESM `<output>/package.json` (`{"type":"module"}\n`).
---- 5. Topological typechecking (`bpurs_typecheck.check_resolved_module` with `Vec<Shared<ModuleInterface>>`),
----    elaboration (`bpurs_elab.elaborate_checked_module`), and target emission into
----    `<output>/<ModuleName>/{index.js, index.js.map, foreign.js, corefn.json, docs.json}`.
+--- 1. Source discovery (`Glob`, `--source-globs-file`, `-x`/`--exclude-files`, `+RTS` stripped)
+---    + manifest load (`bpurs_cache.load_manifest_or_empty`, bypassed under `--no-cache`).
+--- 2. Safe bounded snapshotting + canonical `Source`, `Foreign` (JS-gated), and `Artifact`
+---    BLAKE3 fingerprinting; header-parses ONLY changed/uncached modules!
+--- 3. Fast no-op path: when ALL modules match all fingerprints & on-disk BLAKE3 artifact
+---    hashes (`verify_module_artifacts_on_disk`), skips parsing, `.psmi` decoding,
+---    typechecking, and emission completely (<30-50 ms fresh process!).
+--- 4. Parallel credit-bounded two-stage DAG execution (`run_compile_dag_scheduler`) with
+---    configurable `-j`/`--jobs`, dynamic early cutoff on private/body edits, lazy Stage A
+---    `.psmi` decoding, and 100% byte-identical determinism across `--jobs 1` vs `--jobs N`.
+--- 5. Atomic partial-success manifest commit (`commit_partial_manifest`) BOTH on full success
+---    AND on failed builds, plus stock `cache-db.json` invalidation (`prepare_output_dir`).
 --- 6. Exact stock `purs compile` streams:
----    - `--json-errors`: `{"warnings":[...],"errors":[...]}\n` on **stdout**; progress `[k of N] Compiling ...` on **stderr**.
+---    - `--json-errors`: `{"warnings":[...],"errors":[...]}\n` on **stdout**; progress on **stderr**.
 ---    - Text mode: progress + human diagnostics on **stderr**.
 ---    - Exit 0 on zero errors (even with warnings), exit 1 on errors.
 module bpurs_driver
 
+import std (Ordering)
 import std.bytes (Bytes)
 import std.path (host_flavor, join_in)
-import std.sync (Shared)
 import std.sys (Clock, Fs, IoError, Stdio)
+import std.tasks (Tasks)
 import std.time (Timer)
 
 import bpurs_base (
@@ -30,74 +35,134 @@ import bpurs_base (
   PsStrInterner,
   ResolvedSpan,
   SourceId,
+  Span,
   SymInterner,
   render_json_errors_into
 )
 
-import bpurs_syntax (parse_module)
-import bpurs_resolve (ModuleResolveInput, resolve_modules)
+import bpurs_syntax (parse_module_header)
 
-import bpurs_typecheck (
-  ModuleInterface,
-  check_resolved_module,
-  release_module_ifaces,
-  share_module_deps
+import bpurs_resolve (
+  GraphHeaderEntry,
+  build_module_graph,
+  graph_entry_from_header
 )
 
-import bpurs_elab (
-  elaborate_checked_module,
-  emit_corefn_json_bytes,
-  emit_docs_json_bytes,
-  lower_module_to_js
+import bpurs_js (esm_package_json_bytes)
+
+import bpurs_cache (
+  BuildManifest,
+  DepFingerprintChange,
+  Digest32,
+  DiskVerifyResult,
+  EvalInput,
+  FfiMode,
+  ForeignInput,
+  ManifestModuleEntry,
+  commit_partial_manifest,
+  evaluate_module_invalidation,
+  fingerprint_artifacts,
+  fingerprint_foreign,
+  fingerprint_source,
+  has_stock_cache_db,
+  invalidate_stock_cache_db,
+  load_manifest_or_empty,
+  prepare_output_dir,
+  verify_module_artifacts_on_disk
 )
-
-import bpurs_js (
-  JsEmitOptions,
-  emit_module_bytes,
-  emit_module_with_sourcemap,
-  esm_package_json_bytes
-)
-
-import bpurs_cache (prepare_output_dir)
-
---- Per-source metadata retained for span resolution, sourcemaps, CoreFn/Docs, and verbatim FFI copying.
-record CompileSourceMeta
-  rel_path   : str
-  abs_path   : str
-  content    : str
-  line_index : LineIndex
-  foreign_js : Option str
 
 --- Structured result of executing `bpurs compile` (for CLI & unit tests).
 pub record CompileRunOutput
   pub exit_code        : u8
   pub total_files      : u64
   pub compiled_modules : u64
+  pub skipped_modules  : u64
   pub error_count      : u32
   pub warning_count    : u32
   pub elapsed_ms       : u64
   pub stdout_bytes     : Bytes
   pub stderr_bytes     : Bytes
 
+--- Per-file snapshot & header metadata gathered before DAG scheduling.
+record ScannedSourceFile
+  file_idx       : u64
+  rel_path       : str
+  abs_path       : str
+  content        : str
+  foreign_js     : Option str
+  source_fp      : Digest32
+  foreign_fp     : Digest32
+  has_foreign    : bool
+  header_cached  : bool
+  header_entry   : GraphHeaderEntry
+  line_index_opt : Option LineIndex
+
 def join_out_path(base, child : view str) -> str =
   if base.is_empty() then child.to_owned()
   else join_in(host_flavor(), base.to_owned(), child.to_owned())
 
-def resolve_compile_span(sources : Vec CompileSourceMeta, fs : FullSpan) -> Option ResolvedSpan =
-  let idx = fs.source.raw.to_u64()
-  if idx >= sources.len() then return .None
-  let meta = sources[idx]
-  let (sp, ep) = meta.line_index.span_positions(meta.content, fs.span)
-  .Some(ResolvedSpan {
-    filename = meta.abs_path.clone(),
-    start_pos = sp,
-    end_pos = ep
-  })
+def ensure_esm_package_json(output_dir : view str) -> Option str
+  needs Fs =
+  let pkg_path = join_out_path(output_dir, "package.json")
+  let pkg_bytes = esm_package_json_bytes()
+  let need_write = case try Fs.exists(pkg_path) of
+    .Ok(true) ->
+      let existing = Bytes.new()
+      case try Fs.read_into(pkg_path, mut existing) of
+        .Ok(()) -> existing.view_of() != pkg_bytes.view_of()
+        .Err(_) -> true
+    _ -> true
+  if not need_write then return .None
+  case try Fs.write_atomic(pkg_path, pkg_bytes.view_of()) of
+    .Ok(())   -> .None
+    .Err(err) -> .Some("  Failed to write '${pkg_path}': ${err.kind.message()}\n")
 
-def format_compile_diag_list_text(
+def parse_header_for_file(
+  file_idx : u64,
+  abs_path : str,
+  content : str
+) -> (Option GraphHeaderEntry, Option LineIndex, Vec CompileResolvedDiag) =
+  let syms = SymInterner.new()
+  let strs = PsStrInterner.new()
+  let file_diags = DiagBag.new(16u32, 64u32)
+  let sid = SourceId(file_idx.to_u32())
+  let hdr_res = try parse_module_header(content, sid, mut syms, mut strs, mut file_diags)
+  let li = case try LineIndex.build(content) of
+    .Ok(idx) -> move idx
+    .Err(_)  -> LineIndex { line_starts = [0u32], byte_len = 0u32 }
+  if file_diags.has_errors() then
+    let first = resolve_diag_item(file_diags.errors[0], content, li, abs_path)
+    return (.None, .Some(move li), [first])
+  case move hdr_res of
+    .Err(ie) ->
+      let diag = CompileResolvedDiag {
+        severity = .Error,
+        code = .InternalCompilerError,
+        message = "  Internal compiler error in ${ie.component}: ${ie.message}\n",
+        filename = .Some(abs_path.clone()),
+        module_name = .None,
+        primary = .None,
+        all_spans = Vec.new()
+      }
+      (.None, .Some(move li), [diag])
+    .Ok(.None) ->
+      let diag = CompileResolvedDiag {
+        severity = .Error,
+        code = .ErrorParsingModule,
+        message = "  Unable to parse module header.\n",
+        filename = .Some(abs_path.clone()),
+        module_name = .None,
+        primary = .None,
+        all_spans = Vec.new()
+      }
+      (.None, .Some(move li), [diag])
+    .Ok(.Some(hdr)) ->
+      let entry = graph_entry_from_header(hdr, abs_path, syms)
+      (.Some(move entry), .Some(move li), Vec.new())
+
+def format_resolved_compile_diags_text(
   label : view str,
-  items : Vec Diagnostic,
-  sources : Vec CompileSourceMeta,
+  items : Vec CompileResolvedDiag,
   mut out : Bytes
 ) =
   let shown : u64 = 0
@@ -107,21 +172,16 @@ def format_compile_diag_list_text(
       out.push_str("  ... (${total - shown} more ${label}(s); run with --json-errors for full output)\n")
       break
     let code_s = d.code.as_str()
-    let mod_prefix = case d.module_name of
-      .Some(mn) -> "in module ${mn}\n"
-      .None     -> ""
     out.push_str("${label} found:\n")
-    if not mod_prefix.is_empty() then out.push_str(mod_prefix)
-    case d.span of
-      .Some(fs) ->
-        let idx = fs.source.raw.to_u64()
-        if idx < sources.len() then
-          let meta = sources[idx]
-          let (sp, ep) = meta.line_index.span_positions(meta.content, fs.span)
-          out.push_str("at ${meta.abs_path}:${sp.line}:${sp.col} - ${ep.line}:${ep.col} [${code_s}]\n\n")
-        else
-          let fname = d.filename ?? "<unknown>"
-          out.push_str("at ${fname} [${code_s}]\n\n")
+    case d.module_name of
+      .Some(mn) ->
+        if not mn.is_empty() then out.push_str("in module ${mn}\n")
+      .None -> ()
+    case d.primary of
+      .Some(rs) ->
+        out.push_str(
+          "at ${rs.filename}:${rs.start_pos.line}:${rs.start_pos.col} - ${rs.end_pos.line}:${rs.end_pos.col} [${code_s}]\n\n"
+        )
       .None ->
         let fname = d.filename ?? "<unknown>"
         out.push_str("at ${fname} [${code_s}]\n\n")
@@ -129,28 +189,111 @@ def format_compile_diag_list_text(
     out.push_str("\nSee ${d.code.error_link()} for more information.\n\n")
     shown += 1
 
-def write_artifact_file(
-  dest : str,
-  data : [u8],
-  module_name : str,
-  mut diags : DiagBag
-) -> bool
-  needs Fs =
-  case try Fs.write_atomic(dest, data) of
-    .Ok(()) -> true
-    .Err(err) ->
-      diags.push(Diagnostic.error(
-        .Custom("FileIOError"),
-        .None,
-        "  Failed to write '${dest}': ${err.kind.message()}\n",
-        .Some(module_name.clone()),
-        .Some(dest.clone())
-      ))
-      false
+def render_compile_diags_output(
+  warnings : Vec CompileResolvedDiag,
+  errors : Vec CompileResolvedDiag,
+  json_errors : bool,
+  mut stdout : Bytes,
+  mut stderr : Bytes
+) =
+  if json_errors then
+    let bag = DiagBag.new(500u32, 500u32)
+    let span_table : Vec ResolvedSpan = Vec.with_capacity((warnings.len() + errors.len()) * 2)
+    for w in warnings
+      let pfs : Option FullSpan = case w.primary of
+        .Some(rs) ->
+          let id = SourceId(span_table.len().to_u32())
+          span_table.push(rs.clone())
+          .Some(FullSpan.new(id, Span.empty()))
+        .None -> .None
+      let all_fs : Vec FullSpan = Vec.with_capacity(w.all_spans.len())
+      for rs in w.all_spans
+        let id = SourceId(span_table.len().to_u32())
+        span_table.push(rs.clone())
+        all_fs.push(FullSpan.new(id, Span.empty()))
+      bag.push(Diagnostic {
+        severity = .Warning,
+        code = w.code.clone(),
+        span = pfs,
+        message = w.message.clone(),
+        module_name = w.module_name.clone(),
+        filename = w.filename.clone(),
+        all_spans = move all_fs
+      })
+    for e in errors
+      let pfs : Option FullSpan = case e.primary of
+        .Some(rs) ->
+          let id = SourceId(span_table.len().to_u32())
+          span_table.push(rs.clone())
+          .Some(FullSpan.new(id, Span.empty()))
+        .None -> .None
+      let all_fs : Vec FullSpan = Vec.with_capacity(e.all_spans.len())
+      for rs in e.all_spans
+        let id = SourceId(span_table.len().to_u32())
+        span_table.push(rs.clone())
+        all_fs.push(FullSpan.new(id, Span.empty()))
+      bag.push(Diagnostic {
+        severity = .Error,
+        code = e.code.clone(),
+        span = pfs,
+        message = e.message.clone(),
+        module_name = e.module_name.clone(),
+        filename = e.filename.clone(),
+        all_spans = move all_fs
+      })
+    render_json_errors_into(
+      bag,
+      \fs ->
+        let idx = fs.source.raw.to_u64()
+        if idx < span_table.len() then .Some(span_table[idx].clone()) else .None,
+      mut stdout
+    )
+    stdout.push_byte(10u8)
+  else
+    if not warnings.is_empty() then
+      format_resolved_compile_diags_text("Warning", warnings, mut stderr)
+    if not errors.is_empty() then
+      format_resolved_compile_diags_text("Error", errors, mut stderr)
 
---- Core `bpurs compile` execution returning structured stdout/stderr buffers, counts, and exit code.
+--- Compute canonical transitive ancestor indices for every module in `0..n`, ordered by
+--- ascending deterministic `topo_rank` (guarantees `-j 1` == `-j N` byte-identical outputs!).
+def compute_canonical_transitive_deps(
+  n : u64,
+  direct_deps : Vec (Vec u64),
+  topo_rank : Vec u32
+) -> Vec (Vec u64) =
+  let out : Vec (Vec u64) = Vec.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    let visited : Vec bool = Vec.with_capacity(n)
+    let j : u64 = 0
+    while j < n
+      visited.push(false)
+      j += 1
+    let stack : Vec u64 = Vec.with_capacity(16u64)
+    let collected : Vec u64 = Vec.new()
+    for d in direct_deps[i]
+      if not visited[d] then
+        visited[d] = true
+        stack.push(d)
+    while not stack.is_empty()
+      let u = case try stack.pop() of
+        .Ok(v)  -> v
+        .Err(_) -> break
+      collected.push(u)
+      for p in direct_deps[u]
+        if not visited[p] then
+          visited[p] = true
+          stack.push(p)
+    collected.sort_by \(a, b : u64) : Ordering -> topo_rank[a].cmp(topo_rank[b])
+    out.push(move collected)
+    i += 1
+  out
+
+--- Core incremental & parallel `bpurs compile` execution returning structured stdout/stderr,
+--- compiled/skipped counts, diagnostics, and exit code.
 pub def execute_compile(flags : CommonFlags) -> CompileRunOutput
-  needs Clock, Fs =
+  needs Clock, Fs, Tasks =
   let timer = Timer.start()
   let stdout = Bytes.with_capacity(512)
   let stderr = Bytes.with_capacity(512)
@@ -168,6 +311,7 @@ pub def execute_compile(flags : CommonFlags) -> CompileRunOutput
       exit_code = 1u8,
       total_files = 0,
       compiled_modules = 0,
+      skipped_modules = 0,
       error_count = 1u32,
       warning_count = 0u32,
       elapsed_ms = timer.elapsed_ms(),
@@ -190,6 +334,7 @@ pub def execute_compile(flags : CommonFlags) -> CompileRunOutput
         exit_code = 1u8,
         total_files = 0,
         compiled_modules = 0,
+        skipped_modules = 0,
         error_count = 1u32,
         warning_count = 0u32,
         elapsed_ms = timer.elapsed_ms(),
@@ -198,46 +343,64 @@ pub def execute_compile(flags : CommonFlags) -> CompileRunOutput
       }
 
   let total_files = files.len()
-  let syms = SymInterner.new()
-  let strs = PsStrInterner.new()
-  let diags = DiagBag.new(500u32, 500u32)
-  let sources : Vec CompileSourceMeta = Vec.with_capacity(total_files)
-  let inputs : Vec ModuleResolveInput = Vec.with_capacity(total_files)
-  let target_js = flags.codegen.js
+  let target_js = flags.codegen.js or flags.codegen.sourcemaps
   let need_sidecar = flags.extract_sidecar or flags.codegen.docs or flags.codegen.corefn
+  let frontend_flags = build_frontend_flags(flags)
+  let artifact_cfg = build_artifact_config(flags)
+  let artifacts_fp = fingerprint_artifacts(artifact_cfg)
+  let cache_codegen = driver_to_cache_codegen(flags.codegen)
+  let cache_profile = driver_to_cache_profile(flags.mode)
+  let cache_abi = driver_to_cache_abi(flags.abi)
 
-  -- 1. Snapshot and parse every discovered `.purs` file (and sibling `.js` ONLY when `target_js`).
+  -- Step 1: Load previous build manifest (or empty if `--no-cache` or missing/corrupt).
+  let prev_manifest : BuildManifest = if flags.no_cache then
+    BuildManifest.empty()
+  else
+    case load_manifest_or_empty(flags.output_dir) of
+      .Loaded { manifest } -> move manifest
+      .FreshMissing { manifest } -> move manifest
+      .RecoveredFromInvalid { manifest, .. } -> move manifest
+
+  let prev_by_path : Map str u64 = Map.new()
+  let prev_by_mod : Map str u64 = Map.new()
+  let pmi : u64 = 0
+  while pmi < prev_manifest.modules.len()
+    prev_by_path.insert(prev_manifest.modules[pmi].source_path.clone(), pmi)
+    prev_by_mod.insert(prev_manifest.modules[pmi].module_name.clone(), pmi)
+    pmi += 1
+
+  -- Step 2: Snapshot files, compute `Source` & JS-gated `Foreign` BLAKE3 fingerprints, and
+  -- header-parse ONLY changed/uncached modules!
+  let scanned : Vec ScannedSourceFile = Vec.with_capacity(total_files)
+  let early_errors : Vec CompileResolvedDiag = Vec.new()
+
   let fi : u64 = 0
   while fi < total_files
     let path = files[fi]
-    let sid = SourceId(fi.to_u32())
     let snap = case try snapshot_source_file(path) of
       .Ok(s) -> move s
       .Err(err) ->
-        sources.push(CompileSourceMeta {
-          rel_path = path.clone(),
-          abs_path = path.clone(),
-          content = "",
-          line_index = LineIndex { line_starts = [0u32], byte_len = 0u32 },
-          foreign_js = .None
+        early_errors.push(CompileResolvedDiag {
+          severity = .Error,
+          code = .ErrorParsingModule,
+          message = "  ${err.message()}\n",
+          filename = .Some(path.clone()),
+          module_name = .None,
+          primary = .None,
+          all_spans = Vec.new()
         })
-        diags.push(Diagnostic.error(
-          .ErrorParsingModule,
-          .None,
-          "  ${err.message()}\n",
-          .None,
-          .Some(path.clone())
-        ))
         fi += 1
         continue
 
-    let li = case try LineIndex.build(snap.content) of
-      .Ok(idx) -> move idx
-      .Err(_)  -> LineIndex { line_starts = [0u32], byte_len = 0u32 }
+    -- Compute Source fingerprint directly on raw UTF-8 source bytes.
+    let src_bytes_buf = Bytes.with_capacity(snap.content.len())
+    src_bytes_buf.push_str(snap.content)
+    let source_fp = fingerprint_source(src_bytes_buf.view_of(), frontend_flags)
 
-    -- Snapshot sibling `.js` FFI file ONLY when `js` (or `sourcemaps`) codegen is requested.
-    let foreign_js_copy : Option str = .None
-    let foreign_js_input : Option str = .None
+    -- Snapshot sibling `.js` FFI file ONLY when `target_js` is active!
+    let foreign_js_opt : Option str = .None
+    let foreign_bytes : Vec u8 = Vec.new()
+    let has_foreign = false
     if target_js then
       case sibling_js_path(path) of
         .Some(js_path) ->
@@ -246,278 +409,484 @@ pub def execute_compile(flags : CommonFlags) -> CompileRunOutput
               if st.kind == .File or st.kind == .Symlink then
                 case try snapshot_source_file(js_path) of
                   .Ok(js_snap) ->
-                    foreign_js_copy = .Some(js_snap.content.clone())
-                    foreign_js_input = .Some(move js_snap.content)
+                    has_foreign = true
+                    let fb = Bytes.with_capacity(js_snap.content.len())
+                    fb.push_str(js_snap.content)
+                    let fv = fb.view_of()
+                    let fvi : u64 = 0
+                    while fvi < fv.len
+                      foreign_bytes.push(fv[fvi])
+                      fvi += 1
+                    foreign_js_opt = .Some(move js_snap.content)
                   .Err(jerr) ->
-                    diags.push(Diagnostic.error(
-                      .ErrorParsingModule,
-                      .None,
-                      "  ${jerr.message()}\n",
-                      .None,
-                      .Some(js_path)
-                    ))
+                    early_errors.push(CompileResolvedDiag {
+                      severity = .Error,
+                      code = .ErrorParsingModule,
+                      message = "  ${jerr.message()}\n",
+                      filename = .Some(js_path),
+                      module_name = .None,
+                      primary = .None,
+                      all_spans = Vec.new()
+                    })
             .Err(_) -> ()
         .None -> ()
 
-    let abs_path = snap.abs_path.clone()
-    let rel_path = snap.path.clone()
-    let src_copy = snap.content.clone()
-    sources.push(CompileSourceMeta {
-      rel_path = move rel_path,
-      abs_path = abs_path.clone(),
-      content = move src_copy,
-      line_index = move li,
-      foreign_js = move foreign_js_copy
+    let foreign_fp = fingerprint_foreign(ForeignInput {
+      js_target_active = target_js,
+      present = has_foreign,
+      foreign_bytes = move foreign_bytes,
+      ffi_mode = FfiMode.EsmOnly
     })
 
-    let file_diags = DiagBag.new(16u32, 64u32)
-    let parsed_res = try parse_module(snap.content, sid, need_sidecar, mut syms, mut strs, mut file_diags)
-    if file_diags.has_errors() then
-      -- Stock `purs 0.15.17` stops parsing a file on the first `ErrorParsingModule`.
-      diags.push(file_diags.errors[0].clone())
+    -- Reuse cached `(module_name, direct_deps)` when source fingerprint matches manifest!
+    let cached_hit : Option u64 = if flags.no_cache then .None
     else
-      for w in file_diags.warnings
-        diags.push(w.clone())
-    case move parsed_res of
-      .Err(ie) ->
-        diags.push_internal(ie)
-      .Ok(pm_opt) ->
-        case move pm_opt of
-          .None ->
-            if not file_diags.has_errors() and not diags.has_errors() then
-              diags.push(Diagnostic.error(
-                .ErrorParsingModule,
-                .None,
-                "  parse_module returned None without diagnostics.\n",
-                .None,
-                .Some(abs_path.clone())
-              ))
-          .Some(pm) ->
-            if not file_diags.has_errors() then
-              inputs.push(ModuleResolveInput {
-                parsed = move pm,
-                src = move snap.content,
-                filename = move abs_path,
-                foreign_js = move foreign_js_input
-              })
+      case prev_by_path.lookup(snap.abs_path) of
+        .Some(idx) ->
+          if prev_manifest.modules[idx].fingerprints.source == source_fp then .Some(idx)
+          else .None
+        .None -> .None
+
+    case cached_hit of
+      .Some(idx) ->
+        let entry = prev_manifest.modules[idx]
+        let empty_spans : Vec Span = Vec.with_capacity(entry.direct_deps.len())
+        let dsi : u64 = 0
+        while dsi < entry.direct_deps.len()
+          empty_spans.push(Span.empty())
+          dsi += 1
+        let ghe = GraphHeaderEntry {
+          source_id = SourceId(fi.to_u32()),
+          module_name = entry.module_name.clone(),
+          filename = snap.abs_path.clone(),
+          header_span = Span.empty(),
+          imports = entry.direct_deps.clone(),
+          import_spans = move empty_spans
+        }
+        scanned.push(ScannedSourceFile {
+          file_idx = fi,
+          rel_path = move snap.path,
+          abs_path = move snap.abs_path,
+          content = move snap.content,
+          foreign_js = move foreign_js_opt,
+          source_fp,
+          foreign_fp,
+          has_foreign,
+          header_cached = true,
+          header_entry = move ghe,
+          line_index_opt = .None
+        })
+      .None ->
+        let (hdr_opt, li_opt, herrs) = parse_header_for_file(fi, snap.abs_path.clone(), snap.content.clone())
+        for e in herrs
+          early_errors.push(e.clone())
+        case move hdr_opt of
+          .Some(ghe) ->
+            scanned.push(ScannedSourceFile {
+              file_idx = fi,
+              rel_path = move snap.path,
+              abs_path = move snap.abs_path,
+              content = move snap.content,
+              foreign_js = move foreign_js_opt,
+              source_fp,
+              foreign_fp,
+              has_foreign,
+              header_cached = false,
+              header_entry = move ghe,
+              line_index_opt = move li_opt
+            })
+          .None -> ()
     fi += 1
 
-  -- 2. Build strict module graph, resolve & desugar in topological order, validate FFI if `target_js`.
-  let compiled_count : u64 = 0
-  if not diags.has_errors() then
-    let resolved_mods = case try resolve_modules(inputs, target_js, mut syms, mut diags) of
-      .Ok(mods) -> move mods
-      .Err(ie) ->
-        diags.push_internal(ie)
-        Vec.new()
+  if not early_errors.is_empty() then
+    let err_cnt = early_errors.len().to_u32()
+    render_compile_diags_output(Vec.new(), early_errors, flags.json_errors, mut stdout, mut stderr)
+    return CompileRunOutput {
+      exit_code = 1u8,
+      total_files,
+      compiled_modules = 0,
+      skipped_modules = 0,
+      error_count = err_cnt,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
 
-    if not diags.has_errors() and not resolved_mods.is_empty() then
-      -- 3. Prepare `<output>` dir, invalidate stock `cache-db.json`, and write ESM `package.json`.
-      let out_ready = case try prepare_output_dir(flags.output_dir) of
-        .Ok(_) -> true
-        .Err(cerr) ->
-          let reason = case cerr of
-            .IoFailed { detail, .. } -> detail
-            _ -> "cache preparation failed"
-          diags.push(Diagnostic.error(
-            .Custom("FileIOError"),
-            .None,
-            "  Failed to prepare output directory '${flags.output_dir}': ${reason}\n"
-          ))
-          false
+  -- Build strict module dependency graph (`DuplicateModule`, `CycleInModules`, deterministic `topo_order`).
+  -- If any duplicate module or cycle touches a cached file (whose header span was skipped),
+  -- lazily header-parse those files so diagnostics carry exact source spans!
+  let header_entries : Vec GraphHeaderEntry = Vec.with_capacity(scanned.len())
+  for sc in scanned
+    header_entries.push(GraphHeaderEntry {
+      source_id = sc.header_entry.source_id,
+      module_name = sc.header_entry.module_name.clone(),
+      filename = sc.header_entry.filename.clone(),
+      header_span = sc.header_entry.header_span,
+      imports = sc.header_entry.imports.clone(),
+      import_spans = sc.header_entry.import_spans.clone()
+    })
 
-      if out_ready then
-        let pkg_path = join_out_path(flags.output_dir, "package.json")
-        let pkg_bytes = esm_package_json_bytes()
-        let _ = write_artifact_file(pkg_path, pkg_bytes.view_of(), "", mut diags)
+  let graph_diags = DiagBag.new(128u32, 128u32)
+  let graph = build_module_graph(header_entries, .CompileStrict, mut graph_diags)
 
-      -- 4. Typecheck, elaborate, and emit artifacts in deterministic topological order!
-      let compiled_ifaces : Vec (Shared ModuleInterface) = Vec.new_linear @(Shared ModuleInterface)()
-      let total_mods = resolved_mods.len()
-      let mi : u64 = 0
-      while mi < total_mods and not diags.has_errors()
-        let rm = resolved_mods[mi]
-        let src_idx = rm.source_id.raw.to_u64()
-        let src_abs = if src_idx < sources.len() then sources[src_idx].abs_path.clone() else ""
-        let src_rel = if src_idx < sources.len() then sources[src_idx].rel_path.clone() else ""
-        let src_text = if src_idx < sources.len() then sources[src_idx].content.clone() else ""
-        let src_foreign : Option str = if src_idx < sources.len() then
-          case sources[src_idx].foreign_js of
-            .Some(f) -> .Some(f.clone())
-            .None    -> .None
-        else
-          .None
+  if graph_diags.has_errors() then
+    -- Lazily fill exact header spans for any cached file involved in duplicate/cycle diagnostics.
+    let need_recheck_graph = false
+    let si : u64 = 0
+    while si < scanned.len()
+      if scanned[si].header_cached then
+        let (hdr_opt, li_opt, _) = parse_header_for_file(scanned[si].file_idx, scanned[si].abs_path.clone(), scanned[si].content.clone())
+        case move hdr_opt of
+          .Some(ghe) ->
+            scanned[si].header_entry = move ghe
+            scanned[si].line_index_opt = move li_opt
+            scanned[si].header_cached = false
+            need_recheck_graph = true
+          .None -> ()
+      si += 1
+    if need_recheck_graph then
+      let rebuilt : Vec GraphHeaderEntry = Vec.with_capacity(scanned.len())
+      for sc in scanned
+        rebuilt.push(GraphHeaderEntry {
+          source_id = sc.header_entry.source_id,
+          module_name = sc.header_entry.module_name.clone(),
+          filename = sc.header_entry.filename.clone(),
+          header_span = sc.header_entry.header_span,
+          imports = sc.header_entry.imports.clone(),
+          import_spans = sc.header_entry.import_spans.clone()
+        })
+      graph_diags = DiagBag.new(128u32, 128u32)
+      graph = build_module_graph(rebuilt, .CompileStrict, mut graph_diags)
 
-        stderr.push_str("[${mi + 1} of ${total_mods}] Compiling ${rm.module_name}\n")
-
-        -- Share all previously compiled module interfaces for cross-module lookup.
-        let dep_indices : Vec u64 = Vec.with_capacity(compiled_ifaces.len())
-        let dk : u64 = 0
-        while dk < compiled_ifaces.len()
-          dep_indices.push(dk)
-          dk += 1
-        let dep_ifaces = share_module_deps(compiled_ifaces, dep_indices.view_of())
-
-        let checked = check_resolved_module(
-          rm,
-          syms,
-          strs,
-          dep_ifaces,
-          mut diags,
-          mi.to_u32(),
-          .Some(src_abs.clone())
-        )
-        if not checked.ok or diags.has_errors() then
-          checked.release()
-          release_module_ifaces(move dep_ifaces)
-          break
-
-        let elab_res = try elaborate_checked_module(
-          rm,
-          checked,
-          syms,
-          mut strs,
-          dep_ifaces,
-          src_abs,
-          mut diags,
-          true
-        )
-        case move elab_res of
-          .Err(ie) ->
-            diags.push_internal(ie)
-            checked.release()
-            release_module_ifaces(move dep_ifaces)
-            break
-          .Ok(elab) ->
-            if diags.has_errors() then
-              checked.release()
-              release_module_ifaces(move dep_ifaces)
+    -- Resolve graph diagnostics against scanned file LineIndexes.
+    let resolved_graph_errs : Vec CompileResolvedDiag = Vec.with_capacity(graph_diags.errors.len())
+    for d in graph_diags.errors
+      let matched = false
+      case d.span of
+        .Some(fs) ->
+          let fidx = fs.source.raw.to_u64()
+          let s_i : u64 = 0
+          while s_i < scanned.len()
+            if scanned[s_i].file_idx == fidx then
+              let li = case scanned[s_i].line_index_opt of
+                .Some(idx) -> idx.clone()
+                .None ->
+                  case try LineIndex.build(scanned[s_i].content) of
+                    .Ok(idx) -> move idx
+                    .Err(_)  -> LineIndex { line_starts = [0u32], byte_len = 0u32 }
+              resolved_graph_errs.push(resolve_diag_item(d, scanned[s_i].content, li, scanned[s_i].abs_path))
+              matched = true
               break
+            s_i += 1
+        .None -> ()
+      if not matched then
+        resolved_graph_errs.push(CompileResolvedDiag {
+          severity = .Error,
+          code = d.code.clone(),
+          message = d.message.clone(),
+          filename = d.filename.clone(),
+          module_name = d.module_name.clone(),
+          primary = .None,
+          all_spans = Vec.new()
+        })
+    let err_cnt = resolved_graph_errs.len().to_u32()
+    render_compile_diags_output(Vec.new(), resolved_graph_errs, flags.json_errors, mut stdout, mut stderr)
+    return CompileRunOutput {
+      exit_code = 1u8,
+      total_files,
+      compiled_modules = 0,
+      skipped_modules = 0,
+      error_count = err_cnt,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
 
-            -- Emit requested artifacts into `<output>/<ModuleName>/`
-            let mod_dir = join_out_path(flags.output_dir, rm.module_name)
-            let dir_ok = case try Fs.make_dir_all(mod_dir) of
-              .Ok(()) -> true
-              .Err(err) ->
-                diags.push(Diagnostic.error(
-                  .Custom("FileIOError"),
-                  .None,
-                  "  Failed to create output directory '${mod_dir}': ${err.kind.message()}\n",
-                  .Some(rm.module_name.clone()),
-                  .Some(mod_dir.clone())
-                ))
-                false
+  -- Map `file_idx -> scanned index`, and compute `topo_rank` for every node in `0..n`.
+  let n = graph.nodes.len()
+  let file_to_scan : Vec u64 = Vec.with_capacity(total_files)
+  let fti : u64 = 0
+  while fti < total_files
+    file_to_scan.push(0)
+    fti += 1
+  let sci : u64 = 0
+  while sci < scanned.len()
+    file_to_scan[scanned[sci].file_idx] = sci
+    sci += 1
 
-            if dir_ok then
-              if flags.codegen.js then
-                let js_opts = JsEmitOptions {
-                  no_prefix = flags.no_prefix,
-                  emit_comments = flags.comments,
-                  sourcemap_url = if flags.codegen.sourcemaps then .Some("index.js.map") else .None
-                }
-                let js_res = try lower_module_to_js(
-                  elab.arena,
-                  strs,
-                  elab.module_,
-                  elab.lazy_plan,
-                  elab.tco_plan,
-                  .Some(rm.line_index.clone()),
-                  src_text
-                )
-                case move js_res of
-                  .Err(ie) ->
-                    diags.push_internal(ie)
-                  .Ok((js_arena, js_mod)) ->
-                    if flags.codegen.sourcemaps then
-                      let emitted = emit_module_with_sourcemap(
-                        js_arena,
-                        strs,
-                        js_mod,
-                        "index.js",
-                        src_rel,
-                        rm.line_index,
-                        src_text,
-                        js_opts
-                      )
-                      let js_dest = join_out_path(mod_dir, "index.js")
-                      let _ = write_artifact_file(js_dest, emitted.js.view_of(), rm.module_name.clone(), mut diags)
-                      case emitted.sourcemap of
-                        .Some(sm_bytes) ->
-                          let map_dest = join_out_path(mod_dir, "index.js.map")
-                          let _ = write_artifact_file(map_dest, sm_bytes.view_of(), rm.module_name.clone(), mut diags)
-                        .None -> ()
-                    else
-                      let js_bytes = emit_module_bytes(js_arena, strs, js_mod, js_opts)
-                      let js_dest = join_out_path(mod_dir, "index.js")
-                      let _ = write_artifact_file(js_dest, js_bytes.view_of(), rm.module_name.clone(), mut diags)
+  let topo_rank : Vec u32 = Vec.with_capacity(n)
+  let tri : u64 = 0
+  while tri < n
+    topo_rank.push(0u32)
+    tri += 1
+  let pos : u64 = 0
+  while pos < graph.topo_order.len()
+    topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
+    pos += 1
 
-                -- Copy raw `foreign.js` verbatim when `js` requested and `.js` exists!
-                case src_foreign of
-                  .Some(raw_fjs) ->
-                    let fdest = join_out_path(mod_dir, "foreign.js")
-                    let fbuf = Bytes.with_capacity(raw_fjs.len())
-                    fbuf.push_str(raw_fjs)
-                    let _ = write_artifact_file(fdest, fbuf.view_of(), rm.module_name.clone(), mut diags)
-                  .None -> ()
+  -- Identify modules removed since the previous manifest (for clean manifest pruning).
+  let removed_modules : Vec str = Vec.new()
+  for pe in prev_manifest.modules
+    case graph.find_node(pe.module_name) of
+      .Some(_) -> ()
+      .None    -> removed_modules.push(pe.module_name.clone())
 
-              if flags.codegen.corefn then
-                let cfn_bytes = emit_corefn_json_bytes(
-                  elab.arena,
-                  strs,
-                  elab.module_,
-                  .Some(rm.line_index.clone()),
-                  src_text
-                )
-                let cfn_dest = join_out_path(mod_dir, "corefn.json")
-                let _ = write_artifact_file(cfn_dest, cfn_bytes.view_of(), rm.module_name.clone(), mut diags)
+  -- Step 3: Per-module invalidation pre-check & FAST NO-OP PATH!
+  let direct_deps_all : Vec (Vec u64) = Vec.with_capacity(n)
+  let direct_names_all : Vec (Vec str) = Vec.with_capacity(n)
+  let prev_entries : Vec (Option ManifestModuleEntry) = Vec.with_capacity(n)
+  let disk_statuses : Vec DiskVerifyResult = Vec.with_capacity(n)
+  let force_rechecks : Vec bool = Vec.with_capacity(n)
+  let all_noop = not flags.no_cache
 
-              if flags.codegen.docs then
-                let docs_bytes = emit_docs_json_bytes(
-                  elab.arena,
-                  elab.module_,
-                  .Some(rm.line_index.clone()),
-                  src_text
-                )
-                let docs_dest = join_out_path(mod_dir, "docs.json")
-                let _ = write_artifact_file(docs_dest, docs_bytes.view_of(), rm.module_name.clone(), mut diags)
+  let ni : u64 = 0
+  while ni < n
+    let gnode = graph.nodes[ni]
+    let scan_idx = file_to_scan[gnode.source_id.raw.to_u64()]
+    let sc = scanned[scan_idx]
 
-            release_module_ifaces(move dep_ifaces)
-            compiled_ifaces.push_linear(checked.into_iface())
-            if not diags.has_errors() then
-              compiled_count += 1
-        mi += 1
+    let ddeps : Vec u64 = Vec.with_capacity(gnode.dep_indices.len())
+    let dnames : Vec str = Vec.with_capacity(gnode.dep_indices.len())
+    for di in gnode.dep_indices
+      let du = di.to_u64()
+      ddeps.push(du)
+      dnames.push(graph.nodes[du].module_name.clone())
+    -- Sort direct deps deterministically by `topo_rank` and names alphabetically.
+    ddeps.sort_by \(a, b : u64) : Ordering -> topo_rank[a].cmp(topo_rank[b])
+    dnames.sort()
 
-      release_module_ifaces(move compiled_ifaces)
+    let pe_opt : Option ManifestModuleEntry = if flags.no_cache then .None
+    else
+      case prev_by_mod.lookup(gnode.module_name) of
+        .Some(mi) ->
+          let e = prev_manifest.modules[mi]
+          if e.source_path == sc.abs_path then .Some(e.clone()) else .None
+        .None -> .None
 
-  let elapsed_ms = timer.elapsed_ms()
-  let err_count = diags.total_error_count()
-  let warn_count = diags.total_warning_count()
-  let exit_code : u8 = if diags.has_errors() then 1u8 else 0u8
+    -- If a previously-cached module imported a module that was since deleted from the project,
+    -- force recheck so `bpurs_resolve` emits the exact `ModuleNotFound` diagnostic!
+    let force_rc = flags.no_cache
+    if not force_rc then
+      case pe_opt of
+        .Some(pe) ->
+          for dep_n in pe.direct_deps
+            if graph.find_node(dep_n) is .None then
+              force_rc = true
+              break
+        .None -> ()
 
-  if flags.json_errors then
-    -- Stock `purs compile --json-errors`: JSON goes to stdout!
-    render_json_errors_into(diags, \fs -> resolve_compile_span(sources, fs), mut stdout)
-    stdout.push_byte(10u8)
-  else
-    if not diags.warnings.is_empty() then
-      format_compile_diag_list_text("Warning", diags.warnings, sources, mut stderr)
-    if not diags.errors.is_empty() then
-      format_compile_diag_list_text("Error", diags.errors, sources, mut stderr)
+    let dstat : DiskVerifyResult = if not force_rc then
+      case pe_opt of
+        .Some(pe) ->
+          if pe.fingerprints.source == sc.source_fp then
+            verify_module_artifacts_on_disk(flags.output_dir, pe, cache_codegen, sc.has_foreign)
+          else
+            .Valid
+        .None -> .Valid
+    else
+      .Valid
+
+    if all_noop then
+      if force_rc then
+        all_noop = false
+      else
+        let dec = evaluate_module_invalidation(EvalInput {
+          cached_entry = pe_opt.clone(),
+          current_source_fp = sc.source_fp,
+          current_foreign_fp = sc.foreign_fp,
+          current_artifacts_fp = artifacts_fp,
+          current_profile = cache_profile,
+          current_abi_mode = cache_abi,
+          current_fast_and_loose = flags.fast_and_loose,
+          requested_targets = cache_codegen,
+          current_has_foreign = sc.has_foreign,
+          dep_changes = DepFingerprintChange { semantic_changed = false, runtime_abi_changed = false },
+          recorded_opt_reads = Vec.new(),
+          current_opt_facts = Vec.new(),
+          disk_status = dstat.clone()
+        })
+        if dec.level != .Skip then
+          all_noop = false
+
+    direct_deps_all.push(move ddeps)
+    direct_names_all.push(move dnames)
+    prev_entries.push(move pe_opt)
+    disk_statuses.push(move dstat)
+    force_rechecks.push(force_rc)
+    ni += 1
+
+  -- FAST NO-OP EXIT: zero parsing, zero `.psmi` decoding, zero typechecking, zero emission!
+  if all_noop and n > 0 then
+    -- Always invalidate any planted stock `cache-db.json` even on no-op rebuilds!
+    let has_stock = case try has_stock_cache_db(flags.output_dir) of
+      .Ok(b)  -> b
+      .Err(_) -> false
+    if has_stock then
+      case try invalidate_stock_cache_db(flags.output_dir) of
+        .Ok(_)  -> ()
+        .Err(_) -> ()
+    let _ = ensure_esm_package_json(flags.output_dir)
+    if not removed_modules.is_empty() then
+      case try commit_partial_manifest(flags.output_dir, prev_manifest, Vec.new(), removed_modules) of
+        .Ok(_)  -> ()
+        .Err(_) -> ()
+    if flags.json_errors then
+      stdout.push_str("{\"warnings\":[],\"errors\":[]}\n")
+    return CompileRunOutput {
+      exit_code = 0u8,
+      total_files,
+      compiled_modules = 0,
+      skipped_modules = n,
+      error_count = 0u32,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
+
+  -- Step 4: Prepare output directory (removes stock `cache-db.json`!) & ensure ESM `package.json`.
+  let prep_errors : Vec CompileResolvedDiag = Vec.new()
+  case try prepare_output_dir(flags.output_dir) of
+    .Ok(_) -> ()
+    .Err(cerr) ->
+      let reason = case cerr of
+        .IoFailed { detail, .. } -> detail
+        _ -> "cache preparation failed"
+      prep_errors.push(CompileResolvedDiag {
+        severity = .Error,
+        code = .Custom("FileIOError"),
+        message = "  Failed to prepare output directory '${flags.output_dir}': ${reason}\n",
+        filename = .Some(flags.output_dir.clone()),
+        module_name = .None,
+        primary = .None,
+        all_spans = Vec.new()
+      })
+
+  if prep_errors.is_empty() then
+    case ensure_esm_package_json(flags.output_dir) of
+      .None -> ()
+      .Some(msg) ->
+        prep_errors.push(CompileResolvedDiag {
+          severity = .Error,
+          code = .Custom("FileIOError"),
+          message = move msg,
+          filename = .Some(join_out_path(flags.output_dir, "package.json")),
+          module_name = .None,
+          primary = .None,
+          all_spans = Vec.new()
+        })
+
+  if not prep_errors.is_empty() then
+    let err_cnt = prep_errors.len().to_u32()
+    render_compile_diags_output(Vec.new(), prep_errors, flags.json_errors, mut stdout, mut stderr)
+    return CompileRunOutput {
+      exit_code = 1u8,
+      total_files,
+      compiled_modules = 0,
+      skipped_modules = 0,
+      error_count = err_cnt,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
+
+  -- Build canonical transitive dependency lists & `CompileModuleNode`s.
+  let trans_deps_all = compute_canonical_transitive_deps(n, direct_deps_all, topo_rank)
+  let compile_nodes : Vec CompileModuleNode = Vec.with_capacity(n)
+  let ci : u64 = 0
+  while ci < n
+    let gnode = graph.nodes[ci]
+    let scan_idx = file_to_scan[gnode.source_id.raw.to_u64()]
+    let sc = scanned[scan_idx]
+    let li = case sc.line_index_opt of
+      .Some(idx) -> idx.clone()
+      .None ->
+        case try LineIndex.build(sc.content) of
+          .Ok(idx) -> move idx
+          .Err(_)  -> LineIndex { line_starts = [0u32], byte_len = 0u32 }
+    compile_nodes.push(CompileModuleNode {
+      mod_idx = ci,
+      module_name = gnode.module_name.clone(),
+      rel_path = sc.rel_path.clone(),
+      abs_path = sc.abs_path.clone(),
+      src_text = sc.content.clone(),
+      line_index = move li,
+      foreign_js = sc.foreign_js.clone(),
+      direct_deps = direct_deps_all[ci].clone(),
+      direct_names = direct_names_all[ci].clone(),
+      trans_deps = trans_deps_all[ci].clone(),
+      topo_rank = topo_rank[ci],
+      source_fp = sc.source_fp,
+      foreign_fp = sc.foreign_fp,
+      has_foreign = sc.has_foreign,
+      prev_entry = prev_entries[ci].clone(),
+      disk_status = disk_statuses[ci].clone(),
+      force_recheck = force_rechecks[ci]
+    })
+    ci += 1
+
+  let sched_cfg = CompileSchedConfig {
+    output_dir = flags.output_dir.clone(),
+    codegen = flags.codegen,
+    cache_codegen,
+    profile = cache_profile,
+    abi_mode = cache_abi,
+    fast_and_loose = flags.fast_and_loose,
+    artifacts_fp,
+    no_prefix = flags.no_prefix,
+    comments = flags.comments,
+    need_sidecar,
+    workers = flags.jobs,
+    max_active_bytes = 268435456u64
+  }
+
+  -- Execute parallel two-stage compilation DAG!
+  let dag_out = run_compile_dag_scheduler(compile_nodes, sched_cfg)
+
+  -- Step 5: Partial-success manifest commit — ALWAYS commit succeeded modules BOTH on full
+  -- success AND when a downstream module failed (PLAN.md §4.5)!
+  if not dag_out.succeeded_entries.is_empty() or not removed_modules.is_empty() then
+    case try commit_partial_manifest(
+      flags.output_dir,
+      prev_manifest,
+      dag_out.succeeded_entries,
+      removed_modules
+    ) of
+      .Ok(_)  -> ()
+      .Err(_) -> ()
+
+  -- Step 6: Deterministic progress lines & diagnostics output.
+  let compiled_total = dag_out.compiled_order.len()
+  let pi : u64 = 0
+  while pi < compiled_total
+    let mid = dag_out.compiled_order[pi]
+    stderr.push_str("[${pi + 1} of ${compiled_total}] Compiling ${graph.nodes[mid].module_name}\n")
+    pi += 1
+
+  let err_count = dag_out.errors.len().to_u32()
+  let warn_count = dag_out.warnings.len().to_u32()
+  let exit_code : u8 = if dag_out.has_errors then 1u8 else 0u8
+
+  render_compile_diags_output(dag_out.warnings, dag_out.errors, flags.json_errors, mut stdout, mut stderr)
 
   CompileRunOutput {
     exit_code,
     total_files,
-    compiled_modules = compiled_count,
+    compiled_modules = dag_out.succeeded_entries.len(),
+    skipped_modules = dag_out.skipped_count,
     error_count = err_count,
     warning_count = warn_count,
-    elapsed_ms,
+    elapsed_ms = timer.elapsed_ms(),
     stdout_bytes = move stdout,
     stderr_bytes = move stderr
   }
 
 --- Run `bpurs compile` CLI subcommand writing directly to host `Stdio`.
 pub def run_compile_cmd(flags : CommonFlags) -> u8
-  needs Clock, Fs, Stdio
+  needs Clock, Fs, Stdio, Tasks
   fails IoError =
   let res = execute_compile(flags)
   if not res.stdout_bytes.is_empty() then
