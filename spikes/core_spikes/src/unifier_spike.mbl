@@ -1,0 +1,994 @@
+--- Spike 3: Transactional SkolemId/BinderId Unifier + Type Promotion + SliceRange Rollback.
+module core_spikes.unifier_spike
+
+import core_spikes.shared_iface_spike (IfaceTypeId, InterfaceIx)
+import std.arena (narrow_u32)
+import std.perf (now_ns)
+import std.sync (Shared)
+import std.tasks (PoolTasks, Task)
+
+-- =============================================================================
+-- Typed IDs & SliceRange Scratch-Stack Protocol (PLAN.md §4.4, §5.2)
+-- =============================================================================
+
+pub newtype LocalTypeId = u32
+  deriving Copy, Eq
+
+pub newtype MetaId = u32
+  deriving Copy, Eq
+
+pub newtype SkolemId = u32
+  deriving Copy, Eq
+
+pub newtype BinderId = u32
+  deriving Copy, Eq
+
+pub newtype ScopeId = u32
+  deriving Copy, Eq
+
+pub newtype SymId = u32
+  deriving Copy, Eq
+
+pub newtype RowId = u32
+  deriving Copy, Eq
+
+pub newtype ConstraintId = u32
+  deriving Copy, Eq
+
+pub newtype EvidenceId = u32
+  deriving Copy, Eq
+
+pub newtype PromotedTypeId = u32
+  deriving Copy, Eq
+
+pub record SliceRange
+  pub start : u32
+  pub len   : u32
+  deriving Copy, Eq
+
+--- Scratch-stack + contiguous u32 pool with mark/push/commit/abort and high-water rollback.
+pub record SliceScratch
+  pub pool    : Vec u32
+  pub scratch : Vec u32
+
+pub def slice_scratch_new(pool_cap : u64, scratch_cap : u64) -> SliceScratch =
+  SliceScratch {
+    pool = Vec.with_capacity @u32(pool_cap),
+    scratch = Vec.with_capacity @u32(scratch_cap)
+  }
+
+pub def slice_mark(s : SliceScratch) -> u32 =
+  narrow_u32(s.scratch.len())
+
+pub def slice_push(mut s : SliceScratch, val : u32) =
+  s.scratch.push(val)
+
+--- Copies scratch[mark..] into pool and restores scratch height to mark (checked u64->u32).
+pub def slice_commit(mut s : SliceScratch, mark : u32) -> SliceRange =
+  let mark_u64 = mark.to_u64()
+  let end_u64 = s.scratch.len()
+  let count_u64 = end_u64 - mark_u64
+  let start = narrow_u32(s.pool.len())
+  let len = narrow_u32(count_u64)
+  let i = mark_u64
+  while i < end_u64
+    s.pool.push(s.scratch[i])
+    i += 1
+  s.scratch.truncate(mark_u64)
+  SliceRange { start, len }
+
+pub def slice_abort(mut s : SliceScratch, mark : u32) =
+  s.scratch.truncate(mark.to_u64())
+
+pub def slice_at(s : SliceScratch, r : SliceRange, idx : u32) -> u32 =
+  s.pool[r.start.to_u64() + idx.to_u64()]
+
+-- =============================================================================
+-- Disjoint CheckCtx Arenas & Day-One Type Representation (PLAN.md §5.2)
+-- =============================================================================
+
+pub data MetaState
+  = Unbound
+  | Link { target : LocalTypeId }
+  deriving Copy, Eq
+
+pub record MetaEntry
+  pub kind  : LocalTypeId
+  pub level : u32
+  pub rank  : u8
+  pub state : MetaState
+  deriving Copy, Eq
+
+pub data RowNode
+  = RowEmpty { kind : LocalTypeId }
+  | RowCons { label : SymId, ty : LocalTypeId, tail : LocalTypeId }
+  deriving Copy, Eq
+
+pub data TypeNode
+  = Meta { id : MetaId }
+  | Skolem { id : SkolemId, scope : ScopeId, scope_level : u32, name : SymId, kind : LocalTypeId }
+  | BoundVar { id : BinderId, name : SymId, kind : LocalTypeId, visible : bool }
+  | TypeApp { func : LocalTypeId, arg : LocalTypeId }
+  | KindApp { func : LocalTypeId, kind_arg : LocalTypeId }
+  | ForeignRef { iface : InterfaceIx, ty : IfaceTypeId }
+  | Con { name : SymId, kind : LocalTypeId }
+  | Fun { dom : LocalTypeId, cod : LocalTypeId }
+  | Forall { binder : BinderId, name : SymId, kind : LocalTypeId, visible : bool, body : LocalTypeId }
+  | Row { row_id : RowId }
+  | Tuple { elems : SliceRange }
+  deriving Copy, Eq
+
+pub record ConstraintEntry
+  pub class_sym : SymId
+  pub args      : SliceRange
+  pub evidence  : EvidenceId
+  deriving Copy, Eq
+
+pub record EvidenceEntry
+  pub resolved    : bool
+  pub dict_target : u32
+  deriving Copy, Eq
+
+pub record CheckDiag
+  pub code : u32
+  pub a    : LocalTypeId
+  pub b    : LocalTypeId
+  deriving Copy, Eq
+
+pub data TrailEntry
+  = RestoreMeta { id : MetaId, prev_state : MetaState, prev_level : u32, prev_rank : u8 }
+  | RestoreEvidence { id : EvidenceId, prev_resolved : bool, prev_target : u32 }
+  deriving Copy, Eq
+
+--- Compact O(1) snapshot (52 bytes) capturing every arena, pool, scratch, and trail high-water mark.
+pub record CheckSnapshot
+  pub types_len       : u32
+  pub metas_len       : u32
+  pub rows_len        : u32
+  pub constraints_len : u32
+  pub evidence_len    : u32
+  pub diags_len       : u32
+  pub pool_len        : u32
+  pub scratch_len     : u32
+  pub trail_len       : u32
+  pub symbols_len     : u32
+  pub next_skolem     : u32
+  pub next_binder     : u32
+  pub next_scope      : u32
+  deriving Copy, Eq
+
+--- CheckCtx with strictly disjoint arenas (PLAN.md §2.2 rule 5 & §5.2).
+pub record CheckCtx
+  pub types       : Vec TypeNode
+  pub metas       : Vec MetaEntry
+  pub rows        : Vec RowNode
+  pub constraints : Vec ConstraintEntry
+  pub evidence    : Vec EvidenceEntry
+  pub diags       : Vec CheckDiag
+  pub slices      : SliceScratch
+  pub trail       : Vec TrailEntry
+  pub symbols     : Vec str
+  pub next_skolem : u32
+  pub next_binder : u32
+  pub next_scope  : u32
+
+pub data UnifyError
+  = Mismatch { lhs : LocalTypeId, rhs : LocalTypeId }
+  | KindVsTypeApp { lhs : LocalTypeId, rhs : LocalTypeId }
+  | SkolemMismatch { lhs : SkolemId, rhs : SkolemId }
+  | SkolemEscape { meta : MetaId, skolem : SkolemId }
+  | OccursCheck { meta : MetaId, ty : LocalTypeId }
+  | DepthLimit
+  deriving Copy, Eq
+
+pub data PromoteError
+  = UnresolvedMeta { meta : MetaId }
+  | EscapingSkolem { skolem : SkolemId }
+  | InvalidLocalId { id : LocalTypeId }
+  deriving Copy, Eq
+
+pub def check_ctx_new() -> CheckCtx =
+  CheckCtx {
+    types = Vec.with_capacity @TypeNode(256),
+    metas = Vec.with_capacity @MetaEntry(128),
+    rows = Vec.with_capacity @RowNode(64),
+    constraints = Vec.with_capacity @ConstraintEntry(64),
+    evidence = Vec.with_capacity @EvidenceEntry(64),
+    diags = Vec.with_capacity @CheckDiag(32),
+    slices = slice_scratch_new(256u64, 64u64),
+    trail = Vec.with_capacity @TrailEntry(256),
+    symbols = Vec.with_capacity @str(64),
+    next_skolem = 1u32,
+    next_binder = 1u32,
+    next_scope = 1u32
+  }
+
+pub def intern_sym(mut ctx : CheckCtx, name : str) -> SymId =
+  let i : u64 = 0
+  let n = ctx.symbols.len()
+  while i < n
+    if ctx.symbols[i] == name then return SymId(narrow_u32(i))
+    i += 1
+  ctx.symbols.push(name.clone())
+  SymId(narrow_u32(n))
+
+pub def alloc_type(mut ctx : CheckCtx, node : TypeNode) -> LocalTypeId =
+  let id = narrow_u32(ctx.types.len())
+  ctx.types.push(node)
+  LocalTypeId(id)
+
+pub def fresh_meta(mut ctx : CheckCtx, kind : LocalTypeId, level : u32) -> (MetaId, LocalTypeId) =
+  let mid = MetaId(narrow_u32(ctx.metas.len()))
+  ctx.metas.push(MetaEntry { kind, level, rank = 0u8, state = .Unbound })
+  let tid = alloc_type(mut ctx, TypeNode.Meta { id = mid })
+  (mid, tid)
+
+pub def fresh_scope(mut ctx : CheckCtx) -> ScopeId =
+  let sid = ScopeId(ctx.next_scope)
+  ctx.next_scope += 1u32
+  sid
+
+pub def fresh_skolem(mut ctx : CheckCtx, sk_scope : ScopeId, scope_level : u32, name : SymId, kind : LocalTypeId) -> (SkolemId, LocalTypeId) =
+  let sid = SkolemId(ctx.next_skolem)
+  ctx.next_skolem += 1u32
+  let tid = alloc_type(mut ctx, TypeNode.Skolem { id = sid, scope = sk_scope, scope_level, name, kind })
+  (sid, tid)
+
+pub def fresh_binder(mut ctx : CheckCtx, name : SymId, kind : LocalTypeId, visible : bool) -> (BinderId, LocalTypeId) =
+  let bid = BinderId(ctx.next_binder)
+  ctx.next_binder += 1u32
+  let tid = alloc_type(mut ctx, TypeNode.BoundVar { id = bid, name, kind, visible })
+  (bid, tid)
+
+pub def alloc_row(mut ctx : CheckCtx, node : RowNode) -> LocalTypeId =
+  let rid = RowId(narrow_u32(ctx.rows.len()))
+  ctx.rows.push(node)
+  alloc_type(mut ctx, TypeNode.Row { row_id = rid })
+
+pub def alloc_constraint(mut ctx : CheckCtx, class_sym : SymId, args : SliceRange) -> (ConstraintId, EvidenceId) =
+  let eid = EvidenceId(narrow_u32(ctx.evidence.len()))
+  ctx.evidence.push(EvidenceEntry { resolved = false, dict_target = 0u32 })
+  let cid = ConstraintId(narrow_u32(ctx.constraints.len()))
+  ctx.constraints.push(ConstraintEntry { class_sym, args, evidence = eid })
+  (cid, eid)
+
+pub def resolve_evidence(mut ctx : CheckCtx, eid : EvidenceId, target : u32) =
+  let cur = ctx.evidence[eid.raw.to_u64()]
+  ctx.trail.push(TrailEntry.RestoreEvidence { id = eid, prev_resolved = cur.resolved, prev_target = cur.dict_target })
+  ctx.evidence[eid.raw.to_u64()] = EvidenceEntry { resolved = true, dict_target = target }
+
+-- =============================================================================
+-- O(1) Snapshot & O(mutations) Undo-Trail Rollback
+-- =============================================================================
+
+pub def snapshot(ctx : CheckCtx) -> CheckSnapshot =
+  CheckSnapshot {
+    types_len = narrow_u32(ctx.types.len()),
+    metas_len = narrow_u32(ctx.metas.len()),
+    rows_len = narrow_u32(ctx.rows.len()),
+    constraints_len = narrow_u32(ctx.constraints.len()),
+    evidence_len = narrow_u32(ctx.evidence.len()),
+    diags_len = narrow_u32(ctx.diags.len()),
+    pool_len = narrow_u32(ctx.slices.pool.len()),
+    scratch_len = narrow_u32(ctx.slices.scratch.len()),
+    trail_len = narrow_u32(ctx.trail.len()),
+    symbols_len = narrow_u32(ctx.symbols.len()),
+    next_skolem = ctx.next_skolem,
+    next_binder = ctx.next_binder,
+    next_scope = ctx.next_scope
+  }
+
+pub def rollback(mut ctx : CheckCtx, snap : CheckSnapshot) =
+  -- 1. Unwind undo trail in reverse order (O(mutations)).
+  let trail_mark = snap.trail_len.to_u64()
+  let metas_mark = snap.metas_len.to_u64()
+  let ev_mark = snap.evidence_len.to_u64()
+  while ctx.trail.len() > trail_mark
+    let entry = ctx.trail[ctx.trail.len() - 1]
+    ctx.trail.truncate(ctx.trail.len() - 1)
+    case entry of
+      .RestoreMeta { id, prev_state, prev_level, prev_rank } ->
+        let idx = id.raw.to_u64()
+        if idx < metas_mark then
+          let cur = ctx.metas[idx]
+          ctx.metas[idx] = MetaEntry {
+            kind = cur.kind,
+            level = prev_level,
+            rank = prev_rank,
+            state = prev_state
+          }
+      .RestoreEvidence { id, prev_resolved, prev_target } ->
+        let idx = id.raw.to_u64()
+        if idx < ev_mark then
+          ctx.evidence[idx] = EvidenceEntry {
+            resolved = prev_resolved,
+            dict_target = prev_target
+          }
+  -- 2. Truncate all arenas, pools, scratch, and counters back to high-water marks.
+  ctx.types.truncate(snap.types_len.to_u64())
+  ctx.metas.truncate(metas_mark)
+  ctx.rows.truncate(snap.rows_len.to_u64())
+  ctx.constraints.truncate(snap.constraints_len.to_u64())
+  ctx.evidence.truncate(ev_mark)
+  ctx.diags.truncate(snap.diags_len.to_u64())
+  ctx.slices.pool.truncate(snap.pool_len.to_u64())
+  ctx.slices.scratch.truncate(snap.scratch_len.to_u64())
+  ctx.symbols.truncate(snap.symbols_len.to_u64())
+  ctx.next_skolem = snap.next_skolem
+  ctx.next_binder = snap.next_binder
+  ctx.next_scope = snap.next_scope
+
+-- =============================================================================
+-- Transactional Unifier (Union-Find, Occurs Check, Level Adjust, Skolem Escape)
+-- =============================================================================
+
+def set_meta_trailed(mut ctx : CheckCtx, id : MetaId, new_state : MetaState, new_level : u32, new_rank : u8) =
+  let idx = id.raw.to_u64()
+  let cur = ctx.metas[idx]
+  ctx.trail.push(TrailEntry.RestoreMeta {
+    id,
+    prev_state = cur.state,
+    prev_level = cur.level,
+    prev_rank = cur.rank
+  })
+  ctx.metas[idx] = MetaEntry {
+    kind = cur.kind,
+    level = new_level,
+    rank = new_rank,
+    state = new_state
+  }
+
+--- Follow union-find links with trailed path compression so rollback stays exact.
+pub def deref(mut ctx : CheckCtx, tid : LocalTypeId) -> LocalTypeId =
+  let cur = tid
+  loop
+    let node = ctx.types[cur.raw.to_u64()]
+    case node of
+      .Meta { id } ->
+        let entry = ctx.metas[id.raw.to_u64()]
+        case entry.state of
+          .Unbound -> break cur
+          .Link { target } ->
+            let next = target
+            -- Look one step ahead for path compression (trailed!).
+            let next_node = ctx.types[next.raw.to_u64()]
+            if next_node is .Meta { id = next_mid } then
+              let next_entry = ctx.metas[next_mid.raw.to_u64()]
+              if next_entry.state is .Link { target = grand } then
+                set_meta_trailed(mut ctx, id, .Link { target = grand }, entry.level, entry.rank)
+                cur = grand
+              else
+                cur = next
+            else
+              cur = next
+      _ -> break cur
+
+--- Occurs check + level adjustment + skolem-escape detection (iterative worklist, no recursion crash).
+def occurs_and_adjust(mut ctx : CheckCtx, needle : MetaId, max_level : u32, root : LocalTypeId)
+  fails UnifyError =
+  let work : Vec LocalTypeId = [root]
+  let steps : u64 = 0
+  while not work.is_empty()
+    steps += 1
+    if steps > 10000u64 then fail UnifyError.DepthLimit
+    let cur_raw = work[work.len() - 1]
+    work.truncate(work.len() - 1)
+    let cur = deref(mut ctx, cur_raw)
+    let node = ctx.types[cur.raw.to_u64()]
+    case node of
+      .Meta { id } ->
+        if id == needle then fail UnifyError.OccursCheck { meta = needle, ty = cur }
+        let entry = ctx.metas[id.raw.to_u64()]
+        if entry.level > max_level then
+          set_meta_trailed(mut ctx, id, entry.state, max_level, entry.rank)
+      .Skolem { id, scope_level, kind, .. } ->
+        if scope_level > max_level then
+          fail UnifyError.SkolemEscape { meta = needle, skolem = id }
+        work.push(kind)
+      .BoundVar { kind, .. } ->
+        work.push(kind)
+      .TypeApp { func, arg } ->
+        work.push(func)
+        work.push(arg)
+      .KindApp { func, kind_arg } ->
+        work.push(func)
+        work.push(kind_arg)
+      .Fun { dom, cod } ->
+        work.push(dom)
+        work.push(cod)
+      .Forall { kind, body, .. } ->
+        work.push(kind)
+        work.push(body)
+      .Row { row_id } ->
+        let rnode = ctx.rows[row_id.raw.to_u64()]
+        case rnode of
+          .RowEmpty { kind } -> work.push(kind)
+          .RowCons { ty, tail, .. } ->
+            work.push(ty)
+            work.push(tail)
+      .Tuple { elems } ->
+        let i : u32 = 0
+        while i < elems.len
+          work.push(LocalTypeId(slice_at(ctx.slices, elems, i)))
+          i += 1
+      .Con { kind, .. } ->
+        if kind != cur then work.push(kind)
+      .ForeignRef { .. } -> ()
+
+def bind_meta(mut ctx : CheckCtx, mid : MetaId, rhs : LocalTypeId)
+  fails UnifyError =
+  let entry = ctx.metas[mid.raw.to_u64()]
+  occurs_and_adjust(mut ctx, mid, entry.level, rhs)?
+  set_meta_trailed(mut ctx, mid, .Link { target = rhs }, entry.level, entry.rank)
+
+--- Explicit worklist unifier (no unbounded recursion; deterministic depth guard).
+pub def unify(mut ctx : CheckCtx, lhs_root : LocalTypeId, rhs_root : LocalTypeId)
+  fails UnifyError =
+  let work_l : Vec LocalTypeId = [lhs_root]
+  let work_r : Vec LocalTypeId = [rhs_root]
+  let steps : u64 = 0
+  while not work_l.is_empty()
+    steps += 1
+    if steps > 10000u64 then fail UnifyError.DepthLimit
+    let last = work_l.len() - 1
+    let a = deref(mut ctx, work_l[last])
+    let b = deref(mut ctx, work_r[last])
+    work_l.truncate(last)
+    work_r.truncate(last)
+    if a == b then ()
+    else
+      let na = ctx.types[a.raw.to_u64()]
+      let nb = ctx.types[b.raw.to_u64()]
+      case na of
+        .Meta { id = ma } ->
+          case nb of
+            .Meta { id = mb } ->
+              if ma != mb then
+                -- Union-by-rank (preserving lower scope level).
+                let ea = ctx.metas[ma.raw.to_u64()]
+                let eb = ctx.metas[mb.raw.to_u64()]
+                let min_lvl = if ea.level < eb.level then ea.level else eb.level
+                if ea.rank < eb.rank then
+                  set_meta_trailed(mut ctx, ma, .Link { target = b }, ea.level, ea.rank)
+                  if eb.level != min_lvl then
+                    set_meta_trailed(mut ctx, mb, eb.state, min_lvl, eb.rank)
+                else if ea.rank > eb.rank then
+                  set_meta_trailed(mut ctx, mb, .Link { target = a }, eb.level, eb.rank)
+                  if ea.level != min_lvl then
+                    set_meta_trailed(mut ctx, ma, ea.state, min_lvl, ea.rank)
+                else
+                  set_meta_trailed(mut ctx, mb, .Link { target = a }, eb.level, eb.rank)
+                  set_meta_trailed(mut ctx, ma, ea.state, min_lvl, ea.rank + 1u8)
+            _ -> bind_meta(mut ctx, ma, b)?
+        _ ->
+          case nb of
+            .Meta { id = mb } -> bind_meta(mut ctx, mb, a)?
+            _ -> unify_rigid_pair(mut ctx, a, b, na, nb, mut work_l, mut work_r)?
+
+def unify_rigid_pair(
+  mut ctx : CheckCtx,
+  a : LocalTypeId,
+  b : LocalTypeId,
+  na : TypeNode,
+  nb : TypeNode,
+  mut work_l : Vec LocalTypeId,
+  mut work_r : Vec LocalTypeId
+) fails UnifyError =
+  case na of
+    .Skolem { id = sa, .. } ->
+      case nb of
+        .Skolem { id = sb, .. } ->
+          -- Skolem equality compares SkolemId, NEVER name!
+          if sa != sb then fail UnifyError.SkolemMismatch { lhs = sa, rhs = sb }
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .BoundVar { id = ba, visible = va, .. } ->
+      case nb of
+        .BoundVar { id = bb, visible = vb, .. } ->
+          if ba != bb or va != vb then fail UnifyError.Mismatch { lhs = a, rhs = b }
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .TypeApp { func = fa, arg = aa } ->
+      case nb of
+        .TypeApp { func = fb, arg = ab } ->
+          work_l.push(fa)
+          work_r.push(fb)
+          work_l.push(aa)
+          work_r.push(ab)
+        .KindApp { .. } -> fail UnifyError.KindVsTypeApp { lhs = a, rhs = b }
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .KindApp { func = fa, kind_arg = ka } ->
+      case nb of
+        .KindApp { func = fb, kind_arg = kb } ->
+          work_l.push(fa)
+          work_r.push(fb)
+          work_l.push(ka)
+          work_r.push(kb)
+        .TypeApp { .. } -> fail UnifyError.KindVsTypeApp { lhs = a, rhs = b }
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .ForeignRef { iface = ia, ty = ta } ->
+      case nb of
+        .ForeignRef { iface = ib, ty = tb } ->
+          if ia != ib or ta != tb then fail UnifyError.Mismatch { lhs = a, rhs = b }
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .Con { name = ca, .. } ->
+      case nb of
+        .Con { name = cb, .. } ->
+          if ca != cb then fail UnifyError.Mismatch { lhs = a, rhs = b }
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .Fun { dom = da, cod = ca } ->
+      case nb of
+        .Fun { dom = db, cod = cb } ->
+          work_l.push(da)
+          work_r.push(db)
+          work_l.push(ca)
+          work_r.push(cb)
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .Forall { binder = ba, kind = ka, visible = va, body = body_a, .. } ->
+      case nb of
+        .Forall { binder = bb, kind = kb, visible = vb, body = body_b, .. } ->
+          if ba != bb or va != vb then fail UnifyError.Mismatch { lhs = a, rhs = b }
+          work_l.push(ka)
+          work_r.push(kb)
+          work_l.push(body_a)
+          work_r.push(body_b)
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .Row { row_id = ra } ->
+      case nb of
+        .Row { row_id = rb } ->
+          let rna = ctx.rows[ra.raw.to_u64()]
+          let rnb = ctx.rows[rb.raw.to_u64()]
+          case rna of
+            .RowEmpty { kind = ka } ->
+              case rnb of
+                .RowEmpty { kind = kb } ->
+                  work_l.push(ka)
+                  work_r.push(kb)
+                _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+            .RowCons { label = la, ty = ta, tail = tail_a } ->
+              case rnb of
+                .RowCons { label = lb, ty = tb, tail = tail_b } ->
+                  if la != lb then fail UnifyError.Mismatch { lhs = a, rhs = b }
+                  work_l.push(ta)
+                  work_r.push(tb)
+                  work_l.push(tail_a)
+                  work_r.push(tail_b)
+                _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .Tuple { elems = ea } ->
+      case nb of
+        .Tuple { elems = eb } ->
+          if ea.len != eb.len then fail UnifyError.Mismatch { lhs = a, rhs = b }
+          let i : u32 = 0
+          while i < ea.len
+            work_l.push(LocalTypeId(slice_at(ctx.slices, ea, i)))
+            work_r.push(LocalTypeId(slice_at(ctx.slices, eb, i)))
+            i += 1
+        _ -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+    .Meta { .. } -> fail UnifyError.Mismatch { lhs = a, rhs = b }
+
+-- =============================================================================
+-- Type Promotion: CheckCtx -> Independently Owned InterfaceArena inside Shared
+-- =============================================================================
+
+pub data PromotedRowNode
+  = PRowEmpty { kind : PromotedTypeId }
+  | PRowCons { label_ix : u32, ty : PromotedTypeId, tail : PromotedTypeId }
+  deriving Copy, Eq
+
+pub data PromotedTypeNode
+  = PBoundVar { id : BinderId, name_ix : u32, kind : PromotedTypeId, visible : bool }
+  | PTypeApp { func : PromotedTypeId, arg : PromotedTypeId }
+  | PKindApp { func : PromotedTypeId, kind_arg : PromotedTypeId }
+  | PForeignRef { iface : InterfaceIx, ty : IfaceTypeId }
+  | PCon { name_ix : u32, kind : PromotedTypeId }
+  | PFun { dom : PromotedTypeId, cod : PromotedTypeId }
+  | PForall { binder : BinderId, name_ix : u32, kind : PromotedTypeId, visible : bool, body : PromotedTypeId }
+  | PRow { row_ix : u32 }
+  | PTuple { slice : SliceRange }
+  deriving Copy, Eq
+
+--- Independently owned InterfaceArena (zero references to CheckCtx!).
+pub record InterfaceArena
+  pub module_name : str
+  pub types       : Vec PromotedTypeNode
+  pub rows        : Vec PromotedRowNode
+  pub pool        : Vec u32
+  pub strings     : Vec str
+  pub exports     : Vec PromotedTypeId
+
+def promote_sym(ctx : CheckCtx, mut out : InterfaceArena, sym : SymId) -> u32 =
+  let s = ctx.symbols[sym.raw.to_u64()]
+  let i : u64 = 0
+  let n = out.strings.len()
+  while i < n
+    if out.strings[i] == s then return narrow_u32(i)
+    i += 1
+  out.strings.push(s.clone())
+  narrow_u32(n)
+
+def promote_type_rec(
+  mut ctx : CheckCtx,
+  mut out : InterfaceArena,
+  mut memo : Vec u32,
+  root : LocalTypeId,
+  depth : u32
+) -> PromotedTypeId
+  fails PromoteError =
+  if depth > 256u32 then fail PromoteError.InvalidLocalId { id = root }
+  let resolved = deref(mut ctx, root)
+  let raw_idx = resolved.raw.to_u64()
+  if raw_idx >= ctx.types.len() then fail PromoteError.InvalidLocalId { id = resolved }
+  let cached = memo[raw_idx]
+  if cached != 0u32 then return PromotedTypeId(cached - 1u32)
+
+  let node = ctx.types[raw_idx]
+  let promoted : PromotedTypeNode =
+    case node of
+      .Meta { id }       -> fail PromoteError.UnresolvedMeta { meta = id }
+      .Skolem { id, .. } -> fail PromoteError.EscapingSkolem { skolem = id }
+      .BoundVar { id, name, kind, visible } ->
+        let pk = promote_type_rec(mut ctx, mut out, mut memo, kind, depth + 1u32)?
+        let nix = promote_sym(ctx, mut out, name)
+        PromotedTypeNode.PBoundVar { id, name_ix = nix, kind = pk, visible }
+      .TypeApp { func, arg } ->
+        let pf = promote_type_rec(mut ctx, mut out, mut memo, func, depth + 1u32)?
+        let pa = promote_type_rec(mut ctx, mut out, mut memo, arg, depth + 1u32)?
+        PromotedTypeNode.PTypeApp { func = pf, arg = pa }
+      .KindApp { func, kind_arg } ->
+        let pf = promote_type_rec(mut ctx, mut out, mut memo, func, depth + 1u32)?
+        let pk = promote_type_rec(mut ctx, mut out, mut memo, kind_arg, depth + 1u32)?
+        PromotedTypeNode.PKindApp { func = pf, kind_arg = pk }
+      .ForeignRef { iface, ty } ->
+        PromotedTypeNode.PForeignRef { iface, ty }
+      .Con { name, kind } ->
+        let nix = promote_sym(ctx, mut out, name)
+        -- Self-kinded Type0 sentinel (e.g. `Type`) maps to its own slot.
+        let pk =
+          if kind == resolved then PromotedTypeId(narrow_u32(out.types.len()))
+          else promote_type_rec(mut ctx, mut out, mut memo, kind, depth + 1u32)?
+        PromotedTypeNode.PCon { name_ix = nix, kind = pk }
+      .Fun { dom, cod } ->
+        let pd = promote_type_rec(mut ctx, mut out, mut memo, dom, depth + 1u32)?
+        let pc = promote_type_rec(mut ctx, mut out, mut memo, cod, depth + 1u32)?
+        PromotedTypeNode.PFun { dom = pd, cod = pc }
+      .Forall { binder, name, kind, visible, body } ->
+        let nix = promote_sym(ctx, mut out, name)
+        let pk = promote_type_rec(mut ctx, mut out, mut memo, kind, depth + 1u32)?
+        let pb = promote_type_rec(mut ctx, mut out, mut memo, body, depth + 1u32)?
+        PromotedTypeNode.PForall { binder, name_ix = nix, kind = pk, visible, body = pb }
+      .Row { row_id } ->
+        let rnode = ctx.rows[row_id.raw.to_u64()]
+        let pr : PromotedRowNode =
+          case rnode of
+            .RowEmpty { kind } ->
+              let pk = promote_type_rec(mut ctx, mut out, mut memo, kind, depth + 1u32)?
+              PromotedRowNode.PRowEmpty { kind = pk }
+            .RowCons { label, ty, tail } ->
+              let lix = promote_sym(ctx, mut out, label)
+              let pt = promote_type_rec(mut ctx, mut out, mut memo, ty, depth + 1u32)?
+              let ptail = promote_type_rec(mut ctx, mut out, mut memo, tail, depth + 1u32)?
+              PromotedRowNode.PRowCons { label_ix = lix, ty = pt, tail = ptail }
+        let row_ix = narrow_u32(out.rows.len())
+        out.rows.push(pr)
+        PromotedTypeNode.PRow { row_ix }
+      .Tuple { elems } ->
+        let tmp : Vec u32 = Vec.with_capacity @u32(elems.len.to_u64())
+        let i : u32 = 0
+        while i < elems.len
+          let eid = LocalTypeId(slice_at(ctx.slices, elems, i))
+          let pe = promote_type_rec(mut ctx, mut out, mut memo, eid, depth + 1u32)?
+          tmp.push(pe.raw)
+          i += 1
+        let start = narrow_u32(out.pool.len())
+        let j : u64 = 0
+        while j < tmp.len()
+          out.pool.push(tmp[j])
+          j += 1
+        PromotedTypeNode.PTuple { slice = SliceRange { start, len = elems.len } }
+
+  let pid = PromotedTypeId(narrow_u32(out.types.len()))
+  out.types.push(promoted)
+  memo[raw_idx] = pid.raw + 1u32
+  pid
+
+--- Promote finalized exported roots from CheckCtx into an owned Shared<InterfaceArena>.
+pub def promote_to_shared_iface(
+  mut ctx : CheckCtx,
+  module_name : str,
+  roots : Vec LocalTypeId
+) -> Shared InterfaceArena
+  fails PromoteError =
+  let out = InterfaceArena {
+    module_name = module_name.clone(),
+    types = Vec.with_capacity @PromotedTypeNode(roots.len() * 4),
+    rows = Vec.with_capacity @PromotedRowNode(16),
+    pool = Vec.with_capacity @u32(32),
+    strings = Vec.with_capacity @str(16),
+    exports = Vec.with_capacity @PromotedTypeId(roots.len())
+  }
+  let memo : Vec u32 = Vec.with_capacity @u32(ctx.types.len())
+  let z : u64 = 0
+  while z < ctx.types.len()
+    memo.push(0u32)
+    z += 1
+  let i : u64 = 0
+  while i < roots.len()
+    let pid = promote_type_rec(mut ctx, mut out, mut memo, roots[i], 0u32)?
+    out.exports.push(pid)
+    i += 1
+  Shared.new(move out)
+
+--- Helper that builds, unifies, rolls back speculative branches, promotes into Shared<InterfaceArena>,
+--- and IMMEDIATELY DROPS CheckCtx on return!
+pub def check_and_promote_module(module_name : str) -> Shared InterfaceArena
+  fails PromoteError =
+  let ctx = check_ctx_new()
+  let s_type = intern_sym(mut ctx, "Type")
+  let s_int = intern_sym(mut ctx, "Int")
+  let s_maybe = intern_sym(mut ctx, "Maybe")
+  let s_a = intern_sym(mut ctx, "a")
+  let s_foo = intern_sym(mut ctx, "foo")
+  let s_eq = intern_sym(mut ctx, "Eq")
+
+  -- Kind `Type` is self-kinded at slot 0.
+  let k_type = alloc_type(mut ctx, TypeNode.Con { name = s_type, kind = LocalTypeId(0u32) })
+  let t_int = alloc_type(mut ctx, TypeNode.Con { name = s_int, kind = k_type })
+  let t_maybe = alloc_type(mut ctx, TypeNode.Con { name = s_maybe, kind = k_type })
+  let t_foreign = alloc_type(mut ctx, TypeNode.ForeignRef { iface = InterfaceIx(3u32), ty = IfaceTypeId(17u32) })
+
+  -- Speculative branch that allocates metas, skolems, constraints, SliceRange items, and rolls back!
+  let snap0 = snapshot(ctx)
+  let (m_spec, tm_spec) = fresh_meta(mut ctx, k_type, 1u32)
+  let sc_spec = fresh_scope(mut ctx)
+  let (_, sk_spec) = fresh_skolem(mut ctx, sc_spec, 2u32, s_a, k_type)
+  let mk_abort = slice_mark(ctx.slices)
+  slice_push(mut ctx.slices, sk_spec.raw)
+  slice_abort(mut ctx.slices, mk_abort)
+  let mk = slice_mark(ctx.slices)
+  slice_push(mut ctx.slices, tm_spec.raw)
+  slice_push(mut ctx.slices, t_int.raw)
+  let committed_args = slice_commit(mut ctx.slices, mk)
+  let (_, spec_ev) = alloc_constraint(mut ctx, s_eq, committed_args)
+  resolve_evidence(mut ctx, spec_ev, 99u32)
+  case try unify(mut ctx, tm_spec, t_int) of
+    .Ok(()) -> ()
+    .Err(_) -> ()
+  let _ = m_spec
+  rollback(mut ctx, snap0)
+
+  -- Real finalized bindings: unify meta ?0 with `Maybe @Type Int`, build forall a. { foo :: ?0 } -> ForeignRef(3, 17).
+  let (_, tm0) = fresh_meta(mut ctx, k_type, 0u32)
+  let maybe_k = alloc_type(mut ctx, TypeNode.KindApp { func = t_maybe, kind_arg = k_type })
+  let maybe_int = alloc_type(mut ctx, TypeNode.TypeApp { func = maybe_k, arg = t_int })
+  let assert .Ok(()) = try unify(mut ctx, tm0, maybe_int)
+
+  let (bid, bv) = fresh_binder(mut ctx, s_a, k_type, true)
+  let row_empty = alloc_row(mut ctx, RowNode.RowEmpty { kind = k_type })
+  let row_foo = alloc_row(mut ctx, RowNode.RowCons { label = s_foo, ty = tm0, tail = row_empty })
+  let mk2 = slice_mark(ctx.slices)
+  slice_push(mut ctx.slices, bv.raw)
+  slice_push(mut ctx.slices, row_foo.raw)
+  let tup_slice = slice_commit(mut ctx.slices, mk2)
+  let t_tup = alloc_type(mut ctx, TypeNode.Tuple { elems = tup_slice })
+  let t_fun = alloc_type(mut ctx, TypeNode.Fun { dom = t_tup, cod = t_foreign })
+  let t_poly = alloc_type(mut ctx, TypeNode.Forall { binder = bid, name = s_a, kind = k_type, visible = true, body = t_fun })
+
+  -- Promote finalized roots into owned Shared<InterfaceArena>; ctx is dropped when this function returns!
+  promote_to_shared_iface(mut ctx, module_name, [t_poly, tm0])?
+
+-- =============================================================================
+-- Benchmark: Speculative Transactions + Unification + Rollback Throughput
+-- =============================================================================
+
+pub record UnifierBenchResult
+  pub transactions   : u64
+  pub conflicts      : u64
+  pub elapsed_ns     : u64
+  pub promoted_nodes : u64
+  deriving Copy
+
+pub def bench_transactional_unifier(iterations : u64) -> UnifierBenchResult =
+  let t0 = now_ns()
+  let ctx = check_ctx_new()
+  let s_type = intern_sym(mut ctx, "Type")
+  let s_int = intern_sym(mut ctx, "Int")
+  let s_str = intern_sym(mut ctx, "String")
+  let s_f = intern_sym(mut ctx, "F")
+  let k_type = alloc_type(mut ctx, TypeNode.Con { name = s_type, kind = LocalTypeId(0u32) })
+  let t_int = alloc_type(mut ctx, TypeNode.Con { name = s_int, kind = k_type })
+  let t_str = alloc_type(mut ctx, TypeNode.Con { name = s_str, kind = k_type })
+  let t_f = alloc_type(mut ctx, TypeNode.Con { name = s_f, kind = k_type })
+
+  let conflicts : u64 = 0
+  let i : u64 = 0
+  while i < iterations
+    let snap = snapshot(ctx)
+    let (_, m1) = fresh_meta(mut ctx, k_type, 1u32)
+    let (_, m2) = fresh_meta(mut ctx, k_type, 2u32)
+    let app1 = alloc_type(mut ctx, TypeNode.TypeApp { func = t_f, arg = m1 })
+    let app2 = alloc_type(mut ctx, TypeNode.TypeApp { func = t_f, arg = m2 })
+    let mk = slice_mark(ctx.slices)
+    slice_push(mut ctx.slices, app1.raw)
+    slice_push(mut ctx.slices, app2.raw)
+    let sr = slice_commit(mut ctx.slices, mk)
+    let _ = alloc_type(mut ctx, TypeNode.Tuple { elems = sr })
+    case try unify(mut ctx, app1, app2) of
+      .Ok(()) -> ()
+      .Err(_) -> conflicts += 1u64
+    case try unify(mut ctx, m1, t_int) of
+      .Ok(()) -> ()
+      .Err(_) -> conflicts += 1u64
+    -- Speculative conflict triggers rollback!
+    case try unify(mut ctx, m2, t_str) of
+      .Ok(()) -> ()
+      .Err(_) -> conflicts += 1u64
+    rollback(mut ctx, snap)
+    i += 1
+  let t1 = now_ns()
+
+  let assert .Ok(shared_iface) = try check_and_promote_module("Bench.Mod")
+  let promoted_nodes = shared_iface.with \arena -> arena.types.len()
+  Shared.release(move shared_iface)
+  UnifierBenchResult {
+    transactions = iterations,
+    conflicts,
+    elapsed_ns = t1 - t0,
+    promoted_nodes
+  }
+
+-- =============================================================================
+-- Tests
+-- =============================================================================
+
+test "skolem identity, kind vs type app, occurs check, and skolem escape" =
+  let ctx = check_ctx_new()
+  let s_type = intern_sym(mut ctx, "Type")
+  let s_a = intern_sym(mut ctx, "a")
+  let s_f = intern_sym(mut ctx, "F")
+  let s_int = intern_sym(mut ctx, "Int")
+  let k_type = alloc_type(mut ctx, TypeNode.Con { name = s_type, kind = LocalTypeId(0u32) })
+  let t_f = alloc_type(mut ctx, TypeNode.Con { name = s_f, kind = k_type })
+  let t_int = alloc_type(mut ctx, TypeNode.Con { name = s_int, kind = k_type })
+
+  -- Two skolems with the SAME name `"a"` but distinct SkolemIds MUST NOT unify!
+  let sc1 = fresh_scope(mut ctx)
+  let sc2 = fresh_scope(mut ctx)
+  let (sk1, t_sk1) = fresh_skolem(mut ctx, sc1, 1u32, s_a, k_type)
+  let (sk2, t_sk2) = fresh_skolem(mut ctx, sc2, 1u32, s_a, k_type)
+  let assert .Err(UnifyError.SkolemMismatch { lhs, rhs }) = try unify(mut ctx, t_sk1, t_sk2)
+  assert lhs == sk1 and rhs == sk2
+  -- Same skolem unifies with itself.
+  let assert .Ok(()) = try unify(mut ctx, t_sk1, t_sk1)
+
+  -- TypeApp vs KindApp MUST NOT unify!
+  let tapp = alloc_type(mut ctx, TypeNode.TypeApp { func = t_f, arg = t_int })
+  let kapp = alloc_type(mut ctx, TypeNode.KindApp { func = t_f, kind_arg = t_int })
+  let assert .Err(UnifyError.KindVsTypeApp { .. }) = try unify(mut ctx, tapp, kapp)
+
+  -- Occurs check catches infinite type `?m ~ F ?m`.
+  let (m_occ, t_mocc) = fresh_meta(mut ctx, k_type, 1u32)
+  let f_mocc = alloc_type(mut ctx, TypeNode.TypeApp { func = t_f, arg = t_mocc })
+  let assert .Err(UnifyError.OccursCheck { meta, .. }) = try unify(mut ctx, t_mocc, f_mocc)
+  assert meta == m_occ
+
+  -- Skolem escape: outer meta (level 0) cannot unify with inner skolem (scope_level 2).
+  let (m_outer, t_mouter) = fresh_meta(mut ctx, k_type, 0u32)
+  let sc_inner = fresh_scope(mut ctx)
+  let (sk_inner, t_sk_inner) = fresh_skolem(mut ctx, sc_inner, 2u32, s_a, k_type)
+  let assert .Err(UnifyError.SkolemEscape { meta = esc_m, skolem = esc_s }) = try unify(mut ctx, t_mouter, t_sk_inner)
+  assert esc_m == m_outer and esc_s == sk_inner
+
+test "transactional rollback restores metas, evidence, arenas, and SliceRange with zero escape" =
+  let ctx = check_ctx_new()
+  let s_type = intern_sym(mut ctx, "Type")
+  let s_int = intern_sym(mut ctx, "Int")
+  let s_eq = intern_sym(mut ctx, "Eq")
+  let k_type = alloc_type(mut ctx, TypeNode.Con { name = s_type, kind = LocalTypeId(0u32) })
+  let t_int = alloc_type(mut ctx, TypeNode.Con { name = s_int, kind = k_type })
+
+  let (m0, tm0) = fresh_meta(mut ctx, k_type, 2u32)
+  let (m1, tm1) = fresh_meta(mut ctx, k_type, 3u32)
+  let mk0 = slice_mark(ctx.slices)
+  slice_push(mut ctx.slices, tm0.raw)
+  let base_sr = slice_commit(mut ctx.slices, mk0)
+  let (_, base_ev) = alloc_constraint(mut ctx, s_eq, base_sr)
+
+  -- Take outer snapshot.
+  let snap_outer = snapshot(ctx)
+  assert ctx.metas[m0.raw.to_u64()].state == .Unbound
+  assert not ctx.evidence[base_ev.raw.to_u64()].resolved
+
+  -- Mutate pre-existing metas (union-find link + level adjustment), evidence, arenas, and scratch/pool.
+  let assert .Ok(()) = try unify(mut ctx, tm0, tm1)
+  let assert .Ok(()) = try unify(mut ctx, tm1, t_int)
+  assert deref(mut ctx, tm0) == t_int
+  resolve_evidence(mut ctx, base_ev, 777u32)
+  assert ctx.evidence[base_ev.raw.to_u64()].resolved
+
+  -- Nested inner transaction with SliceScratch abort + commit.
+  let snap_inner = snapshot(ctx)
+  let mk_abort = slice_mark(ctx.slices)
+  slice_push(mut ctx.slices, 111u32)
+  slice_push(mut ctx.slices, 222u32)
+  slice_abort(mut ctx.slices, mk_abort)
+  assert ctx.slices.scratch.len() == snap_inner.scratch_len.to_u64()
+
+  let mk_spec = slice_mark(ctx.slices)
+  slice_push(mut ctx.slices, 333u32)
+  slice_push(mut ctx.slices, 444u32)
+  let spec_sr = slice_commit(mut ctx.slices, mk_spec)
+  let _ = alloc_type(mut ctx, TypeNode.Tuple { elems = spec_sr })
+  let _ = intern_sym(mut ctx, "SpeculativeOnlySymbol")
+  ctx.diags.push(CheckDiag { code = 99u32, a = tm0, b = t_int })
+  rollback(mut ctx, snap_inner)
+  assert ctx.types.len() == snap_inner.types_len.to_u64()
+  assert ctx.slices.pool.len() == snap_inner.pool_len.to_u64()
+  assert ctx.diags.len() == snap_inner.diags_len.to_u64()
+  assert ctx.symbols.len() == snap_inner.symbols_len.to_u64()
+
+  -- Rollback outer snapshot: every pre-existing meta & evidence returns to exact pre-snap state!
+  rollback(mut ctx, snap_outer)
+  assert ctx.types.len() == snap_outer.types_len.to_u64()
+  assert ctx.metas.len() == snap_outer.metas_len.to_u64()
+  assert ctx.rows.len() == snap_outer.rows_len.to_u64()
+  assert ctx.constraints.len() == snap_outer.constraints_len.to_u64()
+  assert ctx.evidence.len() == snap_outer.evidence_len.to_u64()
+  assert ctx.diags.len() == snap_outer.diags_len.to_u64()
+  assert ctx.slices.pool.len() == snap_outer.pool_len.to_u64()
+  assert ctx.slices.scratch.len() == snap_outer.scratch_len.to_u64()
+  assert ctx.trail.len() == snap_outer.trail_len.to_u64()
+  assert ctx.symbols.len() == snap_outer.symbols_len.to_u64()
+  assert ctx.metas[m0.raw.to_u64()].state == .Unbound
+  assert ctx.metas[m0.raw.to_u64()].level == 2u32
+  assert ctx.metas[m1.raw.to_u64()].state == .Unbound
+  assert ctx.metas[m1.raw.to_u64()].level == 3u32
+  assert not ctx.evidence[base_ev.raw.to_u64()].resolved
+  assert deref(mut ctx, tm0) == tm0
+  assert deref(mut ctx, tm1) == tm1
+
+test "type promotion drops CheckCtx and Shared InterfaceArena survives across workers" =
+  -- 1. Promotion rejects unresolved metas and escaping skolems.
+  let bad_ctx = check_ctx_new()
+  let s_t = intern_sym(mut bad_ctx, "Type")
+  let s_x = intern_sym(mut bad_ctx, "x")
+  let k_t = alloc_type(mut bad_ctx, TypeNode.Con { name = s_t, kind = LocalTypeId(0u32) })
+  let (um, tum) = fresh_meta(mut bad_ctx, k_t, 0u32)
+  case try promote_to_shared_iface(mut bad_ctx, "Bad", [tum]) of
+    .Ok(s) ->
+      Shared.release(move s)
+      assert false
+    .Err(PromoteError.UnresolvedMeta { meta }) -> assert meta == um
+    .Err(_) -> assert false
+
+  let sc = fresh_scope(mut bad_ctx)
+  let (sk, tsk) = fresh_skolem(mut bad_ctx, sc, 1u32, s_x, k_t)
+  case try promote_to_shared_iface(mut bad_ctx, "Bad2", [tsk]) of
+    .Ok(s) ->
+      Shared.release(move s)
+      assert false
+    .Err(PromoteError.EscapingSkolem { skolem }) -> assert skolem == sk
+    .Err(_) -> assert false
+
+  -- 2. Full check -> rollback speculative -> unify -> promote -> drop CheckCtx immediately!
+  let assert .Ok(shared_iface) = try check_and_promote_module("Data.Maybe.Test")
+  defer Shared.release(move shared_iface)
+
+  let ok_local = shared_iface.with \arena ->
+    arena.module_name == "Data.Maybe.Test" and arena.exports.len() == 2u64 and arena.rows.len() == 2u64
+  assert ok_local
+
+  -- 3. Share the promoted InterfaceArena across forked workers after CheckCtx is long gone!
+  provide PoolTasks
+    let worker_ok : bool = scope
+      let t1 = fork
+        let s1 = shared_iface.share()
+        defer Shared.release(move s1)
+        s1.with \arena -> arena.exports.len() == 2u64 and arena.pool.len() == 2u64
+      let t2 = fork
+        let s2 = shared_iface.share()
+        defer Shared.release(move s2)
+        s2.with \arena -> arena.types.len() >= 8u64 and arena.strings.len() >= 4u64
+      let ok1 = Task.join_ok(move t1)
+      let ok2 = Task.join_ok(move t2)
+      ok1 and ok2
+    assert worker_ok
+  assert shared_iface.strong_count() == 1u64

@@ -1,0 +1,582 @@
+--- Spike 1: Packed 12B Struct vs. 24B Enum Node Layout & Binary-Size Experiment.
+module core_spikes.layout_spike
+
+import std.arena (Ordinal)
+import std.mem (align_of, size_of)
+import std.perf (now_ns, peak_rss_bytes, rss_bytes)
+
+-- =============================================================================
+-- 1. Node Layouts: 12-byte Packed Struct vs. 24-byte 8-Variant Enum
+-- =============================================================================
+
+pub const TAG_LIT_INT : u8 = 0
+pub const TAG_VAR : u8 = 1
+pub const TAG_APP : u8 = 2
+pub const TAG_LAM : u8 = 3
+pub const TAG_LET : u8 = 4
+pub const TAG_CASE : u8 = 5
+pub const TAG_BIN_OP : u8 = 6
+pub const TAG_RECORD : u8 = 7
+
+--- Compact flat packed AST/IR node: { tag : u8, a : u32, b : u32 } = 12 bytes (align 4).
+--- Extra payload for 3-word nodes (Let/Case) lives in an auxiliary `extra : Vec u32` pool
+--- indexed by `b`, matching real compiler packed-node designs.
+pub record PackedNode
+  pub tag : u8
+  pub a   : u32
+  pub b   : u32
+  deriving Copy, Eq
+
+--- 8-variant Blood `data` enum with <=12B (u32*3) / <=8B (u64) payload -> 16 bytes (align 8).
+pub data EnumNode16
+  = LitInt { val : u64 }
+  | Var { sym : u32 }
+  | App { func : u32, arg : u32 }
+  | Lam { param : u32, body : u32 }
+  | Let { binder : u32, val : u32, body : u32 }
+  | Case { scrut : u32, alt_start : u32, alt_len : u32 }
+  | BinOp { op : u8, lhs : u32, rhs : u32 }
+  | Record { field_start : u32, field_len : u32 }
+  deriving Copy, Eq
+
+--- 8-variant Blood `data` enum with realistic Span/Type payload (e.g. u64+u32 or 4*u32) -> 24 bytes (align 8).
+pub data EnumNode24
+  = LitInt { val : u64, span : u32 }
+  | Var { sym : u32, span : u32 }
+  | App { func : u32, arg : u32, span : u32 }
+  | Lam { param : u32, body : u32, span : u32 }
+  | Let { binder : u32, ty : u32, val : u32, body : u32 }
+  | Case { scrut : u32, alt_start : u32, alt_len : u32, span : u32 }
+  | BinOp { op : u8, lhs : u32, rhs : u32, span : u32 }
+  | Record { field_start : u32, field_len : u32, span : u32 }
+  deriving Copy, Eq
+
+pub record LayoutBenchResult
+  pub node_count       : u64
+  pub node_size_bytes  : u64
+  pub node_align_bytes : u64
+  pub payload_bytes    : u64
+  pub build_ns         : u64
+  pub traverse_ns      : u64
+  pub checksum         : u64
+  pub rss_before_bytes : u64
+  pub rss_after_bytes  : u64
+  pub peak_rss_bytes   : u64
+
+--- Deterministic synthetic AST/IR tree of `n` nodes in PackedNode layout.
+--- Mixes all 8 node kinds realistically (leaves, unary, binary, 3-field Let/Case via extra pool).
+@overflow(wrap)
+pub def bench_packed_layout(n : u64) -> LayoutBenchResult =
+  let rss_before = rss_bytes() ?? 0u64
+  let t0 = now_ns()
+  let nodes : Vec PackedNode = Vec.with_capacity @PackedNode(n)
+  let extra : Vec u32 = Vec.with_capacity @u32(n / 4)
+  let i : u64 = 0
+  while i < n
+    let idx = i.to_u32()
+    let kind = (i % 8).to_u8()
+    if i < 4 or kind == TAG_LIT_INT then
+      nodes.push(PackedNode { tag = TAG_LIT_INT, a = idx * 17u32 + 3u32, b = 0u32 })
+    else if kind == TAG_VAR then
+      nodes.push(PackedNode { tag = TAG_VAR, a = idx % 4096u32, b = 0u32 })
+    else if kind == TAG_APP then
+      nodes.push(PackedNode { tag = TAG_APP, a = idx - 1u32, b = idx - 2u32 })
+    else if kind == TAG_LAM then
+      nodes.push(PackedNode { tag = TAG_LAM, a = idx % 1024u32, b = idx - 1u32 })
+    else if kind == TAG_LET then
+      let off = extra.len().to_u32()
+      extra.push(idx - 1u32)
+      extra.push(idx - 2u32)
+      nodes.push(PackedNode { tag = TAG_LET, a = idx % 1024u32, b = off })
+    else if kind == TAG_CASE then
+      let off = extra.len().to_u32()
+      extra.push(idx - 3u32)
+      extra.push((idx % 5u32) + 1u32)
+      nodes.push(PackedNode { tag = TAG_CASE, a = idx - 1u32, b = off })
+    else if kind == TAG_BIN_OP then
+      let off = extra.len().to_u32()
+      extra.push(idx - 1u32)
+      extra.push(idx - 2u32)
+      nodes.push(PackedNode { tag = TAG_BIN_OP, a = (idx % 4u32), b = off })
+    else
+      nodes.push(PackedNode { tag = TAG_RECORD, a = idx - 1u32, b = (idx % 8u32) + 1u32 })
+    i += 1
+  let t1 = now_ns()
+
+  -- Full bottom-up traversal (simulates type/eval/lowering pass over every node).
+  let vals : Vec u64 = Vec.with_capacity @u64(n)
+  let acc : u64 = 0
+  let j : u64 = 0
+  while j < n
+    let node = nodes[j]
+    let v : u64 =
+      if node.tag == TAG_LIT_INT then node.a.to_u64()
+      else if node.tag == TAG_VAR then node.a.to_u64() * 3u64 + 7u64
+      else if node.tag == TAG_APP then vals[node.a.to_u64()] ^ (vals[node.b.to_u64()] * 31u64)
+      else if node.tag == TAG_LAM then vals[node.b.to_u64()] + node.a.to_u64()
+      else if node.tag == TAG_LET then
+        let off = node.b.to_u64()
+        let v1 = vals[extra[off].to_u64()]
+        let v2 = vals[extra[off + 1].to_u64()]
+        (v1 + v2) ^ node.a.to_u64()
+      else if node.tag == TAG_CASE then
+        let off = node.b.to_u64()
+        let scrut = vals[node.a.to_u64()]
+        let alt = vals[extra[off].to_u64()]
+        scrut ^ (alt + extra[off + 1].to_u64())
+      else if node.tag == TAG_BIN_OP then
+        let off = node.b.to_u64()
+        let lhs = vals[extra[off].to_u64()]
+        let rhs = vals[extra[off + 1].to_u64()]
+        (lhs + rhs) ^ node.a.to_u64()
+      else
+        vals[node.a.to_u64()] + node.b.to_u64() * 13u64
+    vals.push(v)
+    acc = acc ^ (v + j)
+    j += 1
+  let t2 = now_ns()
+  let rss_after = rss_bytes() ?? 0u64
+  let peak = peak_rss_bytes() ?? 0u64
+  let node_sz = size_of @PackedNode()
+  let payload = n * node_sz + extra.len() * size_of @u32()
+  LayoutBenchResult {
+    node_count = n,
+    node_size_bytes = node_sz,
+    node_align_bytes = align_of @PackedNode(),
+    payload_bytes = payload,
+    build_ns = t1 - t0,
+    traverse_ns = t2 - t1,
+    checksum = acc.black_box(),
+    rss_before_bytes = rss_before,
+    rss_after_bytes = rss_after,
+    peak_rss_bytes = peak
+  }
+
+--- Identical 1M-node AST/IR benchmark using the 8-variant EnumNode16 (16 bytes).
+@overflow(wrap)
+pub def bench_enum16_layout(n : u64) -> LayoutBenchResult =
+  let rss_before = rss_bytes() ?? 0u64
+  let t0 = now_ns()
+  let nodes : Vec EnumNode16 = Vec.with_capacity @EnumNode16(n)
+  let i : u64 = 0
+  while i < n
+    let idx = i.to_u32()
+    let kind = (i % 8).to_u8()
+    if i < 4 or kind == TAG_LIT_INT then
+      nodes.push(EnumNode16.LitInt { val = (idx * 17u32 + 3u32).to_u64() })
+    else if kind == TAG_VAR then
+      nodes.push(EnumNode16.Var { sym = idx % 4096u32 })
+    else if kind == TAG_APP then
+      nodes.push(EnumNode16.App { func = idx - 1u32, arg = idx - 2u32 })
+    else if kind == TAG_LAM then
+      nodes.push(EnumNode16.Lam { param = idx % 1024u32, body = idx - 1u32 })
+    else if kind == TAG_LET then
+      nodes.push(EnumNode16.Let { binder = idx % 1024u32, val = idx - 1u32, body = idx - 2u32 })
+    else if kind == TAG_CASE then
+      nodes.push(EnumNode16.Case { scrut = idx - 1u32, alt_start = idx - 3u32, alt_len = (idx % 5u32) + 1u32 })
+    else if kind == TAG_BIN_OP then
+      nodes.push(EnumNode16.BinOp { op = (idx % 4u32).to_u8(), lhs = idx - 1u32, rhs = idx - 2u32 })
+    else
+      nodes.push(EnumNode16.Record { field_start = idx - 1u32, field_len = (idx % 8u32) + 1u32 })
+    i += 1
+  let t1 = now_ns()
+
+  let vals : Vec u64 = Vec.with_capacity @u64(n)
+  let acc : u64 = 0
+  let j : u64 = 0
+  while j < n
+    let node = nodes[j]
+    let v : u64 =
+      case node of
+        .LitInt { val } -> val
+        .Var { sym } -> sym.to_u64() * 3u64 + 7u64
+        .App { func, arg } -> vals[func.to_u64()] ^ (vals[arg.to_u64()] * 31u64)
+        .Lam { param, body } -> vals[body.to_u64()] + param.to_u64()
+        .Let { binder, val, body } -> (vals[val.to_u64()] + vals[body.to_u64()]) ^ binder.to_u64()
+        .Case { scrut, alt_start, alt_len } -> vals[scrut.to_u64()] ^ (vals[alt_start.to_u64()] + alt_len.to_u64())
+        .BinOp { op, lhs, rhs } -> (vals[lhs.to_u64()] + vals[rhs.to_u64()]) ^ op.to_u64()
+        .Record { field_start, field_len } -> vals[field_start.to_u64()] + field_len.to_u64() * 13u64
+    vals.push(v)
+    acc = acc ^ (v + j)
+    j += 1
+  let t2 = now_ns()
+  let rss_after = rss_bytes() ?? 0u64
+  let peak = peak_rss_bytes() ?? 0u64
+  let node_sz = size_of @EnumNode16()
+  LayoutBenchResult {
+    node_count = n,
+    node_size_bytes = node_sz,
+    node_align_bytes = align_of @EnumNode16(),
+    payload_bytes = n * node_sz,
+    build_ns = t1 - t0,
+    traverse_ns = t2 - t1,
+    checksum = acc.black_box(),
+    rss_before_bytes = rss_before,
+    rss_after_bytes = rss_after,
+    peak_rss_bytes = peak
+  }
+
+--- Identical 1M-node AST/IR benchmark using the 8-variant EnumNode24 (24 bytes).
+@overflow(wrap)
+pub def bench_enum24_layout(n : u64) -> LayoutBenchResult =
+  let rss_before = rss_bytes() ?? 0u64
+  let t0 = now_ns()
+  let nodes : Vec EnumNode24 = Vec.with_capacity @EnumNode24(n)
+  let i : u64 = 0
+  while i < n
+    let idx = i.to_u32()
+    let kind = (i % 8).to_u8()
+    if i < 4 or kind == TAG_LIT_INT then
+      nodes.push(EnumNode24.LitInt { val = (idx * 17u32 + 3u32).to_u64(), span = idx })
+    else if kind == TAG_VAR then
+      nodes.push(EnumNode24.Var { sym = idx % 4096u32, span = idx })
+    else if kind == TAG_APP then
+      nodes.push(EnumNode24.App { func = idx - 1u32, arg = idx - 2u32, span = idx })
+    else if kind == TAG_LAM then
+      nodes.push(EnumNode24.Lam { param = idx % 1024u32, body = idx - 1u32, span = idx })
+    else if kind == TAG_LET then
+      nodes.push(EnumNode24.Let { binder = idx % 1024u32, ty = 0u32, val = idx - 1u32, body = idx - 2u32 })
+    else if kind == TAG_CASE then
+      nodes.push(EnumNode24.Case { scrut = idx - 1u32, alt_start = idx - 3u32, alt_len = (idx % 5u32) + 1u32, span = idx })
+    else if kind == TAG_BIN_OP then
+      nodes.push(EnumNode24.BinOp { op = (idx % 4u32).to_u8(), lhs = idx - 1u32, rhs = idx - 2u32, span = idx })
+    else
+      nodes.push(EnumNode24.Record { field_start = idx - 1u32, field_len = (idx % 8u32) + 1u32, span = idx })
+    i += 1
+  let t1 = now_ns()
+
+  let vals : Vec u64 = Vec.with_capacity @u64(n)
+  let acc : u64 = 0
+  let j : u64 = 0
+  while j < n
+    let node = nodes[j]
+    let v : u64 =
+      case node of
+        .LitInt { val, .. } -> val
+        .Var { sym, .. } -> sym.to_u64() * 3u64 + 7u64
+        .App { func, arg, .. } -> vals[func.to_u64()] ^ (vals[arg.to_u64()] * 31u64)
+        .Lam { param, body, .. } -> vals[body.to_u64()] + param.to_u64()
+        .Let { binder, val, body, .. } -> (vals[val.to_u64()] + vals[body.to_u64()]) ^ binder.to_u64()
+        .Case { scrut, alt_start, alt_len, .. } -> vals[scrut.to_u64()] ^ (vals[alt_start.to_u64()] + alt_len.to_u64())
+        .BinOp { op, lhs, rhs, .. } -> (vals[lhs.to_u64()] + vals[rhs.to_u64()]) ^ op.to_u64()
+        .Record { field_start, field_len, .. } -> vals[field_start.to_u64()] + field_len.to_u64() * 13u64
+    vals.push(v)
+    acc = acc ^ (v + j)
+    j += 1
+  let t2 = now_ns()
+  let rss_after = rss_bytes() ?? 0u64
+  let peak = peak_rss_bytes() ?? 0u64
+  let node_sz = size_of @EnumNode24()
+  LayoutBenchResult {
+    node_count = n,
+    node_size_bytes = node_sz,
+    node_align_bytes = align_of @EnumNode24(),
+    payload_bytes = n * node_sz,
+    build_ns = t1 - t0,
+    traverse_ns = t2 - t1,
+    checksum = acc.black_box(),
+    rss_before_bytes = rss_before,
+    rss_after_bytes = rss_after,
+    peak_rss_bytes = peak
+  }
+
+-- =============================================================================
+-- 2. Typed IDs wrapping u32 Core Algorithms (@inline adapters vs. Monomorphized)
+-- =============================================================================
+
+pub newtype ExprId = u32
+  deriving Copy, Eq
+
+pub newtype TyId = u32
+  deriving Copy, Eq
+
+pub newtype PatId = u32
+  deriving Copy, Eq
+
+pub newtype DeclId = u32
+  deriving Copy, Eq
+
+pub newtype BindId = u32
+  deriving Copy, Eq
+
+pub newtype ScopeIdx = u32
+  deriving Copy, Eq
+
+impl Ordinal for ExprId
+  def of(v : u64) -> ExprId = ExprId(v.to_u32())
+  def index(id : ExprId) -> u64 = id.raw.to_u64()
+
+impl Ordinal for TyId
+  def of(v : u64) -> TyId = TyId(v.to_u32())
+  def index(id : TyId) -> u64 = id.raw.to_u64()
+
+impl Ordinal for PatId
+  def of(v : u64) -> PatId = PatId(v.to_u32())
+  def index(id : PatId) -> u64 = id.raw.to_u64()
+
+impl Ordinal for DeclId
+  def of(v : u64) -> DeclId = DeclId(v.to_u32())
+  def index(id : DeclId) -> u64 = id.raw.to_u64()
+
+impl Ordinal for BindId
+  def of(v : u64) -> BindId = BindId(v.to_u32())
+  def index(id : BindId) -> u64 = id.raw.to_u64()
+
+impl Ordinal for ScopeIdx
+  def of(v : u64) -> ScopeIdx = ScopeIdx(v.to_u32())
+  def index(id : ScopeIdx) -> u64 = id.raw.to_u64()
+
+--- Shared non-generic u32 core algorithms (compiled ONCE regardless of typed ID count).
+@inline(never)
+pub def core_u32_uf_find(mut parent : Vec u32, x : u32) -> u32 =
+  let cur = x
+  loop
+    let p = parent[cur.to_u64()]
+    if p == cur then break cur
+    cur = p
+  let root = cur
+  let walk = x
+  loop
+    let p = parent[walk.to_u64()]
+    if p == root then break ()
+    parent[walk.to_u64()] = root
+    walk = p
+  root
+
+@inline(never)
+pub def core_u32_uf_union(mut parent : Vec u32, mut rank : Vec u8, a : u32, b : u32) -> u32 =
+  let ra = core_u32_uf_find(mut parent, a)
+  let rb = core_u32_uf_find(mut parent, b)
+  if ra == rb then return ra
+  let rka = rank[ra.to_u64()]
+  let rkb = rank[rb.to_u64()]
+  if rka < rkb then
+    parent[ra.to_u64()] = rb
+    rb
+  else if rka > rkb then
+    parent[rb.to_u64()] = ra
+    ra
+  else
+    parent[rb.to_u64()] = ra
+    rank[ra.to_u64()] = rka + 1u8
+    ra
+
+@inline(never)
+pub def core_u32_dedup_insert(mut table : Vec u32, val : u32) -> u32 =
+  let i : u64 = 0
+  let n = table.len()
+  while i < n
+    if table[i] == val then return i.to_u32()
+    i += 1
+  table.push(val)
+  n.to_u32()
+
+@inline(never)
+@overflow(wrap)
+pub def core_u32_graph_checksum(edges_a : Vec u32, edges_b : Vec u32, n : u32) -> u64 =
+  let parent : Vec u32 = Vec.with_capacity @u32(n.to_u64())
+  let rank : Vec u8 = Vec.with_capacity @u8(n.to_u64())
+  let i : u32 = 0
+  while i < n
+    parent.push(i)
+    rank.push(0u8)
+    i += 1
+  let e : u64 = 0
+  let en = edges_a.len()
+  let acc : u64 = 0
+  while e < en
+    let r = core_u32_uf_union(mut parent, mut rank, edges_a[e], edges_b[e])
+    acc = acc * 31u64 + r.to_u64()
+    e += 1
+  let dedup : Vec u32 = Vec.with_capacity @u32(64)
+  let k : u32 = 0
+  while k < n
+    let root = core_u32_uf_find(mut parent, k)
+    let slot = core_u32_dedup_insert(mut dedup, root)
+    acc = acc ^ (slot.to_u64() + root.to_u64())
+    k += 1
+  acc
+
+-- @inline typed adapters wrapping the single u32 core (zero algorithm duplication).
+@inline
+pub def expr_uf_union(mut p : Vec u32, mut r : Vec u8, a : ExprId, b : ExprId) -> ExprId =
+  ExprId(core_u32_uf_union(mut p, mut r, a.raw, b.raw))
+
+@inline
+pub def ty_uf_union(mut p : Vec u32, mut r : Vec u8, a : TyId, b : TyId) -> TyId =
+  TyId(core_u32_uf_union(mut p, mut r, a.raw, b.raw))
+
+@inline
+pub def pat_uf_union(mut p : Vec u32, mut r : Vec u8, a : PatId, b : PatId) -> PatId =
+  PatId(core_u32_uf_union(mut p, mut r, a.raw, b.raw))
+
+@inline
+pub def decl_uf_union(mut p : Vec u32, mut r : Vec u8, a : DeclId, b : DeclId) -> DeclId =
+  DeclId(core_u32_uf_union(mut p, mut r, a.raw, b.raw))
+
+@inline
+pub def bind_uf_union(mut p : Vec u32, mut r : Vec u8, a : BindId, b : BindId) -> BindId =
+  BindId(core_u32_uf_union(mut p, mut r, a.raw, b.raw))
+
+@inline
+pub def scope_uf_union(mut p : Vec u32, mut r : Vec u8, a : ScopeIdx, b : ScopeIdx) -> ScopeIdx =
+  ScopeIdx(core_u32_uf_union(mut p, mut r, a.raw, b.raw))
+
+--- Naive generic monomorphized equivalent (generates 6 copies of every function).
+@inline(never)
+pub def mono_uf_find(mut parent : Vec a, move x : a) -> a
+  given Ordinal a, Copy a, Eq a =
+  let cur_ix = Ordinal.index(x)
+  loop
+    let p_ix = Ordinal.index(parent[cur_ix])
+    if p_ix == cur_ix then break ()
+    cur_ix = p_ix
+  let root_ix = cur_ix
+  let walk_ix = Ordinal.index(x)
+  loop
+    let p_ix = Ordinal.index(parent[walk_ix])
+    if p_ix == root_ix then break ()
+    parent[walk_ix] = Ordinal.of(root_ix)
+    walk_ix = p_ix
+  Ordinal.of(root_ix)
+
+@inline(never)
+pub def mono_uf_union(mut parent : Vec a, mut rank : Vec u8, move x : a, move y : a) -> a
+  given Ordinal a, Copy a, Eq a =
+  let ra = mono_uf_find(mut parent, move x)
+  let rb = mono_uf_find(mut parent, move y)
+  let ra_ix = Ordinal.index(ra)
+  let rb_ix = Ordinal.index(rb)
+  if ra_ix == rb_ix then return Ordinal.of(ra_ix)
+  let rka = rank[ra_ix]
+  let rkb = rank[rb_ix]
+  if rka < rkb then
+    parent[ra_ix] = Ordinal.of(rb_ix)
+    Ordinal.of(rb_ix)
+  else if rka > rkb then
+    parent[rb_ix] = Ordinal.of(ra_ix)
+    Ordinal.of(ra_ix)
+  else
+    parent[rb_ix] = Ordinal.of(ra_ix)
+    rank[ra_ix] = rka + 1u8
+    Ordinal.of(ra_ix)
+
+@inline(never)
+pub def mono_dedup_insert(mut table : Vec a, move val : a) -> a
+  given Ordinal a, Copy a, Eq a =
+  let i : u64 = 0
+  let n = table.len()
+  while i < n
+    if table[i] == val then return Ordinal.of(i)
+    i += 1
+  table.push(move val)
+  Ordinal.of(n)
+
+@inline(never)
+@overflow(wrap)
+pub def mono_graph_checksum(edges_a : Vec a, edges_b : Vec a, n : u64) -> u64
+  given Ordinal a, Copy a, Eq a =
+  let parent : Vec a = Vec.with_capacity @a(n)
+  let rank : Vec u8 = Vec.with_capacity @u8(n)
+  let i : u64 = 0
+  while i < n
+    parent.push(Ordinal.of(i))
+    rank.push(0u8)
+    i += 1
+  let e : u64 = 0
+  let en = edges_a.len()
+  let acc : u64 = 0
+  while e < en
+    let ea_val : a = Ordinal.of(Ordinal.index(edges_a[e]))
+    let eb_val : a = Ordinal.of(Ordinal.index(edges_b[e]))
+    let r = mono_uf_union(mut parent, mut rank, move ea_val, move eb_val)
+    acc = acc * 31u64 + Ordinal.index(r)
+    e += 1
+  let dedup : Vec a = Vec.with_capacity @a(64)
+  let k : u64 = 0
+  while k < n
+    let root = mono_uf_find(mut parent, Ordinal.of(k))
+    let root_ix = Ordinal.index(root)
+    let slot = mono_dedup_insert(mut dedup, Ordinal.of(root_ix))
+    acc = acc ^ (Ordinal.index(slot) + root_ix)
+    k += 1
+  acc
+
+--- Build target A: single u32 core + @inline typed adapters across 6 ID types.
+@overflow(wrap)
+pub def run_typed_adapter_workload() -> u64 =
+  let ea : Vec u32 = [0u32, 1u32, 2u32, 4u32, 5u32, 7u32]
+  let eb : Vec u32 = [1u32, 2u32, 3u32, 5u32, 6u32, 8u32]
+  let p : Vec u32 = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32]
+  let r : Vec u8 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+  let a1 = expr_uf_union(mut p, mut r, ExprId(0u32), ExprId(1u32)).raw.to_u64()
+  let a2 = ty_uf_union(mut p, mut r, TyId(2u32), TyId(3u32)).raw.to_u64()
+  let a3 = pat_uf_union(mut p, mut r, PatId(4u32), PatId(5u32)).raw.to_u64()
+  let a4 = decl_uf_union(mut p, mut r, DeclId(6u32), DeclId(7u32)).raw.to_u64()
+  let a5 = bind_uf_union(mut p, mut r, BindId(8u32), BindId(9u32)).raw.to_u64()
+  let a6 = scope_uf_union(mut p, mut r, ScopeIdx(0u32), ScopeIdx(9u32)).raw.to_u64()
+  let base = core_u32_graph_checksum(ea, eb, 10u32)
+  (base + a1 + a2 + a3 + a4 + a5 + a6).black_box()
+
+--- Build target B: naive generic monomorphization instantiated for all 6 ID types.
+@overflow(wrap)
+pub def run_monomorph_naive_workload() -> u64 =
+  let ea1 : Vec ExprId = [ExprId(0u32), ExprId(1u32), ExprId(2u32)]
+  let eb1 : Vec ExprId = [ExprId(1u32), ExprId(2u32), ExprId(3u32)]
+  let ea2 : Vec TyId = [TyId(0u32), TyId(1u32), TyId(2u32)]
+  let eb2 : Vec TyId = [TyId(1u32), TyId(2u32), TyId(3u32)]
+  let ea3 : Vec PatId = [PatId(0u32), PatId(1u32), PatId(2u32)]
+  let eb3 : Vec PatId = [PatId(1u32), PatId(2u32), PatId(3u32)]
+  let ea4 : Vec DeclId = [DeclId(0u32), DeclId(1u32), DeclId(2u32)]
+  let eb4 : Vec DeclId = [DeclId(1u32), DeclId(2u32), DeclId(3u32)]
+  let ea5 : Vec BindId = [BindId(0u32), BindId(1u32), BindId(2u32)]
+  let eb5 : Vec BindId = [BindId(1u32), BindId(2u32), BindId(3u32)]
+  let ea6 : Vec ScopeIdx = [ScopeIdx(0u32), ScopeIdx(1u32), ScopeIdx(2u32)]
+  let eb6 : Vec ScopeIdx = [ScopeIdx(1u32), ScopeIdx(2u32), ScopeIdx(3u32)]
+  let s1 = mono_graph_checksum @ExprId(ea1, eb1, 10u64)
+  let s2 = mono_graph_checksum @TyId(ea2, eb2, 10u64)
+  let s3 = mono_graph_checksum @PatId(ea3, eb3, 10u64)
+  let s4 = mono_graph_checksum @DeclId(ea4, eb4, 10u64)
+  let s5 = mono_graph_checksum @BindId(ea5, eb5, 10u64)
+  let s6 = mono_graph_checksum @ScopeIdx(ea6, eb6, 10u64)
+  (s1 + s2 + s3 + s4 + s5 + s6).black_box()
+
+--- Standalone entrypoints for exact binary-size comparison via `blood build <ENTRY>`.
+pub def entry_typed_adapters() =
+  let _ = run_typed_adapter_workload()
+
+pub def entry_monomorph_naive() =
+  let _ = run_monomorph_naive_workload()
+
+-- =============================================================================
+-- Tests
+-- =============================================================================
+
+test "packed node is 12 bytes and enum nodes are 16 and 24 bytes" =
+  assert size_of @PackedNode() == 12u64
+  assert align_of @PackedNode() == 4u64
+  assert size_of @EnumNode16() == 16u64
+  assert size_of @EnumNode24() == 24u64
+
+test "packed and enum layouts produce identical traversal checksums" =
+  let p = bench_packed_layout(4096u64)
+  let e16 = bench_enum16_layout(4096u64)
+  let e24 = bench_enum24_layout(4096u64)
+  assert p.node_size_bytes == 12u64
+  assert e16.node_size_bytes == 16u64
+  assert e24.node_size_bytes == 24u64
+  assert p.checksum == e16.checksum
+  assert p.checksum == e24.checksum
+  assert p.payload_bytes < e16.payload_bytes
+  assert e16.payload_bytes < e24.payload_bytes
+
+test "typed adapters and monomorphized algorithms agree" =
+  let ea : Vec u32 = [0u32, 1u32, 2u32]
+  let eb : Vec u32 = [1u32, 2u32, 3u32]
+  let c1 = core_u32_graph_checksum(ea, eb, 10u32)
+  let mea : Vec ExprId = [ExprId(0u32), ExprId(1u32), ExprId(2u32)]
+  let meb : Vec ExprId = [ExprId(1u32), ExprId(2u32), ExprId(3u32)]
+  let c2 = mono_graph_checksum @ExprId(mea, meb, 10u64)
+  assert c1 == c2
+  assert run_typed_adapter_workload() > 0u64
+  assert run_monomorph_naive_workload() > 0u64
