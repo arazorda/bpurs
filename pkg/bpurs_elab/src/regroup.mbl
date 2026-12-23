@@ -1,0 +1,666 @@
+--- Post-Check Binding Regrouping & Immediate-Dependency Strict-Cycle Check (PLAN.md §5.4).
+---
+--- Implements:
+--- 1. Iterative Tarjan SCC regrouping (`Make.hs:90-135`) partitioning value bindings
+---    into minimal topologically-ordered `NonRec` / `Rec` binding groups (dependencies
+---    always precede dependents, for both top-level bindings and local `Let` groups).
+--- 2. Immediate-dependency analysis detecting unguarded self/mutual value cycles
+---    (`x = x`, `a = b; b = a`, `a = Just b; b = Just a`, etc.) and emitting
+---    PureScript `0.15.17`-compatible `CycleInDeclaration` error diagnostics.
+module bpurs_elab
+
+import bpurs_base (FullSpan, INVALID_SOURCE_ID, InternalError, Diagnostic, DiagBag)
+
+const SCC_UNVISITED : u32 = 0xFFFFFFFFu32
+
+record TarjanFrame
+  v         : u32
+  next_edge : u32
+  deriving Copy
+
+data RefWork
+  = VisitExpr ElabExprId
+  | RestoreShadow u64
+  deriving Copy
+
+--- Collect all binder-introduced variable names from `binder` into `out` (iterative).
+pub def collect_binder_names(arena : ElabArena, binder : ElabBinderId, mut out : Vec ElabTextId) =
+  let work : Vec ElabBinderId = Vec.with_capacity(4)
+  work.push(binder)
+  while not work.is_empty()
+    case work.try_pop() of
+      .None -> break
+      .Some(bid) ->
+        let node = arena.binders[bid.raw.to_u64()]
+        case node.tag of
+          1u8 -> -- EB_VAR
+            out.push(ElabTextId(node.a))
+          7u8 -> -- EB_CTOR
+            let desc = arena.ctor_binders[node.a.to_u64()]
+            let s = desc.sub_binders.start.to_u64()
+            let len = desc.sub_binders.len.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.binder_lists[s + i])
+              i += 1
+          8u8 -> -- EB_NAMED
+            out.push(ElabTextId(node.a))
+            work.push(ElabBinderId(node.b))
+          9u8 -> -- EB_ARRAY
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.binder_lists[s + i])
+              i += 1
+          10u8 -> -- EB_RECORD
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.field_binders[s + i].binder)
+              i += 1
+          _ -> ()
+
+def vec_contains_text(xs : Vec ElabTextId, target : ElabTextId) -> bool =
+  let i : u64 = 0
+  let n = xs.len()
+  while i < n
+    if xs[i] == target then return true
+    i += 1
+  false
+
+def vec_contains_u32(xs : Vec u32, target : u32) -> bool =
+  let i : u64 = 0
+  let n = xs.len()
+  while i < n
+    if xs[i] == target then return true
+    i += 1
+  false
+
+--- Collect free references to names in `expr`, respecting lexical shadowing.
+--- When `immediate_only` is true, does NOT descend under delayed closures (`EE_ABS`,
+--- parameterized `EE_DICT_CTOR`), capturing strict evaluation-time dependencies only.
+--- Completely iterative (immune to stack overflow on deeply nested ASTs).
+pub def collect_expr_refs(
+  arena : ElabArena,
+  expr : ElabExprId,
+  current_mod : ElabTextId,
+  immediate_only : bool,
+  mut out : Vec ElabTextId
+) =
+  let work : Vec RefWork = Vec.with_capacity(16)
+  let shadowed : Vec ElabTextId = Vec.with_capacity(8)
+  work.push(.VisitExpr(expr))
+  while not work.is_empty()
+    case work.try_pop() of
+      .None -> break
+      .Some(.RestoreShadow(mark)) ->
+        if mark < shadowed.len() then shadowed.truncate(mark)
+      .Some(.VisitExpr(eid)) ->
+        let node = arena.exprs[eid.raw.to_u64()]
+        case node.tag of
+          5u8 -> -- EE_LIT_ARRAY
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(.VisitExpr(arena.expr_lists[s + i]))
+              i += 1
+          6u8 -> -- EE_LIT_OBJECT
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(.VisitExpr(arena.field_lists[s + i].value))
+              i += 1
+          7u8 -> -- EE_VAR
+            let kind = elab_var_kind_from_u8(node.aux)
+            let ident = ElabTextId(node.b)
+            let is_local_or_self = case kind of
+              .VarLocal -> true
+              .VarTopLevel -> true
+              .VarImported -> current_mod != INVALID_ELAB_TEXT and ElabTextId(node.a) == current_mod
+              _ -> false
+            if is_local_or_self and not vec_contains_text(shadowed, ident) then
+              if not vec_contains_text(out, ident) then out.push(ident)
+          8u8 -> -- EE_ABS
+            if not immediate_only then
+              let mark = shadowed.len()
+              work.push(.RestoreShadow(mark))
+              shadowed.push(ElabTextId(node.a))
+              work.push(.VisitExpr(ElabExprId(node.b)))
+          9u8 -> -- EE_APP
+            work.push(.VisitExpr(ElabExprId(node.b)))
+            work.push(.VisitExpr(ElabExprId(node.a)))
+          10u8 -> -- EE_LET
+            let mark = shadowed.len()
+            work.push(.RestoreShadow(mark))
+            -- Visit body under all let-bound names, and visit each group's RHSs
+            -- with appropriate scoping (Rec groups shadow their own names inside RHSs).
+            let gs = node.a.to_u64()
+            let glen = node.b.to_u64()
+            -- Push body first (evaluated last in LIFO stack after all let names are in scope?
+            -- Wait: LIFO executes top-of-stack first! To keep shadow stack exact,
+            -- push each group sequentially by saving/restoring around groups.)
+            let gi : u64 = 0
+            while gi < glen
+              let grp = arena.bind_groups[gs + gi]
+              let bs = grp.binds.start.to_u64()
+              let blen = grp.binds.len.to_u64()
+              if grp.is_rec then
+                let bi : u64 = 0
+                while bi < blen
+                  shadowed.push(arena.binds[bs + bi].name)
+                  bi += 1
+                let bi2 : u64 = 0
+                while bi2 < blen
+                  collect_expr_refs_with_shadow(arena, arena.binds[bs + bi2].expr, current_mod, immediate_only, shadowed, mut out)
+                  bi2 += 1
+              else
+                let bi : u64 = 0
+                while bi < blen
+                  collect_expr_refs_with_shadow(arena, arena.binds[bs + bi].expr, current_mod, immediate_only, shadowed, mut out)
+                  bi += 1
+                let bi2 : u64 = 0
+                while bi2 < blen
+                  shadowed.push(arena.binds[bs + bi2].name)
+                  bi2 += 1
+              gi += 1
+            work.push(.VisitExpr(ElabExprId(node.c)))
+          11u8 -> -- EE_CASE
+            let desc = arena.case_descs[node.a.to_u64()]
+            -- Visit scrutinees in current shadow scope
+            let ss = desc.scrutinees.start.to_u64()
+            let slen = desc.scrutinees.len.to_u64()
+            let si : u64 = 0
+            while si < slen
+              collect_expr_refs_with_shadow(arena, arena.expr_lists[ss + si], current_mod, immediate_only, shadowed, mut out)
+              si += 1
+            -- Visit each alternative under its pattern-bound names
+            let as_ = desc.alts.start.to_u64()
+            let alen = desc.alts.len.to_u64()
+            let ai : u64 = 0
+            while ai < alen
+              let alt = arena.case_alts[as_ + ai]
+              let alt_mark = shadowed.len()
+              let bs = alt.binders.start.to_u64()
+              let blen = alt.binders.len.to_u64()
+              let bi : u64 = 0
+              while bi < blen
+                collect_binder_names(arena, arena.binder_lists[bs + bi], mut shadowed)
+                bi += 1
+              if alt.is_guarded then
+                let gstart = alt.guards.start.to_u64()
+                let glen = alt.guards.len.to_u64()
+                let gi : u64 = 0
+                while gi < glen
+                  let ge = arena.guarded_exprs[gstart + gi]
+                  collect_expr_refs_with_shadow(arena, ge.guard, current_mod, immediate_only, shadowed, mut out)
+                  collect_expr_refs_with_shadow(arena, ge.body, current_mod, immediate_only, shadowed, mut out)
+                  gi += 1
+              else
+                collect_expr_refs_with_shadow(arena, alt.body, current_mod, immediate_only, shadowed, mut out)
+              shadowed.truncate(alt_mark)
+              ai += 1
+          12u8 -> -- EE_ACCESSOR
+            work.push(.VisitExpr(ElabExprId(node.a)))
+          13u8 -> -- EE_OBJECT_UPDATE
+            let desc = arena.update_descs[node.a.to_u64()]
+            work.push(.VisitExpr(desc.target))
+            let us = desc.updates.start.to_u64()
+            let ulen = desc.updates.len.to_u64()
+            let ui : u64 = 0
+            while ui < ulen
+              work.push(.VisitExpr(arena.field_lists[us + ui].value))
+              ui += 1
+          14u8 -> -- EE_DICT_CTOR
+            let desc = arena.dict_descs[node.a.to_u64()]
+            if immediate_only and not desc.dict_params.is_empty() then
+              ()
+            else
+              let mark = shadowed.len()
+              work.push(.RestoreShadow(mark))
+              let ps = desc.dict_params.start.to_u64()
+              let plen = desc.dict_params.len.to_u64()
+              let pi : u64 = 0
+              while pi < plen
+                shadowed.push(arena.text_lists[ps + pi])
+                pi += 1
+              let ms = desc.members.start.to_u64()
+              let mlen = desc.members.len.to_u64()
+              let mi : u64 = 0
+              while mi < mlen
+                work.push(.VisitExpr(arena.field_lists[ms + mi].value))
+                mi += 1
+          15u8 -> -- EE_DICT_PROJ
+            work.push(.VisitExpr(ElabExprId(node.a)))
+          _ -> ()
+
+def collect_expr_refs_with_shadow(
+  arena : ElabArena,
+  expr : ElabExprId,
+  current_mod : ElabTextId,
+  immediate_only : bool,
+  outer_shadow : Vec ElabTextId,
+  mut out : Vec ElabTextId
+) =
+  let inner : Vec ElabTextId = Vec.new()
+  collect_expr_refs(arena, expr, current_mod, immediate_only, mut inner)
+  let i : u64 = 0
+  while i < inner.len()
+    let name = inner[i]
+    if not vec_contains_text(outer_shadow, name) and not vec_contains_text(out, name) then
+      out.push(name)
+    i += 1
+
+--- Iterative Tarjan SCC algorithm returning SCCs in reverse topological order
+--- (dependencies strictly precede dependents). Zero recursion!
+pub def tarjan_scc_iterative(n : u64, adj : Vec (Vec u32)) -> Vec (Vec u32) =
+  let indices : Vec u32 = Vec.with_capacity(n)
+  let lowlink : Vec u32 = Vec.with_capacity(n)
+  let on_stack : Vec bool = Vec.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    indices.push(SCC_UNVISITED)
+    lowlink.push(0u32)
+    on_stack.push(false)
+    i += 1
+
+  let tstack : Vec u32 = Vec.with_capacity(n)
+  let cstack : Vec TarjanFrame = Vec.with_capacity(n)
+  let sccs : Vec (Vec u32) = Vec.new()
+  let next_index : u32 = 0u32
+
+  let root : u64 = 0
+  while root < n
+    if indices[root] == SCC_UNVISITED then
+      let r32 = root.to_u32()
+      indices[root] = next_index
+      lowlink[root] = next_index
+      next_index += 1u32
+      on_stack[root] = true
+      tstack.push(r32)
+      cstack.push(TarjanFrame { v = r32, next_edge = 0u32 })
+
+      while not cstack.is_empty()
+        let top_i = cstack.len() - 1
+        let v = cstack[top_i].v
+        let ei = cstack[top_i].next_edge
+        let vu = v.to_u64()
+        if ei.to_u64() < adj[vu].len() then
+          cstack[top_i].next_edge = ei + 1u32
+          let w = adj[vu][ei.to_u64()]
+          let wu = w.to_u64()
+          if indices[wu] == SCC_UNVISITED then
+            indices[wu] = next_index
+            lowlink[wu] = next_index
+            next_index += 1u32
+            on_stack[wu] = true
+            tstack.push(w)
+            cstack.push(TarjanFrame { v = w, next_edge = 0u32 })
+          else if on_stack[wu] then
+            if indices[wu] < lowlink[vu] then
+              lowlink[vu] = indices[wu]
+        else
+          let _ = cstack.try_pop()
+          if not cstack.is_empty() then
+            let parent = cstack[cstack.len() - 1].v.to_u64()
+            if lowlink[vu] < lowlink[parent] then
+              lowlink[parent] = lowlink[vu]
+          if lowlink[vu] == indices[vu] then
+            let comp : Vec u32 = Vec.new()
+            loop
+              case tstack.try_pop() of
+                .None -> break
+                .Some(w) ->
+                  on_stack[w.to_u64()] = false
+                  comp.push(w)
+                  if w == v then break
+            -- Insertion-sort `comp` by ascending original index for deterministic order
+            let ci : u64 = 1
+            while ci < comp.len()
+              let key = comp[ci]
+              let cj = ci
+              while cj > 0 and comp[cj - 1] > key
+                comp[cj] = comp[cj - 1]
+                cj -= 1
+              comp[cj] = key
+              ci += 1
+            sccs.push(move comp)
+    root += 1
+  sccs
+
+--- Regroup a flat slice of `ElabBind` into minimal topologically-ordered `NonRec` / `Rec`
+--- binding groups using iterative Tarjan SCC (`Make.hs:90-135`).
+pub def regroup_binds(
+  mut arena : ElabArena,
+  binds : [ElabBind],
+  current_mod : ElabTextId = INVALID_ELAB_TEXT
+) -> Vec ElabBindGroup
+  fails InternalError =
+  let n = binds.len
+  if n == 0 then return Vec.new()
+  -- Build adjacency list: edge `i -> j` if `binds[i].expr` references `binds[j].name`
+  let adj : Vec (Vec u32) = Vec.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    let refs : Vec ElabTextId = Vec.new()
+    collect_expr_refs(arena, binds[i].expr, current_mod, false, mut refs)
+    let edges : Vec u32 = Vec.new()
+    let ri : u64 = 0
+    while ri < refs.len()
+      let rname = refs[ri]
+      let j : u64 = 0
+      while j < n
+        if binds[j].name == rname then
+          let j32 = j.to_u32()
+          if not vec_contains_u32(edges, j32) then edges.push(j32)
+        j += 1
+      ri += 1
+    adj.push(move edges)
+    i += 1
+
+  let sccs = tarjan_scc_iterative(n, adj)
+  let groups : Vec ElabBindGroup = Vec.with_capacity(sccs.len())
+  let si : u64 = 0
+  while si < sccs.len()
+    let comp_len = sccs[si].len()
+    let is_rec = if comp_len > 1 then true
+    else
+      let v = sccs[si][0]
+      vec_contains_u32(adj[v.to_u64()], v)
+    let group_binds : Vec ElabBind = Vec.with_capacity(comp_len)
+    let ci : u64 = 0
+    while ci < comp_len
+      group_binds.push(binds[sccs[si][ci].to_u64()])
+      ci += 1
+    let range = arena.push_binds(group_binds.view_of())?
+    groups.push(ElabBindGroup { is_rec, binds = range })
+    si += 1
+  groups
+
+--- Recursively regroup any local `EE_LET` binding groups inside `expr`.
+def regroup_nested_lets(mut arena : ElabArena, expr : ElabExprId, current_mod : ElabTextId)
+  fails InternalError =
+  let work : Vec ElabExprId = Vec.with_capacity(16)
+  work.push(expr)
+  while not work.is_empty()
+    case work.try_pop() of
+      .None -> break
+      .Some(eid) ->
+        let node = arena.exprs[eid.raw.to_u64()]
+        case node.tag of
+          5u8 -> -- EE_LIT_ARRAY
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.expr_lists[s + i])
+              i += 1
+          6u8 -> -- EE_LIT_OBJECT
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.field_lists[s + i].value)
+              i += 1
+          8u8 -> -- EE_ABS
+            work.push(ElabExprId(node.b))
+          9u8 -> -- EE_APP
+            work.push(ElabExprId(node.a))
+            work.push(ElabExprId(node.b))
+          10u8 -> -- EE_LET
+            -- Flatten all binding groups in this `let`, regroup them, and recurse into RHSs & body
+            let gs = node.a.to_u64()
+            let glen = node.b.to_u64()
+            let flat : Vec ElabBind = Vec.new()
+            let gi : u64 = 0
+            while gi < glen
+              let grp = arena.bind_groups[gs + gi]
+              let bs = grp.binds.start.to_u64()
+              let blen = grp.binds.len.to_u64()
+              let bi : u64 = 0
+              while bi < blen
+                let b = arena.binds[bs + bi]
+                work.push(b.expr)
+                flat.push(b)
+                bi += 1
+              gi += 1
+            let new_groups = regroup_binds(mut arena, flat.view_of(), INVALID_ELAB_TEXT)?
+            let nr = arena.push_bind_groups(new_groups.view_of())?
+            arena.exprs[eid.raw.to_u64()].a = nr.start
+            arena.exprs[eid.raw.to_u64()].b = nr.len
+            work.push(ElabExprId(node.c))
+          11u8 -> -- EE_CASE
+            let desc = arena.case_descs[node.a.to_u64()]
+            let ss = desc.scrutinees.start.to_u64()
+            let slen = desc.scrutinees.len.to_u64()
+            let si : u64 = 0
+            while si < slen
+              work.push(arena.expr_lists[ss + si])
+              si += 1
+            let as_ = desc.alts.start.to_u64()
+            let alen = desc.alts.len.to_u64()
+            let ai : u64 = 0
+            while ai < alen
+              let alt = arena.case_alts[as_ + ai]
+              if alt.is_guarded then
+                let gstart = alt.guards.start.to_u64()
+                let glen = alt.guards.len.to_u64()
+                let gi : u64 = 0
+                while gi < glen
+                  work.push(arena.guarded_exprs[gstart + gi].guard)
+                  work.push(arena.guarded_exprs[gstart + gi].body)
+                  gi += 1
+              else
+                work.push(alt.body)
+              ai += 1
+          12u8 -> -- EE_ACCESSOR
+            work.push(ElabExprId(node.a))
+          13u8 -> -- EE_OBJECT_UPDATE
+            let desc = arena.update_descs[node.a.to_u64()]
+            work.push(desc.target)
+            let us = desc.updates.start.to_u64()
+            let ulen = desc.updates.len.to_u64()
+            let ui : u64 = 0
+            while ui < ulen
+              work.push(arena.field_lists[us + ui].value)
+              ui += 1
+          14u8 -> -- EE_DICT_CTOR
+            let desc = arena.dict_descs[node.a.to_u64()]
+            let ms = desc.members.start.to_u64()
+            let mlen = desc.members.len.to_u64()
+            let mi : u64 = 0
+            while mi < mlen
+              work.push(arena.field_lists[ms + mi].value)
+              mi += 1
+          15u8 -> -- EE_DICT_PROJ
+            work.push(ElabExprId(node.a))
+          _ -> ()
+
+--- Check a single `Rec` binding group for immediate (unguarded) value cycles
+--- (`x = x`, `a = b; b = a`, `a = f b; b = g a`, etc.) and push `CycleInDeclaration` errors.
+def check_rec_group_strict_cycles(
+  arena : ElabArena,
+  group : ElabBindGroup,
+  current_mod : ElabTextId,
+  mod_name_str : view str,
+  filename : view str,
+  mut diags : DiagBag
+) =
+  if not group.is_rec then return ()
+  let bs = group.binds.start.to_u64()
+  let n = group.binds.len.to_u64()
+  if n == 0 then return ()
+  let adj : Vec (Vec u32) = Vec.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    let refs : Vec ElabTextId = Vec.new()
+    collect_expr_refs(arena, arena.binds[bs + i].expr, current_mod, true, mut refs)
+    let edges : Vec u32 = Vec.new()
+    let ri : u64 = 0
+    while ri < refs.len()
+      let rname = refs[ri]
+      let j : u64 = 0
+      while j < n
+        if arena.binds[bs + j].name == rname then
+          let j32 = j.to_u32()
+          if not vec_contains_u32(edges, j32) then edges.push(j32)
+        j += 1
+      ri += 1
+    adj.push(move edges)
+    i += 1
+
+  let sccs = tarjan_scc_iterative(n, adj)
+  let si : u64 = 0
+  while si < sccs.len()
+    let clen = sccs[si].len()
+    let is_cycle = if clen > 1 then true
+    else
+      let v = sccs[si][0]
+      vec_contains_u32(adj[v.to_u64()], v)
+    if is_cycle then
+      let first_b = arena.binds[bs + sccs[si][0].to_u64()]
+      let first_name = arena.resolve_text(first_b.name).to_owned()
+      let fspan : Option FullSpan = if has_elab_span(first_b.span) then
+        .Some(FullSpan.new(INVALID_SOURCE_ID, first_b.span))
+      else
+        .None
+      let mod_opt : Option str = if mod_name_str.is_empty() then .None else .Some(mod_name_str.to_owned())
+      let file_opt : Option str = if filename.is_empty() then .None else .Some(filename.to_owned())
+      let msg = "The value of ${first_name} is undefined here, so this reference is not allowed.\n"
+      diags.push(Diagnostic.error(.Custom("CycleInDeclaration"), fspan, msg, mod_opt, file_opt))
+    si += 1
+
+--- Check all top-level and nested `Let` recursive binding groups in `m` for strict
+--- unguarded value cycles, reporting `CycleInDeclaration` errors into `diags`.
+pub def check_strict_cycles(arena : ElabArena, m : ElabModule, mut diags : DiagBag) =
+  let mod_name_str = arena.resolve_text(m.name).to_owned()
+  let filename = m.source_meta.module_path.clone()
+  let work : Vec ElabExprId = Vec.new()
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    check_rec_group_strict_cycles(arena, grp, m.name, mod_name_str, filename, mut diags)
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      work.push(arena.binds[bs + bi].expr)
+      bi += 1
+    gi += 1
+
+  while not work.is_empty()
+    case work.try_pop() of
+      .None -> break
+      .Some(eid) ->
+        let node = arena.exprs[eid.raw.to_u64()]
+        case node.tag of
+          5u8 ->
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.expr_lists[s + i])
+              i += 1
+          6u8 ->
+            let s = node.a.to_u64()
+            let len = node.b.to_u64()
+            let i : u64 = 0
+            while i < len
+              work.push(arena.field_lists[s + i].value)
+              i += 1
+          8u8 -> work.push(ElabExprId(node.b))
+          9u8 ->
+            work.push(ElabExprId(node.a))
+            work.push(ElabExprId(node.b))
+          10u8 -> -- EE_LET
+            let gs = node.a.to_u64()
+            let glen = node.b.to_u64()
+            let lgi : u64 = 0
+            while lgi < glen
+              let grp = arena.bind_groups[gs + lgi]
+              check_rec_group_strict_cycles(arena, grp, INVALID_ELAB_TEXT, mod_name_str, filename, mut diags)
+              let bs = grp.binds.start.to_u64()
+              let blen = grp.binds.len.to_u64()
+              let bi : u64 = 0
+              while bi < blen
+                work.push(arena.binds[bs + bi].expr)
+                bi += 1
+              lgi += 1
+            work.push(ElabExprId(node.c))
+          11u8 ->
+            let desc = arena.case_descs[node.a.to_u64()]
+            let ss = desc.scrutinees.start.to_u64()
+            let slen = desc.scrutinees.len.to_u64()
+            let si : u64 = 0
+            while si < slen
+              work.push(arena.expr_lists[ss + si])
+              si += 1
+            let as_ = desc.alts.start.to_u64()
+            let alen = desc.alts.len.to_u64()
+            let ai : u64 = 0
+            while ai < alen
+              let alt = arena.case_alts[as_ + ai]
+              if alt.is_guarded then
+                let gstart = alt.guards.start.to_u64()
+                let glen = alt.guards.len.to_u64()
+                let gi2 : u64 = 0
+                while gi2 < glen
+                  work.push(arena.guarded_exprs[gstart + gi2].guard)
+                  work.push(arena.guarded_exprs[gstart + gi2].body)
+                  gi2 += 1
+              else
+                work.push(alt.body)
+              ai += 1
+          12u8 -> work.push(ElabExprId(node.a))
+          13u8 ->
+            let desc = arena.update_descs[node.a.to_u64()]
+            work.push(desc.target)
+            let us = desc.updates.start.to_u64()
+            let ulen = desc.updates.len.to_u64()
+            let ui : u64 = 0
+            while ui < ulen
+              work.push(arena.field_lists[us + ui].value)
+              ui += 1
+          14u8 ->
+            let desc = arena.dict_descs[node.a.to_u64()]
+            let ms = desc.members.start.to_u64()
+            let mlen = desc.members.len.to_u64()
+            let mi : u64 = 0
+            while mi < mlen
+              work.push(arena.field_lists[ms + mi].value)
+              mi += 1
+          15u8 -> work.push(ElabExprId(node.a))
+          _    -> ()
+
+--- Full post-check regrouping pass on `m`:
+--- 1. Regroups all top-level bindings into minimal topologically-ordered `NonRec` / `Rec` SCCs.
+--- 2. Regroups all nested local `Let` binding groups.
+--- 3. Runs immediate-dependency strict-cycle check, reporting `CycleInDeclaration` into `diags`.
+pub def regroup_module_bindings(
+  mut arena : ElabArena,
+  mut m : ElabModule,
+  mut diags : DiagBag
+)
+  fails InternalError =
+  let flat : Vec ElabBind = Vec.new()
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      flat.push(arena.binds[bs + bi])
+      bi += 1
+    gi += 1
+
+  let i : u64 = 0
+  while i < flat.len()
+    regroup_nested_lets(mut arena, flat[i].expr, m.name)?
+    i += 1
+
+  m.bind_groups = regroup_binds(mut arena, flat.view_of(), m.name)?
+  check_strict_cycles(arena, m, mut diags)

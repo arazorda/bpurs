@@ -1,0 +1,1254 @@
+--- Elaborated IR -> `bpurs_js` Canonical ESM JavaScript Lowering (PLAN.md §6.2 & §7).
+---
+--- Lowers `ElabModule` + `LazyInitPlan` + `TcoPlan` into `bpurs_js.JsArena` / `JsModule`
+--- and streams canonical PureScript `0.15.17` ESM output (with optional VLQ v3 sourcemaps):
+--- - ESM imports (`import * as M from "../M/index.js";`, `import * as $foreign from "./foreign.js";`)
+--- - ADT constructors (`build_adt_ctor_stmt`) & Newtype identity fns (`build_newtype_ctor_stmt`, NO `.create`)
+--- - `/* #__PURE__ */` on pure top-level applications, constructor calls, and hoisted dictionaries
+--- - Closed-row direct object literal updates AND open-row own-property copy loop updates
+--- - Exact `0.15.17` PrimOps recognition boundary (`bpurs_base.lookup_prim_op` + `bpurs_js.build_prim_op_call`):
+---   saturated `Semiring.mul` (`(x * y) | 0`), saturated `Data.Int.Bits.zshr` (`(x >>> y) | 0`) vs
+---   opaque higher-order FFI, saturated `HeytingAlgebra.conj`/`disj` (`a && b` / `a || b`) vs dict call
+--- - Multi-scrutinee `case` with nested ADT/newtype/array/record/literal/`as` binders, guards, and fallback
+--- - `$runtime_lazy` wrappers when planned by `lazy_init.mbl`
+--- - Baseline self & mutual TCO loop emission when planned by `tco.mbl`
+--- - Canonical `export { ... }`, foreign re-exports, module re-exports, and optional VLQ v3 sourcemaps.
+module bpurs_elab
+
+import std.bytes (Bytes)
+import bpurs_base (Span, LineIndex, PsStrId, PsStrInterner, InternalError, lookup_prim_op)
+
+import bpurs_js (
+  JsArena, JsModule, JsExprId, JsStmtId, JsTextId, JsPropEntry, JsExportSpec,
+  JsEmitOptions, EmittedJs, NO_JS_SPAN, prop_ps,
+  ident_to_js, proper_name_to_js, module_name_to_js, module_import_path, export_name_for_ps,
+  build_adt_ctor_stmt, build_newtype_ctor_stmt, build_adt_nullary_ref, build_adt_new_expr,
+  build_adt_create_ref, build_adt_instanceof, build_adt_field_get, build_dict_expr,
+  build_dict_member_get, RecordFieldUpdate, build_closed_record_update_utf8,
+  build_closed_record_update_ps, build_open_record_update_expr,
+  build_runtime_lazy_helper_stmt, build_lazy_thunk_stmt, build_lazy_force_expr,
+  build_lazy_value_stmt, build_self_tco_fn_stmt, build_self_tco_continue_stmts,
+  MutualTcoMember, build_mutual_tco_group_stmts, build_mutual_tco_continue_stmts,
+  build_prim_op_call, emit_module_bytes, emit_module_with_sourcemap
+)
+
+--- Active tail-call rewrite context while lowering a TCO function body.
+data ActiveTco
+  = NoTco
+  | SelfTco { target : TcoTarget, param_js_names : Vec str, loop_label : str }
+  | MutualTco { targets : Vec TcoTarget, loop_label : str }
+
+--- Mutable lowering context shared across one module's lowering pass.
+record LowerCtx
+  current_mod      : ElabTextId
+  current_mod_str  : str
+  fresh_counter    : u32
+  active_lazy      : Vec ElabTextId -- names in current Rec group requiring `$lazy_<n>(line)`
+  shadowed         : Vec ElabTextId -- lexically shadowed local names
+  hoisted_dict_map : Vec (ElabTextId, ElabExprId) -- hoisted CSE top-level name -> RHS expr
+  has_line_index   : bool
+
+def LowerCtx.fresh_var(mut self : LowerCtx, prefix : view str) -> str =
+  let n = self.fresh_counter
+  self.fresh_counter += 1u32
+  "${prefix}${n}"
+
+def LowerCtx.is_lazy_active(self : LowerCtx, name : ElabTextId) -> bool =
+  if vec_contains_text(self.shadowed, name) then return false
+  vec_contains_text(self.active_lazy, name)
+
+def LowerCtx.find_hoisted_dict_rhs(self : LowerCtx, name : ElabTextId) -> Option ElabExprId =
+  let i : u64 = 0
+  let n = self.hoisted_dict_map.len()
+  while i < n
+    if self.hoisted_dict_map[i].0 == name then return .Some(self.hoisted_dict_map[i].1)
+    i += 1
+  .None
+
+def span_to_js(s : Span) -> Span =
+  if has_elab_span(s) then s else NO_JS_SPAN
+
+def line_of_span(span : Span, li : LineIndex, src : view str, has_li : bool) -> u32 =
+  if has_li and has_elab_span(span) then li.pos_of_offset(src, span.start).line
+  else 0u32
+
+def pos_str_of_span(span : Span, li : LineIndex, src : view str, has_li : bool) -> str =
+  if has_li and has_elab_span(span) then
+    let (sp, ep) = li.span_positions(src, span)
+    "line ${sp.line}, column ${sp.col} - line ${ep.line}, column ${ep.col}"
+  else
+    "line 0, column 0 - line 0, column 0"
+
+def is_prim_builtin_module(mod_name : view str) -> bool =
+  if mod_name == "Prim" then return true
+  mod_name.len() > 5 and mod_name[0..5] == "Prim."
+
+--- Encode a Unicode scalar code point as a 1-character UTF-8 string (for JS char literals).
+def char_codepoint_to_str(cp : u32) -> str =
+  let buf = Bytes.with_capacity(4)
+  if cp < 0x80u32 then
+    buf.push_byte(cp.to_u8())
+  else if cp < 0x800u32 then
+    buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+    buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+  else if cp < 0x10000u32 then
+    buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+    buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+    buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+  else
+    buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+    buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+    buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+    buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+  buf.into_str_lossy()
+
+--- Lower a variable reference to its canonical JS expression (handling `$foreign`,
+--- imported module qualification, ADT `.value`/`.create`, and active `$lazy_` forcing).
+def lower_var_expr(
+  arena : ElabArena,
+  mut js : JsArena,
+  node : ElabExprNode,
+  ctx : LowerCtx,
+  li : LineIndex,
+  src : view str
+) -> JsExprId
+  fails InternalError =
+  let kind = elab_var_kind_from_u8(node.aux)
+  let ident_id = ElabTextId(node.b)
+  let orig_ident = arena.resolve_text(ident_id)
+  let js_span = span_to_js(node.span)
+
+  case kind of
+    .VarLocal ->
+      if ctx.is_lazy_active(ident_id) then
+        let ln = line_of_span(node.span, li, src, ctx.has_line_index)
+        return build_lazy_force_expr(mut js, orig_ident, ln, false, js_span)?
+      js.expr_ident(ident_to_js(orig_ident), js_span)?
+    .VarTopLevel ->
+      if ctx.is_lazy_active(ident_id) then
+        let ln = line_of_span(node.span, li, src, ctx.has_line_index)
+        return build_lazy_force_expr(mut js, orig_ident, ln, false, js_span)?
+      js.expr_ident(ident_to_js(orig_ident), js_span)?
+    .VarForeign ->
+      let fmod = js.expr_ident(r"$foreign", js_span)?
+      js.expr_member(fmod, ident_to_js(orig_ident), js_span)?
+    .VarImported ->
+      let mod_id = ElabTextId(node.a)
+      if mod_id == INVALID_ELAB_TEXT or mod_id == ctx.current_mod then
+        if ctx.is_lazy_active(ident_id) then
+          let ln = line_of_span(node.span, li, src, ctx.has_line_index)
+          return build_lazy_force_expr(mut js, orig_ident, ln, false, js_span)?
+        js.expr_ident(ident_to_js(orig_ident), js_span)?
+      else
+        let mod_js = module_name_to_js(arena.resolve_text(mod_id))
+        let mod_e = js.expr_ident(mod_js, js_span)?
+        js.expr_member(mod_e, ident_to_js(orig_ident), js_span)?
+    .VarAdtCtor ->
+      let ctor_e = lower_ctor_base_expr(arena, mut js, ElabTextId(node.a), ident_id, ctx, js_span)?
+      if node.c == 0u32 then build_adt_nullary_ref(mut js, ctor_e, js_span)?
+      else build_adt_create_ref(mut js, ctor_e, js_span)?
+    .VarNewtypeCtor ->
+      lower_ctor_base_expr(arena, mut js, ElabTextId(node.a), ident_id, ctx, js_span)?
+
+--- Lower a constructor reference to its bare JS constructor function (`Just` or `Data_Maybe.Just`).
+def lower_ctor_base_expr(
+  arena : ElabArena,
+  mut js : JsArena,
+  mod_id, ctor_id : ElabTextId,
+  ctx : LowerCtx,
+  js_span : Span
+) -> JsExprId
+  fails InternalError =
+  let ctor_js = proper_name_to_js(arena.resolve_text(ctor_id))
+  if mod_id == INVALID_ELAB_TEXT or mod_id == ctx.current_mod then
+    js.expr_ident(ctor_js, js_span)?
+  else
+    let mod_js = module_name_to_js(arena.resolve_text(mod_id))
+    let mod_e = js.expr_ident(mod_js, js_span)?
+    js.expr_member(mod_e, ctor_js, js_span)?
+
+--- Try to recognize a saturated PureScript `0.15.17` primitive operation on an `EE_APP`
+--- spine `(head, args)` using `bpurs_base.lookup_prim_op` + `bpurs_js.build_prim_op_call`.
+---
+--- Handles:
+--- 1. Direct module prims (`Data.Int.Bits.zshr(a)(b)` -> `(a >>> b) | 0`, unsaturated -> `.None`).
+--- 2. Typeclass dict prims (`Data.Semiring.mul(Data.Semiring.semiringInt)(a)(b)` -> `(a * b) | 0`,
+---    `Data.HeytingAlgebra.conj(Data.HeytingAlgebra.heytingAlgebraBoolean)(a)(b)` -> `a && b`).
+--- 3. Hoisted dict-CSE aliases (`mul1(a)(b)` where `mul1 = Data.Semiring.mul(Data.Semiring.semiringInt)`).
+def try_lower_saturated_prim_op(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  head : ElabExprId,
+  args : Vec ElabExprId,
+  span : Span,
+  mut ctx : LowerCtx,
+  lazy_plan : LazyInitPlan,
+  li : LineIndex,
+  src : view str
+) -> Option JsExprId
+  fails InternalError =
+  let hnode = arena.exprs[head.raw.to_u64()]
+  if hnode.tag != EE_VAR then return .None
+  let hkind = elab_var_kind_from_u8(hnode.aux)
+  let js_span = span_to_js(span)
+
+  -- Case 3: hoisted dict CSE binding `var f1 = Mod.member(Mod.dict);` called with saturated value args
+  if hkind == .VarTopLevel then
+    let tid = ElabTextId(hnode.b)
+    if not vec_contains_text(ctx.shadowed, tid) then
+      case ctx.find_hoisted_dict_rhs(tid) of
+        .Some(rhs_id) ->
+          let (rhead, rargs) = collect_app_spine(arena, rhs_id)
+          if rargs.len() == 1 then
+            let rh = arena.exprs[rhead.raw.to_u64()]
+            let rd = arena.exprs[rargs[0].raw.to_u64()]
+            if rh.tag == EE_VAR and rd.tag == EE_VAR then
+              let mod_name = if rh.a != INVALID_ELAB_TEXT.raw then arena.resolve_text(ElabTextId(rh.a)).to_owned() else ctx.current_mod_str.clone()
+              let mem_name = arena.resolve_text(ElabTextId(rh.b)).to_owned()
+              let dict_name = arena.resolve_text(ElabTextId(rd.b)).to_owned()
+              let val_count = args.len().to_u8()
+              case lookup_prim_op(mod_name, dict_name, mem_name, val_count, .Saturated) of
+                .Some(_) ->
+                  let js_args : Vec JsExprId = Vec.with_capacity(args.len())
+                  let i : u64 = 0
+                  while i < args.len()
+                    js_args.push(lower_expr(arena, ps, mut js, args[i], false, mut ctx, lazy_plan, li, src)?)
+                    i += 1
+                  return .Some(build_prim_op_call(mut js, mod_name, dict_name, mem_name, js_args.view_of(), .Saturated, js_span)?)
+                .None -> ()
+        .None -> ()
+
+  -- Determine module name & member name of `head`
+  let mod_name : str = case hkind of
+    .VarImported ->
+      if hnode.a != INVALID_ELAB_TEXT.raw then arena.resolve_text(ElabTextId(hnode.a)).to_owned()
+      else ctx.current_mod_str.clone()
+    .VarTopLevel -> ctx.current_mod_str.clone()
+    _ -> return .None
+  let mem_name = arena.resolve_text(ElabTextId(hnode.b)).to_owned()
+
+  -- Case 1: Direct module primop (`dict_name = ""`), e.g. `Data.Int.Bits.zshr(a)(b)`
+  if args.len() <= 4 then
+    case lookup_prim_op(mod_name, "", mem_name, args.len().to_u8(), .Saturated) of
+      .Some(_) ->
+        let js_args : Vec JsExprId = Vec.with_capacity(args.len())
+        let i : u64 = 0
+        while i < args.len()
+          js_args.push(lower_expr(arena, ps, mut js, args[i], false, mut ctx, lazy_plan, li, src)?)
+          i += 1
+        return .Some(build_prim_op_call(mut js, mod_name, "", mem_name, js_args.view_of(), .Saturated, js_span)?)
+      .None -> ()
+
+  -- Case 2: Typeclass dictionary primop (`args[0]` is known dictionary var, `args[1..]` are value args)
+  if args.len() >= 2 and args.len() <= 5 then
+    let dnode = arena.exprs[args[0].raw.to_u64()]
+    if dnode.tag == EE_VAR then
+      let dict_name = arena.resolve_text(ElabTextId(dnode.b)).to_owned()
+      let val_count = (args.len() - 1).to_u8()
+      case lookup_prim_op(mod_name, dict_name, mem_name, val_count, .Saturated) of
+        .Some(_) ->
+          let js_args : Vec JsExprId = Vec.with_capacity(args.len() - 1)
+          let i : u64 = 1
+          while i < args.len()
+            js_args.push(lower_expr(arena, ps, mut js, args[i], false, mut ctx, lazy_plan, li, src)?)
+            i += 1
+          return .Some(build_prim_op_call(mut js, mod_name, dict_name, mem_name, js_args.view_of(), .Saturated, js_span)?)
+        .None -> ()
+  .None
+
+--- Lower an `ElabExprId` into a `JsExprId` in expression position.
+--- When `allow_pure` is true (top-level pure initializer), attaches `/* #__PURE__ */`
+--- to pure calls, constructor instantiations, and hoisted dictionary applications.
+pub def lower_expr(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  expr : ElabExprId,
+  allow_pure : bool,
+  mut ctx : LowerCtx,
+  lazy_plan : LazyInitPlan,
+  li : LineIndex,
+  src : view str
+) -> JsExprId
+  fails InternalError =
+  let node = arena.exprs[expr.raw.to_u64()]
+  let js_span = span_to_js(node.span)
+  case node.tag of
+    0u8 -> -- EE_LIT_INT
+      js.expr_int(node.a.to_i32(), js_span)?
+    1u8 -> -- EE_LIT_NUM
+      js.expr_num(arena.f64s[node.a.to_u64()], js_span)?
+    2u8 -> -- EE_LIT_CHAR
+      let s = char_codepoint_to_str(node.a)
+      js.expr_str(s, js_span)?
+    3u8 -> -- EE_LIT_STR
+      js.expr_ps_str(PsStrId(node.a), js_span)?
+    4u8 -> -- EE_LIT_BOOL
+      js.expr_bool(node.a != 0u32, js_span)?
+    5u8 -> -- EE_LIT_ARRAY
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let elems : Vec JsExprId = Vec.with_capacity(len)
+      let i : u64 = 0
+      while i < len
+        elems.push(lower_expr(arena, ps, mut js, arena.expr_lists[s + i], allow_pure, mut ctx, lazy_plan, li, src)?)
+        i += 1
+      js.expr_array(elems.view_of(), js_span)?
+    6u8 -> -- EE_LIT_OBJECT
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let props : Vec JsPropEntry = Vec.with_capacity(len)
+      let i : u64 = 0
+      while i < len
+        let f = arena.field_lists[s + i]
+        let v = lower_expr(arena, ps, mut js, f.value, allow_pure, mut ctx, lazy_plan, li, src)?
+        if f.use_ps then props.push(prop_ps(f.key_ps, v))
+        else props.push(js.prop_utf8(arena.resolve_text(f.key_text), v)?)
+        i += 1
+      js.expr_object(props.view_of(), js_span)?
+    7u8 -> -- EE_VAR
+      lower_var_expr(arena, mut js, node, ctx, li, src)?
+    8u8 -> -- EE_ABS
+      let param_id = ElabTextId(node.a)
+      let param_js = ident_to_js(arena.resolve_text(param_id))
+      let p_tid = js.intern_text(param_js)?
+      let mark = ctx.shadowed.len()
+      ctx.shadowed.push(param_id)
+      let body_stmts = lower_tail_stmts(arena, ps, mut js, ElabExprId(node.b), .NoTco, mut ctx, lazy_plan, li, src)?
+      ctx.shadowed.truncate(mark)
+      js.expr_fn(.None, [p_tid], body_stmts.view_of(), js_span)?
+    9u8 -> -- EE_APP
+      lower_app_expr(arena, ps, mut js, expr, allow_pure, mut ctx, lazy_plan, li, src)?
+    10u8 -> -- EE_LET
+      let stmts = lower_let_stmts(arena, ps, mut js, expr, .NoTco, mut ctx, lazy_plan, li, src)?
+      js.expr_iife(stmts.view_of(), false, js_span)?
+    11u8 -> -- EE_CASE
+      let stmts = lower_case_stmts(arena, ps, mut js, expr, .NoTco, mut ctx, lazy_plan, li, src)?
+      js.expr_iife(stmts.view_of(), false, js_span)?
+    12u8 -> -- EE_ACCESSOR
+      let rec_e = lower_expr(arena, ps, mut js, ElabExprId(node.a), allow_pure, mut ctx, lazy_plan, li, src)?
+      if node.aux != 0u8 then js.expr_ps_member(rec_e, PsStrId(node.b), js_span)?
+      else js.expr_member(rec_e, arena.resolve_text(ElabTextId(node.b)), js_span)?
+    13u8 -> -- EE_OBJECT_UPDATE
+      lower_object_update_expr(arena, ps, mut js, node.a, node.span, allow_pure, mut ctx, lazy_plan, li, src)?
+    14u8 -> -- EE_DICT_CTOR
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let ps_s = desc.dict_params.start.to_u64()
+      let ps_len = desc.dict_params.len.to_u64()
+      let js_params : Vec JsTextId = Vec.with_capacity(ps_len)
+      let mark = ctx.shadowed.len()
+      let pi : u64 = 0
+      while pi < ps_len
+        let pid = arena.text_lists[ps_s + pi]
+        ctx.shadowed.push(pid)
+        js_params.push(js.intern_text(ident_to_js(arena.resolve_text(pid)))?)
+        pi += 1
+      let ms = desc.members.start.to_u64()
+      let mlen = desc.members.len.to_u64()
+      let props : Vec JsPropEntry = Vec.with_capacity(mlen)
+      let allow_member_pure = allow_pure and ps_len == 0
+      let mi : u64 = 0
+      while mi < mlen
+        let f = arena.field_lists[ms + mi]
+        let v = lower_expr(arena, ps, mut js, f.value, allow_member_pure, mut ctx, lazy_plan, li, src)?
+        if f.use_ps then props.push(prop_ps(f.key_ps, v))
+        else props.push(js.prop_utf8(arena.resolve_text(f.key_text), v)?)
+        mi += 1
+      ctx.shadowed.truncate(mark)
+      build_dict_expr(mut js, js_params.view_of(), props.view_of(), js_span)?
+    15u8 -> -- EE_DICT_PROJ
+      let dict_e = lower_expr(arena, ps, mut js, ElabExprId(node.a), allow_pure, mut ctx, lazy_plan, li, src)?
+      let mname = ident_to_js(arena.resolve_text(ElabTextId(node.b)))
+      let is_thunk = node.aux != 0u8
+      if is_thunk then
+        let mem = js.expr_member(dict_e, mname, js_span)?
+        js.expr_call(mem, [], allow_pure, js_span)?
+      else
+        build_dict_member_get(mut js, dict_e, mname, false, js_span)?
+    16u8 -> -- EE_CONSTRUCTOR (standalone expression reference; top-level decls use `build_adt_ctor_stmt`)
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let cname = proper_name_to_js(arena.resolve_text(desc.ctor_name))
+      js.expr_ident(cname, js_span)?
+    _ ->
+      js.expr_undefined(js_span)?
+
+--- Lower an `EE_APP` spine:
+--- 1. Saturated `bpurs_base.lookup_prim_op` -> inline JS primop (`(a * b) | 0`, `(a >>> b) | 0`, `a && b`, etc.)
+--- 2. Saturated `VarNewtypeCtor` (`Age x`) -> erased directly to `x`!
+--- 3. Saturated `VarAdtCtor` (`Just x`, `Pair a b`) -> `new Just(x)` (with `/* #__PURE__ */` when pure!)
+--- 4. General curried JS calls (with `/* #__PURE__ */` on pure top-level applications & dict apps).
+def lower_app_expr(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  expr : ElabExprId,
+  allow_pure : bool,
+  mut ctx : LowerCtx,
+  lazy_plan : LazyInitPlan,
+  li : LineIndex,
+  src : view str
+) -> JsExprId
+  fails InternalError =
+  let node = arena.exprs[expr.raw.to_u64()]
+  let js_span = span_to_js(node.span)
+  let (head, args) = collect_app_spine(arena, expr)
+
+  -- 1. Check saturated PrimOp recognition boundary
+  case try_lower_saturated_prim_op(arena, ps, mut js, head, args, node.span, mut ctx, lazy_plan, li, src)? of
+    .Some(prim_e) -> return prim_e
+    .None         -> ()
+
+  let hnode = arena.exprs[head.raw.to_u64()]
+  let hkind = elab_var_kind_from_u8(hnode.aux)
+
+  -- 2. Newtype constructor application `Age(x)` erases directly to `x`!
+  if hnode.tag == EE_VAR and hkind == .VarNewtypeCtor and args.len() >= 1 then
+    let cur = lower_expr(arena, ps, mut js, args[0], allow_pure, mut ctx, lazy_plan, li, src)?
+    let i : u64 = 1
+    while i < args.len()
+      let a = lower_expr(arena, ps, mut js, args[i], false, mut ctx, lazy_plan, li, src)?
+      cur = js.expr_call(cur, [a], false, js_span)?
+      i += 1
+    return cur
+
+  -- 3. Saturated ADT constructor application `Just(x)` -> `/* #__PURE__ */ new Just(x)`
+  if hnode.tag == EE_VAR and hkind == .VarAdtCtor and hnode.c > 0u32 and args.len() >= hnode.c.to_u64() then
+    let arity = hnode.c.to_u64()
+    let ctor_base = lower_ctor_base_expr(arena, mut js, ElabTextId(hnode.a), ElabTextId(hnode.b), ctx, js_span)?
+    let ctor_args : Vec JsExprId = Vec.with_capacity(arity)
+    let ai : u64 = 0
+    while ai < arity
+      ctor_args.push(lower_expr(arena, ps, mut js, args[ai], allow_pure, mut ctx, lazy_plan, li, src)?)
+      ai += 1
+    let pure_new = allow_pure and is_pure_top_level_expr(arena, expr)
+    let cur = build_adt_new_expr(mut js, ctor_base, ctor_args.view_of(), pure_new, js_span)?
+    let rest_i = arity
+    while rest_i < args.len()
+      let a = lower_expr(arena, ps, mut js, args[rest_i], false, mut ctx, lazy_plan, li, src)?
+      cur = js.expr_call(cur, [a], false, js_span)?
+      rest_i += 1
+    return cur
+
+  -- 4. General curried call chain (preserving `/* #__PURE__ */` on pure top-level / dict apps)
+  let top_pure = allow_pure and is_pure_top_level_expr(arena, expr)
+  let cur = lower_expr(arena, ps, mut js, head, top_pure, mut ctx, lazy_plan, li, src)?
+  let i : u64 = 0
+  while i < args.len()
+    let a = lower_expr(arena, ps, mut js, args[i], top_pure, mut ctx, lazy_plan, li, src)?
+    cur = js.expr_call(cur, [a], top_pure, js_span)?
+    i += 1
+  cur
+
+--- Lower `EE_OBJECT_UPDATE`:
+--- - Closed-row (`desc.is_closed == true`): direct object literal copying known `copy_fields`
+---   and substituting `updates` (uses temp var IIFE if target is non-atomic to avoid double eval).
+--- - Open-row (`desc.is_closed == false`): stock own-property copy loop via `build_open_record_update_expr`.
+def lower_object_update_expr(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  desc_idx : u32,
+  span : Span,
+  allow_pure : bool,
+  mut ctx : LowerCtx,
+  lazy_plan : LazyInitPlan,
+  li : LineIndex,
+  src : view str
+) -> JsExprId
+  fails InternalError =
+  let desc = arena.update_descs[desc_idx.to_u64()]
+  let js_span = span_to_js(span)
+  let target_node = arena.exprs[desc.target.raw.to_u64()]
+  let is_atomic_target = target_node.tag == EE_VAR
+
+  -- Lower all update field values
+  let us = desc.updates.start.to_u64()
+  let ulen = desc.updates.len.to_u64()
+  let js_updates : Vec RecordFieldUpdate = Vec.with_capacity(ulen)
+  let any_ps_label = false
+  let ui : u64 = 0
+  while ui < ulen
+    let f = arena.field_lists[us + ui]
+    let v = lower_expr(arena, ps, mut js, f.value, allow_pure, mut ctx, lazy_plan, li, src)?
+    if f.use_ps then
+      any_ps_label = true
+      js_updates.push(RecordFieldUpdate.ps(f.key_ps, v))
+    else
+      js_updates.push(RecordFieldUpdate.utf8(arena.resolve_text(f.key_text).to_owned(), v))
+    ui += 1
+
+  let cs = desc.copy_fields.start.to_u64()
+  let clen = desc.copy_fields.len.to_u64()
+  let ci_chk : u64 = 0
+  while ci_chk < clen
+    if arena.label_lists[cs + ci_chk].use_ps then any_ps_label = true
+    ci_chk += 1
+
+  let target_e = lower_expr(arena, ps, mut js, desc.target, allow_pure, mut ctx, lazy_plan, li, src)?
+
+  if not desc.is_closed then
+    let copy_v = ctx.fresh_var(r"$copy")
+    let key_v = ctx.fresh_var(r"$k")
+    if is_atomic_target then
+      return build_open_record_update_expr(mut js, target_e, js_updates.view_of(), copy_v, key_v, js_span)?
+    else
+      let tmp_name = ctx.fresh_var(r"$rec")
+      let tmp_decl = js.stmt_var(tmp_name, target_e, js_span)?
+      let tmp_ref = js.expr_ident(tmp_name, js_span)?
+      let upd_e = build_open_record_update_expr(mut js, tmp_ref, js_updates.view_of(), copy_v, key_v, js_span)?
+      let ret_s = js.stmt_return(upd_e, js_span)?
+      return js.expr_iife([tmp_decl, ret_s], allow_pure, js_span)?
+
+  -- Closed-row direct object literal
+  if not any_ps_label then
+    let all_fields : Vec str = Vec.with_capacity(clen + ulen)
+    let ci : u64 = 0
+    while ci < clen
+      all_fields.push(arena.resolve_text(arena.label_lists[cs + ci].key_text).to_owned())
+      ci += 1
+    let ui2 : u64 = 0
+    while ui2 < ulen
+      let uname = arena.resolve_text(arena.field_lists[us + ui2].key_text).to_owned()
+      let dup = false
+      let k : u64 = 0
+      while k < all_fields.len()
+        if all_fields[k] == uname then
+          dup = true
+          break
+        k += 1
+      if not dup then all_fields.push(uname)
+      ui2 += 1
+    if is_atomic_target then
+      return build_closed_record_update_utf8(mut js, target_e, all_fields.view_of(), js_updates.view_of(), js_span)?
+    else
+      let tmp_name = ctx.fresh_var(r"$rec")
+      let tmp_decl = js.stmt_var(tmp_name, target_e, js_span)?
+      let tmp_ref = js.expr_ident(tmp_name, js_span)?
+      let obj_e = build_closed_record_update_utf8(mut js, tmp_ref, all_fields.view_of(), js_updates.view_of(), js_span)?
+      let ret_s = js.stmt_return(obj_e, js_span)?
+      return js.expr_iife([tmp_decl, ret_s], allow_pure, js_span)?
+  else
+    -- `PsStrId` closed-row path (supports lone surrogates in record labels)
+    let all_ps : Vec PsStrId = Vec.with_capacity(clen + ulen)
+    let ci : u64 = 0
+    while ci < clen
+      all_ps.push(arena.label_lists[cs + ci].key_ps)
+      ci += 1
+    let ui2 : u64 = 0
+    while ui2 < ulen
+      let up = arena.field_lists[us + ui2].key_ps
+      let dup = false
+      let k : u64 = 0
+      while k < all_ps.len()
+        if all_ps[k] == up then
+          dup = true
+          break
+        k += 1
+      if not dup then all_ps.push(up)
+      ui2 += 1
+    if is_atomic_target then
+      return build_closed_record_update_ps(mut js, target_e, all_ps.view_of(), js_updates.view_of(), js_span)?
+    else
+      let tmp_name = ctx.fresh_var(r"$rec")
+      let tmp_decl = js.stmt_var(tmp_name, target_e, js_span)?
+      let tmp_ref = js.expr_ident(tmp_name, js_span)?
+      let obj_e = build_closed_record_update_ps(mut js, tmp_ref, all_ps.view_of(), js_updates.view_of(), js_span)?
+      let ret_s = js.stmt_return(obj_e, js_span)?
+      return js.expr_iife([tmp_decl, ret_s], allow_pure, js_span)?
+
+-- ============================================================================
+-- Tail-Position & Statement Lowering (`Let`, `Case`, Binders, TCO)
+-- ============================================================================
+
+--- Lower an expression in tail/return position (inside a function body, IIFE, or TCO loop).
+def lower_tail_stmts(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  expr : ElabExprId,
+  tco : ActiveTco,
+  mut ctx : LowerCtx,
+  lazy_plan : LazyInitPlan,
+  li : LineIndex,
+  src : view str
+) -> Vec JsStmtId
+  fails InternalError =
+  let node = arena.exprs[expr.raw.to_u64()]
+  let js_span = span_to_js(node.span)
+
+  -- Check for exact-arity TCO tail call!
+  case tco of
+    .SelfTco { target, param_js_names, loop_label } ->
+      let tlist : Vec TcoTarget = [target]
+      case match_exact_tail_call(arena, expr, tlist.view_of(), ctx.shadowed, ctx.current_mod) of
+        .Some(_) ->
+          let (_, args) = collect_app_spine(arena, expr)
+          let js_args : Vec JsExprId = Vec.with_capacity(args.len())
+          let i : u64 = 0
+          while i < args.len()
+            js_args.push(lower_expr(arena, ps, mut js, args[i], false, mut ctx, lazy_plan, li, src)?)
+            i += 1
+          return build_self_tco_continue_stmts(mut js, param_js_names.view_of(), js_args.view_of(), loop_label, js_span)?
+        .None -> ()
+    .MutualTco { targets, loop_label } ->
+      case match_exact_tail_call(arena, expr, targets.view_of(), ctx.shadowed, ctx.current_mod) of
+        .Some(tidx) ->
+          let (_, args) = collect_app_spine(arena, expr)
+          let js_args : Vec JsExprId = Vec.with_capacity(args.len())
+          let i : u64 = 0
+          while i < args.len()
+            js_args.push(lower_expr(arena, ps, mut js, args[i], false, mut ctx, lazy_plan, li, src)?)
+            i += 1
+          return build_mutual_tco_continue_stmts(mut js, tidx, js_args.view_of(), loop_label, js_span)?
+        .None -> ()
+    .NoTco -> ()
+
+  case node.tag of
+    10u8 -> lower_let_stmts(arena, ps, mut js, expr, tco, mut ctx, lazy_plan, li, src)?
+    11u8 -> lower_case_stmts(arena, ps, mut js, expr, tco, mut ctx, lazy_plan, li, src)?
+    _ ->
+      let e = lower_expr(arena, ps, mut js, expr, false, mut ctx, lazy_plan, li, src)?
+      [js.stmt_return(e, js_span)?]
+
+--- Lower an `EE_LET` into a sequence of local `var` / `$runtime_lazy` statements + tail body.
+def lower_let_stmts(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  let_expr : ElabExprId,
+  tco : ActiveTco,
+  mut ctx : LowerCtx,
+  lazy_plan : LazyInitPlan,
+  li : LineIndex,
+  src : view str
+) -> Vec JsStmtId
+  fails InternalError =
+  let node = arena.exprs[let_expr.raw.to_u64()]
+  let gs = node.a.to_u64()
+  let glen = node.b.to_u64()
+  let out : Vec JsStmtId = Vec.new()
+  let mark = ctx.shadowed.len()
+
+  let gi : u64 = 0
+  while gi < glen
+    let grp = arena.bind_groups[gs + gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+
+    -- Check if this local Rec group has a lazy-init plan
+    case lazy_plan.find_local_group(let_expr, gi.to_u32()) of
+      .Some(lidx) ->
+        let lplan = lazy_plan.local_groups[lidx]
+        let lazy_mark = ctx.active_lazy.len()
+        -- Register all lazy names in this local Rec group before lowering RHSs
+        let bi : u64 = 0
+        while bi < blen
+          if lplan.needs_lazy[bi] then ctx.active_lazy.push(arena.binds[bs + bi].name)
+          bi += 1
+        -- Emit `$lazy_<name>` thunks first
+        let bi2 : u64 = 0
+        while bi2 < blen
+          if lplan.needs_lazy[bi2] then
+            let b = arena.binds[bs + bi2]
+            let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, src)?
+            let orig = arena.resolve_text(b.name).to_owned()
+            out.push(build_lazy_thunk_stmt(mut js, orig, ctx.current_mod_str, init_e, span_to_js(b.span))?)
+          bi2 += 1
+        -- Emit non-lazy members in `emit_order`
+        let oi : u64 = 0
+        while oi < lplan.emit_order.len()
+          let idx = lplan.emit_order[oi].to_u64()
+          if not lplan.needs_lazy[idx] then
+            let b = arena.binds[bs + idx]
+            let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, src)?
+            let jname = ident_to_js(arena.resolve_text(b.name))
+            out.push(js.stmt_var(jname, init_e, span_to_js(b.span))?)
+          oi += 1
+        -- Force lazy members into `var <name> = /* #__PURE__ */ $lazy_<name>(line);`
+        let oi2 : u64 = 0
+        while oi2 < lplan.emit_order.len()
+          let idx = lplan.emit_order[oi2].to_u64()
+          if lplan.needs_lazy[idx] then
+            let b = arena.binds[bs + idx]
+            let orig = arena.resolve_text(b.name).to_owned()
+            let ln = line_of_span(b.span, li, src, ctx.has_line_index)
+            out.push(build_lazy_value_stmt(mut js, orig, ln, span_to_js(b.span))?)
+          oi2 += 1
+        ctx.active_lazy.truncate(lazy_mark)
+        let bi3 : u64 = 0
+        while bi3 < blen
+          ctx.shadowed.push(arena.binds[bs + bi3].name)
+          bi3 += 1
+      .None ->
+        if grp.is_rec then
+          let bi : u64 = 0
+          while bi < blen
+            ctx.shadowed.push(arena.binds[bs + bi].name)
+            bi += 1
+          let bi2 : u64 = 0
+          while bi2 < blen
+            let b = arena.binds[bs + bi2]
+            let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, src)?
+            let jname = ident_to_js(arena.resolve_text(b.name))
+            out.push(js.stmt_var(jname, init_e, span_to_js(b.span))?)
+            bi2 += 1
+        else
+          let bi : u64 = 0
+          while bi < blen
+            let b = arena.binds[bs + bi]
+            let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, src)?
+            let jname = ident_to_js(arena.resolve_text(b.name))
+            out.push(js.stmt_var(jname, init_e, span_to_js(b.span))?)
+            bi += 1
+          let bi2 : u64 = 0
+          while bi2 < blen
+            ctx.shadowed.push(arena.binds[bs + bi2].name)
+            bi2 += 1
+    gi += 1
+
+  let body_stmts = lower_tail_stmts(arena, ps, mut js, ElabExprId(node.c), tco, mut ctx, lazy_plan, li, src)?
+  ctx.shadowed.truncate(mark)
+  let si : u64 = 0
+  while si < body_stmts.len()
+    out.push(body_stmts[si])
+    si += 1
+  out
+
+--- Check whether a binder is unconditionally irrefutable (always matches without any runtime test).
+def is_irrefutable_binder(arena : ElabArena, bid : ElabBinderId) -> bool =
+  let node = arena.binders[bid.raw.to_u64()]
+  case node.tag of
+    0u8 -> true -- EB_WILDCARD
+    1u8 -> true -- EB_VAR
+    7u8 -> -- EB_CTOR
+      let desc = arena.ctor_binders[node.a.to_u64()]
+      if not desc.is_newtype and not desc.is_product then return false
+      let s = desc.sub_binders.start.to_u64()
+      let len = desc.sub_binders.len.to_u64()
+      let i : u64 = 0
+      while i < len
+        if not is_irrefutable_binder(arena, arena.binder_lists[s + i]) then return false
+        i += 1
+      true
+    8u8 -> is_irrefutable_binder(arena, ElabBinderId(node.b)) -- EB_NAMED
+    10u8 -> -- EB_RECORD
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let i : u64 = 0
+      while i < len
+        if not is_irrefutable_binder(arena, arena.field_binders[s + i].binder) then return false
+        i += 1
+      true
+    _ -> false
+
+--- Wrap `inner_stmts` inside the condition checks and `var` bindings produced by matching
+--- `binder` against `scrut_expr`.
+def compile_binder_wrap(
+  arena : ElabArena,
+  mut js : JsArena,
+  binder : ElabBinderId,
+  scrut_expr : JsExprId,
+  move inner_stmts : Vec JsStmtId,
+  ctx : LowerCtx
+) -> Vec JsStmtId
+  fails InternalError =
+  let node = arena.binders[binder.raw.to_u64()]
+  let js_span = span_to_js(node.span)
+  case node.tag of
+    0u8 -> -- EB_WILDCARD
+      move inner_stmts
+    1u8 -> -- EB_VAR
+      let vname = ident_to_js(arena.resolve_text(ElabTextId(node.a)))
+      let decl = js.stmt_var(vname, scrut_expr, js_span)?
+      let out : Vec JsStmtId = Vec.with_capacity(1 + inner_stmts.len())
+      out.push(decl)
+      let i : u64 = 0
+      while i < inner_stmts.len()
+        out.push(inner_stmts[i])
+        i += 1
+      out
+    2u8 -> -- EB_LIT_INT
+      let lit = js.expr_int(node.a.to_i32(), js_span)?
+      let cond = js.expr_binary(.BinStrictEq, scrut_expr, lit, js_span)?
+      [js.stmt_if(cond, inner_stmts.view_of(), [], js_span)?]
+    3u8 -> -- EB_LIT_NUM
+      let lit = js.expr_num(arena.f64s[node.a.to_u64()], js_span)?
+      let cond = js.expr_binary(.BinStrictEq, scrut_expr, lit, js_span)?
+      [js.stmt_if(cond, inner_stmts.view_of(), [], js_span)?]
+    4u8 -> -- EB_LIT_CHAR
+      let lit = js.expr_str(char_codepoint_to_str(node.a), js_span)?
+      let cond = js.expr_binary(.BinStrictEq, scrut_expr, lit, js_span)?
+      [js.stmt_if(cond, inner_stmts.view_of(), [], js_span)?]
+    5u8 -> -- EB_LIT_STR
+      let lit = js.expr_ps_str(PsStrId(node.a), js_span)?
+      let cond = js.expr_binary(.BinStrictEq, scrut_expr, lit, js_span)?
+      [js.stmt_if(cond, inner_stmts.view_of(), [], js_span)?]
+    6u8 -> -- EB_LIT_BOOL
+      let cond : JsExprId = if node.a != 0u32 then scrut_expr
+      else js.expr_unary(.UnaryNot, scrut_expr, js_span)?
+      [js.stmt_if(cond, inner_stmts.view_of(), [], js_span)?]
+    7u8 -> -- EB_CTOR
+      let desc = arena.ctor_binders[node.a.to_u64()]
+      let s = desc.sub_binders.start.to_u64()
+      let len = desc.sub_binders.len.to_u64()
+      if desc.is_newtype then
+        -- Newtype binder is transparent at runtime: match sub_binders[0] directly against scrut_expr!
+        if len > 0 then
+          compile_binder_wrap(arena, mut js, arena.binder_lists[s], scrut_expr, move inner_stmts, ctx)?
+        else
+          move inner_stmts
+      else
+        -- Wrap inner statements right-to-left across payload fields `.value{i}`
+        let cur = move inner_stmts
+        let k = len
+        while k > 0
+          k -= 1
+          let sub_b = arena.binder_lists[s + k]
+          let field_e = build_adt_field_get(mut js, scrut_expr, k.to_u32(), js_span)?
+          cur = compile_binder_wrap(arena, mut js, sub_b, field_e, move cur, ctx)?
+        -- Test `scrut instanceof Ctor`
+        let ctor_e = lower_ctor_base_expr(arena, mut js, desc.module_name, desc.ctor_name, ctx, js_span)?
+        let cond = build_adt_instanceof(mut js, scrut_expr, ctor_e, js_span)?
+        [js.stmt_if(cond, cur.view_of(), [], js_span)?]
+    8u8 -> -- EB_NAMED (`x@pat`)
+      let inner_wrapped = compile_binder_wrap(arena, mut js, ElabBinderId(node.b), scrut_expr, move inner_stmts, ctx)?
+      let vname = ident_to_js(arena.resolve_text(ElabTextId(node.a)))
+      let decl = js.stmt_var(vname, scrut_expr, js_span)?
+      let out : Vec JsStmtId = Vec.with_capacity(1 + inner_wrapped.len())
+      out.push(decl)
+      let i : u64 = 0
+      while i < inner_wrapped.len()
+        out.push(inner_wrapped[i])
+        i += 1
+      out
+    9u8 -> -- EB_ARRAY
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let cur = move inner_stmts
+      let k = len
+      while k > 0
+        k -= 1
+        let sub_b = arena.binder_lists[s + k]
+        let idx_e = js.expr_int(k.to_i32(), js_span)?
+        let elem_e = js.expr_index(scrut_expr, idx_e, js_span)?
+        cur = compile_binder_wrap(arena, mut js, sub_b, elem_e, move cur, ctx)?
+      let len_prop = js.expr_member(scrut_expr, "length", js_span)?
+      let len_lit = js.expr_int(len.to_i32(), js_span)?
+      let cond = js.expr_binary(.BinStrictEq, len_prop, len_lit, js_span)?
+      [js.stmt_if(cond, cur.view_of(), [], js_span)?]
+    10u8 -> -- EB_RECORD
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let cur = move inner_stmts
+      let k = len
+      while k > 0
+        k -= 1
+        let fb = arena.field_binders[s + k]
+        let prop_e = if fb.use_ps then js.expr_ps_member(scrut_expr, fb.key_ps, js_span)?
+        else js.expr_member(scrut_expr, arena.resolve_text(fb.key_text), js_span)?
+        cur = compile_binder_wrap(arena, mut js, fb.binder, prop_e, move cur, ctx)?
+      cur
+    _ ->
+      move inner_stmts
+
+--- Lower a multi-scrutinee `EE_CASE` into statements (evaluating each scrutinee once,
+--- compiling nested binders + guards, and emitting `Failed pattern match` fallback when needed).
+def lower_case_stmts(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  case_expr : ElabExprId,
+  tco : ActiveTco,
+  mut ctx : LowerCtx,
+  lazy_plan : LazyInitPlan,
+  li : LineIndex,
+  src : view str
+) -> Vec JsStmtId
+  fails InternalError =
+  let node = arena.exprs[case_expr.raw.to_u64()]
+  let desc = arena.case_descs[node.a.to_u64()]
+  let js_span = span_to_js(node.span)
+  let out : Vec JsStmtId = Vec.new()
+
+  -- Evaluate each scrutinee once (reuse simple variable scrutinees directly)
+  let ss = desc.scrutinees.start.to_u64()
+  let slen = desc.scrutinees.len.to_u64()
+  let scrut_exprs : Vec JsExprId = Vec.with_capacity(slen)
+  let si : u64 = 0
+  while si < slen
+    let se_id = arena.expr_lists[ss + si]
+    let se_node = arena.exprs[se_id.raw.to_u64()]
+    let lowered_s = lower_expr(arena, ps, mut js, se_id, false, mut ctx, lazy_plan, li, src)?
+    if se_node.tag == EE_VAR and (elab_var_kind_from_u8(se_node.aux) == .VarLocal or elab_var_kind_from_u8(se_node.aux) == .VarTopLevel) then
+      scrut_exprs.push(lowered_s)
+    else
+      let tmp = ctx.fresh_var(r"$v")
+      out.push(js.stmt_var(tmp, lowered_s, js_span)?)
+      scrut_exprs.push(js.expr_ident(tmp, js_span)?)
+    si += 1
+
+  -- Lower each alternative in order
+  let as_ = desc.alts.start.to_u64()
+  let alen = desc.alts.len.to_u64()
+  let covered_by_irrefutable = false
+  let ai : u64 = 0
+  while ai < alen
+    let alt = arena.case_alts[as_ + ai]
+    let bs = alt.binders.start.to_u64()
+    let blen = alt.binders.len.to_u64()
+
+    let mark = ctx.shadowed.len()
+    let bi_s : u64 = 0
+    while bi_s < blen
+      collect_binder_names(arena, arena.binder_lists[bs + bi_s], mut ctx.shadowed)
+      bi_s += 1
+
+    -- Build the inner body statements (either guarded `if` chain or direct tail body)
+    let alt_body : Vec JsStmtId = if alt.is_guarded then
+      let gstart = alt.guards.start.to_u64()
+      let glen = alt.guards.len.to_u64()
+      let g_stmts : Vec JsStmtId = Vec.with_capacity(glen)
+      let gi : u64 = 0
+      while gi < glen
+        let ge = arena.guarded_exprs[gstart + gi]
+        let g_expr = lower_expr(arena, ps, mut js, ge.guard, false, mut ctx, lazy_plan, li, src)?
+        let b_stmts = lower_tail_stmts(arena, ps, mut js, ge.body, tco, mut ctx, lazy_plan, li, src)?
+        -- Optimize `| true -> body` guard directly when literal true
+        let gnode = arena.exprs[ge.guard.raw.to_u64()]
+        if gnode.tag == EE_LIT_BOOL and gnode.a != 0u32 then
+          let k : u64 = 0
+          while k < b_stmts.len()
+            g_stmts.push(b_stmts[k])
+            k += 1
+        else
+          g_stmts.push(js.stmt_if(g_expr, b_stmts.view_of(), [], span_to_js(ge.span))?)
+        gi += 1
+      move g_stmts
+    else
+      lower_tail_stmts(arena, ps, mut js, alt.body, tco, mut ctx, lazy_plan, li, src)?
+
+    ctx.shadowed.truncate(mark)
+
+    -- Wrap `alt_body` right-to-left across all scrutinee binders
+    let all_irrefutable = not alt.is_guarded
+    let wrapped = move alt_body
+    let k = blen
+    while k > 0
+      k -= 1
+      let b_id = arena.binder_lists[bs + k]
+      if not is_irrefutable_binder(arena, b_id) then all_irrefutable = false
+      if k < scrut_exprs.len() then
+        wrapped = compile_binder_wrap(arena, mut js, b_id, scrut_exprs[k], move wrapped, ctx)?
+
+    let wi : u64 = 0
+    while wi < wrapped.len()
+      out.push(wrapped[wi])
+      wi += 1
+    if all_irrefutable then
+      covered_by_irrefutable = true
+      break
+    ai += 1
+
+  -- Emit `Failed pattern match` fallback when not statically covered (or marked `Partial`)
+  if not covered_by_irrefutable or desc.is_partial then
+    let pos_info = pos_str_of_span(node.span, li, src, ctx.has_line_index)
+    let prefix = "Failed pattern match at ${ctx.current_mod_str} (${pos_info}): "
+    let msg_e = js.expr_str(prefix, js_span)?
+    let err_ctor = js.expr_ident("Error", js_span)?
+    let new_err = js.expr_new(err_ctor, [msg_e], false, js_span)?
+    out.push(js.stmt_throw(new_err, js_span)?)
+  out
+
+-- ============================================================================
+-- Top-Level Module Lowering
+-- ============================================================================
+
+--- Lower a top-level `ElabModule` (with precomputed `LazyInitPlan` and `TcoPlan`)
+--- into a complete `bpurs_js.JsArena` + `JsModule` ready for streaming emission.
+pub def lower_module_to_js(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  m : ElabModule,
+  lazy_plan : LazyInitPlan,
+  tco_plan : TcoPlan,
+  line_index : Option LineIndex = .None,
+  source_text : view str = ""
+) -> (JsArena, JsModule)
+  fails InternalError =
+  let js = JsArena.with_capacity(arena.exprs.len() * 2 + 64, arena.binds.len() * 3 + 32)
+  let mod_name_str = arena.resolve_text(m.name).to_owned()
+  let js_mod_name = js.intern_text(mod_name_str)?
+  let jmod = JsModule.new(js_mod_name)
+
+  let (has_li, li) = case line_index of
+    .Some(l) -> (true, l.clone())
+    .None    -> (false, LineIndex { line_starts = Vec.new(), byte_len = 0u32 })
+
+  -- Build hoisted-dict lookup table so saturated PrimOps can still recognize hoisted dict CSE bindings!
+  let hmap : Vec (ElabTextId, ElabExprId) = Vec.new()
+  let hgi : u64 = 0
+  while hgi < m.bind_groups.len()
+    let grp = m.bind_groups[hgi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let b = arena.binds[bs + bi]
+      if b.is_hoisted_cse then hmap.push((b.name, b.expr))
+      bi += 1
+    hgi += 1
+
+  let ctx = LowerCtx {
+    current_mod = m.name,
+    current_mod_str = mod_name_str.clone(),
+    fresh_counter = 0u32,
+    active_lazy = Vec.new(),
+    shadowed = Vec.new(),
+    hoisted_dict_map = move hmap,
+    has_line_index = has_li
+  }
+
+  -- 1. Emit ESM imports (`$foreign` first if foreigns exist, then imported modules deduplicated)
+  if not m.foreigns.is_empty() then
+    let falias = js.intern_text(r"$foreign")?
+    let fpath = js.intern_text("./foreign.js")?
+    jmod.add_namespace_import(falias, fpath)
+
+  let seen_imports : Vec ElabTextId = Vec.new()
+  let ii : u64 = 0
+  while ii < m.imports.len()
+    let imp = m.imports[ii]
+    let imp_mod_str = arena.resolve_text(imp.module_name)
+    if imp.module_name != m.name and not is_prim_builtin_module(imp_mod_str) and not vec_contains_text(seen_imports, imp.module_name) then
+      seen_imports.push(imp.module_name)
+      let alias_str = if imp.alias != INVALID_ELAB_TEXT then arena.resolve_text(imp.alias).to_owned()
+      else module_name_to_js(imp_mod_str)
+      let path_str = module_import_path(imp_mod_str)
+      let aid = js.intern_text(alias_str)?
+      let pid = js.intern_text(path_str)?
+      jmod.add_namespace_import(aid, pid)
+    ii += 1
+
+  -- 2. Emit `$runtime_lazy` helper if any top-level or local Rec group requires guarded lazy init
+  if lazy_plan.needs_helper then
+    jmod.add_stmt(build_runtime_lazy_helper_stmt(mut js)?)
+
+  -- 3. Emit Canonical ADT constructors (`build_adt_ctor_stmt`)
+  let di : u64 = 0
+  while di < m.data_types.len()
+    let ci : u64 = 0
+    while ci < m.data_types[di].ctors.len()
+      let ctor_name = arena.resolve_text(m.data_types[di].ctors[ci].name)
+      let ctor_arity = m.data_types[di].ctors[ci].arity
+      let ctor_span = span_to_js(m.data_types[di].ctors[ci].span)
+      jmod.add_stmt(build_adt_ctor_stmt(mut js, ctor_name, ctor_arity, ctor_span)?)
+      ci += 1
+    di += 1
+
+  -- 4. Emit Canonical Newtype constructors (`build_newtype_ctor_stmt` — NO `.create`!)
+  let ni : u64 = 0
+  while ni < m.newtypes.len()
+    let nt_name = arena.resolve_text(m.newtypes[ni].ctor_name)
+    let nt_span = span_to_js(m.newtypes[ni].span)
+    jmod.add_stmt(build_newtype_ctor_stmt(mut js, nt_name, nt_span)?)
+    ni += 1
+
+  -- 5. Emit value binding groups (respecting `LazyInitPlan` and `TcoPlan`)
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let has_lazy_grp = gi < lazy_plan.top_groups.len() and lazy_plan.top_groups[gi].any_lazy
+    let is_mutual_tco = gi < tco_plan.groups.len() and tco_plan.groups[gi].is_mutual
+
+    if has_lazy_grp then
+      let lplan = lazy_plan.top_groups[gi]
+      let lazy_mark = ctx.active_lazy.len()
+      let bi : u64 = 0
+      while bi < blen
+        if lplan.needs_lazy[bi] then ctx.active_lazy.push(arena.binds[bs + bi].name)
+        bi += 1
+      -- Emit `$lazy_<name>` thunks first
+      let bi2 : u64 = 0
+      while bi2 < blen
+        if lplan.needs_lazy[bi2] then
+          let b = arena.binds[bs + bi2]
+          let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, source_text)?
+          let orig = arena.resolve_text(b.name).to_owned()
+          jmod.add_stmt(build_lazy_thunk_stmt(mut js, orig, ctx.current_mod_str, init_e, span_to_js(b.span))?)
+        bi2 += 1
+      -- Emit non-lazy members in `emit_order`
+      let oi : u64 = 0
+      while oi < lplan.emit_order.len()
+        let idx = lplan.emit_order[oi].to_u64()
+        if not lplan.needs_lazy[idx] then
+          let b = arena.binds[bs + idx]
+          let init_e = lower_expr(arena, ps, mut js, b.expr, true, mut ctx, lazy_plan, li, source_text)?
+          let jname = ident_to_js(arena.resolve_text(b.name))
+          jmod.add_stmt(js.stmt_var(jname, init_e, span_to_js(b.span))?)
+        oi += 1
+      -- Force lazy members into `var <name> = /* #__PURE__ */ $lazy_<name>(line);`
+      let oi2 : u64 = 0
+      while oi2 < lplan.emit_order.len()
+        let idx = lplan.emit_order[oi2].to_u64()
+        if lplan.needs_lazy[idx] then
+          let b = arena.binds[bs + idx]
+          let orig = arena.resolve_text(b.name).to_owned()
+          let ln = line_of_span(b.span, li, source_text, has_li)
+          jmod.add_stmt(build_lazy_value_stmt(mut js, orig, ln, span_to_js(b.span))?)
+        oi2 += 1
+      ctx.active_lazy.truncate(lazy_mark)
+    else if is_mutual_tco then
+      let tg = tco_plan.groups[gi]
+      let targets : Vec TcoTarget = Vec.with_capacity(blen)
+      let ti : u64 = 0
+      while ti < blen
+        targets.push(TcoTarget { name = arena.binds[bs + ti].name, arity = tg.member_arities[ti], target_index = ti.to_u32() })
+        ti += 1
+      let members : Vec MutualTcoMember = Vec.with_capacity(blen)
+      let mi : u64 = 0
+      while mi < blen
+        let b = arena.binds[bs + mi]
+        let (params, body_expr) = collect_abs_params(arena, b.expr)
+        let param_js : Vec str = Vec.with_capacity(params.len())
+        let mark = ctx.shadowed.len()
+        let pi : u64 = 0
+        while pi < params.len()
+          ctx.shadowed.push(params[pi])
+          param_js.push(ident_to_js(arena.resolve_text(params[pi])))
+          pi += 1
+        let body_stmts = lower_tail_stmts(
+          arena, ps, mut js, body_expr,
+          .MutualTco { targets = targets.clone(), loop_label = "tco" },
+          mut ctx, lazy_plan, li, source_text
+        )?
+        ctx.shadowed.truncate(mark)
+        members.push(MutualTcoMember {
+          fn_js_name = ident_to_js(arena.resolve_text(b.name)),
+          param_names = move param_js,
+          body_stmts = move body_stmts
+        })
+        mi += 1
+      let grp_stmts = build_mutual_tco_group_stmts(mut js, tg.dispatcher_name, members.view_of(), "tco", span_to_js(arena.binds[bs].span))?
+      let si : u64 = 0
+      while si < grp_stmts.len()
+        jmod.add_stmt(grp_stmts[si])
+        si += 1
+    else
+      let bi : u64 = 0
+      while bi < blen
+        let b = arena.binds[bs + bi]
+        let mode = tco_plan.mode_of(gi, bi)
+        case mode of
+          .TcoSelf { arity } ->
+            let (params, body_expr) = collect_abs_params(arena, b.expr)
+            let param_js : Vec str = Vec.with_capacity(params.len())
+            let mark = ctx.shadowed.len()
+            let pi : u64 = 0
+            while pi < params.len()
+              ctx.shadowed.push(params[pi])
+              param_js.push(ident_to_js(arena.resolve_text(params[pi])))
+              pi += 1
+            let tgt = TcoTarget { name = b.name, arity, target_index = 0u32 }
+            let body_stmts = lower_tail_stmts(
+              arena, ps, mut js, body_expr,
+              .SelfTco { target = tgt, param_js_names = param_js.clone(), loop_label = "tco" },
+              mut ctx, lazy_plan, li, source_text
+            )?
+            ctx.shadowed.truncate(mark)
+            let fn_js = ident_to_js(arena.resolve_text(b.name))
+            jmod.add_stmt(build_self_tco_fn_stmt(mut js, fn_js, param_js.view_of(), body_stmts.view_of(), "tco", span_to_js(b.span))?)
+          _ ->
+            let allow_pure = b.is_hoisted_cse or is_pure_top_level_expr(arena, b.expr)
+            let init_e = lower_expr(arena, ps, mut js, b.expr, allow_pure, mut ctx, lazy_plan, li, source_text)?
+            let jname = ident_to_js(arena.resolve_text(b.name))
+            jmod.add_stmt(js.stmt_var(jname, init_e, span_to_js(b.span))?)
+        bi += 1
+    gi += 1
+
+  -- 6. Emit ESM exports (foreign re-exports, local exports, module re-exports)
+  let local_specs : Vec JsExportSpec = Vec.new()
+  let foreign_specs : Vec JsExportSpec = Vec.new()
+  let ei : u64 = 0
+  while ei < m.exports.len()
+    let ex = m.exports[ei]
+    let orig = arena.resolve_text(ex.name)
+    let loc_s = if ex.is_ctor then proper_name_to_js(orig) else ident_to_js(orig)
+    let exp_s = if ex.is_ctor then proper_name_to_js(orig) else export_name_for_ps(orig)
+    let loc_id = js.intern_text(loc_s)?
+    let exp_id = js.intern_text(exp_s)?
+    if ex.is_foreign then
+      let f_orig_id = js.intern_text(orig)?
+      foreign_specs.push(JsExportSpec { local = f_orig_id, exported = exp_id })
+    else
+      local_specs.push(JsExportSpec { local = loc_id, exported = exp_id })
+    ei += 1
+
+  if not foreign_specs.is_empty() then
+    let fr = js.push_spec_list(foreign_specs.view_of())?
+    jmod.add_foreign_reexports(fr)
+
+  if not local_specs.is_empty() then
+    let lr = js.push_spec_list(local_specs.view_of())?
+    jmod.add_local_exports(lr)
+
+  -- Group re-exports by source module
+  let re_mods : Vec ElabTextId = Vec.new()
+  let ri : u64 = 0
+  while ri < m.re_exports.len()
+    let sm = m.re_exports[ri].source_module
+    if not vec_contains_text(re_mods, sm) then re_mods.push(sm)
+    ri += 1
+
+  let rmi : u64 = 0
+  while rmi < re_mods.len()
+    let sm = re_mods[rmi]
+    let specs : Vec JsExportSpec = Vec.new()
+    let rj : u64 = 0
+    while rj < m.re_exports.len()
+      if m.re_exports[rj].source_module == sm then
+        let orig = arena.resolve_text(m.re_exports[rj].name)
+        let exp_s = export_name_for_ps(orig)
+        let eid = js.intern_text(exp_s)?
+        specs.push(JsExportSpec { local = eid, exported = eid })
+      rj += 1
+    let sr = js.push_spec_list(specs.view_of())?
+    let path_id = js.intern_text(module_import_path(arena.resolve_text(sm)))?
+    jmod.add_reexports(sr, path_id)
+    rmi += 1
+
+  (move js, move jmod)
+
+--- End-to-end convenience: plan lazy init + TCO, lower `ElabModule` -> `bpurs_js`,
+--- and stream canonical ESM JS directly into `std.bytes.Bytes`.
+pub def emit_elab_module_js(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  m : ElabModule,
+  options : JsEmitOptions = JsEmitOptions.default(),
+  enable_tco : bool = true
+) -> Bytes
+  fails InternalError =
+  let lazy_plan = plan_lazy_init(arena, m)
+  let tco_plan = if enable_tco then analyze_tco(arena, m, lazy_plan) else TcoPlan.empty()
+  let (js_arena, js_mod) = lower_module_to_js(arena, ps, m, lazy_plan, tco_plan)?
+  emit_module_bytes(js_arena, ps, js_mod, options)
+
+--- End-to-end convenience: emit canonical ESM JS AND streaming VLQ v3 SourceMap JSON.
+pub def emit_elab_module_js_with_sourcemap(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  m : ElabModule,
+  file_name, source_name : str,
+  line_index : LineIndex,
+  source_text : view str,
+  options : JsEmitOptions = JsEmitOptions.default(),
+  enable_tco : bool = true
+) -> EmittedJs
+  fails InternalError =
+  let lazy_plan = plan_lazy_init(arena, m)
+  let tco_plan = if enable_tco then analyze_tco(arena, m, lazy_plan) else TcoPlan.empty()
+  let (js_arena, js_mod) = lower_module_to_js(arena, ps, m, lazy_plan, tco_plan, .Some(line_index.clone()), source_text)?
+  emit_module_with_sourcemap(js_arena, ps, js_mod, file_name, source_name, line_index, source_text, options)
