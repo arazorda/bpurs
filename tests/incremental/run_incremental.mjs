@@ -1,0 +1,797 @@
+#!/usr/bin/env node
+/**
+ * Phase 4 Incremental-vs-Clean Equivalence & Fault-Injection Harness for `bpurs`.
+ * Runnable on BOTH `node` and `bun` with zero external dependencies.
+ *
+ * Tests all 9 Phase 4 exit gate scenarios:
+ *   1. No-op rebuild (0 modules compiled, fast fresh-process latency, byte-identical artifacts)
+ *   2. Private / body-only edit (early cutoff: only edited module recompiles, byte-identical to clean)
+ *   3. Exported type / interface edit (invalidates dependents, byte-identical to clean)
+ *   4. FFI edit & target switch (`corefn,docs` <-> `js`)
+ *   5. Failed-build partial-commit recovery (fix failing leaf -> compiles ONLY leaf)
+ *   6. Crash-repair corrupted artifacts (`index.js`, `module.psmi`, `corefn.json`, `bpurs-manifest.bin`)
+ *   7. Stock `cache-db.json` takeover invalidation (both clean & no-op builds)
+ *   8. Worker `1` vs `N` determinism (`--jobs 1` vs `--jobs 4` vs default vs `--no-cache`)
+ *   9. Randomized incremental edit fuzzer (multi-step edit/switch/fault/error sequence vs clean build)
+ *
+ * Usage:
+ *   node tests/incremental/run_incremental.mjs --compiler /tmp/bpurs-p4 [--seed 42] [--fuzz-steps 20] [--json]
+ *   bun  tests/incremental/run_incremental.mjs --compiler /tmp/bpurs-p4 [--seed 42] [--fuzz-steps 20] [--json]
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+
+function parseArgs(argv) {
+  const opts = {
+    compiler: "",
+    seed: 42,
+    fuzzSteps: 20,
+    json: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--compiler") opts.compiler = argv[++i];
+    else if (a === "--seed") opts.seed = Number.parseInt(argv[++i], 10);
+    else if (a === "--fuzz-steps") opts.fuzzSteps = Number.parseInt(argv[++i], 10);
+    else if (a === "--json") opts.json = true;
+    else if (a === "-h" || a === "--help") {
+      console.log(
+        "Usage: node tests/incremental/run_incremental.mjs --compiler PATH [--seed N] [--fuzz-steps N] [--json]"
+      );
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${a}`);
+    }
+  }
+  if (!opts.compiler) {
+    throw new Error("Missing required --compiler PATH argument");
+  }
+  return opts;
+}
+
+const opts = parseArgs(process.argv.slice(2));
+const compilerBin = path.resolve(opts.compiler);
+const runtimeName = typeof Bun !== "undefined" ? "bun" : "node";
+
+if (!fs.existsSync(compilerBin)) {
+  console.error(`Compiler binary not found: ${compilerBin}`);
+  process.exit(2);
+}
+
+// =============================================================================
+// Utilities: Temp dirs, Compiler Runner, Artifact Tree Comparison, PRNG
+// =============================================================================
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function writeFiles(root, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const full = path.join(root, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    if (content === null) {
+      if (fs.existsSync(full)) fs.rmSync(full, { force: true });
+    } else {
+      fs.writeFileSync(full, content, "utf8");
+    }
+  }
+}
+
+function runBpurs(cwd, outDir, globs, extraArgs = []) {
+  const args = ["compile", "--json-errors", "-o", outDir, ...extraArgs, ...globs];
+  const t0 = performance.now();
+  const res = spawnSync(compilerBin, args, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const elapsedMs = performance.now() - t0;
+  const compiledModules = [];
+  for (const line of (res.stderr || "").split(/\r?\n/)) {
+    const m = line.match(/^\[\d+\s+of\s+\d+\]\s+Compiling\s+(.+)$/);
+    if (m) compiledModules.push(m[1].trim());
+  }
+  let diagJson = null;
+  if (res.stdout && res.stdout.trim()) {
+    try {
+      diagJson = JSON.parse(res.stdout);
+    } catch {
+      diagJson = null;
+    }
+  }
+  return {
+    status: res.status,
+    stdout: res.stdout || "",
+    stderr: res.stderr || "",
+    elapsedMs,
+    compiledModules,
+    diagJson,
+  };
+}
+
+function collectFilesMap(dir, excludeSet = new Set()) {
+  const out = new Map();
+  if (!fs.existsSync(dir)) return out;
+  function walk(cur, relBase) {
+    const entries = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, rel);
+      } else if (ent.isFile()) {
+        if (!excludeSet.has(rel)) {
+          out.set(rel, fs.readFileSync(full));
+        }
+      }
+    }
+  }
+  walk(dir, "");
+  return out;
+}
+
+/**
+ * Compare two output directories byte-for-byte.
+ * When `expectedTargets` is provided, only compares files belonging to `expectedTargets`
+ * (since switching from `corefn,docs,js` -> `js` legitimately leaves previous `corefn.json`
+ * files on disk in incremental mode, while clean `js` only produces `js` files!).
+ */
+function assertDirsByteEqual(incrDir, cleanDir, label, compareAllExact = true) {
+  const incrMap = collectFilesMap(incrDir);
+  const cleanMap = collectFilesMap(cleanDir);
+
+  const diffs = [];
+  // Every file in cleanDir MUST exist in incrDir with 100% identical bytes!
+  for (const [rel, cleanBuf] of cleanMap.entries()) {
+    const incrBuf = incrMap.get(rel);
+    if (!incrBuf) {
+      diffs.push(`missing in incremental: ${rel}`);
+    } else if (!cleanBuf.equals(incrBuf)) {
+      diffs.push(`byte mismatch in ${rel} (incr=${incrBuf.length}B vs clean=${cleanBuf.length}B)`);
+    }
+  }
+  if (compareAllExact) {
+    for (const rel of incrMap.keys()) {
+      if (!cleanMap.has(rel)) {
+        diffs.push(`unexpected extra file in incremental: ${rel}`);
+      }
+    }
+  }
+  if (diffs.length > 0) {
+    throw new Error(`[${label}] Output mismatch vs clean build:\n  ${diffs.join("\n  ")}`);
+  }
+  return cleanMap.size;
+}
+
+async function importExportVal(outDir, moduleName, exportName) {
+  const jsPath = path.join(outDir, moduleName, "index.js");
+  const url = pathToFileURL(jsPath).href;
+  const script = `import(${JSON.stringify(url)}).then((m) => { process.stdout.write(JSON.stringify(m[${JSON.stringify(exportName)}])); })`;
+  const res = spawnSync(process.execPath, ["-e", script], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    throw new Error(`Runtime import of ${moduleName}.${exportName} failed (rc=${res.status}): ${res.stderr}`);
+  }
+  return JSON.parse(res.stdout);
+}
+
+function assertEq(actual, expected, msg) {
+  const a = JSON.stringify(actual);
+  const b = JSON.stringify(expected);
+  if (a !== b) {
+    throw new Error(`${msg}: expected ${b}, got ${a}`);
+  }
+}
+
+function assertTrue(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+// Mulberry32 deterministic PRNG
+function makeRng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// =============================================================================
+// Standard Multi-Module Fixture Builder
+// =============================================================================
+
+function makeDiamondProject({
+  coreVal = 10,
+  privFactor = 2,
+  mathBodyBonus = 1,
+  mathExportedRet = "Int",
+  appUsesNewType = false,
+  ffiAdd = 5,
+  extraMathExport = false,
+} = {}) {
+  const coreSrc = [
+    "module Core (Box(..), unbox, baseVal, addInt, (+)) where",
+    "foreign import addInt :: Int -> Int -> Int",
+    "infixl 6 addInt as +",
+    "data Box a = Box a",
+    "unbox :: forall a. Box a -> a",
+    "unbox (Box x) = x",
+    "baseVal :: Int",
+    `baseVal = ${coreVal}`,
+    "",
+  ].join("\n");
+
+  const coreJs = "export const addInt = (a) => (b) => (a + b) | 0;\n";
+
+  const mathExports = extraMathExport ? "(compute, extraHelper)" : "(compute)";
+  const mathComputeSig = mathExportedRet === "Int" ? "compute :: Int -> Int" : "compute :: Int -> { val :: Int, tag :: String }";
+  const mathComputeBody =
+    mathExportedRet === "Int"
+      ? `compute x = privateScale x + ${mathBodyBonus}`
+      : `compute x = { val: privateScale x + ${mathBodyBonus}, tag: "v2" }`;
+
+  const mathSrc = [
+    `module MathLib ${mathExports} where`,
+    "import Core (Box(..), unbox, baseVal, (+))",
+    "privateScale :: Int -> Int",
+    `privateScale n = n + baseVal + ${privFactor}`,
+    mathComputeSig,
+    mathComputeBody,
+    ...(extraMathExport ? ["extraHelper :: Int -> Int", "extraHelper n = n + 7"] : []),
+    "",
+  ].join("\n");
+
+  const strSrc = [
+    "module StrLib (greet, foreignBias) where",
+    "foreign import foreignBias :: Int -> Int",
+    "greet :: String -> String",
+    'greet s = s',
+    "",
+  ].join("\n");
+
+  const strJs = `export const foreignBias = (n) => (n + ${ffiAdd}) | 0;\n`;
+
+  const appBody = appUsesNewType
+    ? [
+        "module App (runApp) where",
+        "import MathLib (compute)",
+        "import StrLib (foreignBias)",
+        "runApp :: Int -> Int",
+        "runApp n = foreignBias (compute n).val",
+        "",
+      ].join("\n")
+    : [
+        "module App (runApp) where",
+        "import MathLib (compute)",
+        "import StrLib (foreignBias)",
+        "runApp :: Int -> Int",
+        "runApp n = foreignBias (compute n)",
+        "",
+      ].join("\n");
+
+  const mainSrc = [
+    "module Main (answer) where",
+    "import App (runApp)",
+    "import Core (Box(..), unbox)",
+    "answer :: Int",
+    "answer = runApp (unbox (Box 3))",
+    "",
+  ].join("\n");
+
+  return {
+    "src/Core.purs": coreSrc,
+    "src/Core.js": coreJs,
+    "src/MathLib.purs": mathSrc,
+    "src/StrLib.purs": strSrc,
+    "src/StrLib.js": strJs,
+    "src/App.purs": appBody,
+    "src/Main.purs": mainSrc,
+  };
+}
+
+// =============================================================================
+// Test Runner & All 9 Phase 4 Exit Gate Scenarios
+// =============================================================================
+
+const results = [];
+
+async function runCase(name, fn) {
+  const t0 = performance.now();
+  try {
+    const detail = await fn();
+    const ms = (performance.now() - t0).toFixed(1);
+    results.push({ name, ok: true, ms: Number(ms), detail: detail || "" });
+    if (!opts.json) {
+      console.log(`  [PASS] ${name} (${ms} ms)${detail ? ` — ${detail}` : ""}`);
+    }
+  } catch (err) {
+    const ms = (performance.now() - t0).toFixed(1);
+    const detail = err instanceof Error ? err.message : String(err);
+    results.push({ name, ok: false, ms: Number(ms), detail });
+    if (!opts.json) {
+      console.log(`  [FAIL] ${name} (${ms} ms) — ${detail}`);
+    }
+  }
+}
+
+async function main() {
+  if (!opts.json) {
+    console.log(`==> Phase 4 Incremental & Parallel Equivalence Suite (${runtimeName})`);
+    console.log(`    compiler: ${compilerBin}`);
+  }
+
+  // 1. No-op rebuild
+  await runCase("1. No-op rebuild (0 modules compiled, byte-identical)", async () => {
+    const root = makeTempDir("bpurs_p4_noop_");
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const outClean = path.join(root, "out_clean");
+      writeFiles(proj, makeDiamondProject());
+
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r1.status, 0, "clean build exit");
+      assertEq(r1.compiledModules.length, 5, "initial compile count");
+
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r2.status, 0, "no-op build exit");
+      assertEq(r2.compiledModules.length, 0, "no-op compiled module count");
+      assertEq(r2.stderr, "", "no-op stderr empty");
+      assertTrue(r2.diagJson && r2.diagJson.errors.length === 0, "no-op JSON empty errors");
+
+      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rc.status, 0, "reference clean build exit");
+      const nfiles = assertDirsByteEqual(outIncr, outClean, "no-op");
+
+      const ans = await importExportVal(outIncr, "Main", "answer");
+      assertEq(ans, 3 + 10 + 2 + 1 + 5, "runtime answer");
+      return `0 modules recompiled in ${r2.elapsedMs.toFixed(1)} ms, ${nfiles} files byte-identical`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 2. Private / body-only edit (early cutoff!)
+  await runCase("2. Private & body-only edit (early cutoff skips dependents)", async () => {
+    const root = makeTempDir("bpurs_p4_priv_");
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const outClean = path.join(root, "out_clean");
+      writeFiles(proj, makeDiamondProject({ privFactor: 2, mathBodyBonus: 1 }));
+
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r1.status, 0, "build 1 exit");
+      assertEq(r1.compiledModules.length, 5, "build 1 count");
+
+      // Edit private helper + body of exported function `compute` in MathLib (signature unchanged!).
+      writeFiles(proj, makeDiamondProject({ privFactor: 100, mathBodyBonus: 7 }));
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r2.status, 0, "build 2 exit");
+      assertEq(r2.compiledModules, ["MathLib"], "ONLY MathLib should recompile (App & Main skipped via early cutoff)");
+
+      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rc.status, 0, "clean build exit");
+      const nfiles = assertDirsByteEqual(outIncr, outClean, "private-body-edit");
+
+      const ans = await importExportVal(outIncr, "Main", "answer");
+      assertEq(ans, 3 + 10 + 100 + 7 + 5, "updated runtime answer");
+      return `recompiled ONLY [MathLib], ${nfiles} files byte-identical, answer=${ans}`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 3. Exported type / interface edit
+  await runCase("3. Exported type/interface edit (invalidates downstream dependents)", async () => {
+    const root = makeTempDir("bpurs_p4_iface_");
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const outClean = path.join(root, "out_clean");
+      writeFiles(proj, makeDiamondProject({ mathExportedRet: "Int", appUsesNewType: false }));
+
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r1.status, 0, "build 1 exit");
+
+      // 3a: Change exported return type of `MathLib.compute` WITHOUT updating `App` -> must fail in `App`!
+      writeFiles(proj, makeDiamondProject({ mathExportedRet: "Record", appUsesNewType: false }));
+      const rFail = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rFail.status, 1, "broken interface edit must fail");
+      assertTrue(
+        rFail.diagJson && rFail.diagJson.errors.some((e) => e.moduleName === "App"),
+        `expected type error in App, got: ${rFail.stdout}`
+      );
+
+      // 3b: Update `App` to consume the new record type -> succeeds & matches clean build byte-for-byte!
+      writeFiles(proj, makeDiamondProject({ mathExportedRet: "Record", appUsesNewType: true }));
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r2.status, 0, "fixed build 2 exit");
+      // MathLib was already partially committed on rFail! So only App & Main need to compile now!
+      assertTrue(!r2.compiledModules.includes("Core"), "Core should remain skipped");
+      assertTrue(!r2.compiledModules.includes("StrLib"), "StrLib should remain skipped");
+      assertTrue(r2.compiledModules.includes("App"), "App must recompile");
+
+      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rc.status, 0, "clean build exit");
+      const nfiles = assertDirsByteEqual(outIncr, outClean, "exported-iface-edit");
+
+      const ans = await importExportVal(outIncr, "Main", "answer");
+      assertEq(ans, 3 + 10 + 2 + 1 + 5, "runtime answer after iface update");
+      return `invalidated App on breaking sig, recovered with [${r2.compiledModules.join(",")}], ${nfiles} files byte-identical`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 4. FFI edit & target switch (`corefn,docs` <-> `js`)
+  await runCase("4. FFI edit & target switch (corefn,docs <-> js)", async () => {
+    const root = makeTempDir("bpurs_p4_ffi_");
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const outCleanJs = path.join(root, "out_clean_js");
+      writeFiles(proj, makeDiamondProject({ ffiAdd: 5 }));
+
+      // 4a: Compile `--codegen corefn,docs`
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs"]);
+      assertEq(r1.status, 0, "corefn,docs build exit");
+      assertTrue(fs.existsSync(path.join(outIncr, "StrLib", "corefn.json")), "corefn.json exists");
+      assertTrue(fs.existsSync(path.join(outIncr, "StrLib", "docs.json")), "docs.json exists");
+      assertTrue(!fs.existsSync(path.join(outIncr, "StrLib", "index.js")), "no index.js under corefn,docs");
+      assertTrue(!fs.existsSync(path.join(outIncr, "StrLib", "foreign.js")), "no foreign.js under corefn,docs");
+
+      // 4b: Edit `StrLib.js` (even with broken CommonJS!) -> ignored under `--codegen corefn,docs`!
+      writeFiles(proj, { "src/StrLib.js": "exports.foreignBias = function(n) { return n + 99; };\n" });
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs"]);
+      assertEq(r2.status, 0, "FFI edit under corefn,docs must succeed");
+      assertEq(r2.compiledModules.length, 0, "FFI edit under corefn,docs must compile 0 modules");
+
+      // 4c: Restore valid ESM `StrLib.js` and switch target to `--codegen js`!
+      writeFiles(proj, { "src/StrLib.js": "export const foreignBias = (n) => (n + 50) | 0;\n" });
+      const r3 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "js"]);
+      assertEq(r3.status, 0, "target switch to js exit");
+      assertTrue(fs.existsSync(path.join(outIncr, "StrLib", "index.js")), "index.js generated on switch");
+      assertTrue(fs.existsSync(path.join(outIncr, "StrLib", "foreign.js")), "foreign.js copied on switch");
+
+      // 4d: Edit `StrLib.js` under `--codegen js` -> ONLY `StrLib` recompiles!
+      writeFiles(proj, { "src/StrLib.js": "export const foreignBias = (n) => (n + 77) | 0;\n" });
+      const r4 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "js"]);
+      assertEq(r4.status, 0, "FFI edit under js exit");
+      assertEq(r4.compiledModules, ["StrLib"], "FFI edit under js must recompile ONLY StrLib");
+
+      const rc = runBpurs(proj, outCleanJs, ["src/**/*.purs"], ["--codegen", "js"]);
+      assertEq(rc.status, 0, "clean js build exit");
+      // Compare all clean js outputs byte-for-byte (ignoring old corefn.json/docs.json left from step 4a)
+      const nfiles = assertDirsByteEqual(outIncr, outCleanJs, "ffi-target-switch", false);
+      const ans = await importExportVal(outIncr, "Main", "answer");
+      assertEq(ans, 3 + 10 + 2 + 1 + 77, "updated FFI runtime answer");
+      return `ignored FFI under corefn,docs, switched cleanly to js, FFI edit compiled ONLY [StrLib], ${nfiles} files byte-identical`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 5. Failed-build partial-commit recovery
+  await runCase("5. Failed-build partial-commit recovery (fix leaf -> compiles ONLY leaf)", async () => {
+    const root = makeTempDir("bpurs_p4_partial_");
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const outClean = path.join(root, "out_clean");
+      const chainFiles = {
+        "src/Base.purs": "module Base where\nforeign import add :: Int -> Int -> Int\ninfixl 6 add as +\nbase :: Int\nbase = 10\n",
+        "src/Base.js": "export const add = (a) => (b) => (a + b) | 0;\n",
+        "src/Mid.purs": "module Mid where\nimport Base (base, (+))\nmid :: Int\nmid = base + 20\n",
+        "src/Upper.purs": "module Upper where\nimport Base ((+))\nimport Mid (mid)\nupper :: Int\nupper = mid + 30\n",
+        "src/Leaf.purs": 'module Leaf where\nimport Upper (upper)\nleaf :: Int\nleaf = "oops_not_int"\n',
+      };
+      writeFiles(proj, chainFiles);
+
+      // Build 1: Leaf fails with type error; Base, Mid, Upper succeed & commit!
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r1.status, 1, "broken leaf build must fail");
+      assertTrue(fs.existsSync(path.join(outIncr, "bpurs-manifest.bin")), "manifest committed on partial build");
+      assertTrue(fs.existsSync(path.join(outIncr, "Base", "module.psmi")), "Base .psmi committed");
+      assertTrue(fs.existsSync(path.join(outIncr, "Mid", "module.psmi")), "Mid .psmi committed");
+      assertTrue(fs.existsSync(path.join(outIncr, "Upper", "module.psmi")), "Upper .psmi committed");
+
+      // Fix Leaf.purs and rebuild -> MUST compile ONLY Leaf!
+      writeFiles(proj, {
+        "src/Leaf.purs": "module Leaf where\nimport Base ((+))\nimport Upper (upper)\nleaf :: Int\nleaf = upper + 40\n",
+      });
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r2.status, 0, "fixed leaf build must succeed");
+      assertEq(r2.compiledModules, ["Leaf"], "partial-commit recovery must compile ONLY Leaf");
+
+      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rc.status, 0, "clean build exit");
+      const nfiles = assertDirsByteEqual(outIncr, outClean, "partial-commit-recovery");
+
+      const val = await importExportVal(outIncr, "Leaf", "leaf");
+      assertEq(val, 100, "leaf runtime value");
+      return `failed build committed [Base,Mid,Upper], fix compiled ONLY [Leaf], ${nfiles} files byte-identical`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 6. Crash-repair corrupted artifact
+  await runCase("6. Crash-repair corrupted artifacts (index.js, module.psmi, corefn.json, manifest)", async () => {
+    const root = makeTempDir("bpurs_p4_repair_");
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const outClean = path.join(root, "out_clean");
+      writeFiles(proj, makeDiamondProject());
+
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r1.status, 0, "initial build exit");
+      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rc.status, 0, "clean build exit");
+
+      // 6a: Corrupt `MathLib/index.js`
+      fs.writeFileSync(path.join(outIncr, "MathLib", "index.js"), "// CORRUPTED\n");
+      const ra = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(ra.status, 0, "repair index.js exit");
+      assertEq(ra.compiledModules, ["MathLib"], "repairing index.js compiles ONLY MathLib");
+      assertDirsByteEqual(outIncr, outClean, "repair-index-js");
+
+      // 6b: Truncate `MathLib/module.psmi`
+      fs.writeFileSync(path.join(outIncr, "MathLib", "module.psmi"), Buffer.from([80, 83, 77, 73, 0]));
+      const rb = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rb.status, 0, "repair module.psmi exit");
+      assertEq(rb.compiledModules, ["MathLib"], "repairing module.psmi compiles ONLY MathLib");
+      assertDirsByteEqual(outIncr, outClean, "repair-psmi");
+
+      // 6c: Delete `App/corefn.json`
+      fs.rmSync(path.join(outIncr, "App", "corefn.json"));
+      const rdel = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rdel.status, 0, "repair missing corefn.json exit");
+      assertEq(rdel.compiledModules, ["App"], "repairing missing corefn.json compiles ONLY App");
+      assertDirsByteEqual(outIncr, outClean, "repair-corefn");
+
+      // 6d: Corrupt `bpurs-manifest.bin`
+      fs.writeFileSync(path.join(outIncr, "bpurs-manifest.bin"), Buffer.from("CORRUPT_MANIFEST_BYTES"));
+      const rman = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rman.status, 0, "recover corrupt manifest exit");
+      assertEq(rman.compiledModules.length, 5, "corrupt manifest rebuilds all 5 modules");
+      const nfiles = assertDirsByteEqual(outIncr, outClean, "repair-manifest");
+      return `repaired index.js, module.psmi, missing corefn.json, and corrupt manifest (${nfiles} files byte-identical)`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 7. Stock `cache-db.json` takeover
+  await runCase("7. Stock cache-db.json takeover invalidation (clean & no-op)", async () => {
+    const root = makeTempDir("bpurs_p4_cachedb_");
+    try {
+      const proj = path.join(root, "proj");
+      const outDir = path.join(root, "out");
+      writeFiles(proj, makeDiamondProject());
+      fs.mkdirSync(outDir, { recursive: true });
+
+      // Plant stock `cache-db.json` before clean build
+      const cacheDbPath = path.join(outDir, "cache-db.json");
+      fs.writeFileSync(cacheDbPath, '{"Main":{"index.js":[12345,"abc"]}}\n');
+      const r1 = runBpurs(proj, outDir, ["src/**/*.purs"], ["--codegen", "js"]);
+      assertEq(r1.status, 0, "clean build over cache-db.json exit");
+      assertTrue(!fs.existsSync(cacheDbPath), "cache-db.json must be removed on clean build");
+
+      // Plant stock `cache-db.json` again before a NO-OP rebuild
+      fs.writeFileSync(cacheDbPath, '{"stale":true}\n');
+      const r2 = runBpurs(proj, outDir, ["src/**/*.purs"], ["--codegen", "js"]);
+      assertEq(r2.status, 0, "no-op build over cache-db.json exit");
+      assertEq(r2.compiledModules.length, 0, "no-op build compiles 0 modules");
+      assertTrue(!fs.existsSync(cacheDbPath), "cache-db.json must be removed even on no-op build");
+      return "cache-db.json removed cleanly on both clean and no-op builds";
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 8. Worker 1 vs N determinism (+ --no-cache)
+  await runCase("8. Worker 1 vs N determinism (--jobs 1 == --jobs 4 == default == --no-cache)", async () => {
+    const root = makeTempDir("bpurs_p4_det_");
+    try {
+      const proj = path.join(root, "proj");
+      const outJ1 = path.join(root, "out_j1");
+      const outJ4 = path.join(root, "out_j4");
+      const outDef = path.join(root, "out_def");
+      writeFiles(proj, makeDiamondProject({ extraMathExport: true }));
+      // Add an extra parallel branch to exercise concurrent scheduling across independent subgraphs.
+      writeFiles(proj, {
+        "src/ExtraA.purs": "module ExtraA where\nimport Core (baseVal, (+))\naVal :: Int\naVal = baseVal + 11\n",
+        "src/ExtraB.purs": "module ExtraB where\nimport Core (baseVal, (+))\nbVal :: Int\nbVal = baseVal + 22\n",
+        "src/ExtraC.purs": "module ExtraC where\nimport Core ((+))\nimport ExtraA (aVal)\nimport ExtraB (bVal)\ncVal :: Int\ncVal = aVal + bVal\n",
+      });
+
+      const r1 = runBpurs(proj, outJ1, ["src/**/*.purs"], ["--jobs", "1", "--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r1.status, 0, "--jobs 1 exit");
+      const r4 = runBpurs(proj, outJ4, ["src/**/*.purs"], ["--jobs", "4", "--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(r4.status, 0, "--jobs 4 exit");
+      const rDef = runBpurs(proj, outDef, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
+      assertEq(rDef.status, 0, "default jobs exit");
+
+      assertEq(r1.stderr, r4.stderr, "--jobs 1 vs --jobs 4 deterministic stderr");
+      assertEq(r1.stderr, rDef.stderr, "--jobs 1 vs default deterministic stderr");
+      const n1 = assertDirsByteEqual(outJ4, outJ1, "jobs4-vs-jobs1");
+      const n2 = assertDirsByteEqual(outDef, outJ1, "default-vs-jobs1");
+
+      // Also verify `--no-cache` rebuilds all modules in an already-populated output dir and stays byte-identical!
+      const rNoCache = runBpurs(
+        proj,
+        outJ4,
+        ["src/**/*.purs"],
+        ["--no-cache", "--jobs", "4", "--codegen", "corefn,docs,js,sourcemaps"]
+      );
+      assertEq(rNoCache.status, 0, "--no-cache exit");
+      assertEq(rNoCache.compiledModules.length, 8, "--no-cache must compile all 8 modules");
+      assertDirsByteEqual(outJ4, outJ1, "nocache-vs-jobs1");
+      return `8 modules, ${n1}/${n2} files (incl. .psmi, sourcemaps, manifest) 100% byte-identical across -j 1 / -j 4 / default / --no-cache`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 9. Randomized incremental edit fuzzer
+  await runCase(`9. Randomized incremental edit fuzzer (seed=${opts.seed}, steps=${opts.fuzzSteps})`, async () => {
+    const root = makeTempDir("bpurs_p4_fuzz_");
+    const rng = makeRng(opts.seed);
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const state = {
+        coreVal: 10,
+        privFactor: 2,
+        mathBodyBonus: 1,
+        mathExportedRet: "Int",
+        appUsesNewType: false,
+        ffiAdd: 5,
+        extraMathExport: false,
+        codegen: "corefn,docs,js,sourcemaps",
+        brokenMain: false,
+      };
+      const codegenChoices = ["js", "js,sourcemaps", "corefn,docs", "corefn,docs,js,sourcemaps"];
+      const jobsChoices = [null, "1", "2", "4"];
+
+      const syncProj = () => {
+        const files = makeDiamondProject(state);
+        if (state.brokenMain) {
+          files["src/Main.purs"] =
+            'module Main (answer) where\nimport App (runApp)\nanswer :: Int\nanswer = "broken_by_fuzzer"\n';
+        }
+        writeFiles(proj, files);
+      };
+
+      syncProj();
+      const initRes = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", state.codegen]);
+      assertEq(initRes.status, 0, "fuzzer initial build");
+
+      let validSteps = 0;
+      let errorSteps = 0;
+      let corruptSteps = 0;
+
+      for (let step = 1; step <= opts.fuzzSteps; step++) {
+        // Guarantee hitting error-injection + recovery & fault-injection even on short runs,
+        // while keeping the remaining steps driven by the seeded PRNG.
+        const action = step === 5 ? 7 : step === 10 ? 8 : Math.floor(rng() * 10);
+        // If previous step injected an error, recover on this step.
+        if (state.brokenMain) {
+          state.brokenMain = false;
+        } else {
+          switch (action) {
+            case 0: // Private helper edit
+              state.privFactor = 1 + Math.floor(rng() * 500);
+              break;
+            case 1: // Exported body-only edit
+              state.mathBodyBonus = 1 + Math.floor(rng() * 500);
+              break;
+            case 2: // Core value edit
+              state.coreVal = 1 + Math.floor(rng() * 200);
+              break;
+            case 3: // Exported interface shape toggle (Int <-> Record) + matching App update
+              if (state.mathExportedRet === "Int") {
+                state.mathExportedRet = "Record";
+                state.appUsesNewType = true;
+              } else {
+                state.mathExportedRet = "Int";
+                state.appUsesNewType = false;
+              }
+              break;
+            case 4: // Toggle extra export in MathLib
+              state.extraMathExport = !state.extraMathExport;
+              break;
+            case 5: // FFI edit
+              state.ffiAdd = 1 + Math.floor(rng() * 300);
+              break;
+            case 6: // Codegen target switch
+              state.codegen = codegenChoices[Math.floor(rng() * codegenChoices.length)];
+              break;
+            case 7: // Injected error in leaf `Main`
+              state.brokenMain = true;
+              break;
+            case 8: {
+              // Corrupt an output artifact or manifest + plant cache-db.json
+              corruptSteps++;
+              const targetPick = Math.floor(rng() * 4);
+              if (targetPick === 0 && fs.existsSync(path.join(outIncr, "MathLib", "index.js"))) {
+                fs.writeFileSync(path.join(outIncr, "MathLib", "index.js"), "/* fuzz corrupt */\n");
+              } else if (targetPick === 1 && fs.existsSync(path.join(outIncr, "Core", "module.psmi"))) {
+                fs.writeFileSync(path.join(outIncr, "Core", "module.psmi"), Buffer.from([1, 2, 3]));
+              } else if (targetPick === 2 && fs.existsSync(path.join(outIncr, "bpurs-manifest.bin"))) {
+                fs.writeFileSync(path.join(outIncr, "bpurs-manifest.bin"), Buffer.from("BAD"));
+              } else {
+                fs.writeFileSync(path.join(outIncr, "cache-db.json"), '{"fuzz":true}\n');
+              }
+              break;
+            }
+            case 9: // Pure no-op step
+              break;
+          }
+        }
+
+        syncProj();
+        const jobsPick = jobsChoices[Math.floor(rng() * jobsChoices.length)];
+        const extra = ["--codegen", state.codegen];
+        if (jobsPick) extra.push("--jobs", jobsPick);
+
+        const rIncr = runBpurs(proj, outIncr, ["src/**/*.purs"], extra);
+        if (state.brokenMain) {
+          errorSteps++;
+          assertEq(rIncr.status, 1, `fuzz step ${step} expected compile error`);
+          continue;
+        }
+
+        validSteps++;
+        assertEq(rIncr.status, 0, `fuzz step ${step} incremental build failed: ${rIncr.stdout} ${rIncr.stderr}`);
+        assertTrue(!fs.existsSync(path.join(outIncr, "cache-db.json")), `fuzz step ${step} cache-db.json must not survive`);
+
+        // Fresh clean reference build for exact byte-for-byte verification!
+        const outClean = path.join(root, `out_clean_${step}`);
+        const rClean = runBpurs(proj, outClean, ["src/**/*.purs"], ["--codegen", state.codegen]);
+        assertEq(rClean.status, 0, `fuzz step ${step} clean build failed`);
+        // Note: when switching from a superset codegen to a subset codegen, previous target files may
+        // remain on disk; `compareAllExact = false` verifies EVERY file produced by clean build matches byte-for-byte!
+        assertDirsByteEqual(outIncr, outClean, `fuzz-step-${step}(codegen=${state.codegen},jobs=${jobsPick || "def"})`, false);
+
+        if (state.codegen.includes("js") || state.codegen.includes("sourcemaps")) {
+          const expectedAns = 3 + state.coreVal + state.privFactor + state.mathBodyBonus + state.ffiAdd;
+          const ans = await importExportVal(outIncr, "Main", "answer");
+          assertEq(ans, expectedAns, `fuzz step ${step} runtime answer`);
+        }
+        fs.rmSync(outClean, { recursive: true, force: true });
+      }
+
+      return `${validSteps} valid steps + ${errorSteps} error-recovery steps + ${corruptSteps} fault-injection steps: 100% byte-identical & runtime-verified`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  const passed = results.filter((r) => r.ok).length;
+  const total = results.length;
+  if (opts.json) {
+    console.log(JSON.stringify({ runtime: runtimeName, compiler: compilerBin, passed, total, results }, null, 2));
+  } else {
+    console.log(`\n==> Incremental Equivalence Summary (${runtimeName}): ${passed}/${total} PASS`);
+  }
+  if (passed !== total) {
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

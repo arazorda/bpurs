@@ -1,0 +1,2065 @@
+--- Bridge between Live Compiler Interfaces (`ModuleExports`, `ModuleInterface`) and
+--- `bpurs_cache` (`.psmi` Sectioned Cache, 6-Fingerprint Model, & Build Manifest).
+---
+--- Key invariants (PLAN.md §4.1, §4.3, §4.5):
+--- - `compact_module_interface` strips ALL unexported private values and ALL internal
+---   expression types/evidence so private/body-only edits produce byte-identical
+---   compacted `ModuleInterface`s, `SemanticSection`s, and `semantic_fp`s (early cutoff!).
+--- - Both in-memory compilation AND `.psmi` lazy decoding produce bit-for-bit identical
+---   compacted `ModuleInterface`s, so `PForeignType` indices and worker outputs match
+---   byte-for-byte between clean vs incremental builds and `-j 1` vs `-j N`.
+--- - Lazy Stage A loading (`load_cached_stage_a_iface`) calls `bpurs_cache.decode_semantic_only`
+---   so `RuntimeAbi` and `OptFacts` sections are NEVER touched during Stage A.
+module bpurs_driver
+
+import std (Ordering)
+import std.bytes (Bytes)
+import std.hash (crc32)
+import std.path (host_flavor, join_in)
+import std.sync (Shared)
+import std.sys (Fs)
+
+import bpurs_base (BigInt, PsStrId, PsStrInterner, SliceRange)
+import bpurs_syntax (FixityAssoc)
+
+import bpurs_resolve (
+  ExportedClass as ResExportedClass,
+  ExportedCtor as ResExportedCtor,
+  ExportedOp as ResExportedOp,
+  ExportedType as ResExportedType,
+  ExportedValue as ResExportedValue,
+  FixityInfo,
+  ModuleExports,
+  NamespaceKind,
+  QualName,
+  ReExportEntry,
+  TypeDeclKind
+)
+
+import bpurs_typecheck (
+  BinderId,
+  BinderVisibility,
+  CompactTypeDesc,
+  DESC_TAG_BOUND_VAR,
+  DESC_TAG_CONSTRAINED,
+  DESC_TAG_FORALL,
+  DESC_TAG_FUN,
+  DESC_TAG_KIND_APP,
+  DESC_TAG_KIND_FUN,
+  DESC_TAG_KIND_PRIM,
+  DESC_TAG_RECORD,
+  DESC_TAG_ROW,
+  DESC_TAG_TYPE_APP,
+  DESC_TAG_TYPE_CON,
+  DESC_TAG_TYPE_HOLE,
+  DESC_TAG_TYPE_INT,
+  DESC_TAG_TYPE_STR,
+  ExportedClass as TcExportedClass,
+  ExportedClassMember,
+  ExportedCtor as TcExportedCtor,
+  ExportedInstance,
+  ExportedSynonym,
+  ExportedTypeDecl,
+  ExportedValue as TcExportedValue,
+  InterfaceArena,
+  InterfaceIx,
+  InterfaceTypeId,
+  ModuleInterface,
+  PromotedBigIntId,
+  PromotedConstraint,
+  PromotedConstraintId,
+  PromotedEvidence,
+  PromotedEvidenceId,
+  PromotedRowEntry,
+  PromotedRowField,
+  PromotedRowId,
+  PromotedRowTail,
+  PromotedStrId,
+  PromotedSynParam,
+  PromotedTypeConRef,
+  PromotedTypeId,
+  PromotedTypeNode
+)
+
+import bpurs_cache (
+  AbiDictLayout,
+  AbiExport,
+  AbiMode as CacheAbiMode,
+  ArtifactConfig,
+  BPURS_COMPILER_VERSION,
+  BuildProfile,
+  CanonicalHasher,
+  CodegenTargets as CacheCodegenTargets,
+  DepSemanticHash,
+  Digest32,
+  Fingerprints6,
+  FrontendFlags,
+  OptBindingFact,
+  OptFactsSection,
+  PSMI_SCHEMA_VERSION,
+  PsmiHeader,
+  PsmiModule,
+  RuntimeAbiSection,
+  SemanticClass,
+  SemanticExport,
+  SemanticFixity,
+  SemanticInstance,
+  SemanticReexport,
+  SemanticSection,
+  decode_semantic_only,
+  default_compiler_id,
+  fingerprint_opt_facts,
+  fingerprint_runtime_abi,
+  fingerprint_semantic,
+  read_psmi_bytes
+)
+
+const IFACE_BLOB_EXPORT_NAME : str = "__bpurs_iface_v1"
+const IFACE_BLOB_KIND_TAG : u8 = 255u8
+const IFACE_BLOB_MAGIC : u32 = 0x31464942u32 -- "BIF1"
+
+-- =============================================================================
+-- Driver <-> Cache Config Conversions
+-- =============================================================================
+
+pub def driver_to_cache_codegen(cg : CodegenTargets) -> CacheCodegenTargets =
+  CacheCodegenTargets {
+    js = cg.js or cg.sourcemaps,
+    sourcemaps = cg.sourcemaps,
+    corefn = cg.corefn,
+    docs = cg.docs
+  }
+
+pub def driver_to_cache_profile(m : BuildMode) -> BuildProfile =
+  case m of
+    .ModeDev     -> .Dev
+    .ModeRelease -> .Release
+
+pub def driver_to_cache_abi(a : AbiMode) -> CacheAbiMode =
+  case a of
+    .AbiCanonical -> .Canonical
+    .AbiTaggedStr -> .TaggedStr
+    .AbiTaggedInt -> .TaggedInt
+
+pub def build_frontend_flags(flags : CommonFlags) -> FrontendFlags =
+  FrontendFlags {
+    strict_exports = flags.strict,
+    preserve_comments = flags.comments,
+    extra_flags = Vec.new()
+  }
+
+pub def build_artifact_config(flags : CommonFlags) -> ArtifactConfig =
+  ArtifactConfig {
+    compiler_version = BPURS_COMPILER_VERSION,
+    schema_version = PSMI_SCHEMA_VERSION,
+    profile = driver_to_cache_profile(flags.mode),
+    abi_mode = driver_to_cache_abi(flags.abi),
+    fast_and_loose = flags.fast_and_loose,
+    targets = driver_to_cache_codegen(flags.codegen),
+    directives = Vec.new(),
+    emit_comments = flags.comments,
+    no_prefix = flags.no_prefix
+  }
+
+pub def canonical_module_id(module_name : view str) -> u32 =
+  crc32(module_name)
+
+-- =============================================================================
+-- Canonical Export-Only Interface Compaction (Early Cutoff Foundation)
+-- =============================================================================
+
+--- Compacted `ModuleInterface` plus parallel ordered `PsString` pools for lossless serialization.
+pub record CompactedInterface
+  pub iface    : ModuleInterface
+  pub ps_utf8  : Vec str
+  pub ps_utf16 : Vec (Vec u16)
+
+record CompactBuilder
+  out : InterfaceArena
+  ps_utf8 : Vec str
+  ps_utf16 : Vec (Vec u16)
+  ty_memo : Vec u32
+  row_memo : Vec u32
+  con_memo : Vec u32
+  ev_memo : Vec u32
+  -- Local type names referenced by reachable exported types (for pulling in needed unexported data decls)
+  ref_local_types : Vec str
+
+def CompactBuilder.new(src_arena : InterfaceArena) -> CompactBuilder =
+  let ty_m : Vec u32 = Vec.with_capacity(src_arena.types.len())
+  let i : u64 = 0
+  while i < src_arena.types.len()
+    ty_m.push(0u32)
+    i += 1
+  let row_m : Vec u32 = Vec.with_capacity(src_arena.rows.len())
+  let ri : u64 = 0
+  while ri < src_arena.rows.len()
+    row_m.push(0u32)
+    ri += 1
+  let con_m : Vec u32 = Vec.with_capacity(src_arena.constraints.len())
+  let ci : u64 = 0
+  while ci < src_arena.constraints.len()
+    con_m.push(0u32)
+    ci += 1
+  let ev_m : Vec u32 = Vec.with_capacity(src_arena.evidence.len())
+  let ei : u64 = 0
+  while ei < src_arena.evidence.len()
+    ev_m.push(0u32)
+    ei += 1
+  let dep_mods : Vec str = Vec.with_capacity(src_arena.dep_modules.len())
+  for dm in src_arena.dep_modules
+    dep_mods.push(dm.clone())
+  let arena = InterfaceArena.empty()
+  arena.dep_modules = move dep_mods
+  CompactBuilder {
+    out = move arena,
+    ps_utf8 = Vec.new(),
+    ps_utf16 = Vec.new(),
+    ty_memo = move ty_m,
+    row_memo = move row_m,
+    con_memo = move con_m,
+    ev_memo = move ev_m,
+    ref_local_types = Vec.new()
+  }
+
+def CompactBuilder.intern_str(mut self : CompactBuilder, s : view str) -> PromotedStrId =
+  let i : u64 = 0
+  let n = self.out.strings.len()
+  while i < n
+    if self.out.strings[i] == s then return PromotedStrId(i.to_u32())
+    i += 1
+  self.out.strings.push(s.to_owned())
+  PromotedStrId(n.to_u32())
+
+def CompactBuilder.copy_str(mut self : CompactBuilder, src : InterfaceArena, ix : PromotedStrId) -> PromotedStrId =
+  let raw = ix.raw.to_u64()
+  let text : view str = if raw < src.strings.len() then src.strings[raw] else ""
+  self.intern_str(text)
+
+def CompactBuilder.note_local_type_ref(mut self : CompactBuilder, name : view str) =
+  for existing in self.ref_local_types
+    if existing == name then return ()
+  self.ref_local_types.push(name.to_owned())
+
+def CompactBuilder.copy_ps_str(mut self : CompactBuilder, src : InterfaceArena, pid : PsStrId) -> PsStrId =
+  if pid.is_utf16_slow() then
+    let units = src.ps_strings.to_utf16_vec(pid)
+    let new_id = case try self.out.ps_strings.intern_utf16(units.view_of()) of
+      .Ok(id) -> id
+      .Err(_) -> PsStrId(0u32)
+    let slot = (new_id.raw & 0x7FFFFFFFu32).to_u64()
+    if new_id.is_utf16_slow() and slot == self.ps_utf16.len() then
+      self.ps_utf16.push(move units)
+    new_id
+  else
+    let s : str = case src.ps_strings.as_utf8(pid) of
+      .Some(v) -> v.to_owned()
+      .None    -> ""
+    let new_id = case try self.out.ps_strings.intern_utf8(s) of
+      .Ok(id) -> id
+      .Err(_) -> PsStrId(0u32)
+    let slot = new_id.raw.to_u64()
+    if not new_id.is_utf16_slow() and slot == self.ps_utf8.len() then
+      self.ps_utf8.push(move s)
+    new_id
+
+def CompactBuilder.copy_con_ref(mut self : CompactBuilder, src : InterfaceArena, con : PromotedTypeConRef) -> PromotedTypeConRef =
+  case con of
+    .PLocalCon { name_ix } ->
+      let raw = name_ix.raw.to_u64()
+      if raw < src.strings.len() then
+        self.note_local_type_ref(src.strings[raw])
+      .PLocalCon { name_ix = self.copy_str(src, name_ix) }
+    .PForeignType { iface, ty } ->
+      .PForeignType { iface, ty }
+
+@overflow(wrap)
+def compact_sym_hash32(out : InterfaceArena, idx : PromotedStrId) -> u32 =
+  let i = idx.raw.to_u64()
+  if i < out.strings.len() then
+    (bpurs_base.hash_str_canonical(out.strings[i]) & 0xFFFFFFFFu64).to_u32()
+  else
+    0u32
+
+def rebuild_compact_desc(out : InterfaceArena, node : PromotedTypeNode) -> CompactTypeDesc =
+  case node of
+    .PBoundVar { id, name_ix, kind, visibility } ->
+      CompactTypeDesc {
+        tag = DESC_TAG_BOUND_VAR,
+        flags = if visibility == .Visible then 1u8 else 0u8,
+        arity = 0u16,
+        name_hash = compact_sym_hash32(out, name_ix),
+        payload_a = id.raw,
+        payload_b = kind.raw
+      }
+    .PTypeApp { func, arg } ->
+      CompactTypeDesc { tag = DESC_TAG_TYPE_APP, flags = 0u8, arity = 2u16, name_hash = 0u32, payload_a = func.raw, payload_b = arg.raw }
+    .PKindApp { func, kind_arg } ->
+      CompactTypeDesc { tag = DESC_TAG_KIND_APP, flags = 1u8, arity = 2u16, name_hash = 0u32, payload_a = func.raw, payload_b = kind_arg.raw }
+    .PTypeCon { con, kind } ->
+      case con of
+        .PLocalCon { name_ix } ->
+          CompactTypeDesc { tag = DESC_TAG_TYPE_CON, flags = 0u8, arity = 0u16, name_hash = compact_sym_hash32(out, name_ix), payload_a = name_ix.raw, payload_b = kind.raw }
+        .PForeignType { iface, ty } ->
+          CompactTypeDesc { tag = DESC_TAG_TYPE_CON, flags = 1u8, arity = 0u16, name_hash = iface.raw, payload_a = ty.raw, payload_b = kind.raw }
+    .PForall { name_ix, kind, visibility, body, .. } ->
+      CompactTypeDesc {
+        tag = DESC_TAG_FORALL,
+        flags = if visibility == .Visible then 1u8 else 0u8,
+        arity = 1u16,
+        name_hash = compact_sym_hash32(out, name_ix),
+        payload_a = kind.raw,
+        payload_b = body.raw
+      }
+    .PConstrained { constraint, body } ->
+      CompactTypeDesc { tag = DESC_TAG_CONSTRAINED, flags = 0u8, arity = 1u16, name_hash = 0u32, payload_a = constraint.raw, payload_b = body.raw }
+    .PFun { dom, cod } ->
+      CompactTypeDesc { tag = DESC_TAG_FUN, flags = 0u8, arity = 2u16, name_hash = 0u32, payload_a = dom.raw, payload_b = cod.raw }
+    .PRow { row_id } ->
+      CompactTypeDesc { tag = DESC_TAG_ROW, flags = 0u8, arity = 0u16, name_hash = 0u32, payload_a = row_id.raw, payload_b = 0u32 }
+    .PRecord { row_id } ->
+      CompactTypeDesc { tag = DESC_TAG_RECORD, flags = 0u8, arity = 0u16, name_hash = 0u32, payload_a = row_id.raw, payload_b = 0u32 }
+    .PTypeLevelString { str_id } ->
+      CompactTypeDesc { tag = DESC_TAG_TYPE_STR, flags = if str_id.is_utf16_slow() then 1u8 else 0u8, arity = 0u16, name_hash = 0u32, payload_a = str_id.raw, payload_b = 0u32 }
+    .PTypeLevelInt { int_id } ->
+      CompactTypeDesc { tag = DESC_TAG_TYPE_INT, flags = 0u8, arity = 0u16, name_hash = 0u32, payload_a = int_id.raw, payload_b = 0u32 }
+    .PTypeHole { name_ix, kind } ->
+      CompactTypeDesc { tag = DESC_TAG_TYPE_HOLE, flags = 0u8, arity = 0u16, name_hash = compact_sym_hash32(out, name_ix), payload_a = name_ix.raw, payload_b = kind.raw }
+    .PKindType ->
+      CompactTypeDesc { tag = DESC_TAG_KIND_PRIM, flags = 0u8, arity = 0u16, name_hash = 0u32, payload_a = 0u32, payload_b = 0u32 }
+    .PKindRow ->
+      CompactTypeDesc { tag = DESC_TAG_KIND_PRIM, flags = 1u8, arity = 0u16, name_hash = 0u32, payload_a = 1u32, payload_b = 0u32 }
+    .PKindSymbol ->
+      CompactTypeDesc { tag = DESC_TAG_KIND_PRIM, flags = 2u8, arity = 0u16, name_hash = 0u32, payload_a = 2u32, payload_b = 0u32 }
+    .PKindInt ->
+      CompactTypeDesc { tag = DESC_TAG_KIND_PRIM, flags = 3u8, arity = 0u16, name_hash = 0u32, payload_a = 3u32, payload_b = 0u32 }
+    .PKindConstraint ->
+      CompactTypeDesc { tag = DESC_TAG_KIND_PRIM, flags = 4u8, arity = 0u16, name_hash = 0u32, payload_a = 4u32, payload_b = 0u32 }
+    .PKindFun { dom, cod } ->
+      CompactTypeDesc { tag = DESC_TAG_KIND_FUN, flags = 0u8, arity = 2u16, name_hash = 0u32, payload_a = dom.raw, payload_b = cod.raw }
+
+def CompactBuilder.push_type(mut self : CompactBuilder, node : PromotedTypeNode) -> PromotedTypeId =
+  let id = PromotedTypeId(self.out.types.len().to_u32())
+  let desc = rebuild_compact_desc(self.out, node)
+  self.out.types.push(node)
+  self.out.type_descs.push(desc)
+  id
+
+def CompactBuilder.copy_evidence(mut self : CompactBuilder, src : InterfaceArena, eid : PromotedEvidenceId, depth : u32) -> PromotedEvidenceId =
+  let idx = eid.raw.to_u64()
+  if idx >= src.evidence.len() or depth >= 256u32 then
+    let id = PromotedEvidenceId(self.out.evidence.len().to_u32())
+    self.out.evidence.push(.PEvVar { id = 0u32, name_ix = self.intern_str("dict") })
+    return id
+  if self.ev_memo[idx] != 0u32 then
+    return PromotedEvidenceId(self.ev_memo[idx] - 1u32)
+  let ev = src.evidence[idx]
+  let new_ev : PromotedEvidence = case ev of
+    .PEvVar { id, name_ix } ->
+      .PEvVar { id, name_ix = self.copy_str(src, name_ix) }
+    .PEvDict { class_con, instance_name_ix, args } ->
+      let pcon = self.copy_con_ref(src, class_con)
+      let iname = self.copy_str(src, instance_name_ix)
+      let tmp : Vec PromotedEvidenceId = Vec.with_capacity(args.len.to_u64())
+      let i : u32 = 0u32
+      while i < args.len
+        tmp.push(self.copy_evidence(src, src.ev_pool[args.start.to_u64() + i.to_u64()], depth + 1u32))
+        i += 1u32
+      let start = self.out.ev_pool.len().to_u32()
+      for a in tmp
+        self.out.ev_pool.push(a)
+      .PEvDict { class_con = pcon, instance_name_ix = iname, args = SliceRange { start, len = args.len } }
+    .PEvApp { func, arg } ->
+      let pf = self.copy_evidence(src, func, depth + 1u32)
+      let pa = self.copy_evidence(src, arg, depth + 1u32)
+      .PEvApp { func = pf, arg = pa }
+    .PEvSuperclass { dict, superclass_con, index } ->
+      let pd = self.copy_evidence(src, dict, depth + 1u32)
+      let ps = self.copy_con_ref(src, superclass_con)
+      .PEvSuperclass { dict = pd, superclass_con = ps, index }
+  let new_id = PromotedEvidenceId(self.out.evidence.len().to_u32())
+  self.out.evidence.push(new_ev)
+  self.ev_memo[idx] = new_id.raw + 1u32
+  new_id
+
+def CompactBuilder.copy_constraint(mut self : CompactBuilder, src : InterfaceArena, cid : PromotedConstraintId, depth : u32) -> PromotedConstraintId =
+  let idx = cid.raw.to_u64()
+  if idx >= src.constraints.len() or depth >= 256u32 then
+    return PromotedConstraintId(0u32)
+  if self.con_memo[idx] != 0u32 then
+    return PromotedConstraintId(self.con_memo[idx] - 1u32)
+  let c = src.constraints[idx]
+  let pcon = self.copy_con_ref(src, c.class_con)
+  let tmp_k : Vec PromotedTypeId = Vec.with_capacity(c.kind_args.len.to_u64())
+  let ki : u32 = 0u32
+  while ki < c.kind_args.len
+    tmp_k.push(self.copy_type(src, src.type_pool[c.kind_args.start.to_u64() + ki.to_u64()], depth + 1u32))
+    ki += 1u32
+  let k_start = self.out.type_pool.len().to_u32()
+  for k in tmp_k
+    self.out.type_pool.push(k)
+  let tmp_a : Vec PromotedTypeId = Vec.with_capacity(c.args.len.to_u64())
+  let ai : u32 = 0u32
+  while ai < c.args.len
+    tmp_a.push(self.copy_type(src, src.type_pool[c.args.start.to_u64() + ai.to_u64()], depth + 1u32))
+    ai += 1u32
+  let a_start = self.out.type_pool.len().to_u32()
+  for a in tmp_a
+    self.out.type_pool.push(a)
+  let pev = self.copy_evidence(src, c.evidence, depth + 1u32)
+  let new_id = PromotedConstraintId(self.out.constraints.len().to_u32())
+  self.out.constraints.push(PromotedConstraint {
+    class_con = pcon,
+    kind_args = SliceRange { start = k_start, len = c.kind_args.len },
+    args = SliceRange { start = a_start, len = c.args.len },
+    evidence = pev
+  })
+  self.con_memo[idx] = new_id.raw + 1u32
+  new_id
+
+def CompactBuilder.copy_row(mut self : CompactBuilder, src : InterfaceArena, rid : PromotedRowId, depth : u32) -> PromotedRowId =
+  let idx = rid.raw.to_u64()
+  if idx >= src.rows.len() or depth >= 256u32 then
+    return PromotedRowId(0u32)
+  if self.row_memo[idx] != 0u32 then
+    return PromotedRowId(self.row_memo[idx] - 1u32)
+  let r = src.rows[idx]
+  let pkind = self.copy_type(src, r.kind, depth + 1u32)
+  let tmp_f : Vec PromotedRowField = Vec.with_capacity(r.fields.len.to_u64())
+  let fi : u32 = 0u32
+  while fi < r.fields.len
+    let f = src.row_fields[r.fields.start.to_u64() + fi.to_u64()]
+    tmp_f.push(PromotedRowField {
+      label = self.copy_ps_str(src, f.label),
+      ty = self.copy_type(src, f.ty, depth + 1u32)
+    })
+    fi += 1u32
+  let f_start = self.out.row_fields.len().to_u32()
+  for f in tmp_f
+    self.out.row_fields.push(f)
+  let ptail : PromotedRowTail = case r.tail of
+    .PClosed        -> .PClosed
+    .POpen { tail } -> .POpen { tail = self.copy_type(src, tail, depth + 1u32) }
+  let new_id = PromotedRowId(self.out.rows.len().to_u32())
+  self.out.rows.push(PromotedRowEntry {
+    kind = pkind,
+    fields = SliceRange { start = f_start, len = r.fields.len },
+    tail = ptail
+  })
+  self.row_memo[idx] = new_id.raw + 1u32
+  new_id
+
+def CompactBuilder.copy_type(mut self : CompactBuilder, src : InterfaceArena, tid : PromotedTypeId, depth : u32) -> PromotedTypeId =
+  let idx = tid.raw.to_u64()
+  if idx >= src.types.len() or depth >= 256u32 then
+    return self.push_type(.PKindType)
+  if self.ty_memo[idx] != 0u32 then
+    return PromotedTypeId(self.ty_memo[idx] - 1u32)
+  let node = src.types[idx]
+  let new_node : PromotedTypeNode = case node of
+    .PBoundVar { id, name_ix, kind, visibility } ->
+      .PBoundVar {
+        id,
+        name_ix = self.copy_str(src, name_ix),
+        kind = self.copy_type(src, kind, depth + 1u32),
+        visibility
+      }
+    .PTypeApp { func, arg } ->
+      .PTypeApp {
+        func = self.copy_type(src, func, depth + 1u32),
+        arg = self.copy_type(src, arg, depth + 1u32)
+      }
+    .PKindApp { func, kind_arg } ->
+      .PKindApp {
+        func = self.copy_type(src, func, depth + 1u32),
+        kind_arg = self.copy_type(src, kind_arg, depth + 1u32)
+      }
+    .PTypeCon { con, kind } ->
+      .PTypeCon {
+        con = self.copy_con_ref(src, con),
+        kind = self.copy_type(src, kind, depth + 1u32)
+      }
+    .PForall { binder, name_ix, kind, visibility, body } ->
+      .PForall {
+        binder,
+        name_ix = self.copy_str(src, name_ix),
+        kind = self.copy_type(src, kind, depth + 1u32),
+        visibility,
+        body = self.copy_type(src, body, depth + 1u32)
+      }
+    .PConstrained { constraint, body } ->
+      .PConstrained {
+        constraint = self.copy_constraint(src, constraint, depth + 1u32),
+        body = self.copy_type(src, body, depth + 1u32)
+      }
+    .PFun { dom, cod } ->
+      .PFun {
+        dom = self.copy_type(src, dom, depth + 1u32),
+        cod = self.copy_type(src, cod, depth + 1u32)
+      }
+    .PRow { row_id } ->
+      .PRow { row_id = self.copy_row(src, row_id, depth + 1u32) }
+    .PRecord { row_id } ->
+      .PRecord { row_id = self.copy_row(src, row_id, depth + 1u32) }
+    .PTypeLevelString { str_id } ->
+      .PTypeLevelString { str_id = self.copy_ps_str(src, str_id) }
+    .PTypeLevelInt { int_id } ->
+      let v = if int_id.raw.to_u64() < src.type_ints.len() then
+        src.type_ints[int_id.raw.to_u64()].clone()
+      else
+        BigInt.zero()
+      let new_iid = PromotedBigIntId(self.out.type_ints.len().to_u32())
+      self.out.type_ints.push(move v)
+      .PTypeLevelInt { int_id = new_iid }
+    .PTypeHole { name_ix, kind } ->
+      .PTypeHole {
+        name_ix = self.copy_str(src, name_ix),
+        kind = self.copy_type(src, kind, depth + 1u32)
+      }
+    .PKindType       -> .PKindType
+    .PKindRow        -> .PKindRow
+    .PKindSymbol     -> .PKindSymbol
+    .PKindInt        -> .PKindInt
+    .PKindConstraint -> .PKindConstraint
+    .PKindFun { dom, cod } ->
+      .PKindFun {
+        dom = self.copy_type(src, dom, depth + 1u32),
+        cod = self.copy_type(src, cod, depth + 1u32)
+      }
+  let new_id = self.push_type(new_node)
+  self.ty_memo[idx] = new_id.raw + 1u32
+  new_id
+
+def is_local_value_exported(exports : ModuleExports, name : view str) -> bool =
+  for v in exports.values
+    if v.origin.module_name == exports.module_name and v.origin.name == name then
+      return true
+  false
+
+def is_local_type_exported(exports : ModuleExports, name : view str) -> bool =
+  for t in exports.types
+    if t.origin.module_name == exports.module_name and t.origin.name == name then
+      return true
+  false
+
+def is_local_class_exported(exports : ModuleExports, name : view str) -> bool =
+  for c in exports.classes
+    if c.origin.module_name == exports.module_name and c.origin.name == name then
+      return true
+  false
+
+def vec_contains_str(xs : Vec str, s : view str) -> bool =
+  for x in xs
+    if x == s then return true
+  false
+
+--- Compact a raw `ModuleInterface` (which includes private values and internal expression
+--- types) into a strictly canonical, export-only `CompactedInterface`.
+--- Private helper edits and body-only edits leave the output 100% byte-identical!
+pub def compact_module_interface(raw : ModuleInterface, exports : ModuleExports) -> CompactedInterface =
+  let src = raw.arena
+  let b = CompactBuilder.new(src)
+
+  -- 1. Exported values (sorted canonically by name, excluding unexported private helpers).
+  let val_indices : Vec u64 = Vec.new()
+  let vi : u64 = 0
+  while vi < src.values.len()
+    let v = src.values[vi]
+    let vname = src.strings[v.name_ix.raw.to_u64()]
+    if is_local_value_exported(exports, vname) then
+      val_indices.push(vi)
+    vi += 1
+  val_indices.sort_by \(a, c : u64) : Ordering ->
+    src.strings[src.values[a].name_ix.raw.to_u64()].cmp(src.strings[src.values[c].name_ix.raw.to_u64()])
+  for idx in val_indices
+    let v = src.values[idx]
+    let nix = b.copy_str(src, v.name_ix)
+    let ps = b.copy_type(src, v.scheme, 0u32)
+    let pev : Option PromotedEvidenceId = case v.evidence of
+      .None      -> .None
+      .Some(eid) -> .Some(b.copy_evidence(src, eid, 0u32))
+    b.out.values.push(TcExportedValue { name_ix = nix, scheme = ps, evidence = pev })
+
+  -- 2. Exported synonyms (sorted canonically by name).
+  let syn_indices : Vec u64 = Vec.new()
+  let si : u64 = 0
+  while si < src.synonyms.len()
+    let syn = src.synonyms[si]
+    let sname = src.strings[syn.name_ix.raw.to_u64()]
+    if is_local_type_exported(exports, sname) then
+      syn_indices.push(si)
+    si += 1
+  syn_indices.sort_by \(a, c : u64) : Ordering ->
+    src.strings[src.synonyms[a].name_ix.raw.to_u64()].cmp(src.strings[src.synonyms[c].name_ix.raw.to_u64()])
+  for idx in syn_indices
+    let syn = src.synonyms[idx]
+    let nix = b.copy_str(src, syn.name_ix)
+    let tmp_p : Vec PromotedSynParam = Vec.with_capacity(syn.params.len.to_u64())
+    let pi : u32 = 0u32
+    while pi < syn.params.len
+      let p = src.syn_param_pool[syn.params.start.to_u64() + pi.to_u64()]
+      tmp_p.push(PromotedSynParam {
+        binder = p.binder,
+        name_ix = b.copy_str(src, p.name_ix),
+        kind = b.copy_type(src, p.kind, 0u32)
+      })
+      pi += 1u32
+    let p_start = b.out.syn_param_pool.len().to_u32()
+    for p in tmp_p
+      b.out.syn_param_pool.push(p)
+    let pbody = b.copy_type(src, syn.body, 0u32)
+    b.out.synonyms.push(ExportedSynonym {
+      name_ix = nix,
+      params = SliceRange { start = p_start, len = syn.params.len },
+      body = pbody
+    })
+
+  -- 3. Exported typeclasses (sorted canonically by name).
+  let cls_indices : Vec u64 = Vec.new()
+  let cli : u64 = 0
+  while cli < src.classes.len()
+    let cl = src.classes[cli]
+    let cname = src.strings[cl.name_ix.raw.to_u64()]
+    if is_local_class_exported(exports, cname) or vec_contains_str(b.ref_local_types, cname) then
+      cls_indices.push(cli)
+    cli += 1
+  cls_indices.sort_by \(a, c : u64) : Ordering ->
+    src.strings[src.classes[a].name_ix.raw.to_u64()].cmp(src.strings[src.classes[c].name_ix.raw.to_u64()])
+  for idx in cls_indices
+    let cl = src.classes[idx]
+    let nix = b.copy_str(src, cl.name_ix)
+    let tmp_tp : Vec PromotedSynParam = Vec.with_capacity(cl.type_params.len.to_u64())
+    let tpi : u32 = 0u32
+    while tpi < cl.type_params.len
+      let p = src.syn_param_pool[cl.type_params.start.to_u64() + tpi.to_u64()]
+      tmp_tp.push(PromotedSynParam {
+        binder = p.binder,
+        name_ix = b.copy_str(src, p.name_ix),
+        kind = b.copy_type(src, p.kind, 0u32)
+      })
+      tpi += 1u32
+    let tp_start = b.out.syn_param_pool.len().to_u32()
+    for p in tmp_tp
+      b.out.syn_param_pool.push(p)
+
+    let cls_con_pid = if idx < src.class_nodes.len() then
+      b.copy_type(src, src.class_nodes[idx], 0u32)
+    else
+      b.push_type(.PTypeCon { con = .PLocalCon { name_ix = nix }, kind = b.push_type(.PKindConstraint) })
+
+    -- Copy class superclasses contiguously in `b.out.constraints` (matching `iface.mbl` invariant!).
+    let tmp_sc : Vec PromotedConstraint = Vec.with_capacity(cl.superclasses.len.to_u64())
+    let sci : u32 = 0u32
+    while sci < cl.superclasses.len
+      let sc_id = PromotedConstraintId(cl.superclasses.start + sci)
+      let copied_id = b.copy_constraint(src, sc_id, 0u32)
+      tmp_sc.push(b.out.constraints[copied_id.raw.to_u64()])
+      sci += 1u32
+    let sc_start = b.out.constraints.len().to_u32()
+    for sc in tmp_sc
+      b.out.constraints.push(sc)
+
+    let tmp_m : Vec ExportedClassMember = Vec.with_capacity(cl.members.len.to_u64())
+    let mi : u32 = 0u32
+    while mi < cl.members.len
+      let m = src.class_members[cl.members.start.to_u64() + mi.to_u64()]
+      tmp_m.push(ExportedClassMember {
+        name_ix = b.copy_str(src, m.name_ix),
+        ty = b.copy_type(src, m.ty, 0u32)
+      })
+      mi += 1u32
+    let m_start = b.out.class_members.len().to_u32()
+    for m in tmp_m
+      b.out.class_members.push(m)
+
+    b.out.classes.push(TcExportedClass {
+      name_ix = nix,
+      type_params = SliceRange { start = tp_start, len = cl.type_params.len },
+      superclasses = SliceRange { start = sc_start, len = cl.superclasses.len },
+      members = SliceRange { start = m_start, len = cl.members.len }
+    })
+    b.out.class_nodes.push(cls_con_pid)
+
+  -- 4. All instances (PureScript instances are globally visible across modules; sort canonically by name).
+  let inst_indices : Vec u64 = Vec.with_capacity(src.instances.len())
+  let ii : u64 = 0
+  while ii < src.instances.len()
+    inst_indices.push(ii)
+    ii += 1
+  inst_indices.sort_by \(a, c : u64) : Ordering ->
+    src.strings[src.instances[a].name_ix.raw.to_u64()].cmp(src.strings[src.instances[c].name_ix.raw.to_u64()])
+  for idx in inst_indices
+    let inst = src.instances[idx]
+    let nix = b.copy_str(src, inst.name_ix)
+    let pcon = b.copy_con_ref(src, inst.class_con)
+    let tmp_k : Vec PromotedTypeId = Vec.with_capacity(inst.kind_args.len.to_u64())
+    let ki : u32 = 0u32
+    while ki < inst.kind_args.len
+      tmp_k.push(b.copy_type(src, src.type_pool[inst.kind_args.start.to_u64() + ki.to_u64()], 0u32))
+      ki += 1u32
+    let k_start = b.out.type_pool.len().to_u32()
+    for k in tmp_k
+      b.out.type_pool.push(k)
+    let tmp_a : Vec PromotedTypeId = Vec.with_capacity(inst.args.len.to_u64())
+    let ai : u32 = 0u32
+    while ai < inst.args.len
+      tmp_a.push(b.copy_type(src, src.type_pool[inst.args.start.to_u64() + ai.to_u64()], 0u32))
+      ai += 1u32
+    let a_start = b.out.type_pool.len().to_u32()
+    for a in tmp_a
+      b.out.type_pool.push(a)
+
+    let ic_start = b.out.constraint_pool.len().to_u32()
+    let ic_len : u32 = 0u32
+    if idx < src.instance_constraints.len() then
+      let icr = src.instance_constraints[idx]
+      let tmp_c : Vec PromotedConstraintId = Vec.with_capacity(icr.len.to_u64())
+      let ci : u32 = 0u32
+      while ci < icr.len
+        let orig_c = src.constraint_pool[icr.start.to_u64() + ci.to_u64()]
+        tmp_c.push(b.copy_constraint(src, orig_c, 0u32))
+        ci += 1u32
+      for c in tmp_c
+        b.out.constraint_pool.push(c)
+      ic_len = icr.len
+    b.out.instance_constraints.push(SliceRange { start = ic_start, len = ic_len })
+
+    let pev = b.copy_evidence(src, inst.evidence, 0u32)
+    b.out.instances.push(ExportedInstance {
+      name_ix = nix,
+      class_con = pcon,
+      kind_args = SliceRange { start = k_start, len = inst.kind_args.len },
+      args = SliceRange { start = a_start, len = inst.args.len },
+      evidence = pev
+    })
+
+  -- 5. Exported + reachable `type_decls` (fixpoint so any private type referenced by an exported
+  --    type/value/instance is also preserved, while unreferenced private data decls are stripped!).
+  let td_included : Vec bool = Vec.with_capacity(src.type_decls.len())
+  let tdi : u64 = 0
+  while tdi < src.type_decls.len()
+    let tname = src.strings[src.type_decls[tdi].name_ix.raw.to_u64()]
+    td_included.push(is_local_type_exported(exports, tname) or vec_contains_str(b.ref_local_types, tname))
+    tdi += 1
+  let td_emitted : Vec bool = Vec.with_capacity(src.type_decls.len())
+  let tdi2 : u64 = 0
+  while tdi2 < src.type_decls.len()
+    td_emitted.push(false)
+    tdi2 += 1
+
+  -- Collect indices in canonical alphabetical order per fixpoint pass.
+  let td_order : Vec u64 = Vec.with_capacity(src.type_decls.len())
+  let tdi3 : u64 = 0
+  while tdi3 < src.type_decls.len()
+    td_order.push(tdi3)
+    tdi3 += 1
+  td_order.sort_by \(a, c : u64) : Ordering ->
+    src.strings[src.type_decls[a].name_ix.raw.to_u64()].cmp(src.strings[src.type_decls[c].name_ix.raw.to_u64()])
+
+  loop td_fixpoint() =
+    let progress = false
+    for idx in td_order
+      if not td_emitted[idx] then
+        let tname = src.strings[src.type_decls[idx].name_ix.raw.to_u64()]
+        if td_included[idx] or vec_contains_str(b.ref_local_types, tname) then
+          td_emitted[idx] = true
+          progress = true
+          let td = src.type_decls[idx]
+          let nix = b.copy_str(src, td.name_ix)
+          let pk = b.copy_type(src, td.kind, 0u32)
+          let con_pid = if idx < src.type_decl_nodes.len() then
+            b.copy_type(src, src.type_decl_nodes[idx], 0u32)
+          else
+            b.push_type(.PTypeCon { con = .PLocalCon { name_ix = nix }, kind = pk })
+          let tmp_ctors : Vec TcExportedCtor = Vec.with_capacity(td.ctors.len.to_u64())
+          let ci : u32 = 0u32
+          while ci < td.ctors.len
+            let c = src.ctors[td.ctors.start.to_u64() + ci.to_u64()]
+            tmp_ctors.push(TcExportedCtor {
+              name_ix = b.copy_str(src, c.name_ix),
+              ty = b.copy_type(src, c.ty, 0u32),
+              arity = c.arity,
+              is_newtype = c.is_newtype
+            })
+            ci += 1u32
+          let c_start = b.out.ctors.len().to_u32()
+          for c in tmp_ctors
+            b.out.ctors.push(c)
+          b.out.type_decls.push(ExportedTypeDecl {
+            name_ix = nix,
+            kind = pk,
+            ctors = SliceRange { start = c_start, len = td.ctors.len }
+          })
+          b.out.type_decl_nodes.push(con_pid)
+    if progress then td_fixpoint()
+
+  CompactedInterface {
+    iface = ModuleInterface {
+      module_name = raw.module_name.clone(),
+      module_id = canonical_module_id(raw.module_name),
+      arena = move b.out
+    },
+    ps_utf8 = move b.ps_utf8,
+    ps_utf16 = move b.ps_utf16
+  }
+
+-- =============================================================================
+-- Lossless Deterministic Little-Endian Binary Codec for `(ModuleExports, CompactedInterface)`
+-- =============================================================================
+
+def w_u8(mut out : Bytes, v : u8) = out.push_byte(v)
+
+def w_bool(mut out : Bytes, v : bool) = out.push_byte(if v then 1u8 else 0u8)
+
+def w_u16(mut out : Bytes, v : u16) = out.push_u16_le(v)
+
+def w_u32(mut out : Bytes, v : u32) = out.push_u32_le(v)
+
+def w_u64(mut out : Bytes, v : u64) = out.push_u64_le(v)
+
+def w_i64(mut out : Bytes, v : i64) = out.push_u64_le(v.to_u64())
+
+def w_str(mut out : Bytes, s : view str) =
+  w_u32(mut out, s.len().to_u32())
+  out.push_str(s)
+
+def w_str_vec(mut out : Bytes, xs : Vec str) =
+  w_u32(mut out, xs.len().to_u32())
+  for s in xs
+    w_str(mut out, s)
+
+def w_slice_range(mut out : Bytes, sr : SliceRange) =
+  w_u32(mut out, sr.start)
+  w_u32(mut out, sr.len)
+
+def w_qual(mut out : Bytes, q : QualName) =
+  w_str(mut out, q.module_name)
+  w_str(mut out, q.name)
+
+def w_con_ref(mut out : Bytes, con : PromotedTypeConRef) =
+  case con of
+    .PLocalCon { name_ix } ->
+      w_u8(mut out, 0u8)
+      w_u32(mut out, name_ix.raw)
+    .PForeignType { iface, ty } ->
+      w_u8(mut out, 1u8)
+      w_u32(mut out, iface.raw)
+      w_u32(mut out, ty.raw)
+
+def w_module_exports(mut out : Bytes, ex : ModuleExports) =
+  w_str(mut out, ex.module_name)
+  -- Values (canonicalized sorted order)
+  let vals : Vec ResExportedValue = Vec.with_capacity(ex.values.len())
+  for v in ex.values
+    vals.push(v.clone_val())
+  vals.sort_by \(a, b : ResExportedValue) : Ordering -> a.name.cmp(b.name)
+  w_u32(mut out, vals.len().to_u32())
+  for v in vals
+    w_str(mut out, v.name)
+    w_qual(mut out, v.origin)
+    w_bool(mut out, v.is_class_member)
+    case v.class_origin of
+      .None -> w_u8(mut out, 0u8)
+      .Some(q) ->
+        w_u8(mut out, 1u8)
+        w_qual(mut out, q)
+
+  -- Types (canonicalized sorted order)
+  let tys : Vec ResExportedType = Vec.with_capacity(ex.types.len())
+  for t in ex.types
+    tys.push(t.clone_val())
+  tys.sort_by \(a, b : ResExportedType) : Ordering -> a.name.cmp(b.name)
+  w_u32(mut out, tys.len().to_u32())
+  for t in tys
+    w_str(mut out, t.name)
+    w_qual(mut out, t.origin)
+    let ktag : u8 = case t.kind of
+      .TypeKindData        -> 0u8
+      .TypeKindNewtype     -> 1u8
+      .TypeKindSynonym     -> 2u8
+      .TypeKindForeignData -> 3u8
+      .TypeKindPrim        -> 4u8
+    w_u8(mut out, ktag)
+    w_str_vec(mut out, t.exported_ctors)
+    w_str_vec(mut out, t.all_ctors)
+    w_bool(mut out, t.has_hidden_ctors)
+
+  -- Constructors (canonicalized sorted order)
+  let ctors : Vec ResExportedCtor = Vec.with_capacity(ex.ctors.len())
+  for c in ex.ctors
+    ctors.push(c.clone_val())
+  ctors.sort_by \(a, b : ResExportedCtor) : Ordering -> a.name.cmp(b.name)
+  w_u32(mut out, ctors.len().to_u32())
+  for c in ctors
+    w_str(mut out, c.name)
+    w_qual(mut out, c.origin)
+    w_qual(mut out, c.parent_type)
+    w_bool(mut out, c.is_newtype)
+
+  -- Classes (canonicalized sorted order)
+  let classes : Vec ResExportedClass = Vec.with_capacity(ex.classes.len())
+  for cl in ex.classes
+    classes.push(cl.clone_val())
+  classes.sort_by \(a, b : ResExportedClass) : Ordering -> a.name.cmp(b.name)
+  w_u32(mut out, classes.len().to_u32())
+  for cl in classes
+    w_str(mut out, cl.name)
+    w_qual(mut out, cl.origin)
+    w_str_vec(mut out, cl.members)
+
+  -- Value ops
+  let vops : Vec ResExportedOp = Vec.with_capacity(ex.value_ops.len())
+  for op in ex.value_ops
+    vops.push(op.clone_val())
+  vops.sort_by \(a, b : ResExportedOp) : Ordering -> a.op.cmp(b.op)
+  w_u32(mut out, vops.len().to_u32())
+  for op in vops
+    w_str(mut out, op.op)
+    w_qual(mut out, op.origin)
+    let atag : u8 = case op.fixity.assoc of
+      .InfixNone  -> 0u8
+      .InfixLeft  -> 1u8
+      .InfixRight -> 2u8
+    w_u8(mut out, atag)
+    w_u8(mut out, op.fixity.precedence)
+    w_qual(mut out, op.fixity.target)
+    w_bool(mut out, op.fixity.target_is_ctor)
+
+  -- Type ops
+  let tops : Vec ResExportedOp = Vec.with_capacity(ex.type_ops.len())
+  for op in ex.type_ops
+    tops.push(op.clone_val())
+  tops.sort_by \(a, b : ResExportedOp) : Ordering -> a.op.cmp(b.op)
+  w_u32(mut out, tops.len().to_u32())
+  for op in tops
+    w_str(mut out, op.op)
+    w_qual(mut out, op.origin)
+    let atag : u8 = case op.fixity.assoc of
+      .InfixNone  -> 0u8
+      .InfixLeft  -> 1u8
+      .InfixRight -> 2u8
+    w_u8(mut out, atag)
+    w_u8(mut out, op.fixity.precedence)
+    w_qual(mut out, op.fixity.target)
+    w_bool(mut out, op.fixity.target_is_ctor)
+
+  -- Reexports
+  let reexs : Vec ReExportEntry = Vec.with_capacity(ex.reexports.len())
+  for re in ex.reexports
+    reexs.push(ReExportEntry {
+      source_module = re.source_module.clone(),
+      namespace = re.namespace,
+      name = re.name.clone(),
+      origin = re.origin.clone_val()
+    })
+  reexs.sort_by \(a, b : ReExportEntry) : Ordering ->
+    case a.source_module.cmp(b.source_module) of
+      .Equal -> a.name.cmp(b.name)
+      ord    -> ord
+  w_u32(mut out, reexs.len().to_u32())
+  for re in reexs
+    w_str(mut out, re.source_module)
+    let ntag : u8 = case re.namespace of
+      .NsValue   -> 0u8
+      .NsCtor    -> 1u8
+      .NsType    -> 2u8
+      .NsClass   -> 3u8
+      .NsValueOp -> 4u8
+      .NsTypeOp  -> 5u8
+    w_u8(mut out, ntag)
+    w_str(mut out, re.name)
+    w_qual(mut out, re.origin)
+
+def w_compacted_iface(mut out : Bytes, ci : CompactedInterface) =
+  let mi = ci.iface
+  let a = mi.arena
+  w_str(mut out, mi.module_name)
+  w_u32(mut out, mi.module_id)
+
+  -- Strings & PsStrings pools
+  w_str_vec(mut out, a.strings)
+  w_str_vec(mut out, ci.ps_utf8)
+  w_u32(mut out, ci.ps_utf16.len().to_u32())
+  for units in ci.ps_utf16
+    w_u32(mut out, units.len().to_u32())
+    for u in units
+      w_u16(mut out, u)
+
+  -- BigInts
+  w_u32(mut out, a.type_ints.len().to_u32())
+  for bi in a.type_ints
+    case bi of
+      .Small(v) ->
+        w_u8(mut out, 0u8)
+        w_i64(mut out, v)
+      .Big { neg, limbs } ->
+        w_u8(mut out, 1u8)
+        w_bool(mut out, neg)
+        w_u32(mut out, limbs.len().to_u32())
+        for limb in limbs
+          w_u64(mut out, limb)
+
+  -- PromotedTypeNodes (type_descs are deterministically rebuilt on decode!)
+  w_u32(mut out, a.types.len().to_u32())
+  for tn in a.types
+    case tn of
+      .PBoundVar { id, name_ix, kind, visibility } ->
+        w_u8(mut out, 0u8)
+        w_u32(mut out, id.raw)
+        w_u32(mut out, name_ix.raw)
+        w_u32(mut out, kind.raw)
+        w_bool(mut out, visibility == .Visible)
+      .PTypeApp { func, arg } ->
+        w_u8(mut out, 1u8)
+        w_u32(mut out, func.raw)
+        w_u32(mut out, arg.raw)
+      .PKindApp { func, kind_arg } ->
+        w_u8(mut out, 2u8)
+        w_u32(mut out, func.raw)
+        w_u32(mut out, kind_arg.raw)
+      .PTypeCon { con, kind } ->
+        w_u8(mut out, 3u8)
+        w_con_ref(mut out, con)
+        w_u32(mut out, kind.raw)
+      .PForall { binder, name_ix, kind, visibility, body } ->
+        w_u8(mut out, 4u8)
+        w_u32(mut out, binder.raw)
+        w_u32(mut out, name_ix.raw)
+        w_u32(mut out, kind.raw)
+        w_bool(mut out, visibility == .Visible)
+        w_u32(mut out, body.raw)
+      .PConstrained { constraint, body } ->
+        w_u8(mut out, 5u8)
+        w_u32(mut out, constraint.raw)
+        w_u32(mut out, body.raw)
+      .PFun { dom, cod } ->
+        w_u8(mut out, 6u8)
+        w_u32(mut out, dom.raw)
+        w_u32(mut out, cod.raw)
+      .PRow { row_id } ->
+        w_u8(mut out, 7u8)
+        w_u32(mut out, row_id.raw)
+      .PRecord { row_id } ->
+        w_u8(mut out, 8u8)
+        w_u32(mut out, row_id.raw)
+      .PTypeLevelString { str_id } ->
+        w_u8(mut out, 9u8)
+        w_u32(mut out, str_id.raw)
+      .PTypeLevelInt { int_id } ->
+        w_u8(mut out, 10u8)
+        w_u32(mut out, int_id.raw)
+      .PTypeHole { name_ix, kind } ->
+        w_u8(mut out, 11u8)
+        w_u32(mut out, name_ix.raw)
+        w_u32(mut out, kind.raw)
+      .PKindType       -> w_u8(mut out, 12u8)
+      .PKindRow        -> w_u8(mut out, 13u8)
+      .PKindSymbol     -> w_u8(mut out, 14u8)
+      .PKindInt        -> w_u8(mut out, 15u8)
+      .PKindConstraint -> w_u8(mut out, 16u8)
+      .PKindFun { dom, cod } ->
+        w_u8(mut out, 17u8)
+        w_u32(mut out, dom.raw)
+        w_u32(mut out, cod.raw)
+
+  -- Rows & RowFields
+  w_u32(mut out, a.rows.len().to_u32())
+  for r in a.rows
+    w_u32(mut out, r.kind.raw)
+    w_slice_range(mut out, r.fields)
+    case r.tail of
+      .PClosed -> w_u8(mut out, 0u8)
+      .POpen { tail } ->
+        w_u8(mut out, 1u8)
+        w_u32(mut out, tail.raw)
+
+  w_u32(mut out, a.row_fields.len().to_u32())
+  for rf in a.row_fields
+    w_u32(mut out, rf.label.raw)
+    w_u32(mut out, rf.ty.raw)
+
+  -- Constraints
+  w_u32(mut out, a.constraints.len().to_u32())
+  for c in a.constraints
+    w_con_ref(mut out, c.class_con)
+    w_slice_range(mut out, c.kind_args)
+    w_slice_range(mut out, c.args)
+    w_u32(mut out, c.evidence.raw)
+
+  -- Evidence
+  w_u32(mut out, a.evidence.len().to_u32())
+  for ev in a.evidence
+    case ev of
+      .PEvVar { id, name_ix } ->
+        w_u8(mut out, 0u8)
+        w_u32(mut out, id)
+        w_u32(mut out, name_ix.raw)
+      .PEvDict { class_con, instance_name_ix, args } ->
+        w_u8(mut out, 1u8)
+        w_con_ref(mut out, class_con)
+        w_u32(mut out, instance_name_ix.raw)
+        w_slice_range(mut out, args)
+      .PEvApp { func, arg } ->
+        w_u8(mut out, 2u8)
+        w_u32(mut out, func.raw)
+        w_u32(mut out, arg.raw)
+      .PEvSuperclass { dict, superclass_con, index } ->
+        w_u8(mut out, 3u8)
+        w_u32(mut out, dict.raw)
+        w_con_ref(mut out, superclass_con)
+        w_u32(mut out, index)
+
+  -- Pools
+  w_u32(mut out, a.type_pool.len().to_u32())
+  for tp in a.type_pool
+    w_u32(mut out, tp.raw)
+
+  w_u32(mut out, a.ev_pool.len().to_u32())
+  for ep in a.ev_pool
+    w_u32(mut out, ep.raw)
+
+  w_u32(mut out, a.syn_param_pool.len().to_u32())
+  for sp in a.syn_param_pool
+    w_u32(mut out, sp.binder.raw)
+    w_u32(mut out, sp.name_ix.raw)
+    w_u32(mut out, sp.kind.raw)
+
+  w_u32(mut out, a.class_members.len().to_u32())
+  for cm in a.class_members
+    w_u32(mut out, cm.name_ix.raw)
+    w_u32(mut out, cm.ty.raw)
+
+  -- Export tables
+  w_u32(mut out, a.values.len().to_u32())
+  for v in a.values
+    w_u32(mut out, v.name_ix.raw)
+    w_u32(mut out, v.scheme.raw)
+    case v.evidence of
+      .None -> w_u8(mut out, 0u8)
+      .Some(eid) ->
+        w_u8(mut out, 1u8)
+        w_u32(mut out, eid.raw)
+
+  w_u32(mut out, a.type_decls.len().to_u32())
+  for td in a.type_decls
+    w_u32(mut out, td.name_ix.raw)
+    w_u32(mut out, td.kind.raw)
+    w_slice_range(mut out, td.ctors)
+
+  w_u32(mut out, a.type_decl_nodes.len().to_u32())
+  for tn in a.type_decl_nodes
+    w_u32(mut out, tn.raw)
+
+  w_u32(mut out, a.ctors.len().to_u32())
+  for c in a.ctors
+    w_u32(mut out, c.name_ix.raw)
+    w_u32(mut out, c.ty.raw)
+    w_u32(mut out, c.arity)
+    w_bool(mut out, c.is_newtype)
+
+  w_u32(mut out, a.synonyms.len().to_u32())
+  for syn in a.synonyms
+    w_u32(mut out, syn.name_ix.raw)
+    w_slice_range(mut out, syn.params)
+    w_u32(mut out, syn.body.raw)
+
+  w_u32(mut out, a.classes.len().to_u32())
+  for cl in a.classes
+    w_u32(mut out, cl.name_ix.raw)
+    w_slice_range(mut out, cl.type_params)
+    w_slice_range(mut out, cl.superclasses)
+    w_slice_range(mut out, cl.members)
+
+  w_u32(mut out, a.class_nodes.len().to_u32())
+  for cn in a.class_nodes
+    w_u32(mut out, cn.raw)
+
+  w_u32(mut out, a.instances.len().to_u32())
+  for inst in a.instances
+    w_u32(mut out, inst.name_ix.raw)
+    w_con_ref(mut out, inst.class_con)
+    w_slice_range(mut out, inst.kind_args)
+    w_slice_range(mut out, inst.args)
+    w_u32(mut out, inst.evidence.raw)
+
+  w_u32(mut out, a.constraint_pool.len().to_u32())
+  for cp in a.constraint_pool
+    w_u32(mut out, cp.raw)
+
+  w_u32(mut out, a.instance_constraints.len().to_u32())
+  for ic in a.instance_constraints
+    w_slice_range(mut out, ic)
+
+  w_str_vec(mut out, a.dep_modules)
+
+pub def encode_cached_interface_blob(exports : ModuleExports, ci : CompactedInterface) -> Vec u8 =
+  let out = Bytes.with_capacity(1024u64)
+  w_u32(mut out, IFACE_BLOB_MAGIC)
+  w_module_exports(mut out, exports)
+  w_compacted_iface(mut out, ci)
+  let view = out.view_of()
+  let res : Vec u8 = Vec.with_capacity(view.len)
+  let i : u64 = 0
+  while i < view.len
+    res.push(view[i])
+    i += 1
+  res
+
+-- =============================================================================
+-- Checked Binary Decoder for `(ModuleExports, ModuleInterface)`
+-- =============================================================================
+
+data BlobDecodeError
+  = Truncated
+  | InvalidTag
+  | BadUtf8
+  deriving Copy, Eq
+
+record BlobReader
+  pos : u64
+  deriving Copy
+
+def r_u8(bytes : [u8], mut r : BlobReader) -> u8
+  fails BlobDecodeError =
+  if r.pos + 1 > bytes.len then fail BlobDecodeError.Truncated
+  let v = bytes[r.pos]
+  r.pos += 1
+  v
+
+def r_bool(bytes : [u8], mut r : BlobReader) -> bool
+  fails BlobDecodeError =
+  r_u8(bytes, mut r)? != 0u8
+
+def r_u16(bytes : [u8], mut r : BlobReader) -> u16
+  fails BlobDecodeError =
+  if r.pos + 2 > bytes.len then fail BlobDecodeError.Truncated
+  let b0 = bytes[r.pos].to_u16()
+  let b1 = bytes[r.pos + 1].to_u16()
+  r.pos += 2
+  b0 | (b1 << 8u16)
+
+def r_u32(bytes : [u8], mut r : BlobReader) -> u32
+  fails BlobDecodeError =
+  if r.pos + 4 > bytes.len then fail BlobDecodeError.Truncated
+  let b0 = bytes[r.pos].to_u32()
+  let b1 = bytes[r.pos + 1].to_u32()
+  let b2 = bytes[r.pos + 2].to_u32()
+  let b3 = bytes[r.pos + 3].to_u32()
+  r.pos += 4
+  b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+
+def r_u64(bytes : [u8], mut r : BlobReader) -> u64
+  fails BlobDecodeError =
+  let lo = r_u32(bytes, mut r)?.to_u64()
+  let hi = r_u32(bytes, mut r)?.to_u64()
+  lo | (hi << 32u64)
+
+def r_i64(bytes : [u8], mut r : BlobReader) -> i64
+  fails BlobDecodeError =
+  r_u64(bytes, mut r)?.to_i64()
+
+def r_str(bytes : [u8], mut r : BlobReader) -> str
+  fails BlobDecodeError =
+  let n = r_u32(bytes, mut r)?.to_u64()
+  if r.pos + n > bytes.len then fail BlobDecodeError.Truncated
+  let buf = Bytes.with_capacity(n)
+  buf.push_bytes(bytes[r.pos..(r.pos + n)])
+  r.pos += n
+  case try buf.to_str() of
+    .Ok(s)  -> s
+    .Err(_) -> fail BlobDecodeError.BadUtf8
+
+def r_str_vec(bytes : [u8], mut r : BlobReader) -> Vec str
+  fails BlobDecodeError =
+  let n = r_u32(bytes, mut r)?.to_u64()
+  let out : Vec str = Vec.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    out.push(r_str(bytes, mut r)?)
+    i += 1
+  out
+
+def r_slice_range(bytes : [u8], mut r : BlobReader) -> SliceRange
+  fails BlobDecodeError =
+  let start = r_u32(bytes, mut r)?
+  let len = r_u32(bytes, mut r)?
+  SliceRange { start, len }
+
+def r_qual(bytes : [u8], mut r : BlobReader) -> QualName
+  fails BlobDecodeError =
+  let m = r_str(bytes, mut r)?
+  let n = r_str(bytes, mut r)?
+  QualName { module_name = move m, name = move n }
+
+def r_con_ref(bytes : [u8], mut r : BlobReader) -> PromotedTypeConRef
+  fails BlobDecodeError =
+  let tag = r_u8(bytes, mut r)?
+  case tag of
+    0u8 -> .PLocalCon { name_ix = PromotedStrId(r_u32(bytes, mut r)?) }
+    1u8 ->
+      let iface = InterfaceIx(r_u32(bytes, mut r)?)
+      let ty = InterfaceTypeId(r_u32(bytes, mut r)?)
+      .PForeignType { iface, ty }
+    _ -> fail BlobDecodeError.InvalidTag
+
+def r_fixity_assoc(bytes : [u8], mut r : BlobReader) -> FixityAssoc
+  fails BlobDecodeError =
+  case r_u8(bytes, mut r)? of
+    0u8 -> .InfixNone
+    1u8 -> .InfixLeft
+    2u8 -> .InfixRight
+    _   -> fail BlobDecodeError.InvalidTag
+
+def r_module_exports(bytes : [u8], mut r : BlobReader) -> ModuleExports
+  fails BlobDecodeError =
+  let module_name = r_str(bytes, mut r)?
+
+  let nv = r_u32(bytes, mut r)?.to_u64()
+  let values : Vec ResExportedValue = Vec.with_capacity(nv)
+  let vi : u64 = 0
+  while vi < nv
+    let name = r_str(bytes, mut r)?
+    let origin = r_qual(bytes, mut r)?
+    let is_class_member = r_bool(bytes, mut r)?
+    let class_origin : Option QualName = case r_u8(bytes, mut r)? of
+      0u8 -> .None
+      1u8 -> .Some(r_qual(bytes, mut r)?)
+      _   -> fail BlobDecodeError.InvalidTag
+    values.push(ResExportedValue { name, origin, is_class_member, class_origin })
+    vi += 1
+
+  let nt = r_u32(bytes, mut r)?.to_u64()
+  let types : Vec ResExportedType = Vec.with_capacity(nt)
+  let ti : u64 = 0
+  while ti < nt
+    let name = r_str(bytes, mut r)?
+    let origin = r_qual(bytes, mut r)?
+    let kind : TypeDeclKind = case r_u8(bytes, mut r)? of
+      0u8 -> .TypeKindData
+      1u8 -> .TypeKindNewtype
+      2u8 -> .TypeKindSynonym
+      3u8 -> .TypeKindForeignData
+      4u8 -> .TypeKindPrim
+      _   -> fail BlobDecodeError.InvalidTag
+    let exported_ctors = r_str_vec(bytes, mut r)?
+    let all_ctors = r_str_vec(bytes, mut r)?
+    let has_hidden_ctors = r_bool(bytes, mut r)?
+    types.push(ResExportedType { name, origin, kind, exported_ctors, all_ctors, has_hidden_ctors })
+    ti += 1
+
+  let nc = r_u32(bytes, mut r)?.to_u64()
+  let ctors : Vec ResExportedCtor = Vec.with_capacity(nc)
+  let ci : u64 = 0
+  while ci < nc
+    let name = r_str(bytes, mut r)?
+    let origin = r_qual(bytes, mut r)?
+    let parent_type = r_qual(bytes, mut r)?
+    let is_newtype = r_bool(bytes, mut r)?
+    ctors.push(ResExportedCtor { name, origin, parent_type, is_newtype })
+    ci += 1
+
+  let ncl = r_u32(bytes, mut r)?.to_u64()
+  let classes : Vec ResExportedClass = Vec.with_capacity(ncl)
+  let cli : u64 = 0
+  while cli < ncl
+    let name = r_str(bytes, mut r)?
+    let origin = r_qual(bytes, mut r)?
+    let members = r_str_vec(bytes, mut r)?
+    classes.push(ResExportedClass { name, origin, members })
+    cli += 1
+
+  let nvo = r_u32(bytes, mut r)?.to_u64()
+  let value_ops : Vec ResExportedOp = Vec.with_capacity(nvo)
+  let voi : u64 = 0
+  while voi < nvo
+    let op = r_str(bytes, mut r)?
+    let origin = r_qual(bytes, mut r)?
+    let assoc = r_fixity_assoc(bytes, mut r)?
+    let precedence = r_u8(bytes, mut r)?
+    let target = r_qual(bytes, mut r)?
+    let target_is_ctor = r_bool(bytes, mut r)?
+    value_ops.push(ResExportedOp {
+      op,
+      origin,
+      fixity = FixityInfo { assoc, precedence, target, target_is_ctor }
+    })
+    voi += 1
+
+  let nto = r_u32(bytes, mut r)?.to_u64()
+  let type_ops : Vec ResExportedOp = Vec.with_capacity(nto)
+  let toi : u64 = 0
+  while toi < nto
+    let op = r_str(bytes, mut r)?
+    let origin = r_qual(bytes, mut r)?
+    let assoc = r_fixity_assoc(bytes, mut r)?
+    let precedence = r_u8(bytes, mut r)?
+    let target = r_qual(bytes, mut r)?
+    let target_is_ctor = r_bool(bytes, mut r)?
+    type_ops.push(ResExportedOp {
+      op,
+      origin,
+      fixity = FixityInfo { assoc, precedence, target, target_is_ctor }
+    })
+    toi += 1
+
+  let nre = r_u32(bytes, mut r)?.to_u64()
+  let reexports : Vec ReExportEntry = Vec.with_capacity(nre)
+  let rei : u64 = 0
+  while rei < nre
+    let source_module = r_str(bytes, mut r)?
+    let namespace : NamespaceKind = case r_u8(bytes, mut r)? of
+      0u8 -> .NsValue
+      1u8 -> .NsCtor
+      2u8 -> .NsType
+      3u8 -> .NsClass
+      4u8 -> .NsValueOp
+      5u8 -> .NsTypeOp
+      _   -> fail BlobDecodeError.InvalidTag
+    let name = r_str(bytes, mut r)?
+    let origin = r_qual(bytes, mut r)?
+    reexports.push(ReExportEntry { source_module, namespace, name, origin })
+    rei += 1
+
+  let out = ModuleExports.empty(module_name)
+  out.values = move values
+  out.types = move types
+  out.ctors = move ctors
+  out.classes = move classes
+  out.value_ops = move value_ops
+  out.type_ops = move type_ops
+  out.reexports = move reexports
+  out
+
+def r_module_iface(bytes : [u8], mut r : BlobReader) -> ModuleInterface
+  fails BlobDecodeError =
+  let module_name = r_str(bytes, mut r)?
+  let module_id = r_u32(bytes, mut r)?
+
+  let strings = r_str_vec(bytes, mut r)?
+  let ps_utf8 = r_str_vec(bytes, mut r)?
+  let ps_strings = PsStrInterner.new()
+  for s in ps_utf8
+    let _ = case try ps_strings.intern_utf8(s) of
+      .Ok(id) -> id
+      .Err(_) -> fail BlobDecodeError.InvalidTag
+  let n_u16 = r_u32(bytes, mut r)?.to_u64()
+  let u16i : u64 = 0
+  while u16i < n_u16
+    let ulen = r_u32(bytes, mut r)?.to_u64()
+    let units : Vec u16 = Vec.with_capacity(ulen)
+    let j : u64 = 0
+    while j < ulen
+      units.push(r_u16(bytes, mut r)?)
+      j += 1
+    let _ = case try ps_strings.intern_utf16(units.view_of()) of
+      .Ok(id) -> id
+      .Err(_) -> fail BlobDecodeError.InvalidTag
+    u16i += 1
+
+  let n_ints = r_u32(bytes, mut r)?.to_u64()
+  let type_ints : Vec BigInt = Vec.with_capacity(n_ints)
+  let bi : u64 = 0
+  while bi < n_ints
+    case r_u8(bytes, mut r)? of
+      0u8 -> type_ints.push(.Small(r_i64(bytes, mut r)?))
+      1u8 ->
+        let neg = r_bool(bytes, mut r)?
+        let nl = r_u32(bytes, mut r)?.to_u64()
+        let limbs : Vec u64 = Vec.with_capacity(nl)
+        let li : u64 = 0
+        while li < nl
+          limbs.push(r_u64(bytes, mut r)?)
+          li += 1
+        type_ints.push(.Big { neg, limbs = move limbs })
+      _ -> fail BlobDecodeError.InvalidTag
+    bi += 1
+
+  let n_tys = r_u32(bytes, mut r)?.to_u64()
+  let types : Vec PromotedTypeNode = Vec.with_capacity(n_tys)
+  let ti : u64 = 0
+  while ti < n_tys
+    let tn : PromotedTypeNode = case r_u8(bytes, mut r)? of
+      0u8 ->
+        let id = BinderId(r_u32(bytes, mut r)?)
+        let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+        let kind = PromotedTypeId(r_u32(bytes, mut r)?)
+        let vis : BinderVisibility = if r_bool(bytes, mut r)? then .Visible else .Invisible
+        .PBoundVar { id, name_ix, kind, visibility = vis }
+      1u8 ->
+        .PTypeApp { func = PromotedTypeId(r_u32(bytes, mut r)?), arg = PromotedTypeId(r_u32(bytes, mut r)?) }
+      2u8 ->
+        .PKindApp { func = PromotedTypeId(r_u32(bytes, mut r)?), kind_arg = PromotedTypeId(r_u32(bytes, mut r)?) }
+      3u8 ->
+        let con = r_con_ref(bytes, mut r)?
+        let kind = PromotedTypeId(r_u32(bytes, mut r)?)
+        .PTypeCon { con, kind }
+      4u8 ->
+        let binder = BinderId(r_u32(bytes, mut r)?)
+        let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+        let kind = PromotedTypeId(r_u32(bytes, mut r)?)
+        let vis : BinderVisibility = if r_bool(bytes, mut r)? then .Visible else .Invisible
+        let body = PromotedTypeId(r_u32(bytes, mut r)?)
+        .PForall { binder, name_ix, kind, visibility = vis, body }
+      5u8 ->
+        .PConstrained { constraint = PromotedConstraintId(r_u32(bytes, mut r)?), body = PromotedTypeId(r_u32(bytes, mut r)?) }
+      6u8 ->
+        .PFun { dom = PromotedTypeId(r_u32(bytes, mut r)?), cod = PromotedTypeId(r_u32(bytes, mut r)?) }
+      7u8 ->
+        .PRow { row_id = PromotedRowId(r_u32(bytes, mut r)?) }
+      8u8 ->
+        .PRecord { row_id = PromotedRowId(r_u32(bytes, mut r)?) }
+      9u8 ->
+        .PTypeLevelString { str_id = PsStrId(r_u32(bytes, mut r)?) }
+      10u8 ->
+        .PTypeLevelInt { int_id = PromotedBigIntId(r_u32(bytes, mut r)?) }
+      11u8 ->
+        .PTypeHole { name_ix = PromotedStrId(r_u32(bytes, mut r)?), kind = PromotedTypeId(r_u32(bytes, mut r)?) }
+      12u8 -> .PKindType
+      13u8 -> .PKindRow
+      14u8 -> .PKindSymbol
+      15u8 -> .PKindInt
+      16u8 -> .PKindConstraint
+      17u8 ->
+        .PKindFun { dom = PromotedTypeId(r_u32(bytes, mut r)?), cod = PromotedTypeId(r_u32(bytes, mut r)?) }
+      _ -> fail BlobDecodeError.InvalidTag
+    types.push(tn)
+    ti += 1
+
+  let n_rows = r_u32(bytes, mut r)?.to_u64()
+  let rows : Vec PromotedRowEntry = Vec.with_capacity(n_rows)
+  let ri : u64 = 0
+  while ri < n_rows
+    let kind = PromotedTypeId(r_u32(bytes, mut r)?)
+    let fields = r_slice_range(bytes, mut r)?
+    let tail : PromotedRowTail = case r_u8(bytes, mut r)? of
+      0u8 -> .PClosed
+      1u8 -> .POpen { tail = PromotedTypeId(r_u32(bytes, mut r)?) }
+      _   -> fail BlobDecodeError.InvalidTag
+    rows.push(PromotedRowEntry { kind, fields, tail })
+    ri += 1
+
+  let n_rf = r_u32(bytes, mut r)?.to_u64()
+  let row_fields : Vec PromotedRowField = Vec.with_capacity(n_rf)
+  let rfi : u64 = 0
+  while rfi < n_rf
+    let label = PsStrId(r_u32(bytes, mut r)?)
+    let ty = PromotedTypeId(r_u32(bytes, mut r)?)
+    row_fields.push(PromotedRowField { label, ty })
+    rfi += 1
+
+  let n_cons = r_u32(bytes, mut r)?.to_u64()
+  let constraints : Vec PromotedConstraint = Vec.with_capacity(n_cons)
+  let coi : u64 = 0
+  while coi < n_cons
+    let class_con = r_con_ref(bytes, mut r)?
+    let kind_args = r_slice_range(bytes, mut r)?
+    let args = r_slice_range(bytes, mut r)?
+    let evidence = PromotedEvidenceId(r_u32(bytes, mut r)?)
+    constraints.push(PromotedConstraint { class_con, kind_args, args, evidence })
+    coi += 1
+
+  let n_ev = r_u32(bytes, mut r)?.to_u64()
+  let evidence : Vec PromotedEvidence = Vec.with_capacity(n_ev)
+  let evi : u64 = 0
+  while evi < n_ev
+    let ev : PromotedEvidence = case r_u8(bytes, mut r)? of
+      0u8 ->
+        .PEvVar { id = r_u32(bytes, mut r)?, name_ix = PromotedStrId(r_u32(bytes, mut r)?) }
+      1u8 ->
+        let class_con = r_con_ref(bytes, mut r)?
+        let instance_name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+        let args = r_slice_range(bytes, mut r)?
+        .PEvDict { class_con, instance_name_ix, args }
+      2u8 ->
+        .PEvApp { func = PromotedEvidenceId(r_u32(bytes, mut r)?), arg = PromotedEvidenceId(r_u32(bytes, mut r)?) }
+      3u8 ->
+        let dict = PromotedEvidenceId(r_u32(bytes, mut r)?)
+        let superclass_con = r_con_ref(bytes, mut r)?
+        let index = r_u32(bytes, mut r)?
+        .PEvSuperclass { dict, superclass_con, index }
+      _ -> fail BlobDecodeError.InvalidTag
+    evidence.push(ev)
+    evi += 1
+
+  let n_tp = r_u32(bytes, mut r)?.to_u64()
+  let type_pool : Vec PromotedTypeId = Vec.with_capacity(n_tp)
+  let tpi : u64 = 0
+  while tpi < n_tp
+    type_pool.push(PromotedTypeId(r_u32(bytes, mut r)?))
+    tpi += 1
+
+  let n_ep = r_u32(bytes, mut r)?.to_u64()
+  let ev_pool : Vec PromotedEvidenceId = Vec.with_capacity(n_ep)
+  let epi : u64 = 0
+  while epi < n_ep
+    ev_pool.push(PromotedEvidenceId(r_u32(bytes, mut r)?))
+    epi += 1
+
+  let n_sp = r_u32(bytes, mut r)?.to_u64()
+  let syn_param_pool : Vec PromotedSynParam = Vec.with_capacity(n_sp)
+  let spi : u64 = 0
+  while spi < n_sp
+    let binder = BinderId(r_u32(bytes, mut r)?)
+    let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+    let kind = PromotedTypeId(r_u32(bytes, mut r)?)
+    syn_param_pool.push(PromotedSynParam { binder, name_ix, kind })
+    spi += 1
+
+  let n_cm = r_u32(bytes, mut r)?.to_u64()
+  let class_members : Vec ExportedClassMember = Vec.with_capacity(n_cm)
+  let cmi : u64 = 0
+  while cmi < n_cm
+    let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+    let ty = PromotedTypeId(r_u32(bytes, mut r)?)
+    class_members.push(ExportedClassMember { name_ix, ty })
+    cmi += 1
+
+  let n_vals = r_u32(bytes, mut r)?.to_u64()
+  let values : Vec TcExportedValue = Vec.with_capacity(n_vals)
+  let vi : u64 = 0
+  while vi < n_vals
+    let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+    let scheme = PromotedTypeId(r_u32(bytes, mut r)?)
+    let ev_opt : Option PromotedEvidenceId = case r_u8(bytes, mut r)? of
+      0u8 -> .None
+      1u8 -> .Some(PromotedEvidenceId(r_u32(bytes, mut r)?))
+      _   -> fail BlobDecodeError.InvalidTag
+    values.push(TcExportedValue { name_ix, scheme, evidence = ev_opt })
+    vi += 1
+
+  let n_tds = r_u32(bytes, mut r)?.to_u64()
+  let type_decls : Vec ExportedTypeDecl = Vec.with_capacity(n_tds)
+  let tdi : u64 = 0
+  while tdi < n_tds
+    let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+    let kind = PromotedTypeId(r_u32(bytes, mut r)?)
+    let ctors = r_slice_range(bytes, mut r)?
+    type_decls.push(ExportedTypeDecl { name_ix, kind, ctors })
+    tdi += 1
+
+  let n_tdn = r_u32(bytes, mut r)?.to_u64()
+  let type_decl_nodes : Vec PromotedTypeId = Vec.with_capacity(n_tdn)
+  let tdni : u64 = 0
+  while tdni < n_tdn
+    type_decl_nodes.push(PromotedTypeId(r_u32(bytes, mut r)?))
+    tdni += 1
+
+  let n_ctors = r_u32(bytes, mut r)?.to_u64()
+  let ctors : Vec TcExportedCtor = Vec.with_capacity(n_ctors)
+  let ci : u64 = 0
+  while ci < n_ctors
+    let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+    let ty = PromotedTypeId(r_u32(bytes, mut r)?)
+    let arity = r_u32(bytes, mut r)?
+    let is_newtype = r_bool(bytes, mut r)?
+    ctors.push(TcExportedCtor { name_ix, ty, arity, is_newtype })
+    ci += 1
+
+  let n_syns = r_u32(bytes, mut r)?.to_u64()
+  let synonyms : Vec ExportedSynonym = Vec.with_capacity(n_syns)
+  let si : u64 = 0
+  while si < n_syns
+    let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+    let params = r_slice_range(bytes, mut r)?
+    let body = PromotedTypeId(r_u32(bytes, mut r)?)
+    synonyms.push(ExportedSynonym { name_ix, params, body })
+    si += 1
+
+  let n_cls = r_u32(bytes, mut r)?.to_u64()
+  let classes : Vec TcExportedClass = Vec.with_capacity(n_cls)
+  let cli : u64 = 0
+  while cli < n_cls
+    let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+    let type_params = r_slice_range(bytes, mut r)?
+    let superclasses = r_slice_range(bytes, mut r)?
+    let members = r_slice_range(bytes, mut r)?
+    classes.push(TcExportedClass { name_ix, type_params, superclasses, members })
+    cli += 1
+
+  let n_cn = r_u32(bytes, mut r)?.to_u64()
+  let class_nodes : Vec PromotedTypeId = Vec.with_capacity(n_cn)
+  let cni : u64 = 0
+  while cni < n_cn
+    class_nodes.push(PromotedTypeId(r_u32(bytes, mut r)?))
+    cni += 1
+
+  let n_insts = r_u32(bytes, mut r)?.to_u64()
+  let instances : Vec ExportedInstance = Vec.with_capacity(n_insts)
+  let ii : u64 = 0
+  while ii < n_insts
+    let name_ix = PromotedStrId(r_u32(bytes, mut r)?)
+    let class_con = r_con_ref(bytes, mut r)?
+    let kind_args = r_slice_range(bytes, mut r)?
+    let args = r_slice_range(bytes, mut r)?
+    let evidence = PromotedEvidenceId(r_u32(bytes, mut r)?)
+    instances.push(ExportedInstance { name_ix, class_con, kind_args, args, evidence })
+    ii += 1
+
+  let n_cp = r_u32(bytes, mut r)?.to_u64()
+  let constraint_pool : Vec PromotedConstraintId = Vec.with_capacity(n_cp)
+  let cpi : u64 = 0
+  while cpi < n_cp
+    constraint_pool.push(PromotedConstraintId(r_u32(bytes, mut r)?))
+    cpi += 1
+
+  let n_ic = r_u32(bytes, mut r)?.to_u64()
+  let instance_constraints : Vec SliceRange = Vec.with_capacity(n_ic)
+  let ici : u64 = 0
+  while ici < n_ic
+    instance_constraints.push(r_slice_range(bytes, mut r)?)
+    ici += 1
+
+  let dep_modules = r_str_vec(bytes, mut r)?
+
+  let arena = InterfaceArena.empty()
+  arena.types = move types
+  arena.rows = move rows
+  arena.row_fields = move row_fields
+  arena.constraints = move constraints
+  arena.evidence = move evidence
+  arena.type_pool = move type_pool
+  arena.ev_pool = move ev_pool
+  arena.syn_param_pool = move syn_param_pool
+  arena.class_members = move class_members
+  arena.strings = move strings
+  arena.ps_strings = move ps_strings
+  arena.type_ints = move type_ints
+  arena.values = move values
+  arena.type_decls = move type_decls
+  arena.type_decl_nodes = move type_decl_nodes
+  arena.ctors = move ctors
+  arena.synonyms = move synonyms
+  arena.classes = move classes
+  arena.class_nodes = move class_nodes
+  arena.instances = move instances
+  arena.constraint_pool = move constraint_pool
+  arena.instance_constraints = move instance_constraints
+  arena.dep_modules = move dep_modules
+  -- Deterministically rebuild `type_descs` 1-to-1 with `arena.types`.
+  let descs : Vec CompactTypeDesc = Vec.with_capacity(arena.types.len())
+  for tn in arena.types
+    descs.push(rebuild_compact_desc(arena, tn))
+  arena.type_descs = move descs
+
+  ModuleInterface {
+    module_name,
+    module_id,
+    arena = move arena
+  }
+
+pub def decode_cached_interface_blob(bytes : [u8]) -> Option (ModuleExports, ModuleInterface) =
+  let r = BlobReader { pos = 0 }
+  case try decode_cached_interface_blob_inner(bytes, mut r) of
+    .Ok(pair) -> .Some(move pair)
+    .Err(_)   -> .None
+
+def decode_cached_interface_blob_inner(bytes : [u8], mut r : BlobReader) -> (ModuleExports, ModuleInterface)
+  fails BlobDecodeError =
+  let magic = r_u32(bytes, mut r)?
+  if magic != IFACE_BLOB_MAGIC then fail BlobDecodeError.InvalidTag
+  let exports = r_module_exports(bytes, mut r)?
+  let iface = r_module_iface(bytes, mut r)?
+  if r.pos != bytes.len then fail BlobDecodeError.InvalidTag
+  (move exports, move iface)
+
+-- =============================================================================
+-- `.psmi` Section Builders & Stage A Lazy Loader
+-- =============================================================================
+
+def hash_class_sig(arena : InterfaceArena, cl : TcExportedClass) -> Digest32 =
+  let h = CanonicalHasher.new("bpurs.psmi.class_sig.v1")
+  h.update_str(arena.strings[cl.name_ix.raw.to_u64()])
+  h.update_u32(cl.type_params.len)
+  h.update_u32(cl.superclasses.len)
+  h.update_u32(cl.members.len)
+  let i : u32 = 0u32
+  while i < cl.members.len
+    let m = arena.class_members[cl.members.start.to_u64() + i.to_u64()]
+    h.update_str(arena.strings[m.name_ix.raw.to_u64()])
+    h.update_u32(m.ty.raw)
+    i += 1u32
+  h.finish()
+
+def hash_inst_head(arena : InterfaceArena, inst : ExportedInstance) -> Digest32 =
+  let h = CanonicalHasher.new("bpurs.psmi.inst_head.v1")
+  h.update_str(arena.strings[inst.name_ix.raw.to_u64()])
+  h.update_u32(inst.args.len)
+  let i : u32 = 0u32
+  while i < inst.args.len
+    h.update_u32(arena.type_pool[inst.args.start.to_u64() + i.to_u64()].raw)
+    i += 1u32
+  h.finish()
+
+pub def build_semantic_section(exports : ModuleExports, ci : CompactedInterface) -> SemanticSection =
+  let a = ci.iface.arena
+  let blob = encode_cached_interface_blob(exports, ci)
+
+  let sem_exports : Vec SemanticExport = Vec.with_capacity(a.values.len() + a.type_decls.len() + 1)
+  sem_exports.push(SemanticExport {
+    name = IFACE_BLOB_EXPORT_NAME,
+    kind_tag = IFACE_BLOB_KIND_TAG,
+    arity = 0u8,
+    visibility = 1u8,
+    role_mask = 0u32,
+    type_blob = move blob
+  })
+
+  for v in a.values
+    let vname = a.strings[v.name_ix.raw.to_u64()].clone()
+    let tb = Bytes.with_capacity(8u64)
+    tb.push_u32_le(v.scheme.raw)
+    let tb_v = tb.view_of()
+    let tb_vec : Vec u8 = [tb_v[0], tb_v[1], tb_v[2], tb_v[3]]
+    sem_exports.push(SemanticExport {
+      name = move vname,
+      kind_tag = 1u8,
+      arity = 0u8,
+      visibility = 1u8,
+      role_mask = 0u32,
+      type_blob = move tb_vec
+    })
+
+  for t in exports.types
+    let vis : u8 = if t.has_hidden_ctors then 1u8 else 2u8
+    sem_exports.push(SemanticExport {
+      name = t.name.clone(),
+      kind_tag = 2u8,
+      arity = t.exported_ctors.len().to_u8(),
+      visibility = vis,
+      role_mask = 0u32,
+      type_blob = Vec.new()
+    })
+
+  let sem_reexports : Vec SemanticReexport = Vec.with_capacity(exports.reexports.len())
+  for re in exports.reexports
+    let ntag : u8 = case re.namespace of
+      .NsValue   -> 0u8
+      .NsCtor    -> 1u8
+      .NsType    -> 2u8
+      .NsClass   -> 3u8
+      .NsValueOp -> 4u8
+      .NsTypeOp  -> 5u8
+    sem_reexports.push(SemanticReexport {
+      exported_name = re.name.clone(),
+      origin_module = re.origin.module_name.clone(),
+      origin_name = re.origin.name.clone(),
+      namespace_tag = ntag
+    })
+
+  let sem_classes : Vec SemanticClass = Vec.with_capacity(a.classes.len())
+  for cl in a.classes
+    sem_classes.push(SemanticClass {
+      name = a.strings[cl.name_ix.raw.to_u64()].clone(),
+      param_count = cl.type_params.len.to_u8(),
+      fundep_cnt = 0u8,
+      super_cnt = cl.superclasses.len.to_u8(),
+      signature_hash = hash_class_sig(a, cl)
+    })
+
+  let sem_instances : Vec SemanticInstance = Vec.with_capacity(a.instances.len())
+  let ii : u64 = 0
+  while ii < a.instances.len()
+    let inst = a.instances[ii]
+    let (cmod, cname) : (str, str) = case inst.class_con of
+      .PLocalCon { name_ix } ->
+        (ci.iface.module_name.clone(), a.strings[name_ix.raw.to_u64()].clone())
+      .PForeignType { iface, ty } ->
+        let dm = if iface.raw.to_u64() < a.dep_modules.len() then a.dep_modules[iface.raw.to_u64()].clone() else ""
+        (move dm, "#${ty.raw}")
+    sem_instances.push(SemanticInstance {
+      name = a.strings[inst.name_ix.raw.to_u64()].clone(),
+      class_mod = move cmod,
+      class_name = move cname,
+      chain_idx = ii.to_u16(),
+      head_hash = hash_inst_head(a, inst)
+    })
+    ii += 1
+
+  let sem_fixities : Vec SemanticFixity = Vec.with_capacity(exports.value_ops.len() + exports.type_ops.len())
+  for op in exports.value_ops
+    let atag : u8 = case op.fixity.assoc of
+      .InfixNone  -> 0u8
+      .InfixLeft  -> 1u8
+      .InfixRight -> 2u8
+    sem_fixities.push(SemanticFixity {
+      op = op.op.clone(),
+      target = "${op.fixity.target.module_name}.${op.fixity.target.name}",
+      prec = op.fixity.precedence,
+      assoc = atag,
+      is_type_op = false
+    })
+  for op in exports.type_ops
+    let atag : u8 = case op.fixity.assoc of
+      .InfixNone  -> 0u8
+      .InfixLeft  -> 1u8
+      .InfixRight -> 2u8
+    sem_fixities.push(SemanticFixity {
+      op = op.op.clone(),
+      target = "${op.fixity.target.module_name}.${op.fixity.target.name}",
+      prec = op.fixity.precedence,
+      assoc = atag,
+      is_type_op = true
+    })
+
+  SemanticSection {
+    module_name = ci.iface.module_name.clone(),
+    transitive_fp = Digest32.zero(),
+    exports = move sem_exports,
+    reexports = move sem_reexports,
+    classes = move sem_classes,
+    instances = move sem_instances,
+    fixities = move sem_fixities
+  }
+
+pub def build_runtime_abi_section(
+  exports : ModuleExports,
+  ci : CompactedInterface,
+  abi_mode : CacheAbiMode
+) -> RuntimeAbiSection =
+  let a = ci.iface.arena
+  let js_exports : Vec AbiExport = Vec.with_capacity(exports.values.len() + exports.ctors.len())
+  for v in exports.values
+    js_exports.push(AbiExport {
+      ps_name = v.name.clone(),
+      js_name = v.name.clone(),
+      ctor_kind = 0u8,
+      worker_arity = 0u8,
+      is_newtype = false,
+      is_nullary_single = false
+    })
+  for c in a.ctors
+    let cname = a.strings[c.name_ix.raw.to_u64()].clone()
+    js_exports.push(AbiExport {
+      ps_name = cname.clone(),
+      js_name = cname,
+      ctor_kind = if c.is_newtype then 2u8 else 1u8,
+      worker_arity = c.arity.to_u8(),
+      is_newtype = c.is_newtype,
+      is_nullary_single = (not c.is_newtype) and c.arity == 0u32
+    })
+  let dicts : Vec AbiDictLayout = Vec.with_capacity(a.classes.len())
+  for cl in a.classes
+    let mems : Vec str = Vec.with_capacity(cl.members.len.to_u64())
+    let mi : u32 = 0u32
+    while mi < cl.members.len
+      let m = a.class_members[cl.members.start.to_u64() + mi.to_u64()]
+      mems.push(a.strings[m.name_ix.raw.to_u64()].clone())
+      mi += 1u32
+    let supers : Vec str = Vec.with_capacity(cl.superclasses.len.to_u64())
+    let si : u32 = 0u32
+    while si < cl.superclasses.len
+      let sc = a.constraints[cl.superclasses.start.to_u64() + si.to_u64()]
+      let sname : str = case sc.class_con of
+        .PLocalCon { name_ix } -> a.strings[name_ix.raw.to_u64()].clone()
+        .PForeignType { iface, ty } ->
+          let dm = if iface.raw.to_u64() < a.dep_modules.len() then a.dep_modules[iface.raw.to_u64()].clone() else ""
+          "${dm}#${ty.raw}"
+      supers.push(move sname)
+      si += 1u32
+    dicts.push(AbiDictLayout {
+      class_name = a.strings[cl.name_ix.raw.to_u64()].clone(),
+      member_names = move mems,
+      super_names = move supers
+    })
+  RuntimeAbiSection {
+    abi_mode,
+    js_exports = move js_exports,
+    dict_layouts = move dicts
+  }
+
+pub def build_opt_facts_section(ci : CompactedInterface) -> OptFactsSection =
+  let a = ci.iface.arena
+  let bindings : Vec OptBindingFact = Vec.with_capacity(a.values.len())
+  for v in a.values
+    let vname = a.strings[v.name_ix.raw.to_u64()].clone()
+    let h = CanonicalHasher.new("bpurs.psmi.opt_binding.v1")
+    h.update_str(vname)
+    h.update_u32(v.scheme.raw)
+    bindings.push(OptBindingFact {
+      name = move vname,
+      arity = 0u8,
+      effect_flags = 0u16,
+      rep_tag = 0u8,
+      inline_cost = 0u16,
+      fact_hash = h.finish(),
+      unfolding_bytes = Vec.new()
+    })
+  OptFactsSection {
+    bindings = move bindings,
+    dep_reads = Vec.new()
+  }
+
+--- Assemble a complete canonical `PsmiModule` + `Fingerprints6` for a compiled module.
+pub def build_psmi_module(
+  exports : ModuleExports,
+  ci : CompactedInterface,
+  source_fp : Digest32,
+  foreign_fp : Digest32,
+  artifacts_fp : Digest32,
+  abi_mode : CacheAbiMode,
+  direct_dep_sem_fps : Vec DepSemanticHash
+) -> (PsmiModule, Fingerprints6) =
+  let sem_sec = build_semantic_section(exports, ci)
+  let semantic_fp = fingerprint_semantic(sem_sec, direct_dep_sem_fps)
+  sem_sec.transitive_fp = semantic_fp
+
+  let abi_sec = build_runtime_abi_section(exports, ci, abi_mode)
+  let runtime_abi_fp = fingerprint_runtime_abi(abi_sec)
+
+  let opt_sec = build_opt_facts_section(ci)
+  let opt_facts_fp = fingerprint_opt_facts(opt_sec)
+
+  let fps = Fingerprints6 {
+    source = source_fp,
+    semantic = semantic_fp,
+    runtime_abi = runtime_abi_fp,
+    opt_facts = opt_facts_fp,
+    foreign = foreign_fp,
+    artifacts = artifacts_fp
+  }
+  let psmi = PsmiModule {
+    compiler_id = default_compiler_id(),
+    flags = 0u16,
+    fingerprints = fps.clone(),
+    semantic = move sem_sec,
+    runtime_abi = move abi_sec,
+    opt_facts = move opt_sec
+  }
+  (move psmi, move fps)
+
+--- Linear bundle returned by Stage A lazy `.psmi` loading (zero `RuntimeAbi`/`OptFacts` decode).
+pub linear record LoadedCachedStageA
+  pub header  : PsmiHeader
+  pub exports : ModuleExports
+  pub iface   : Shared ModuleInterface
+
+--- Stage A lazy `.psmi` loader: reads `<output_dir>/<module_name>/module.psmi`, calls
+--- `bpurs_cache.decode_semantic_only` (NEVER reading `RuntimeAbi` or `OptFacts`), and
+--- reconstructs `(ModuleExports, Shared<ModuleInterface>)` losslessly.
+pub def load_cached_stage_a_iface(
+  output_dir : str,
+  module_name : str
+) -> Option LoadedCachedStageA
+  needs Fs =
+  let rel = "${module_name}/module.psmi"
+  let full = if output_dir.is_empty() then rel else join_in(host_flavor(), output_dir, rel)
+  let bytes = case try read_psmi_bytes(full) of
+    .Ok(b)  -> move b
+    .Err(_) -> return .None
+  let (hdr, sem, _trace) = case try decode_semantic_only(bytes.view_of()) of
+    .Ok(t)  -> move t
+    .Err(_) -> return .None
+  let i : u64 = 0
+  while i < sem.exports.len()
+    let ex = sem.exports[i]
+    if ex.kind_tag == IFACE_BLOB_KIND_TAG and ex.name == IFACE_BLOB_EXPORT_NAME then
+      case decode_cached_interface_blob(ex.type_blob.view_of()) of
+        .Some((exports, iface)) ->
+          return .Some(LoadedCachedStageA {
+            header = move hdr,
+            exports = move exports,
+            iface = Shared.new(move iface)
+          })
+        .None -> return .None
+    i += 1
+  .None
