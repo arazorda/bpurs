@@ -1,0 +1,2256 @@
+--- Kind Checking, PolyKinds, Type Lowering & Cross-Module `ForeignType` Import
+--- (PLAN.md §4.3, §5.2, §7 Phases 2 & 3A).
+---
+--- Lowers `bpurs_resolve`'s `ResolvedArena` type AST (`RES_TYPE_*`) into `CheckCtx`'s
+--- `LocalTypeId`s with PolyKinds inference & checking:
+--- - `data`, `newtype`, `type` synonyms (tracking arity + `PartiallyAppliedSynonym` +
+---   `CycleInTypeSynonym`), standalone kind signatures (`data/type/class T :: ...`),
+---   `foreign import data`, `class` heads, superclasses & method signatures.
+--- - Explicit `forall a.` & visible `forall @a.`, kinded binders `(a :: K)` / `(@a :: K)`,
+---   constrained types, multiset rows & records, type-level strings & ints,
+---   type wildcards `_` (`WildcardInferredType`) distinct from VTA `@_`, type holes `?h`,
+---   and cross-module `ForeignType` resolution from `Vec (Shared ModuleInterface)`.
+module bpurs_typecheck
+
+import bpurs_base (
+  BigInt,
+  DiagBag,
+  DiagCode,
+  Diagnostic,
+  FullSpan,
+  INVALID_SYM_ID,
+  PsStrId,
+  PsStrInterner,
+  SliceRange,
+  SourceId,
+  Span,
+  SymId,
+  SymInterner
+)
+
+import bpurs_resolve (
+  RES_TYPE_APP,
+  RES_TYPE_ARROW,
+  RES_TYPE_CON,
+  RES_TYPE_CONSTRAINED,
+  RES_TYPE_FORALL,
+  RES_TYPE_HOLE,
+  RES_TYPE_INT,
+  RES_TYPE_KINDED,
+  RES_TYPE_RECORD,
+  RES_TYPE_ROW,
+  RES_TYPE_STRING,
+  RES_TYPE_VAR,
+  RES_TYPE_WILDCARD,
+  ResolvedArena,
+  ResolvedModule,
+  ResolvedQual
+)
+
+import bpurs_syntax (CstLabel, INVALID_AST_ID, TypeId)
+import std.sync (Shared)
+
+-- =============================================================================
+-- Built-In `Prim` Type Constructors & Kind/Type Checking Environment
+-- =============================================================================
+
+pub record PrimTypes
+  pub t_int        : LocalTypeId
+  pub t_number     : LocalTypeId
+  pub t_string     : LocalTypeId
+  pub t_char       : LocalTypeId
+  pub t_boolean    : LocalTypeId
+  pub t_array      : LocalTypeId
+  pub t_record     : LocalTypeId
+  pub t_function   : LocalTypeId
+  pub t_partial    : LocalTypeId
+  pub con_int      : TypeConRef
+  pub con_number   : TypeConRef
+  pub con_string   : TypeConRef
+  pub con_char     : TypeConRef
+  pub con_boolean  : TypeConRef
+  pub con_array    : TypeConRef
+  pub con_record   : TypeConRef
+  pub con_function : TypeConRef
+  pub con_partial  : TypeConRef
+  deriving Eq
+
+pub def init_prim_types(mut ctx : CheckCtx) -> PrimTypes
+  fails TypeError =
+  let kt = ctx.kind_type
+  let k_t_t = ctx.alloc_kind_fun(kt, kt)?
+  let k_t_t_t = ctx.alloc_kind_fun(kt, k_t_t)?
+  let k_row_t = ctx.alloc_row_kind(kt)?
+  let k_row_to_t = ctx.alloc_kind_fun(k_row_t, kt)?
+
+  let s_int = ctx.intern_sym("Prim.Int")?
+  let s_num = ctx.intern_sym("Prim.Number")?
+  let s_str = ctx.intern_sym("Prim.String")?
+  let s_chr = ctx.intern_sym("Prim.Char")?
+  let s_boo = ctx.intern_sym("Prim.Boolean")?
+  let s_arr = ctx.intern_sym("Prim.Array")?
+  let s_rec = ctx.intern_sym("Prim.Record")?
+  let s_fun = ctx.intern_sym("Prim.Function")?
+  let s_par = ctx.intern_sym("Prim.Partial")?
+
+  let con_int = TypeConRef.LocalCon { name = s_int }
+  let con_number = TypeConRef.LocalCon { name = s_num }
+  let con_string = TypeConRef.LocalCon { name = s_str }
+  let con_char = TypeConRef.LocalCon { name = s_chr }
+  let con_boolean = TypeConRef.LocalCon { name = s_boo }
+  let con_array = TypeConRef.LocalCon { name = s_arr }
+  let con_record = TypeConRef.LocalCon { name = s_rec }
+  let con_function = TypeConRef.LocalCon { name = s_fun }
+  let con_partial = TypeConRef.LocalCon { name = s_par }
+
+  let t_int = ctx.alloc_type(TypeNode.TypeCon { con = con_int, kind = kt })?
+  let t_number = ctx.alloc_type(TypeNode.TypeCon { con = con_number, kind = kt })?
+  let t_string = ctx.alloc_type(TypeNode.TypeCon { con = con_string, kind = kt })?
+  let t_char = ctx.alloc_type(TypeNode.TypeCon { con = con_char, kind = kt })?
+  let t_boolean = ctx.alloc_type(TypeNode.TypeCon { con = con_boolean, kind = kt })?
+  let t_array = ctx.alloc_type(TypeNode.TypeCon { con = con_array, kind = k_t_t })?
+  let t_record = ctx.alloc_type(TypeNode.TypeCon { con = con_record, kind = k_row_to_t })?
+  let t_function = ctx.alloc_type(TypeNode.TypeCon { con = con_function, kind = k_t_t_t })?
+  let t_partial = ctx.alloc_type(TypeNode.TypeCon { con = con_partial, kind = ctx.kind_constraint })?
+
+  PrimTypes {
+    t_int,
+    t_number,
+    t_string,
+    t_char,
+    t_boolean,
+    t_array,
+    t_record,
+    t_function,
+    t_partial,
+    con_int,
+    con_number,
+    con_string,
+    con_char,
+    con_boolean,
+    con_array,
+    con_record,
+    con_function,
+    con_partial
+  }
+
+-- =============================================================================
+-- Local Type, Constructor, Class, Instance & Wildcard Tables
+-- =============================================================================
+
+pub record LocalCtorInfo
+  pub name        : str
+  pub ctx_sym     : SymId
+  pub res_sym     : SymId
+  pub parent_name : str
+  pub scheme      : LocalTypeId
+  pub arity       : u32
+  pub is_newtype  : bool
+
+pub record LocalTypeDeclInfo
+  pub name         : str
+  pub ctx_sym      : SymId
+  pub res_sym      : SymId
+  pub con_ref      : TypeConRef
+  pub kind         : LocalTypeId
+  pub has_kind_sig : bool
+  pub is_synonym   : bool
+  pub syn_id       : Option SynDefId
+  pub is_class     : bool
+  pub is_newtype   : bool
+  pub is_foreign   : bool
+  pub decl_index   : u32
+  pub ctors        : Vec LocalCtorInfo
+
+pub record ClassMemberInfo
+  pub name    : str
+  pub ctx_sym : SymId
+  pub res_sym : SymId
+  pub raw_ty  : LocalTypeId -- member type referencing class params
+  pub scheme  : LocalTypeId -- full `forall k @a. Class a => raw_ty`
+
+pub record ClassInfo
+  pub module_name  : str
+  pub name         : str
+  pub ctx_sym      : SymId
+  pub con_ref      : TypeConRef
+  pub kind_params  : Vec SynParam
+  pub type_params  : Vec SynParam
+  pub superclasses : Vec ConstraintId
+  pub members      : Vec ClassMemberInfo
+  pub is_local     : bool
+
+pub record WildcardSite
+  pub ty   : LocalTypeId
+  pub span : Span
+  deriving Copy, Eq
+
+pub record TypeHoleSite
+  pub name : str
+  pub ty   : LocalTypeId
+  pub span : Span
+
+pub record DepSynCacheEntry
+  pub iface   : InterfaceIx
+  pub syn_idx : u32
+  pub syn_id  : SynDefId
+  pub kind    : LocalTypeId
+  deriving Copy, Eq
+
+pub record KindEnv
+  pub module_name   : str
+  pub source_id     : SourceId
+  pub filename      : Option str
+  pub prim          : PrimTypes
+  pub type_decls    : Vec LocalTypeDeclInfo
+  pub classes       : Vec ClassInfo
+  pub wildcards     : Vec WildcardSite
+  pub type_holes    : Vec TypeHoleSite
+  pub dep_syn_cache : Vec DepSynCacheEntry
+  pub cyclic_syns   : Vec u32
+
+pub def KindEnv.new(
+  module_name : str,
+  source_id : SourceId,
+  filename : Option str,
+  move prim : PrimTypes
+) -> KindEnv =
+  KindEnv {
+    module_name = module_name.clone(),
+    source_id,
+    filename = filename.clone(),
+    prim = move prim,
+    type_decls = Vec.new(),
+    classes = Vec.new(),
+    wildcards = Vec.new(),
+    type_holes = Vec.new(),
+    dep_syn_cache = Vec.new(),
+    cyclic_syns = Vec.new()
+  }
+
+pub record TyVarBinding
+  pub res_sym    : SymId
+  pub binder     : BinderId
+  pub bv_ty      : LocalTypeId
+  pub kind       : LocalTypeId
+  pub visibility : BinderVisibility
+  pub ctx_sym    : SymId
+  deriving Copy, Eq
+
+-- =============================================================================
+-- String & Label Conversion Helpers (`SymInterner` / `PsStrInterner` -> `CheckCtx`)
+-- =============================================================================
+
+pub def res_sym_str(syms : SymInterner, sym : SymId) -> str =
+  if sym == INVALID_SYM_ID then return ""
+  case syms.resolve(sym) of
+    .Some(v) -> v.to_owned()
+    .None    -> ""
+
+pub def copy_ps_str_to_ctx(
+  strs : PsStrInterner,
+  id : PsStrId,
+  mut ctx : CheckCtx
+) -> PsStrId
+  fails TypeError =
+  if id.is_utf16_slow() then
+    let units = strs.to_utf16_vec(id)
+    ctx.intern_label_utf16(units.view_of())?
+  else
+    let s : str = case strs.as_utf8(id) of
+      .Some(v) -> v.to_owned()
+      .None    -> ""
+    ctx.intern_label_utf8(s)?
+
+pub def label_to_ctx_ps_str(
+  syms : SymInterner,
+  strs : PsStrInterner,
+  lbl : CstLabel,
+  mut ctx : CheckCtx
+) -> PsStrId
+  fails TypeError =
+  case lbl of
+    .LabelIdent(sym) ->
+      let s = res_sym_str(syms, sym)
+      ctx.intern_label_utf8(s)?
+    .LabelString(ps_id) ->
+      copy_ps_str_to_ctx(strs, ps_id, mut ctx)?
+
+pub def emit_tc_error(
+  kenv : KindEnv,
+  code : DiagCode,
+  span : Span,
+  msg : str,
+  mut diags : DiagBag
+) =
+  diags.push(Diagnostic.error(
+    code,
+    .Some(FullSpan.new(kenv.source_id, span)),
+    msg,
+    .Some(kenv.module_name.clone()),
+    kenv.filename
+  ))
+
+pub def emit_tc_warning(
+  kenv : KindEnv,
+  code : DiagCode,
+  span : Span,
+  msg : str,
+  mut diags : DiagBag
+) =
+  diags.push(Diagnostic.warning(
+    code,
+    .Some(FullSpan.new(kenv.source_id, span)),
+    msg,
+    .Some(kenv.module_name.clone()),
+    kenv.filename
+  ))
+
+pub def emit_type_err(kenv : KindEnv, err : TypeError, span : Span, mut diags : DiagBag) =
+  let code = type_error_diag_code(err)
+  let msg = type_error_message(err)
+  emit_tc_error(kenv, code, span, msg, mut diags)
+
+-- =============================================================================
+-- Cross-Module `Shared<ModuleInterface>` Lookup & Import into `CheckCtx`
+-- =============================================================================
+
+--- Find the `InterfaceIx` of `mod_name` inside `deps`.
+pub def find_dep_iface(deps : Vec (Shared ModuleInterface), mod_name : view str) -> Option InterfaceIx =
+  let i : u64 = 0u64
+  while i < deps.len()
+    let matched = deps[i].with \mi -> mi.module_name == mod_name
+    if matched then return .Some(InterfaceIx(i.to_u32()))
+    i += 1u64
+  .None
+
+def read_dep_str(deps : Vec (Shared ModuleInterface), iface : InterfaceIx, str_ix : PromotedStrId) -> str =
+  let i = iface.raw.to_u64()
+  if i >= deps.len() then return ""
+  let s_ix = str_ix.raw.to_u64()
+  deps[i].with \mi ->
+    if s_ix < mi.arena.strings.len() then mi.arena.strings[s_ix].clone() else ""
+
+def copy_dep_ps_str(
+  deps : Vec (Shared ModuleInterface),
+  iface : InterfaceIx,
+  pid : PsStrId,
+  mut ctx : CheckCtx
+) -> PsStrId
+  fails TypeError =
+  let i = iface.raw.to_u64()
+  if pid.is_utf16_slow() then
+    let units : Vec u16 = deps[i].with \mi -> mi.arena.ps_strings.to_utf16_vec(pid)
+    ctx.intern_label_utf16(units.view_of())?
+  else
+    let s : str = deps[i].with \mi ->
+      case mi.arena.ps_strings.as_utf8(pid) of
+        .Some(v) -> v.to_owned()
+        .None    -> ""
+    ctx.intern_label_utf8(s)?
+
+def find_dep_con_node_by_name(
+  deps : Vec (Shared ModuleInterface),
+  iface : InterfaceIx,
+  name : view str
+) -> Option InterfaceTypeId =
+  let i = iface.raw.to_u64()
+  if i >= deps.len() then return .None
+  deps[i].with \mi ->
+    let ti : u64 = 0u64
+    while ti < mi.arena.type_decls.len()
+      let td = mi.arena.type_decls[ti]
+      if mi.arena.strings[td.name_ix.raw.to_u64()] == name then
+        if ti < mi.arena.type_decl_nodes.len() then
+          return .Some(InterfaceTypeId(mi.arena.type_decl_nodes[ti].raw))
+        else
+          return .Some(InterfaceTypeId(ti.to_u32()))
+      ti += 1u64
+    let ci : u64 = 0u64
+    while ci < mi.arena.classes.len()
+      let cl = mi.arena.classes[ci]
+      if mi.arena.strings[cl.name_ix.raw.to_u64()] == name then
+        if ci < mi.arena.class_nodes.len() then
+          return .Some(InterfaceTypeId(mi.arena.class_nodes[ci].raw))
+        else
+          return .Some(InterfaceTypeId(0x80000000u32 | ci.to_u32()))
+      ci += 1u64
+    .None
+
+--- Remap a `PromotedTypeConRef` stored in `deps[src_iface]` into a canonical `TypeConRef`
+--- valid in the current module's `CheckCtx` and `deps` slice!
+pub def remap_promoted_con_ref(
+  deps : Vec (Shared ModuleInterface),
+  src_iface : InterfaceIx,
+  pcon : PromotedTypeConRef,
+  mut ctx : CheckCtx
+) -> TypeConRef
+  fails TypeError =
+  case pcon of
+    .PLocalCon { name_ix } ->
+      let s = read_dep_str(deps, src_iface, name_ix)
+      -- Built-in `Prim.*` types keep canonical `LocalCon("Prim.*")`.
+      if s.len() >= 5u64 and s[0..5] == "Prim." then
+        return TypeConRef.LocalCon { name = ctx.intern_sym(s)? }
+      -- Otherwise this constructor was defined in `deps[src_iface]`: resolve to `ForeignType`!
+      case find_dep_con_node_by_name(deps, src_iface, s) of
+        .Some(tid) -> TypeConRef.ForeignType { iface = src_iface, ty = tid }
+        .None ->
+          let mod_name = deps[src_iface.raw.to_u64()].with \mi -> mi.module_name.clone()
+          TypeConRef.LocalCon { name = ctx.intern_sym("${mod_name}.${s}")? }
+    .PForeignType { iface = dep_ix, ty = dep_ty } ->
+      -- Remap `src_iface`'s `dep_ix` via `src_iface.arena.dep_modules[dep_ix]` into OUR `deps`!
+      let target_mod : Option str = deps[src_iface.raw.to_u64()].with \mi ->
+        let k = dep_ix.raw.to_u64()
+        if k < mi.arena.dep_modules.len() then .Some(mi.arena.dep_modules[k].clone())
+        else .None
+      case target_mod of
+        .Some(mname) ->
+          case find_dep_iface(deps, mname) of
+            .Some(our_ix) -> TypeConRef.ForeignType { iface = our_ix, ty = dep_ty }
+            .None ->
+              -- Transitive dependency not directly in `deps`; keep stable canonical name.
+              TypeConRef.LocalCon { name = ctx.intern_sym("${mname}#${dep_ty.raw}")? }
+        .None ->
+          TypeConRef.ForeignType { iface = dep_ix, ty = dep_ty }
+
+pub record BinderRemap
+  pub old_id : BinderId
+  pub new_ty : LocalTypeId
+  deriving Copy, Eq
+
+--- Import a promoted `PromotedTypeId` from `deps[iface]` into the local `CheckCtx`,
+--- alpha-renaming binders to fresh local `BinderId`s and remapping `ForeignType`s!
+pub def import_promoted_type(
+  deps : Vec (Shared ModuleInterface),
+  iface : InterfaceIx,
+  ptid : PromotedTypeId,
+  mut ctx : CheckCtx
+) -> LocalTypeId
+  fails TypeError =
+  let remap : Vec BinderRemap = Vec.new()
+  import_promoted_type_rec(deps, iface, ptid, mut remap, mut ctx, 0u32)?
+
+pub def import_promoted_type_with_remap(
+  deps : Vec (Shared ModuleInterface),
+  iface : InterfaceIx,
+  ptid : PromotedTypeId,
+  mut remap : Vec BinderRemap,
+  mut ctx : CheckCtx
+) -> LocalTypeId
+  fails TypeError =
+  import_promoted_type_rec(deps, iface, ptid, mut remap, mut ctx, 0u32)?
+
+def import_promoted_type_rec(
+  deps : Vec (Shared ModuleInterface),
+  iface : InterfaceIx,
+  ptid : PromotedTypeId,
+  mut remap : Vec BinderRemap,
+  mut ctx : CheckCtx,
+  depth : u32
+) -> LocalTypeId
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let node_opt = lookup_foreign_type_node(deps, ForeignTypeRef { iface, ty = InterfaceTypeId(ptid.raw) })
+  let node = case node_opt of
+    .Some(n) -> n
+    .None    -> return ctx.kind_type
+  case node of
+    .PBoundVar { id, name_ix, kind, visibility } ->
+      let ri = remap.len()
+      while ri > 0u64
+        ri -= 1u64
+        if remap[ri].old_id == id then return remap[ri].new_ty
+      let name = ctx.intern_sym(read_dep_str(deps, iface, name_ix))?
+      let lk = import_promoted_type_rec(deps, iface, kind, mut remap, mut ctx, depth + 1u32)?
+      let (_, bv) = ctx.fresh_binder(name, lk, visibility)?
+      bv
+    .PTypeApp { func, arg } ->
+      let lf = import_promoted_type_rec(deps, iface, func, mut remap, mut ctx, depth + 1u32)?
+      let la = import_promoted_type_rec(deps, iface, arg, mut remap, mut ctx, depth + 1u32)?
+      ctx.alloc_type_app(lf, la)?
+    .PKindApp { func, kind_arg } ->
+      let lf = import_promoted_type_rec(deps, iface, func, mut remap, mut ctx, depth + 1u32)?
+      let lk = import_promoted_type_rec(deps, iface, kind_arg, mut remap, mut ctx, depth + 1u32)?
+      ctx.alloc_kind_app(lf, lk)?
+    .PTypeCon { con, kind } ->
+      let lcon = remap_promoted_con_ref(deps, iface, con, mut ctx)?
+      let lk = import_promoted_type_rec(deps, iface, kind, mut remap, mut ctx, depth + 1u32)?
+      ctx.alloc_type(TypeNode.TypeCon { con = lcon, kind = lk })?
+    .PForall { binder, name_ix, kind, visibility, body } ->
+      let name = ctx.intern_sym(read_dep_str(deps, iface, name_ix))?
+      let lk = import_promoted_type_rec(deps, iface, kind, mut remap, mut ctx, depth + 1u32)?
+      let (nb, nbv) = ctx.fresh_binder(name, lk, visibility)?
+      remap.push(BinderRemap { old_id = binder, new_ty = nbv })
+      let lb = import_promoted_type_rec(deps, iface, body, mut remap, mut ctx, depth + 1u32)?
+      let _ = remap.try_pop()
+      ctx.alloc_forall(nb, name, lk, visibility, lb)?
+    .PConstrained { constraint, body } ->
+      let cid = import_promoted_constraint_rec(deps, iface, constraint, mut remap, mut ctx, depth + 1u32)?
+      let lb = import_promoted_type_rec(deps, iface, body, mut remap, mut ctx, depth + 1u32)?
+      ctx.alloc_constrained(cid, lb)?
+    .PFun { dom, cod } ->
+      let ld = import_promoted_type_rec(deps, iface, dom, mut remap, mut ctx, depth + 1u32)?
+      let lc = import_promoted_type_rec(deps, iface, cod, mut remap, mut ctx, depth + 1u32)?
+      ctx.alloc_fun(ld, lc)?
+    .PRow { row_id } ->
+      let lrid = import_promoted_row_rec(deps, iface, row_id, mut remap, mut ctx, depth + 1u32)?
+      ctx.alloc_type(TypeNode.Row { row_id = lrid })?
+    .PRecord { row_id } ->
+      let lrid = import_promoted_row_rec(deps, iface, row_id, mut remap, mut ctx, depth + 1u32)?
+      ctx.alloc_record(lrid)?
+    .PTypeLevelString { str_id } ->
+      let lps = copy_dep_ps_str(deps, iface, str_id, mut ctx)?
+      ctx.alloc_type_string(lps)?
+    .PTypeLevelInt { int_id } ->
+      let v : BigInt = deps[iface.raw.to_u64()].with \mi -> mi.arena.type_ints[int_id.raw.to_u64()].clone()
+      ctx.alloc_type_int(move v)?
+    .PTypeHole { name_ix, kind } ->
+      let name = ctx.intern_sym(read_dep_str(deps, iface, name_ix))?
+      let lk = import_promoted_type_rec(deps, iface, kind, mut remap, mut ctx, depth + 1u32)?
+      ctx.alloc_hole(name, lk)?
+    .PKindType       -> ctx.kind_type
+    .PKindRow        -> ctx.kind_row
+    .PKindSymbol     -> ctx.kind_symbol
+    .PKindInt        -> ctx.kind_int
+    .PKindConstraint -> ctx.kind_constraint
+    .PKindFun { dom, cod } ->
+      let ld = import_promoted_type_rec(deps, iface, dom, mut remap, mut ctx, depth + 1u32)?
+      let lc = import_promoted_type_rec(deps, iface, cod, mut remap, mut ctx, depth + 1u32)?
+      ctx.alloc_kind_fun(ld, lc)?
+
+pub def import_promoted_constraint_rec(
+  deps : Vec (Shared ModuleInterface),
+  iface : InterfaceIx,
+  pcid : PromotedConstraintId,
+  mut remap : Vec BinderRemap,
+  mut ctx : CheckCtx,
+  depth : u32
+) -> ConstraintId
+  fails TypeError =
+  let pc : PromotedConstraint = deps[iface.raw.to_u64()].with \mi -> mi.arena.constraints[pcid.raw.to_u64()]
+  let lcon = remap_promoted_con_ref(deps, iface, pc.class_con, mut ctx)?
+  let pk_ids : Vec PromotedTypeId = deps[iface.raw.to_u64()].with \mi ->
+    let out : Vec PromotedTypeId = Vec.with_capacity @PromotedTypeId(pc.kind_args.len.to_u64())
+    let i : u32 = 0u32
+    while i < pc.kind_args.len
+      out.push(mi.arena.type_pool[pc.kind_args.start.to_u64() + i.to_u64()])
+      i += 1u32
+    move out
+  let pa_ids : Vec PromotedTypeId = deps[iface.raw.to_u64()].with \mi ->
+    let out : Vec PromotedTypeId = Vec.with_capacity @PromotedTypeId(pc.args.len.to_u64())
+    let i : u32 = 0u32
+    while i < pc.args.len
+      out.push(mi.arena.type_pool[pc.args.start.to_u64() + i.to_u64()])
+      i += 1u32
+    move out
+  let lkargs : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(pk_ids.len())
+  let ki : u64 = 0u64
+  while ki < pk_ids.len()
+    lkargs.push(import_promoted_type_rec(deps, iface, pk_ids[ki], mut remap, mut ctx, depth + 1u32)?)
+    ki += 1u64
+  let largs : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(pa_ids.len())
+  let ai : u64 = 0u64
+  while ai < pa_ids.len()
+    largs.push(import_promoted_type_rec(deps, iface, pa_ids[ai], mut remap, mut ctx, depth + 1u32)?)
+    ai += 1u64
+  let (cid, _) = ctx.alloc_constraint(lcon, lkargs.view_of(), largs.view_of())?
+  cid
+
+def import_promoted_row_rec(
+  deps : Vec (Shared ModuleInterface),
+  iface : InterfaceIx,
+  prid : PromotedRowId,
+  mut remap : Vec BinderRemap,
+  mut ctx : CheckCtx,
+  depth : u32
+) -> RowId
+  fails TypeError =
+  let pre = case lookup_foreign_row(deps, iface, prid) of
+    .Some(r) -> r
+    .None ->
+      let (erid, _) = ctx.alloc_empty_row(ctx.kind_type)?
+      return erid
+  let lkind = import_promoted_type_rec(deps, iface, pre.kind, mut remap, mut ctx, depth + 1u32)?
+  let pfields : Vec PromotedRowField = deps[iface.raw.to_u64()].with \mi ->
+    let out : Vec PromotedRowField = Vec.with_capacity @PromotedRowField(pre.fields.len.to_u64())
+    let i : u32 = 0u32
+    while i < pre.fields.len
+      out.push(mi.arena.row_fields[pre.fields.start.to_u64() + i.to_u64()])
+      i += 1u32
+    move out
+  let lfields : Vec RowField = Vec.with_capacity @RowField(pfields.len())
+  let fi : u64 = 0u64
+  while fi < pfields.len()
+    let lbl = copy_dep_ps_str(deps, iface, pfields[fi].label, mut ctx)?
+    let fty = import_promoted_type_rec(deps, iface, pfields[fi].ty, mut remap, mut ctx, depth + 1u32)?
+    lfields.push(RowField { label = lbl, ty = fty })
+    fi += 1u64
+  let ltail : RowTail = case pre.tail of
+    .PClosed -> .Closed
+    .POpen { tail } ->
+      .Open { tail = import_promoted_type_rec(deps, iface, tail, mut remap, mut ctx, depth + 1u32)? }
+  let (rid, _) = ctx.alloc_row(lkind, lfields.view_of(), ltail, true)?
+  rid
+
+--- Import an `ExportedSynonym` from `deps[iface]` into `ctx.synonyms` (cached in `kenv`).
+def import_dep_synonym(
+  deps : Vec (Shared ModuleInterface),
+  iface : InterfaceIx,
+  syn_idx : u32,
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx
+) -> (SynDefId, LocalTypeId)
+  fails TypeError =
+  let ci : u64 = 0u64
+  while ci < kenv.dep_syn_cache.len()
+    let e = kenv.dep_syn_cache[ci]
+    if e.iface == iface and e.syn_idx == syn_idx then
+      return (e.syn_id, e.kind)
+    ci += 1u64
+  let (syn_name_ix, syn_params_range, syn_body_pid) : (PromotedStrId, SliceRange, PromotedTypeId) =
+    deps[iface.raw.to_u64()].with \mi ->
+      let es = mi.arena.synonyms[syn_idx.to_u64()]
+      (es.name_ix, es.params, es.body)
+  let syn_name = ctx.intern_sym(read_dep_str(deps, iface, syn_name_ix))?
+  let p_params : Vec PromotedSynParam = deps[iface.raw.to_u64()].with \mi ->
+    let out : Vec PromotedSynParam = Vec.with_capacity @PromotedSynParam(syn_params_range.len.to_u64())
+    let i : u32 = 0u32
+    while i < syn_params_range.len
+      out.push(mi.arena.syn_param_pool[syn_params_range.start.to_u64() + i.to_u64()])
+      i += 1u32
+    move out
+  let remap : Vec BinderRemap = Vec.with_capacity @BinderRemap(p_params.len())
+  let lparams : Vec SynParam = Vec.with_capacity @SynParam(p_params.len())
+  let pi : u64 = 0u64
+  while pi < p_params.len()
+    let p = p_params[pi]
+    let pname = ctx.intern_sym(read_dep_str(deps, iface, p.name_ix))?
+    let pkind = import_promoted_type_rec(deps, iface, p.kind, mut remap, mut ctx, 0u32)?
+    let (nb, nbv) = ctx.fresh_binder(pname, pkind, .Invisible)?
+    remap.push(BinderRemap { old_id = p.binder, new_ty = nbv })
+    lparams.push(SynParam { binder = nb, name = pname, kind = pkind })
+    pi += 1u64
+  let lbody = import_promoted_type_rec(deps, iface, syn_body_pid, mut remap, mut ctx, 0u32)?
+  let sid = ctx.register_synonym(syn_name, lparams.view_of(), lbody)?
+  -- Compute synonym kind `k1 -> ... -> kn -> body_kind`.
+  let res_kind = infer_local_type_kind(ctx, lbody)
+  let k = res_kind
+  let ri = lparams.len()
+  while ri > 0u64
+    ri -= 1u64
+    k = ctx.alloc_kind_fun(lparams[ri].kind, k)?
+  kenv.dep_syn_cache.push(DepSynCacheEntry { iface, syn_idx, syn_id = sid, kind = k })
+  (sid, k)
+
+--- Quick structural kind query for an already-lowered `LocalTypeId`.
+pub def infer_local_type_kind(ctx : CheckCtx, tid : LocalTypeId) -> LocalTypeId =
+  let cur = ctx.deref_readonly(tid)
+  case ctx.types[cur.raw.to_u64()] of
+    .Meta { id } -> ctx.metas[id.raw.to_u64()].kind
+    .Skolem { kind, .. } -> kind
+    .BoundVar { kind, .. } -> kind
+    .TypeCon { kind, .. } -> kind
+    .TypeHole { kind, .. } -> kind
+    .TypeLevelString { .. } -> ctx.kind_symbol
+    .TypeLevelInt { .. } -> ctx.kind_int
+    .Record { .. } -> ctx.kind_type
+    .Fun { .. } -> ctx.kind_type
+    .Forall { body, .. } -> infer_local_type_kind(ctx, body)
+    .Constrained { body, .. } -> infer_local_type_kind(ctx, body)
+    .Row { row_id } -> ctx.rows[row_id.raw.to_u64()].kind
+    _ -> ctx.kind_type
+
+-- =============================================================================
+-- Kind Instantiation & Generalization (PolyKinds)
+-- =============================================================================
+
+--- Instantiate any leading `Forall` kind quantifiers on `kind_ty` with fresh kind metas.
+pub def instantiate_poly_kind(mut ctx : CheckCtx, kind_ty : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  let cur = kind_ty
+  let steps : u32 = 0u32
+  loop
+    if steps >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+    cur = ctx.deref(cur)
+    case ctx.types[cur.raw.to_u64()] of
+      .Forall { binder, kind, body, .. } ->
+        let (_, km) = ctx.fresh_meta(kind)?
+        cur = subst_binder(mut ctx, body, binder, km, steps + 1u32)?
+        steps += 1u32
+      _ -> break cur
+
+--- Collect unbound metavariables reachable from `root` with `meta.level > min_level`,
+--- ordering kind metas BEFORE type metas that depend on them (PolyKinds!).
+pub def collect_generalizable_metas(
+  mut ctx : CheckCtx,
+  root : LocalTypeId,
+  min_level : u32,
+  mut kind_metas : Vec MetaId,
+  mut type_metas : Vec MetaId
+) fails TypeError =
+  let work_ty : Vec LocalTypeId = [root]
+  let work_in_kind : Vec bool = [false]
+  let steps : u64 = 0u64
+  while not work_ty.is_empty()
+    if steps >= ctx.work_limit then fail TypeError.WorkLimitExceeded { limit = ctx.work_limit }
+    steps += 1u64
+    let top = work_ty.len() - 1u64
+    let raw = work_ty[top]
+    let in_k = work_in_kind[top]
+    work_ty.truncate(top)
+    work_in_kind.truncate(top)
+    let cur = ctx.deref(raw)
+    case ctx.types[cur.raw.to_u64()] of
+      .Meta { id } ->
+        let entry = ctx.metas[id.raw.to_u64()]
+        if entry.level > min_level then
+          if in_k then
+            push_unique_meta(mut kind_metas, id)
+          else
+            push_unique_meta(mut type_metas, id)
+        if entry.kind != cur then
+          work_ty.push(entry.kind)
+          work_in_kind.push(true)
+      .Skolem { kind, .. } ->
+        if kind != cur then
+          work_ty.push(kind)
+          work_in_kind.push(true)
+      .BoundVar { kind, .. } ->
+        if kind != cur then
+          work_ty.push(kind)
+          work_in_kind.push(true)
+      .TypeApp { func, arg } ->
+        work_ty.push(arg)
+        work_in_kind.push(in_k)
+        work_ty.push(func)
+        work_in_kind.push(in_k)
+      .KindApp { func, kind_arg } ->
+        work_ty.push(kind_arg)
+        work_in_kind.push(true)
+        work_ty.push(func)
+        work_in_kind.push(in_k)
+      .TypeCon { kind, .. } ->
+        if kind != cur then
+          work_ty.push(kind)
+          work_in_kind.push(true)
+      .Forall { kind, body, .. } ->
+        work_ty.push(body)
+        work_in_kind.push(in_k)
+        work_ty.push(kind)
+        work_in_kind.push(true)
+      .Constrained { constraint, body } ->
+        work_ty.push(body)
+        work_in_kind.push(in_k)
+        let c = ctx.constraints[constraint.raw.to_u64()]
+        let ai : u32 = 0u32
+        while ai < c.args.len
+          work_ty.push(ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()])
+          work_in_kind.push(in_k)
+          ai += 1u32
+        let ki : u32 = 0u32
+        while ki < c.kind_args.len
+          work_ty.push(ctx.type_slices.pool[c.kind_args.start.to_u64() + ki.to_u64()])
+          work_in_kind.push(true)
+          ki += 1u32
+      .Fun { dom, cod } ->
+        work_ty.push(cod)
+        work_in_kind.push(in_k)
+        work_ty.push(dom)
+        work_in_kind.push(in_k)
+      .Row { row_id } ->
+        let entry = ctx.rows[row_id.raw.to_u64()]
+        case entry.tail of
+          .Closed -> ()
+          .Open { tail } ->
+            work_ty.push(tail)
+            work_in_kind.push(in_k)
+        let fi = entry.fields.len
+        while fi > 0u32
+          fi -= 1u32
+          let f = ctx.row_fields.pool[entry.fields.start.to_u64() + fi.to_u64()]
+          work_ty.push(f.ty)
+          work_in_kind.push(in_k)
+        work_ty.push(entry.kind)
+        work_in_kind.push(true)
+      .Record { row_id } ->
+        let entry = ctx.rows[row_id.raw.to_u64()]
+        case entry.tail of
+          .Closed -> ()
+          .Open { tail } ->
+            work_ty.push(tail)
+            work_in_kind.push(in_k)
+        let fi = entry.fields.len
+        while fi > 0u32
+          fi -= 1u32
+          let f = ctx.row_fields.pool[entry.fields.start.to_u64() + fi.to_u64()]
+          work_ty.push(f.ty)
+          work_in_kind.push(in_k)
+        work_ty.push(entry.kind)
+        work_in_kind.push(true)
+      .SynonymApp { args, .. } ->
+        let i : u32 = 0u32
+        while i < args.len
+          work_ty.push(ctx.type_slices.pool[args.start.to_u64() + i.to_u64()])
+          work_in_kind.push(in_k)
+          i += 1u32
+      .TypeHole { kind, .. } ->
+        if kind != cur then
+          work_ty.push(kind)
+          work_in_kind.push(true)
+      .KindFun { dom, cod } ->
+        work_ty.push(cod)
+        work_in_kind.push(true)
+        work_ty.push(dom)
+        work_in_kind.push(true)
+      _ -> ()
+
+def push_unique_meta(mut xs : Vec MetaId, m : MetaId) =
+  let i : u64 = 0u64
+  while i < xs.len()
+    if xs[i] == m then return
+    i += 1u64
+  xs.push(m)
+
+--- Default any remaining unbound kind metas reachable from a KIND `root` to `ctx.kind_type`.
+pub def default_free_kind_metas_in_kind(mut ctx : CheckCtx, root : LocalTypeId)
+  fails TypeError =
+  let km0 : Vec MetaId = Vec.new()
+  collect_all_kind_metas(mut ctx, root, true, mut km0)?
+  let i : u64 = 0u64
+  while i < km0.len()
+    let m = km0[i]
+    let e = ctx.metas[m.raw.to_u64()]
+    if e.state is .Unbound then
+      ctx.set_meta_trailed(m, .Link { target = ctx.kind_type }, e.level, e.rank)
+    i += 1u64
+
+--- Default any remaining unbound kind metas reachable from a TYPE `root` to `ctx.kind_type`
+--- (never touches value-level type metas such as `_` wildcards!).
+pub def default_free_kind_metas(mut ctx : CheckCtx, root : LocalTypeId)
+  fails TypeError =
+  let km0 : Vec MetaId = Vec.new()
+  collect_all_kind_metas(mut ctx, root, false, mut km0)?
+  let i : u64 = 0u64
+  while i < km0.len()
+    let m = km0[i]
+    let e = ctx.metas[m.raw.to_u64()]
+    if e.state is .Unbound then
+      ctx.set_meta_trailed(m, .Link { target = ctx.kind_type }, e.level, e.rank)
+    i += 1u64
+
+def collect_all_kind_metas(mut ctx : CheckCtx, root : LocalTypeId, root_is_kind : bool, mut out : Vec MetaId)
+  fails TypeError =
+  let work_ty : Vec LocalTypeId = [root]
+  let work_k : Vec bool = [root_is_kind]
+  let steps : u64 = 0u64
+  while not work_ty.is_empty()
+    if steps >= ctx.work_limit then fail TypeError.WorkLimitExceeded { limit = ctx.work_limit }
+    steps += 1u64
+    let top = work_ty.len() - 1u64
+    let cur = ctx.deref(work_ty[top])
+    let in_k = work_k[top]
+    work_ty.truncate(top)
+    work_k.truncate(top)
+    case ctx.types[cur.raw.to_u64()] of
+      .Meta { id } ->
+        if in_k then push_unique_meta(mut out, id)
+        let ek = ctx.metas[id.raw.to_u64()].kind
+        if ek != cur then
+          work_ty.push(ek)
+          work_k.push(true)
+      .KindFun { dom, cod } ->
+        work_ty.push(dom)
+        work_k.push(true)
+        work_ty.push(cod)
+        work_k.push(true)
+      .TypeApp { func, arg } ->
+        work_ty.push(func)
+        work_k.push(in_k)
+        work_ty.push(arg)
+        work_k.push(in_k)
+      .Forall { kind, body, .. } ->
+        work_ty.push(kind)
+        work_k.push(true)
+        work_ty.push(body)
+        work_k.push(in_k)
+      .Fun { dom, cod } ->
+        work_ty.push(dom)
+        work_k.push(false)
+        work_ty.push(cod)
+        work_k.push(false)
+      .Constrained { constraint, body } ->
+        work_ty.push(body)
+        work_k.push(false)
+        let c = ctx.constraints[constraint.raw.to_u64()]
+        let ki : u32 = 0u32
+        while ki < c.kind_args.len
+          work_ty.push(ctx.type_slices.pool[c.kind_args.start.to_u64() + ki.to_u64()])
+          work_k.push(true)
+          ki += 1u32
+        let ai : u32 = 0u32
+        while ai < c.args.len
+          work_ty.push(ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()])
+          work_k.push(false)
+          ai += 1u32
+      .TypeCon { kind, .. } ->
+        if kind != cur then
+          work_ty.push(kind)
+          work_k.push(true)
+      .BoundVar { kind, .. } ->
+        if kind != cur then
+          work_ty.push(kind)
+          work_k.push(true)
+      .Row { row_id } ->
+        let entry = ctx.rows[row_id.raw.to_u64()]
+        work_ty.push(entry.kind)
+        work_k.push(true)
+        let fi : u32 = 0u32
+        while fi < entry.fields.len
+          work_ty.push(ctx.row_fields.pool[entry.fields.start.to_u64() + fi.to_u64()].ty)
+          work_k.push(false)
+          fi += 1u32
+        case entry.tail of
+          .Closed -> ()
+          .Open { tail } ->
+            work_ty.push(tail)
+            work_k.push(false)
+      .Record { row_id } ->
+        let entry = ctx.rows[row_id.raw.to_u64()]
+        work_ty.push(entry.kind)
+        work_k.push(true)
+        let fi : u32 = 0u32
+        while fi < entry.fields.len
+          work_ty.push(ctx.row_fields.pool[entry.fields.start.to_u64() + fi.to_u64()].ty)
+          work_k.push(false)
+          fi += 1u32
+        case entry.tail of
+          .Closed -> ()
+          .Open { tail } ->
+            work_ty.push(tail)
+            work_k.push(false)
+      _ -> ()
+
+--- Generalize any unbound kind metas inside `binders`'s kinds (from `tv_scope` or `Forall`)
+--- into leading invisible `Forall k :: Type.` quantifiers when polymorphic!
+pub def generalize_polykind_metas(
+  mut ctx : CheckCtx,
+  ty : LocalTypeId,
+  min_level : u32,
+  include_type_metas : bool
+) -> LocalTypeId
+  fails TypeError =
+  let k_metas : Vec MetaId = Vec.new()
+  let t_metas : Vec MetaId = Vec.new()
+  collect_generalizable_metas(mut ctx, ty, min_level, mut k_metas, mut t_metas)?
+
+  -- Remove any meta from `t_metas` that is already in `k_metas`.
+  let filt_t : Vec MetaId = Vec.new()
+  if include_type_metas then
+    let ti : u64 = 0u64
+    while ti < t_metas.len()
+      let m = t_metas[ti]
+      let in_k = false
+      let ki : u64 = 0u64
+      while ki < k_metas.len()
+        if k_metas[ki] == m then
+          in_k = true
+          break
+        ki += 1u64
+      if not in_k then filt_t.push(m)
+      ti += 1u64
+
+  -- Link every generalized meta to a fresh `BoundVar`!
+  let all_binders : Vec (BinderId, SymId, LocalTypeId) = Vec.with_capacity @(BinderId, SymId, LocalTypeId)(k_metas.len() + filt_t.len())
+  let ki : u64 = 0u64
+  while ki < k_metas.len()
+    let m = k_metas[ki]
+    let e = ctx.metas[m.raw.to_u64()]
+    if e.state is .Unbound then
+      let sname = ctx.intern_sym("k${ki}")?
+      let (bid, bv) = ctx.fresh_binder(sname, ctx.kind_type, .Invisible)?
+      ctx.set_meta_trailed(m, .Link { target = bv }, e.level, e.rank)
+      all_binders.push((bid, sname, ctx.kind_type))
+    ki += 1u64
+
+  let ti : u64 = 0u64
+  while ti < filt_t.len()
+    let m = filt_t[ti]
+    let e = ctx.metas[m.raw.to_u64()]
+    if e.state is .Unbound then
+      let sname = ctx.intern_sym("t${ti}")?
+      let mk = ctx.deref(e.kind)
+      let (bid, bv) = ctx.fresh_binder(sname, mk, .Invisible)?
+      ctx.set_meta_trailed(m, .Link { target = bv }, e.level, e.rank)
+      all_binders.push((bid, sname, mk))
+    ti += 1u64
+
+  -- Wrap `ty` in `Forall` quantifiers (kind binders outermost, then type binders!).
+  let res = ty
+  let bi = all_binders.len()
+  while bi > 0u64
+    bi -= 1u64
+    let (bid, sname, bk) = all_binders[bi]
+    res = ctx.alloc_forall(bid, sname, bk, .Invisible, res)?
+  res
+
+-- =============================================================================
+-- Resolving `RES_TYPE_CON` (Prim / Local / Cross-Module `ForeignType`)
+-- =============================================================================
+
+data ResolvedTypeHead
+  = HeadType { ty : LocalTypeId, kind : LocalTypeId }
+  | HeadSynonym { syn_id : SynDefId, kind : LocalTypeId }
+  deriving Copy
+
+def resolve_type_con_head(
+  q : ResolvedQual,
+  syms : SymInterner,
+  deps : Vec (Shared ModuleInterface),
+  in_kind_pos : bool,
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx
+) -> Option ResolvedTypeHead
+  fails TypeError =
+  let mod_s = res_sym_str(syms, q.module_sym)
+  let name_s = res_sym_str(syms, q.name_sym)
+
+  -- 1. Built-in `Prim` module
+  if mod_s == "Prim" then
+    if name_s == "Type" then
+      return .Some(.HeadType { ty = ctx.kind_type, kind = ctx.kind_type })
+    if name_s == "Row" then
+      let k = ctx.alloc_kind_fun(ctx.kind_type, ctx.kind_type)?
+      return .Some(.HeadType { ty = ctx.kind_row, kind = k })
+    if name_s == "Symbol" then
+      return .Some(.HeadType { ty = ctx.kind_symbol, kind = ctx.kind_type })
+    if name_s == "Constraint" then
+      return .Some(.HeadType { ty = ctx.kind_constraint, kind = ctx.kind_type })
+    if name_s == "Int" then
+      if in_kind_pos then
+        return .Some(.HeadType { ty = ctx.kind_int, kind = ctx.kind_type })
+      else
+        return .Some(.HeadType { ty = kenv.prim.t_int, kind = ctx.kind_type })
+    if name_s == "Number" then
+      return .Some(.HeadType { ty = kenv.prim.t_number, kind = ctx.kind_type })
+    if name_s == "String" then
+      return .Some(.HeadType { ty = kenv.prim.t_string, kind = ctx.kind_type })
+    if name_s == "Char" then
+      return .Some(.HeadType { ty = kenv.prim.t_char, kind = ctx.kind_type })
+    if name_s == "Boolean" then
+      return .Some(.HeadType { ty = kenv.prim.t_boolean, kind = ctx.kind_type })
+    if name_s == "Array" then
+      let k = ctx.alloc_kind_fun(ctx.kind_type, ctx.kind_type)?
+      return .Some(.HeadType { ty = kenv.prim.t_array, kind = k })
+    if name_s == "Record" then
+      let kr = ctx.alloc_row_kind(ctx.kind_type)?
+      let k = ctx.alloc_kind_fun(kr, ctx.kind_type)?
+      return .Some(.HeadType { ty = kenv.prim.t_record, kind = k })
+    if name_s == "Function" then
+      let k1 = ctx.alloc_kind_fun(ctx.kind_type, ctx.kind_type)?
+      let k2 = ctx.alloc_kind_fun(ctx.kind_type, k1)?
+      return .Some(.HeadType { ty = kenv.prim.t_function, kind = k2 })
+    if name_s == "Partial" then
+      return .Some(.HeadType { ty = kenv.prim.t_partial, kind = ctx.kind_constraint })
+
+  -- 2. Current module local declarations
+  if mod_s == kenv.module_name then
+    let i : u64 = 0u64
+    while i < kenv.type_decls.len()
+      if kenv.type_decls[i].name == name_s then
+        let td = kenv.type_decls[i]
+        if td.is_synonym then
+          case td.syn_id of
+            .Some(sid) ->
+              let ik = instantiate_poly_kind(mut ctx, td.kind)?
+              return .Some(.HeadSynonym { syn_id = sid, kind = ik })
+            .None -> ()
+        let ik = instantiate_poly_kind(mut ctx, td.kind)?
+        let tc = ctx.alloc_type(TypeNode.TypeCon { con = td.con_ref, kind = ik })?
+        return .Some(.HeadType { ty = tc, kind = ik })
+      i += 1u64
+
+  -- 3. Cross-module `ForeignType` / `ExportedSynonym` / `ExportedClass` in `deps`
+  case find_dep_iface(deps, mod_s) of
+    .Some(iface_ix) ->
+      -- Check synonyms first
+      let syn_found : Option u32 = deps[iface_ix.raw.to_u64()].with \mi ->
+        let si : u64 = 0u64
+        while si < mi.arena.synonyms.len()
+          let s_ix = mi.arena.synonyms[si].name_ix.raw.to_u64()
+          if mi.arena.strings[s_ix] == name_s then return .Some(si.to_u32())
+          si += 1u64
+        .None
+      case syn_found of
+        .Some(s_idx) ->
+          let (sid, sk) = import_dep_synonym(deps, iface_ix, s_idx, mut kenv, mut ctx)?
+          let ik = instantiate_poly_kind(mut ctx, sk)?
+          return .Some(.HeadSynonym { syn_id = sid, kind = ik })
+        .None -> ()
+
+      -- Check exported type declarations (`data`, `newtype`, `foreign import data`)
+      let td_found : Option (InterfaceTypeId, PromotedTypeId) = deps[iface_ix.raw.to_u64()].with \mi ->
+        let ti : u64 = 0u64
+        while ti < mi.arena.type_decls.len()
+          let td = mi.arena.type_decls[ti]
+          if mi.arena.strings[td.name_ix.raw.to_u64()] == name_s then
+            let node_id = if ti < mi.arena.type_decl_nodes.len() then
+              InterfaceTypeId(mi.arena.type_decl_nodes[ti].raw)
+            else
+              InterfaceTypeId(ti.to_u32())
+            return .Some((node_id, td.kind))
+          ti += 1u64
+        .None
+      case td_found of
+        .Some((node_id, kind_pid)) ->
+          let lk = import_promoted_type(deps, iface_ix, kind_pid, mut ctx)?
+          let ik = instantiate_poly_kind(mut ctx, lk)?
+          let fcon = TypeConRef.ForeignType { iface = iface_ix, ty = node_id }
+          let tc = ctx.alloc_type(TypeNode.TypeCon { con = fcon, kind = ik })?
+          return .Some(.HeadType { ty = tc, kind = ik })
+        .None -> ()
+
+      -- Check exported classes
+      let cls_found : Option (InterfaceTypeId, SliceRange) = deps[iface_ix.raw.to_u64()].with \mi ->
+        let ci : u64 = 0u64
+        while ci < mi.arena.classes.len()
+          let cl = mi.arena.classes[ci]
+          if mi.arena.strings[cl.name_ix.raw.to_u64()] == name_s then
+            let node_id = if ci < mi.arena.class_nodes.len() then
+              InterfaceTypeId(mi.arena.class_nodes[ci].raw)
+            else
+              InterfaceTypeId(0x80000000u32 | ci.to_u32())
+            return .Some((node_id, cl.type_params))
+          ci += 1u64
+        .None
+      case cls_found of
+        .Some((node_id, tp_range)) ->
+          let p_kinds : Vec PromotedTypeId = deps[iface_ix.raw.to_u64()].with \mi ->
+            let out : Vec PromotedTypeId = Vec.with_capacity @PromotedTypeId(tp_range.len.to_u64())
+            let pi : u32 = 0u32
+            while pi < tp_range.len
+              out.push(mi.arena.syn_param_pool[tp_range.start.to_u64() + pi.to_u64()].kind)
+              pi += 1u32
+            move out
+          let lk = ctx.kind_constraint
+          let ri = p_kinds.len()
+          while ri > 0u64
+            ri -= 1u64
+            let pk = import_promoted_type(deps, iface_ix, p_kinds[ri], mut ctx)?
+            lk = ctx.alloc_kind_fun(pk, lk)?
+          let ik = instantiate_poly_kind(mut ctx, lk)?
+          let fcon = TypeConRef.ForeignType { iface = iface_ix, ty = node_id }
+          let tc = ctx.alloc_type(TypeNode.TypeCon { con = fcon, kind = ik })?
+          return .Some(.HeadType { ty = tc, kind = ik })
+        .None -> ()
+    .None -> ()
+
+  -- Fallback for compiler-known `Prim.*` sub-modules (e.g. `Prim.Row.Cons`, `Prim.Boolean.True`)
+  if mod_s.len() >= 5u64 and mod_s[0..5] == "Prim." then
+    let csym = ctx.intern_sym("${mod_s}.${name_s}")?
+    let (_, mk) = ctx.fresh_meta(ctx.kind_type)?
+    let tc = ctx.alloc_local_con(csym, mk)?
+    return .Some(.HeadType { ty = tc, kind = mk })
+
+  .None
+
+-- =============================================================================
+-- Lowering `ResolvedArena` Kinds & Types (`lower_kind`, `lower_type`, `lower_constraint`)
+-- =============================================================================
+
+pub record LowerOptions
+  pub in_kind_pos    : bool
+  pub warn_wildcards : bool -- true for `_` in sigs/annotations; false for VTA `@_`!
+  pub auto_bind_vars : bool -- true for instance heads/constraints where vars are implicit
+  deriving Copy, Eq
+
+def lookup_tv(tv_scope : Vec TyVarBinding, sym : SymId) -> Option TyVarBinding =
+  let i = tv_scope.len()
+  while i > 0u64
+    i -= 1u64
+    if tv_scope[i].res_sym == sym then return .Some(tv_scope[i])
+  .None
+
+--- Lower a `ResolvedArena` kind AST node (`TypeId`) into a `CheckCtx` `LocalTypeId`.
+pub def lower_kind(
+  arena : ResolvedArena,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  tid : TypeId,
+  mut tv_scope : Vec TyVarBinding,
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) -> LocalTypeId
+  fails TypeError =
+  let opts = LowerOptions { in_kind_pos = true, warn_wildcards = false, auto_bind_vars = false }
+  let (k_ty, _) = lower_type_inner(arena, syms, strs, deps, tid, .None, opts, mut tv_scope, mut kenv, mut ctx, mut diags, 0u32)?
+  k_ty
+
+--- Lower a `ResolvedArena` type AST node (`TypeId`) checking against optional `expected_kind`.
+pub def lower_type(
+  arena : ResolvedArena,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  tid : TypeId,
+  expected_kind : Option LocalTypeId,
+  options : LowerOptions,
+  mut tv_scope : Vec TyVarBinding,
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) -> (LocalTypeId, LocalTypeId)
+  fails TypeError =
+  lower_type_inner(arena, syms, strs, deps, tid, expected_kind, options, mut tv_scope, mut kenv, mut ctx, mut diags, 0u32)?
+
+def unify_expected_kind(
+  expected : Option LocalTypeId,
+  actual : LocalTypeId,
+  span : Span,
+  kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) =
+  case expected of
+    .None -> ()
+    .Some(exp_k) ->
+      case try unify_kinds(mut ctx, actual, exp_k) of
+        .Ok(()) -> ()
+        .Err(e) -> emit_type_err(kenv, e, span, mut diags)
+
+--- Normalize `TypeApp(TypeApp(Prim.Function, a), b)` -> `Fun(a, b)` and
+--- `TypeApp(Prim.Record, Row r)` -> `Record(r)` so surface & desugared forms always unify!
+def normalize_prim_app(
+  mut ctx : CheckCtx,
+  prim : PrimTypes,
+  func : LocalTypeId,
+  arg : LocalTypeId
+) -> LocalTypeId
+  fails TypeError =
+  let f = ctx.deref(func)
+  let a = ctx.deref(arg)
+  case ctx.types[f.raw.to_u64()] of
+    .TypeCon { con, .. } ->
+      if con == prim.con_record then
+        case ctx.types[a.raw.to_u64()] of
+          .Row { row_id } -> return ctx.alloc_record(row_id)?
+          _ -> ()
+    .TypeApp { func = inner_f, arg = dom } ->
+      let fi = ctx.deref(inner_f)
+      case ctx.types[fi.raw.to_u64()] of
+        .TypeCon { con, .. } ->
+          if con == prim.con_function then
+            return ctx.alloc_fun(dom, a)?
+        _ -> ()
+    _ -> ()
+  ctx.alloc_type_app(f, a)?
+
+def lower_type_inner(
+  arena : ResolvedArena,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  tid : TypeId,
+  expected_kind : Option LocalTypeId,
+  opts : LowerOptions,
+  mut tv_scope : Vec TyVarBinding,
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) -> (LocalTypeId, LocalTypeId)
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let node = arena.ty(tid)
+  let sp = arena.type_span(tid)
+
+  if node.tag == RES_TYPE_VAR then
+    let vsym = SymId(node.a)
+    case lookup_tv(tv_scope, vsym) of
+      .Some(b) ->
+        unify_expected_kind(expected_kind, b.kind, sp, kenv, mut ctx, mut diags)
+        return (b.bv_ty, b.kind)
+      .None ->
+        if opts.auto_bind_vars then
+          let k = case expected_kind of
+            .Some(ek) -> ek
+            .None ->
+              let (_, km) = ctx.fresh_meta(ctx.kind_type)?
+              km
+          let ctx_sym = ctx.intern_sym(res_sym_str(syms, vsym))?
+          let (bid, bv) = ctx.fresh_binder(ctx_sym, k, .Invisible)?
+          tv_scope.push(TyVarBinding {
+            res_sym = vsym,
+            binder = bid,
+            bv_ty = bv,
+            kind = k,
+            visibility = .Invisible,
+            ctx_sym
+          })
+          return (bv, k)
+        else
+          let vname = res_sym_str(syms, vsym)
+          emit_tc_error(kenv, .UnknownName, sp, "  Unknown type variable ${vname}\n", mut diags)
+          let k = expected_kind ?? ctx.kind_type
+          let (_, m) = ctx.fresh_meta(k)?
+          return (m, k)
+
+  if node.tag == RES_TYPE_CON or node.tag == RES_TYPE_APP then
+    -- Unwind left-nested `RES_TYPE_APP` spine so type synonyms receive all arguments at once!
+    let head_tid = tid
+    let args_rev : Vec TypeId = Vec.new()
+    let spine_n : u32 = 0u32
+    while arena.ty(head_tid).tag == RES_TYPE_APP and spine_n < ctx.depth_limit
+      let hn = arena.ty(head_tid)
+      args_rev.push(TypeId(hn.b))
+      head_tid = TypeId(hn.a)
+      spine_n += 1u32
+    let hnode = arena.ty(head_tid)
+    let hsp = arena.type_span(head_tid)
+
+    -- Special-case synonym head to track arity & report `PartiallyAppliedSynonym`!
+    if hnode.tag == RES_TYPE_CON then
+      let q = arena.names[hnode.a.to_u64()]
+      case resolve_type_con_head(q, syms, deps, opts.in_kind_pos, mut kenv, mut ctx)? of
+        .Some(.HeadSynonym { syn_id, kind = syn_kind }) ->
+          let syn = ctx.synonyms[syn_id.raw.to_u64()]
+          let arity = syn.params.len
+          let total_args = args_rev.len()
+          if total_args < arity.to_u64() then
+            emit_type_err(kenv, TypeError.PartiallyAppliedSynonym {
+              syn_id,
+              expected = arity,
+              found = total_args.to_u32()
+            }, sp, mut diags)
+          -- Lower all supplied arguments checking against parameter kinds!
+          let lowered_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(total_args)
+          let cur_k = syn_kind
+          let ai = total_args
+          while ai > 0u64
+            ai -= 1u64
+            let arg_tid = args_rev[ai]
+            let arg_sp = arena.type_span(arg_tid)
+            let (_, dk) = ctx.fresh_meta(ctx.kind_type)?
+            let (_, ck) = ctx.fresh_meta(ctx.kind_type)?
+            let kfun = ctx.alloc_kind_fun(dk, ck)?
+            case try unify_kinds(mut ctx, cur_k, kfun) of
+              .Ok(()) -> ()
+              .Err(e) -> emit_type_err(kenv, e, arg_sp, mut diags)
+            let (la, _) = lower_type_inner(arena, syms, strs, deps, arg_tid, .Some(dk), opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+            lowered_args.push(la)
+            cur_k = ck
+          -- Build `SynonymApp` with first `min(total_args, arity)` args, plus `TypeApp` for excess.
+          let take = if total_args < arity.to_u64() then total_args else arity.to_u64()
+          let syn_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(take)
+          let si : u64 = 0u64
+          while si < take
+            syn_args.push(lowered_args[si])
+            si += 1u64
+          let res_ty = ctx.alloc_synonym_app(syn_id, syn_args.view_of())?
+          let xi = take
+          while xi < lowered_args.len()
+            res_ty = normalize_prim_app(mut ctx, kenv.prim, res_ty, lowered_args[xi])?
+            xi += 1u64
+          unify_expected_kind(expected_kind, cur_k, sp, kenv, mut ctx, mut diags)
+          return (res_ty, cur_k)
+        .Some(.HeadType { ty = hty, kind = hkind }) ->
+          let cur_ty = hty
+          let cur_k = hkind
+          let ai = args_rev.len()
+          while ai > 0u64
+            ai -= 1u64
+            let arg_tid = args_rev[ai]
+            let arg_sp = arena.type_span(arg_tid)
+            cur_k = instantiate_poly_kind(mut ctx, cur_k)?
+            let (_, dk) = ctx.fresh_meta(ctx.kind_type)?
+            let (_, ck) = ctx.fresh_meta(ctx.kind_type)?
+            let kfun = ctx.alloc_kind_fun(dk, ck)?
+            case try unify_kinds(mut ctx, cur_k, kfun) of
+              .Ok(()) -> ()
+              .Err(e) -> emit_type_err(kenv, e, arg_sp, mut diags)
+            let arg_opts = LowerOptions {
+              in_kind_pos = opts.in_kind_pos,
+              warn_wildcards = opts.warn_wildcards,
+              auto_bind_vars = opts.auto_bind_vars
+            }
+            let (la, _) = lower_type_inner(arena, syms, strs, deps, arg_tid, .Some(dk), arg_opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+            cur_ty = normalize_prim_app(mut ctx, kenv.prim, cur_ty, la)?
+            cur_k = ck
+          unify_expected_kind(expected_kind, cur_k, sp, kenv, mut ctx, mut diags)
+          return (cur_ty, cur_k)
+        .None ->
+          let cname = res_sym_str(syms, q.name_sym)
+          emit_tc_error(kenv, .UnknownName, hsp, "  Unknown type ${cname}\n", mut diags)
+          let k = expected_kind ?? ctx.kind_type
+          let (_, m) = ctx.fresh_meta(k)?
+          return (m, k)
+    else
+      -- Non-`RES_TYPE_CON` head of `RES_TYPE_APP` (e.g. `f a` where `f` is a type variable).
+      let (head_ty, head_k) = lower_type_inner(arena, syms, strs, deps, head_tid, .None, opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+      let cur_ty = head_ty
+      let cur_k = head_k
+      let ai = args_rev.len()
+      while ai > 0u64
+        ai -= 1u64
+        let arg_tid = args_rev[ai]
+        let arg_sp = arena.type_span(arg_tid)
+        cur_k = instantiate_poly_kind(mut ctx, cur_k)?
+        let (_, dk) = ctx.fresh_meta(ctx.kind_type)?
+        let (_, ck) = ctx.fresh_meta(ctx.kind_type)?
+        let kfun = ctx.alloc_kind_fun(dk, ck)?
+        case try unify_kinds(mut ctx, cur_k, kfun) of
+          .Ok(()) -> ()
+          .Err(e) -> emit_type_err(kenv, e, arg_sp, mut diags)
+        let (la, _) = lower_type_inner(arena, syms, strs, deps, arg_tid, .Some(dk), opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+        cur_ty = normalize_prim_app(mut ctx, kenv.prim, cur_ty, la)?
+        cur_k = ck
+      unify_expected_kind(expected_kind, cur_k, sp, kenv, mut ctx, mut diags)
+      return (cur_ty, cur_k)
+
+  if node.tag == RES_TYPE_ARROW then
+    if opts.in_kind_pos then
+      let (ld, _) = lower_type_inner(arena, syms, strs, deps, TypeId(node.a), .Some(ctx.kind_type), opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+      let (lc, _) = lower_type_inner(arena, syms, strs, deps, TypeId(node.b), .Some(ctx.kind_type), opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+      let kf = ctx.alloc_kind_fun(ld, lc)?
+      unify_expected_kind(expected_kind, ctx.kind_type, sp, kenv, mut ctx, mut diags)
+      return (kf, ctx.kind_type)
+    else
+      let (ld, _) = lower_type_inner(arena, syms, strs, deps, TypeId(node.a), .Some(ctx.kind_type), opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+      let (lc, _) = lower_type_inner(arena, syms, strs, deps, TypeId(node.b), .Some(ctx.kind_type), opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+      let ft = ctx.alloc_fun(ld, lc)?
+      unify_expected_kind(expected_kind, ctx.kind_type, sp, kenv, mut ctx, mut diags)
+      return (ft, ctx.kind_type)
+
+  if node.tag == RES_TYPE_CONSTRAINED then
+    let cid = lower_constraint(arena, syms, strs, deps, TypeId(node.a), opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+    let (body_ty, body_k) = lower_type_inner(arena, syms, strs, deps, TypeId(node.b), expected_kind, opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+    let ct = ctx.alloc_constrained(cid, body_ty)?
+    return (ct, body_k)
+
+  if node.tag == RES_TYPE_FORALL then
+    let ex = node.a.to_u64()
+    let vr = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+    let vids = arena.slice_u32(vr)
+    let bound_list : Vec TyVarBinding = Vec.with_capacity @TyVarBinding(vids.len)
+    let saved_len = tv_scope.len()
+    let i : u64 = 0u64
+    while i < vids.len
+      let tv = arena.type_vars[vids[i].to_u64()]
+      let bk : LocalTypeId = case tv.kind of
+        .Some(k_ast) ->
+          lower_kind(arena, syms, strs, deps, k_ast, mut tv_scope, mut kenv, mut ctx, mut diags)?
+        .None ->
+          let (_, km) = ctx.fresh_meta(ctx.kind_type)?
+          km
+      let vis : BinderVisibility = if tv.visible then .Visible else .Invisible
+      let ctx_sym = ctx.intern_sym(res_sym_str(syms, tv.name))?
+      let (bid, bv) = ctx.fresh_binder(ctx_sym, bk, vis)?
+      let entry = TyVarBinding {
+        res_sym = tv.name,
+        binder = bid,
+        bv_ty = bv,
+        kind = bk,
+        visibility = vis,
+        ctx_sym
+      }
+      tv_scope.push(entry)
+      bound_list.push(entry)
+      i += 1u64
+    let (body_ty, body_k) = lower_type_inner(arena, syms, strs, deps, TypeId(node.b), expected_kind, opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+    tv_scope.truncate(saved_len)
+    -- Wrap right-to-left in `Forall`.
+    let res = body_ty
+    let bi = bound_list.len()
+    while bi > 0u64
+      bi -= 1u64
+      let b = bound_list[bi]
+      let bk = ctx.deref(b.kind)
+      res = ctx.alloc_forall(b.binder, b.ctx_sym, bk, b.visibility, res)?
+    return (res, body_k)
+
+  if node.tag == RES_TYPE_ROW or node.tag == RES_TYPE_RECORD then
+    let is_rec = node.tag == RES_TYPE_RECORD
+    let elem_k : LocalTypeId = if is_rec then
+      ctx.kind_type
+    else
+      let (_, ek) = ctx.fresh_meta(ctx.kind_type)?
+      ek
+    let row_k = ctx.alloc_row_kind(elem_k)?
+    let ex = node.a.to_u64()
+    let fr = SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1u64] }
+    let fids = arena.slice_u32(fr)
+    let fields : Vec RowField = Vec.with_capacity @RowField(fids.len)
+    let fi : u64 = 0u64
+    while fi < fids.len
+      let rf = arena.row_fields[fids[fi].to_u64()]
+      let lbl = label_to_ctx_ps_str(syms, strs, rf.label, mut ctx)?
+      let fopts = LowerOptions {
+        in_kind_pos = false,
+        warn_wildcards = opts.warn_wildcards,
+        auto_bind_vars = opts.auto_bind_vars
+      }
+      let (fty, _) = lower_type_inner(arena, syms, strs, deps, rf.ty, .Some(elem_k), fopts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+      fields.push(RowField { label = lbl, ty = fty })
+      fi += 1u64
+    let tail : RowTail = if node.b == INVALID_AST_ID then
+      .Closed
+    else
+      let topts = LowerOptions {
+        in_kind_pos = false,
+        warn_wildcards = opts.warn_wildcards,
+        auto_bind_vars = opts.auto_bind_vars
+      }
+      let (tty, _) = lower_type_inner(arena, syms, strs, deps, TypeId(node.b), .Some(row_k), topts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+      .Open { tail = tty }
+    let (rid, row_ty) = ctx.alloc_row(elem_k, fields.view_of(), tail, false)?
+    if is_rec then
+      let rec_ty = ctx.alloc_record(rid)?
+      unify_expected_kind(expected_kind, ctx.kind_type, sp, kenv, mut ctx, mut diags)
+      return (rec_ty, ctx.kind_type)
+    else
+      unify_expected_kind(expected_kind, row_k, sp, kenv, mut ctx, mut diags)
+      return (row_ty, row_k)
+
+  if node.tag == RES_TYPE_STRING then
+    let lps = copy_ps_str_to_ctx(strs, PsStrId(node.a), mut ctx)?
+    let st = ctx.alloc_type_string(lps)?
+    unify_expected_kind(expected_kind, ctx.kind_symbol, sp, kenv, mut ctx, mut diags)
+    return (st, ctx.kind_symbol)
+
+  if node.tag == RES_TYPE_INT then
+    let raw_v = arena.ints[node.b.to_u64()].clone()
+    let val = if node.a != 0u32 then raw_v.negate() else move raw_v
+    let it = ctx.alloc_type_int(move val)?
+    unify_expected_kind(expected_kind, ctx.kind_int, sp, kenv, mut ctx, mut diags)
+    return (it, ctx.kind_int)
+
+  if node.tag == RES_TYPE_WILDCARD then
+    let k = case expected_kind of
+      .Some(ek) -> ek
+      .None ->
+        let (_, km) = ctx.fresh_meta(ctx.kind_type)?
+        km
+    let (_, m) = ctx.fresh_meta(k)?
+    if opts.warn_wildcards then
+      kenv.wildcards.push(WildcardSite { ty = m, span = sp })
+    return (m, k)
+
+  if node.tag == RES_TYPE_HOLE then
+    let k = case expected_kind of
+      .Some(ek) -> ek
+      .None ->
+        let (_, km) = ctx.fresh_meta(ctx.kind_type)?
+        km
+    let hname = res_sym_str(syms, SymId(node.a))
+    let (_, m) = ctx.fresh_meta(k)?
+    kenv.type_holes.push(TypeHoleSite { name = move hname, ty = m, span = sp })
+    return (m, k)
+
+  if node.tag == RES_TYPE_KINDED then
+    let k_ann = lower_kind(arena, syms, strs, deps, TypeId(node.b), mut tv_scope, mut kenv, mut ctx, mut diags)?
+    let (ty, _) = lower_type_inner(arena, syms, strs, deps, TypeId(node.a), .Some(k_ann), opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+    unify_expected_kind(expected_kind, k_ann, sp, kenv, mut ctx, mut diags)
+    return (ty, k_ann)
+
+  -- `RES_TYPE_ERROR` or unknown tag
+  let k = expected_kind ?? ctx.kind_type
+  let (_, m) = ctx.fresh_meta(k)?
+  (m, k)
+
+--- Lower a constraint AST node (`C t1 ... tn`) into a `ConstraintId` in `CheckCtx`.
+pub def lower_constraint(
+  arena : ResolvedArena,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  tid : TypeId,
+  options : LowerOptions,
+  mut tv_scope : Vec TyVarBinding,
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag,
+  depth : u32
+) -> ConstraintId
+  fails TypeError =
+  let sp = arena.type_span(tid)
+  let c_opts = LowerOptions {
+    in_kind_pos = false,
+    warn_wildcards = options.warn_wildcards,
+    auto_bind_vars = options.auto_bind_vars
+  }
+  let (cty, _) = lower_type_inner(arena, syms, strs, deps, tid, .Some(ctx.kind_constraint), c_opts, mut tv_scope, mut kenv, mut ctx, mut diags, depth + 1u32)?
+  -- Unwind `TypeApp` spine to extract `(class_con, args)`.
+  let cur = ctx.deref(cty)
+  let args_rev : Vec LocalTypeId = Vec.new()
+  let steps : u32 = 0u32
+  while steps < ctx.depth_limit
+    let n = ctx.types[cur.raw.to_u64()]
+    case n of
+      .TypeApp { func, arg } ->
+        args_rev.push(arg)
+        cur = ctx.deref(func)
+        steps += 1u32
+      _ -> break
+  let args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(args_rev.len())
+  let i = args_rev.len()
+  while i > 0u64
+    i -= 1u64
+    args.push(args_rev[i])
+  let class_con : TypeConRef = case ctx.types[cur.raw.to_u64()] of
+    .TypeCon { con, .. } -> con
+    _ -> kenv.prim.con_partial
+  let empty_k : [LocalTypeId; 0] = []
+  let (cid, _) = ctx.alloc_constraint(class_con, empty_k, args.view_of(), .Some(FullSpan.new(kenv.source_id, sp)))?
+  cid
+
+-- =============================================================================
+-- Kind Checking All Local Declarations (`data`, `newtype`, `type`, `foreign data`, `class`)
+-- =============================================================================
+
+def find_standalone_kind_sig(resolved : ResolvedModule, name : SymId) -> Option TypeId =
+  let i : u64 = 0u64
+  while i < resolved.decls.len()
+    case resolved.decls[i] of
+      .ResDeclKindSig { name = kn, kind_ty, .. } ->
+        if kn == name then return .Some(kind_ty)
+      _ -> ()
+    i += 1u64
+  .None
+
+def is_in_u32_vec(xs : Vec u32, target : u32) -> bool =
+  let i : u64 = 0u64
+  while i < xs.len()
+    if xs[i] == target then return true
+    i += 1u64
+  false
+
+def build_kind_from_vars(
+  arena : ResolvedArena,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  vars : SliceRange,
+  result_kind : LocalTypeId,
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) -> LocalTypeId
+  fails TypeError =
+  let vids = arena.slice_u32(vars)
+  let tv_scope : Vec TyVarBinding = Vec.new()
+  let param_kinds : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(vids.len)
+  let i : u64 = 0u64
+  while i < vids.len
+    let tv = arena.type_vars[vids[i].to_u64()]
+    let pk : LocalTypeId = case tv.kind of
+      .Some(k_ast) ->
+        lower_kind(arena, syms, strs, deps, k_ast, mut tv_scope, mut kenv, mut ctx, mut diags)?
+      .None ->
+        let (_, km) = ctx.fresh_meta(ctx.kind_type)?
+        km
+    let csym = ctx.intern_sym(res_sym_str(syms, tv.name))?
+    let (bid, bv) = ctx.fresh_binder(csym, pk, .Invisible)?
+    tv_scope.push(TyVarBinding {
+      res_sym = tv.name,
+      binder = bid,
+      bv_ty = bv,
+      kind = pk,
+      visibility = .Invisible,
+      ctx_sym = csym
+    })
+    param_kinds.push(pk)
+    i += 1u64
+  let k = result_kind
+  let ri = param_kinds.len()
+  while ri > 0u64
+    ri -= 1u64
+    k = ctx.alloc_kind_fun(param_kinds[ri], k)?
+  k
+
+--- Peel leading `Forall k.` and `k1 -> ... -> kn -> res_k` from a standalone kind signature
+--- to produce `(kind_params, param_kinds, result_kind)` matching a declaration's `vars`.
+def peel_kind_for_decl(
+  mut ctx : CheckCtx,
+  decl_kind : LocalTypeId,
+  param_count : u64
+) -> (Vec SynParam, Vec LocalTypeId, LocalTypeId)
+  fails TypeError =
+  let kind_params : Vec SynParam = Vec.new()
+  let cur = decl_kind
+  let steps : u32 = 0u32
+  while steps < ctx.depth_limit
+    cur = ctx.deref(cur)
+    case ctx.types[cur.raw.to_u64()] of
+      .Forall { binder, name, kind, body, .. } ->
+        kind_params.push(SynParam { binder, name, kind })
+        cur = body
+        steps += 1u32
+      _ -> break
+  let param_kinds : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(param_count)
+  let i : u64 = 0u64
+  while i < param_count
+    cur = ctx.deref(cur)
+    case ctx.types[cur.raw.to_u64()] of
+      .KindFun { dom, cod } ->
+        param_kinds.push(dom)
+        cur = cod
+      _ ->
+        let (_, dk) = ctx.fresh_meta(ctx.kind_type)?
+        let (_, ck) = ctx.fresh_meta(ctx.kind_type)?
+        let kf = ctx.alloc_kind_fun(dk, ck)?
+        case try unify_kinds(mut ctx, cur, kf) of
+          .Ok(()) -> ()
+          .Err(_) -> ()
+        param_kinds.push(dk)
+        cur = ck
+    i += 1u64
+  (move kind_params, move param_kinds, cur)
+
+--- Check ALL local type, data, newtype, synonym, foreign data, and class declarations
+--- in Tarjan SCC dependency order, detecting synonym cycles and building constructor
+--- & class-member polymorphic schemes in `kenv`!
+pub def check_module_types_and_kinds(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) fails TypeError =
+  -- 1. Analyze type declaration SCCs & synonym cycles.
+  let plan = analyze_type_decl_sccs(resolved, syms)
+  let sci : u64 = 0u64
+  while sci < plan.synonym_cycles.len()
+    let d_idx = plan.synonym_cycles[sci]
+    kenv.cyclic_syns.push(d_idx)
+    case resolved.decls[d_idx.to_u64()] of
+      .ResDeclTypeSyn { name, span, .. } ->
+        let sname = res_sym_str(syms, name)
+        emit_tc_error(kenv, .CycleInTypeSynonym, span, "  Cycle in type synonym ${sname}\n", mut diags)
+      _ -> ()
+    sci += 1u64
+
+  -- 2. Pre-register every local type / class declaration with its kind (or standalone kind sig).
+  let ei : u64 = 0u64
+  while ei < plan.entries.len()
+    let entry = plan.entries[ei]
+    let d_idx = entry.decl_index
+    let tname = res_sym_str(syms, entry.name)
+    let ctx_sym = ctx.intern_sym(tname)?
+    let con_ref = TypeConRef.LocalCon { name = ctx_sym }
+    let kind_sig_opt = find_standalone_kind_sig(resolved, entry.name)
+    let has_ksig = kind_sig_opt is .Some(_)
+
+    case resolved.decls[d_idx.to_u64()] of
+      .ResDeclData { vars, .. } ->
+        let k : LocalTypeId = case kind_sig_opt of
+          .Some(ks_ast) ->
+            let tv_sc : Vec TyVarBinding = Vec.new()
+            lower_kind(resolved.arena, syms, strs, deps, ks_ast, mut tv_sc, mut kenv, mut ctx, mut diags)?
+          .None ->
+            build_kind_from_vars(resolved.arena, syms, strs, deps, vars, ctx.kind_type, mut kenv, mut ctx, mut diags)?
+        kenv.type_decls.push(LocalTypeDeclInfo {
+          name = move tname,
+          ctx_sym,
+          res_sym = entry.name,
+          con_ref,
+          kind = k,
+          has_kind_sig = has_ksig,
+          is_synonym = false,
+          syn_id = .None,
+          is_class = false,
+          is_newtype = false,
+          is_foreign = false,
+          decl_index = d_idx,
+          ctors = Vec.new()
+        })
+      .ResDeclNewtype { vars, .. } ->
+        let k : LocalTypeId = case kind_sig_opt of
+          .Some(ks_ast) ->
+            let tv_sc : Vec TyVarBinding = Vec.new()
+            lower_kind(resolved.arena, syms, strs, deps, ks_ast, mut tv_sc, mut kenv, mut ctx, mut diags)?
+          .None ->
+            build_kind_from_vars(resolved.arena, syms, strs, deps, vars, ctx.kind_type, mut kenv, mut ctx, mut diags)?
+        kenv.type_decls.push(LocalTypeDeclInfo {
+          name = move tname,
+          ctx_sym,
+          res_sym = entry.name,
+          con_ref,
+          kind = k,
+          has_kind_sig = has_ksig,
+          is_synonym = false,
+          syn_id = .None,
+          is_class = false,
+          is_newtype = true,
+          is_foreign = false,
+          decl_index = d_idx,
+          ctors = Vec.new()
+        })
+      .ResDeclTypeSyn { vars, .. } ->
+        let k : LocalTypeId = case kind_sig_opt of
+          .Some(ks_ast) ->
+            let tv_sc : Vec TyVarBinding = Vec.new()
+            lower_kind(resolved.arena, syms, strs, deps, ks_ast, mut tv_sc, mut kenv, mut ctx, mut diags)?
+          .None ->
+            let (_, rk) = ctx.fresh_meta(ctx.kind_type)?
+            build_kind_from_vars(resolved.arena, syms, strs, deps, vars, rk, mut kenv, mut ctx, mut diags)?
+        kenv.type_decls.push(LocalTypeDeclInfo {
+          name = move tname,
+          ctx_sym,
+          res_sym = entry.name,
+          con_ref,
+          kind = k,
+          has_kind_sig = has_ksig,
+          is_synonym = true,
+          syn_id = .None,
+          is_class = false,
+          is_newtype = false,
+          is_foreign = false,
+          decl_index = d_idx,
+          ctors = Vec.new()
+        })
+      .ResDeclForeignData { kind_ty, .. } ->
+        let tv_sc : Vec TyVarBinding = Vec.new()
+        let k = lower_kind(resolved.arena, syms, strs, deps, kind_ty, mut tv_sc, mut kenv, mut ctx, mut diags)?
+        kenv.type_decls.push(LocalTypeDeclInfo {
+          name = move tname,
+          ctx_sym,
+          res_sym = entry.name,
+          con_ref,
+          kind = k,
+          has_kind_sig = true,
+          is_synonym = false,
+          syn_id = .None,
+          is_class = false,
+          is_newtype = false,
+          is_foreign = true,
+          decl_index = d_idx,
+          ctors = Vec.new()
+        })
+      .ResDeclClass { vars, .. } ->
+        let k : LocalTypeId = case kind_sig_opt of
+          .Some(ks_ast) ->
+            let tv_sc : Vec TyVarBinding = Vec.new()
+            lower_kind(resolved.arena, syms, strs, deps, ks_ast, mut tv_sc, mut kenv, mut ctx, mut diags)?
+          .None ->
+            build_kind_from_vars(resolved.arena, syms, strs, deps, vars, ctx.kind_constraint, mut kenv, mut ctx, mut diags)?
+        kenv.type_decls.push(LocalTypeDeclInfo {
+          name = move tname,
+          ctx_sym,
+          res_sym = entry.name,
+          con_ref,
+          kind = k,
+          has_kind_sig = has_ksig,
+          is_synonym = false,
+          syn_id = .None,
+          is_class = true,
+          is_newtype = false,
+          is_foreign = false,
+          decl_index = d_idx,
+          ctors = Vec.new()
+        })
+      _ -> ()
+    ei += 1u64
+
+  -- 3. Check each SCC in dependency order!
+  let scc_i : u64 = 0u64
+  while scc_i < plan.sccs.len()
+    let comp = plan.sccs[scc_i].nodes.clone()
+    let ci : u64 = 0u64
+    while ci < comp.len()
+      let td_idx = comp[ci].to_u64()
+      check_single_type_decl(resolved, syms, strs, deps, td_idx, mut kenv, mut ctx, mut diags)?
+      ci += 1u64
+    -- Default unconstrained kind metas on declarations without standalone kind signatures.
+    let di : u64 = 0u64
+    while di < comp.len()
+      let td_idx = comp[di].to_u64()
+      if not kenv.type_decls[td_idx].has_kind_sig then
+        default_free_kind_metas_in_kind(mut ctx, kenv.type_decls[td_idx].kind)?
+      di += 1u64
+    scc_i += 1u64
+
+def check_single_type_decl(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  td_idx : u64,
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) fails TypeError =
+  let d_idx = kenv.type_decls[td_idx].decl_index
+  let decl_kind = kenv.type_decls[td_idx].kind
+  let con_ref = kenv.type_decls[td_idx].con_ref
+  let tname = kenv.type_decls[td_idx].name.clone()
+  let has_ksig = kenv.type_decls[td_idx].has_kind_sig
+  let lower_opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
+
+  case resolved.decls[d_idx.to_u64()] of
+    .ResDeclData { vars, ctors, span, .. } ->
+      let vids = resolved.arena.slice_u32(vars)
+      let (k_params, p_kinds, res_k) = peel_kind_for_decl(mut ctx, decl_kind, vids.len)?
+      case try unify_kinds(mut ctx, res_k, ctx.kind_type) of
+        .Ok(()) -> ()
+        .Err(e) -> emit_type_err(kenv, e, span, mut diags)
+      let tv_scope : Vec TyVarBinding = Vec.with_capacity @TyVarBinding(vids.len)
+      let p_binders : Vec TyVarBinding = Vec.with_capacity @TyVarBinding(vids.len)
+      let vi : u64 = 0u64
+      while vi < vids.len
+        let tv = resolved.arena.type_vars[vids[vi].to_u64()]
+        let pk = p_kinds[vi]
+        case tv.kind of
+          .Some(k_ast) ->
+            let ann_k = lower_kind(resolved.arena, syms, strs, deps, k_ast, mut tv_scope, mut kenv, mut ctx, mut diags)?
+            case try unify_kinds(mut ctx, pk, ann_k) of
+              .Ok(()) -> ()
+              .Err(e) -> emit_type_err(kenv, e, tv.span, mut diags)
+          .None -> ()
+        let csym = ctx.intern_sym(res_sym_str(syms, tv.name))?
+        let (bid, bv) = ctx.fresh_binder(csym, pk, .Invisible)?
+        let b = TyVarBinding {
+          res_sym = tv.name,
+          binder = bid,
+          bv_ty = bv,
+          kind = pk,
+          visibility = .Invisible,
+          ctx_sym = csym
+        }
+        tv_scope.push(b)
+        p_binders.push(b)
+        vi += 1u64
+
+      -- Build result type `T a1 ... an` with `TypeCon`'s kind matching the instantiated head kind.
+      let inst_head_k = ctx.kind_type
+      let rki = p_kinds.len()
+      while rki > 0u64
+        rki -= 1u64
+        inst_head_k = ctx.alloc_kind_fun(p_kinds[rki], inst_head_k)?
+      let ret_ty = ctx.alloc_type(TypeNode.TypeCon { con = con_ref, kind = inst_head_k })?
+      let pi : u64 = 0u64
+      while pi < p_binders.len()
+        ret_ty = ctx.alloc_type_app(ret_ty, p_binders[pi].bv_ty)?
+        pi += 1u64
+
+      -- Check every constructor's fields against `Type` and construct its polymorphic scheme!
+      let cids = resolved.arena.slice_u32(ctors)
+      let ctor_infos : Vec LocalCtorInfo = Vec.with_capacity @LocalCtorInfo(cids.len)
+      let ci : u64 = 0u64
+      while ci < cids.len
+        let dc = resolved.arena.data_ctors[cids[ci].to_u64()]
+        let fids = resolved.arena.slice_u32(dc.fields)
+        let field_tys : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(fids.len)
+        let fi : u64 = 0u64
+        while fi < fids.len
+          let (fty, _) = lower_type(resolved.arena, syms, strs, deps, TypeId(fids[fi]), .Some(ctx.kind_type), lower_opts, mut tv_scope, mut kenv, mut ctx, mut diags)?
+          field_tys.push(fty)
+          fi += 1u64
+        let cty = ret_ty
+        let rfi = field_tys.len()
+        while rfi > 0u64
+          rfi -= 1u64
+          cty = ctx.alloc_fun(field_tys[rfi], cty)?
+        -- Quantify type params then kind params.
+        let rbi = p_binders.len()
+        while rbi > 0u64
+          rbi -= 1u64
+          let pb = p_binders[rbi]
+          cty = ctx.alloc_forall(pb.binder, pb.ctx_sym, pb.kind, .Invisible, cty)?
+        let rkp = k_params.len()
+        while rkp > 0u64
+          rkp -= 1u64
+          let kp = k_params[rkp]
+          cty = ctx.alloc_forall(kp.binder, kp.name, kp.kind, .Invisible, cty)?
+        let cname = res_sym_str(syms, dc.name)
+        let c_ctx_sym = ctx.intern_sym(cname)?
+        ctor_infos.push(LocalCtorInfo {
+          name = move cname,
+          ctx_sym = c_ctx_sym,
+          res_sym = dc.name,
+          parent_name = tname.clone(),
+          scheme = cty,
+          arity = fids.len.to_u32(),
+          is_newtype = false
+        })
+        ci += 1u64
+      kenv.type_decls[td_idx].ctors = move ctor_infos
+
+    .ResDeclNewtype { vars, ctor_name, ctor_ty, span, .. } ->
+      let vids = resolved.arena.slice_u32(vars)
+      let (k_params, p_kinds, res_k) = peel_kind_for_decl(mut ctx, decl_kind, vids.len)?
+      case try unify_kinds(mut ctx, res_k, ctx.kind_type) of
+        .Ok(()) -> ()
+        .Err(e) -> emit_type_err(kenv, e, span, mut diags)
+      let tv_scope : Vec TyVarBinding = Vec.with_capacity @TyVarBinding(vids.len)
+      let p_binders : Vec TyVarBinding = Vec.with_capacity @TyVarBinding(vids.len)
+      let vi : u64 = 0u64
+      while vi < vids.len
+        let tv = resolved.arena.type_vars[vids[vi].to_u64()]
+        let pk = p_kinds[vi]
+        let csym = ctx.intern_sym(res_sym_str(syms, tv.name))?
+        let (bid, bv) = ctx.fresh_binder(csym, pk, .Invisible)?
+        let b = TyVarBinding {
+          res_sym = tv.name,
+          binder = bid,
+          bv_ty = bv,
+          kind = pk,
+          visibility = .Invisible,
+          ctx_sym = csym
+        }
+        tv_scope.push(b)
+        p_binders.push(b)
+        vi += 1u64
+      let (inner_ty, _) = lower_type(resolved.arena, syms, strs, deps, ctor_ty, .Some(ctx.kind_type), lower_opts, mut tv_scope, mut kenv, mut ctx, mut diags)?
+      let inst_head_k = ctx.kind_type
+      let rki = p_kinds.len()
+      while rki > 0u64
+        rki -= 1u64
+        inst_head_k = ctx.alloc_kind_fun(p_kinds[rki], inst_head_k)?
+      let ret_ty = ctx.alloc_type(TypeNode.TypeCon { con = con_ref, kind = inst_head_k })?
+      let pi : u64 = 0u64
+      while pi < p_binders.len()
+        ret_ty = ctx.alloc_type_app(ret_ty, p_binders[pi].bv_ty)?
+        pi += 1u64
+      let cty = ctx.alloc_fun(inner_ty, ret_ty)?
+      let rbi = p_binders.len()
+      while rbi > 0u64
+        rbi -= 1u64
+        let pb = p_binders[rbi]
+        cty = ctx.alloc_forall(pb.binder, pb.ctx_sym, pb.kind, .Invisible, cty)?
+      let rkp = k_params.len()
+      while rkp > 0u64
+        rkp -= 1u64
+        let kp = k_params[rkp]
+        cty = ctx.alloc_forall(kp.binder, kp.name, kp.kind, .Invisible, cty)?
+      let cname = res_sym_str(syms, ctor_name)
+      let c_ctx_sym = ctx.intern_sym(cname)?
+      kenv.type_decls[td_idx].ctors = [LocalCtorInfo {
+        name = move cname,
+        ctx_sym = c_ctx_sym,
+        res_sym = ctor_name,
+        parent_name = tname.clone(),
+        scheme = cty,
+        arity = 1u32,
+        is_newtype = true
+      }]
+
+    .ResDeclTypeSyn { vars, ty, span, .. } ->
+      if is_in_u32_vec(kenv.cyclic_syns, d_idx) then return
+      let vids = resolved.arena.slice_u32(vars)
+      let (_k_params, p_kinds, res_k) = peel_kind_for_decl(mut ctx, decl_kind, vids.len)?
+      let tv_scope : Vec TyVarBinding = Vec.with_capacity @TyVarBinding(vids.len)
+      let syn_params : Vec SynParam = Vec.with_capacity @SynParam(vids.len)
+      let vi : u64 = 0u64
+      while vi < vids.len
+        let tv = resolved.arena.type_vars[vids[vi].to_u64()]
+        let pk = p_kinds[vi]
+        let csym = ctx.intern_sym(res_sym_str(syms, tv.name))?
+        let (bid, bv) = ctx.fresh_binder(csym, pk, .Invisible)?
+        tv_scope.push(TyVarBinding {
+          res_sym = tv.name,
+          binder = bid,
+          bv_ty = bv,
+          kind = pk,
+          visibility = .Invisible,
+          ctx_sym = csym
+        })
+        syn_params.push(SynParam { binder = bid, name = csym, kind = pk })
+        vi += 1u64
+      let (rhs_ty, rhs_k) = lower_type(resolved.arena, syms, strs, deps, ty, .Some(res_k), lower_opts, mut tv_scope, mut kenv, mut ctx, mut diags)?
+      case try unify_kinds(mut ctx, rhs_k, res_k) of
+        .Ok(()) -> ()
+        .Err(e) -> emit_type_err(kenv, e, span, mut diags)
+      if not has_ksig then
+        default_free_kind_metas(mut ctx, rhs_ty)?
+      let sid = ctx.register_synonym(kenv.type_decls[td_idx].ctx_sym, syn_params.view_of(), rhs_ty, .Some(FullSpan.new(kenv.source_id, span)))?
+      kenv.type_decls[td_idx].syn_id = .Some(sid)
+
+    .ResDeclClass { supers, vars, members, span, .. } ->
+      let vids = resolved.arena.slice_u32(vars)
+      let (k_params, p_kinds, res_k) = peel_kind_for_decl(mut ctx, decl_kind, vids.len)?
+      case try unify_kinds(mut ctx, res_k, ctx.kind_constraint) of
+        .Ok(()) -> ()
+        .Err(e) -> emit_type_err(kenv, e, span, mut diags)
+      let tv_scope : Vec TyVarBinding = Vec.with_capacity @TyVarBinding(vids.len)
+      let class_params : Vec SynParam = Vec.with_capacity @SynParam(vids.len)
+      let head_arg_tys : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(vids.len)
+      let vi : u64 = 0u64
+      while vi < vids.len
+        let tv = resolved.arena.type_vars[vids[vi].to_u64()]
+        let pk = p_kinds[vi]
+        let csym = ctx.intern_sym(res_sym_str(syms, tv.name))?
+        -- In PureScript 0.15.17, class head parameters are Visible (`@a`) on class members
+        -- for VTAs (`reflect @Int @String`) while still implicitly instantiated at normal calls!
+        let (bid, bv) = ctx.fresh_binder(csym, pk, .Visible)?
+        tv_scope.push(TyVarBinding {
+          res_sym = tv.name,
+          binder = bid,
+          bv_ty = bv,
+          kind = pk,
+          visibility = .Visible,
+          ctx_sym = csym
+        })
+        class_params.push(SynParam { binder = bid, name = csym, kind = pk })
+        head_arg_tys.push(bv)
+        vi += 1u64
+
+      -- Lower superclasses
+      let sids = resolved.arena.slice_u32(supers)
+      let super_cids : Vec ConstraintId = Vec.with_capacity @ConstraintId(sids.len)
+      let si : u64 = 0u64
+      while si < sids.len
+        let scid = lower_constraint(resolved.arena, syms, strs, deps, TypeId(sids[si]), lower_opts, mut tv_scope, mut kenv, mut ctx, mut diags, 0u32)?
+        super_cids.push(scid)
+        si += 1u64
+
+      -- Build the class constraint `Class a1 ... an` for member schemes!
+      let empty_k : [LocalTypeId; 0] = []
+      let (cls_cid, _) = ctx.alloc_constraint(con_ref, empty_k, head_arg_tys.view_of(), .Some(FullSpan.new(kenv.source_id, span)))?
+
+      -- Lower class members and wrap each in `forall <kind_params> @<class_params>. Class a => <raw_ty>`!
+      let mids = resolved.arena.slice_u32(members)
+      let mem_infos : Vec ClassMemberInfo = Vec.with_capacity @ClassMemberInfo(mids.len)
+      let mi : u64 = 0u64
+      while mi < mids.len
+        let cm = resolved.arena.class_members[mids[mi].to_u64()]
+        let (raw_ty, _) = lower_type(resolved.arena, syms, strs, deps, cm.ty, .Some(ctx.kind_type), lower_opts, mut tv_scope, mut kenv, mut ctx, mut diags)?
+        if not has_ksig then
+          default_free_kind_metas(mut ctx, raw_ty)?
+        let scheme = ctx.alloc_constrained(cls_cid, raw_ty)?
+        let rci = class_params.len()
+        while rci > 0u64
+          rci -= 1u64
+          let cp = class_params[rci]
+          scheme = ctx.alloc_forall(cp.binder, cp.name, cp.kind, .Visible, scheme)?
+        let rkp = k_params.len()
+        while rkp > 0u64
+          rkp -= 1u64
+          let kp = k_params[rkp]
+          scheme = ctx.alloc_forall(kp.binder, kp.name, kp.kind, .Invisible, scheme)?
+        let mname = res_sym_str(syms, cm.name)
+        let m_ctx_sym = ctx.intern_sym(mname)?
+        mem_infos.push(ClassMemberInfo {
+          name = move mname,
+          ctx_sym = m_ctx_sym,
+          res_sym = cm.name,
+          raw_ty,
+          scheme
+        })
+        mi += 1u64
+
+      kenv.classes.push(ClassInfo {
+        module_name = kenv.module_name.clone(),
+        name = move tname,
+        ctx_sym = kenv.type_decls[td_idx].ctx_sym,
+        con_ref,
+        kind_params = move k_params,
+        type_params = move class_params,
+        superclasses = move super_cids,
+        members = move mem_infos,
+        is_local = true
+      })
+
+    _ -> ()
+
+--- Import all exported classes from `deps` into `kenv.classes` so superclass expansion
+--- and instance checking can inspect imported classes uniformly!
+pub def import_dep_classes(
+  deps : Vec (Shared ModuleInterface),
+  mut kenv : KindEnv,
+  mut ctx : CheckCtx
+) fails TypeError =
+  let di : u64 = 0u64
+  while di < deps.len()
+    let iface_ix = InterfaceIx(di.to_u32())
+    let (mod_name, n_cls) : (str, u64) = deps[di].with \mi -> (mi.module_name.clone(), mi.arena.classes.len())
+    let ci : u64 = 0u64
+    while ci < n_cls
+      let (cl, node_id) : (ExportedClass, InterfaceTypeId) = deps[di].with \mi ->
+        let c = mi.arena.classes[ci]
+        let nid = if ci < mi.arena.class_nodes.len() then
+          InterfaceTypeId(mi.arena.class_nodes[ci].raw)
+        else
+          InterfaceTypeId(0x80000000u32 | ci.to_u32())
+        (c, nid)
+      let cname = read_dep_str(deps, iface_ix, cl.name_ix)
+      let c_ctx_sym = ctx.intern_sym(cname)?
+      let con_ref = TypeConRef.ForeignType { iface = iface_ix, ty = node_id }
+
+      let p_params : Vec PromotedSynParam = deps[di].with \mi ->
+        let out : Vec PromotedSynParam = Vec.with_capacity @PromotedSynParam(cl.type_params.len.to_u64())
+        let pi : u32 = 0u32
+        while pi < cl.type_params.len
+          out.push(mi.arena.syn_param_pool[cl.type_params.start.to_u64() + pi.to_u64()])
+          pi += 1u32
+        move out
+      let remap : Vec BinderRemap = Vec.with_capacity @BinderRemap(p_params.len())
+      let lparams : Vec SynParam = Vec.with_capacity @SynParam(p_params.len())
+      let head_arg_tys : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(p_params.len())
+      let pi : u64 = 0u64
+      while pi < p_params.len()
+        let p = p_params[pi]
+        let pname = ctx.intern_sym(read_dep_str(deps, iface_ix, p.name_ix))?
+        let pkind = import_promoted_type_rec(deps, iface_ix, p.kind, mut remap, mut ctx, 0u32)?
+        let (nb, nbv) = ctx.fresh_binder(pname, pkind, .Visible)?
+        remap.push(BinderRemap { old_id = p.binder, new_ty = nbv })
+        lparams.push(SynParam { binder = nb, name = pname, kind = pkind })
+        head_arg_tys.push(nbv)
+        pi += 1u64
+
+      let lsupers : Vec ConstraintId = Vec.with_capacity @ConstraintId(cl.superclasses.len.to_u64())
+      let sci : u32 = 0u32
+      while sci < cl.superclasses.len
+        let pcid = PromotedConstraintId(cl.superclasses.start + sci)
+        let lcid = import_promoted_constraint_rec(deps, iface_ix, pcid, mut remap, mut ctx, 0u32)?
+        lsupers.push(lcid)
+        sci += 1u32
+
+      let empty_k : [LocalTypeId; 0] = []
+      let (cls_cid, _) = ctx.alloc_constraint(con_ref, empty_k, head_arg_tys.view_of())?
+
+      let p_mems : Vec ExportedClassMember = deps[di].with \mi ->
+        let out : Vec ExportedClassMember = Vec.with_capacity @ExportedClassMember(cl.members.len.to_u64())
+        let mi_i : u32 = 0u32
+        while mi_i < cl.members.len
+          out.push(mi.arena.class_members[cl.members.start.to_u64() + mi_i.to_u64()])
+          mi_i += 1u32
+        move out
+      let lmems : Vec ClassMemberInfo = Vec.with_capacity @ClassMemberInfo(p_mems.len())
+      let mi_i : u64 = 0u64
+      while mi_i < p_mems.len()
+        let pm = p_mems[mi_i]
+        let mname = read_dep_str(deps, iface_ix, pm.name_ix)
+        let m_ctx_sym = ctx.intern_sym(mname)?
+        let raw_ty = import_promoted_type_rec(deps, iface_ix, pm.ty, mut remap, mut ctx, 0u32)?
+        let scheme = ctx.alloc_constrained(cls_cid, raw_ty)?
+        let rci = lparams.len()
+        while rci > 0u64
+          rci -= 1u64
+          let cp = lparams[rci]
+          scheme = ctx.alloc_forall(cp.binder, cp.name, cp.kind, .Visible, scheme)?
+        lmems.push(ClassMemberInfo {
+          name = move mname,
+          ctx_sym = m_ctx_sym,
+          res_sym = INVALID_SYM_ID,
+          raw_ty,
+          scheme
+        })
+        mi_i += 1u64
+
+      kenv.classes.push(ClassInfo {
+        module_name = mod_name.clone(),
+        name = move cname,
+        ctx_sym = c_ctx_sym,
+        con_ref,
+        kind_params = Vec.new(),
+        type_params = move lparams,
+        superclasses = move lsupers,
+        members = move lmems,
+        is_local = false
+      })
+      ci += 1u64
+    di += 1u64
