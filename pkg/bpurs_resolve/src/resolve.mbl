@@ -1,0 +1,1749 @@
+--- End-to-End Name Resolution, Fixity Re-association & Frontend Desugaring Driver.
+---
+--- Combines `graph.mbl`, `scope.mbl`, `fixity.mbl`, `desugar.mbl`, and `ffi.mbl`
+--- to transform parsed `ParsedModule`s into clean, resolved, desugared `ResolvedModule`s
+--- ready for `bpurs_typecheck` and `bpurs_elab`.
+module bpurs_resolve
+
+import bpurs_base (
+  DiagBag,
+  Diagnostic,
+  FullSpan,
+  INVALID_SYM_ID,
+  InternalError,
+  LineIndex,
+  SliceRange,
+  Span,
+  SymId,
+  SymInterner,
+  checked_u32
+)
+
+import bpurs_syntax (
+  AstArena,
+  AstCaseBranch,
+  AstDataCtor,
+  AstGuard,
+  AstGuardKind,
+  AstGuarded,
+  AstGuardedBranch,
+  AstRowField,
+  AstTypeVar,
+  BinderId,
+  CstFundep,
+  DECL_VALUE,
+  DECL_VALUE_SIG,
+  ExprId,
+  INVALID_AST_ID,
+  PackedNode,
+  ParsedModule,
+  SourceSidecar,
+  TypeId,
+  TypeRole
+)
+
+-- =============================================================================
+-- Identifier Resolution Helpers (Emit Exact `UnknownName` / `ScopeConflict`)
+-- =============================================================================
+
+def resolve_value_ref(
+  qual_s : view str,
+  name_s : view str,
+  span : Span,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  case ctx.env.lookup(qual_s, name_s, .NsValue) of
+    .FoundOne(b) ->
+      let qidx = ctx.intern_qual(b.origin, false, mut syms)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_VAR, a = qidx, b = 0u32 }, span)?
+    .FoundAmbiguous(_) ->
+      diags.push(Diagnostic.error(
+        .Custom("ScopeConflict"),
+        .Some(FullSpan.new(ctx.env.source_id, span)),
+        "  Conflicting definitions are in scope for value ${name_s}.\n",
+        .Some(ctx.env.module_name.clone()),
+        ctx.env.filename
+      ))
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, span)?
+    .NotFound ->
+      diags.push(Diagnostic.error(
+        .UnknownName,
+        .Some(FullSpan.new(ctx.env.source_id, span)),
+        "  Unknown value ${name_s}\n",
+        .Some(ctx.env.module_name.clone()),
+        ctx.env.filename
+      ))
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, span)?
+
+def resolve_ctor_qual(
+  qual_s : view str,
+  name_s : view str,
+  span : Span,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Option u32
+  fails InternalError =
+  case ctx.env.lookup(qual_s, name_s, .NsCtor) of
+    .FoundOne(b) -> .Some(ctx.intern_qual(b.origin, true, mut syms)?)
+    .FoundAmbiguous(_) ->
+      diags.push(Diagnostic.error(
+        .Custom("ScopeConflict"),
+        .Some(FullSpan.new(ctx.env.source_id, span)),
+        "  Conflicting definitions are in scope for data constructor ${name_s}.\n",
+        .Some(ctx.env.module_name.clone()),
+        ctx.env.filename
+      ))
+      .None
+    .NotFound ->
+      diags.push(Diagnostic.error(
+        .UnknownName,
+        .Some(FullSpan.new(ctx.env.source_id, span)),
+        "  Unknown data constructor ${name_s}\n",
+        .Some(ctx.env.module_name.clone()),
+        ctx.env.filename
+      ))
+      .None
+
+def resolve_type_or_class_qual(
+  qual_s : view str,
+  name_s : view str,
+  prefer_class : bool,
+  span : Span,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Option ResolvedQual
+  fails InternalError =
+  let primary_ns : NamespaceKind = if prefer_class then .NsClass else .NsType
+  let fallback_ns : NamespaceKind = if prefer_class then .NsType else .NsClass
+  case ctx.env.lookup(qual_s, name_s, primary_ns) of
+    .FoundOne(b) ->
+      let msym = syms.intern(b.origin.module_name)?
+      let nsym = syms.intern(b.origin.name)?
+      .Some(ResolvedQual { module_sym = msym, name_sym = nsym, is_local = false, is_ctor = false })
+    .FoundAmbiguous(_) ->
+      diags.push(Diagnostic.error(
+        .Custom("ScopeConflict"),
+        .Some(FullSpan.new(ctx.env.source_id, span)),
+        "  Conflicting definitions are in scope for ${name_s}.\n",
+        .Some(ctx.env.module_name.clone()),
+        ctx.env.filename
+      ))
+      .None
+    .NotFound ->
+      -- In PureScript 0.15, type class names can appear in constraint heads (`Eq a => ...`)
+      -- or kinded type positions, and `Prim.Partial` is both a type and a class.
+      case ctx.env.lookup(qual_s, name_s, fallback_ns) of
+        .FoundOne(b) ->
+          let msym = syms.intern(b.origin.module_name)?
+          let nsym = syms.intern(b.origin.name)?
+          .Some(ResolvedQual { module_sym = msym, name_sym = nsym, is_local = false, is_ctor = false })
+        .FoundAmbiguous(_) ->
+          diags.push(Diagnostic.error(
+            .Custom("ScopeConflict"),
+            .Some(FullSpan.new(ctx.env.source_id, span)),
+            "  Conflicting definitions are in scope for ${name_s}.\n",
+            .Some(ctx.env.module_name.clone()),
+            ctx.env.filename
+          ))
+          .None
+        .NotFound ->
+          let kind_word = if prefer_class then "type class" else "type"
+          diags.push(Diagnostic.error(
+            .UnknownName,
+            .Some(FullSpan.new(ctx.env.source_id, span)),
+            "  Unknown ${kind_word} ${name_s}\n",
+            .Some(ctx.env.module_name.clone()),
+            ctx.env.filename
+          ))
+          .None
+
+-- =============================================================================
+-- Type Resolution
+-- =============================================================================
+
+def resolve_type_vars(
+  ast : AstArena,
+  range : SliceRange,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> SliceRange
+  fails InternalError =
+  if range.is_empty() then return SliceRange.empty()
+  let ids = ast.slice_u32(range)
+  let out_ids : Vec u32 = Vec.with_capacity(ids.len)
+  let i : u64 = 0
+  while i < ids.len
+    let tv = ast.type_vars[ids[i].to_u64()]
+    ctx.bind_local_ty(tv.name)
+    let rkind : Option TypeId = case tv.kind of
+      .Some(k) -> .Some(resolve_type_node(ast, k, false, src, mut ctx, mut syms, mut diags)?)
+      .None    -> .None
+    let idx = checked_u32(ctx.out.type_vars.len(), "res type var")?
+    ctx.out.type_vars.push(AstTypeVar { name = tv.name, visible = tv.visible, kind = rkind, span = tv.span })
+    out_ids.push(idx)
+    i += 1
+  commit_u32_vec(mut ctx.out, out_ids)?
+
+def resolve_row_fields(
+  ast : AstArena,
+  range : SliceRange,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> SliceRange
+  fails InternalError =
+  if range.is_empty() then return SliceRange.empty()
+  let ids = ast.slice_u32(range)
+  let out_ids : Vec u32 = Vec.with_capacity(ids.len)
+  let i : u64 = 0
+  while i < ids.len
+    let rf = ast.row_fields[ids[i].to_u64()]
+    let rty = resolve_type_node(ast, rf.ty, false, src, mut ctx, mut syms, mut diags)?
+    let idx = checked_u32(ctx.out.row_fields.len(), "res row field")?
+    ctx.out.row_fields.push(AstRowField { label = rf.label, ty = rty, span = rf.span })
+    out_ids.push(idx)
+    i += 1
+  commit_u32_vec(mut ctx.out, out_ids)?
+
+def resolve_type_slice(
+  ast : AstArena,
+  range : SliceRange,
+  in_constraint : bool,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> SliceRange
+  fails InternalError =
+  if range.is_empty() then return SliceRange.empty()
+  let ids = ast.slice_u32(range)
+  let out_ids : Vec u32 = Vec.with_capacity(ids.len)
+  let i : u64 = 0
+  while i < ids.len
+    let rt = resolve_type_node(ast, TypeId(ids[i]), in_constraint, src, mut ctx, mut syms, mut diags)?
+    out_ids.push(rt.raw)
+    i += 1
+  commit_u32_vec(mut ctx.out, out_ids)?
+
+pub def resolve_type_node(
+  ast : AstArena,
+  tid : TypeId,
+  in_constraint_head : bool,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> TypeId
+  fails InternalError =
+  let node = ast.ty(tid)
+  let sp = ast.type_span(tid)
+  case node.tag of
+    0u8 ->
+      -- TYPE_VAR
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_VAR, a = node.a, b = 0u32 }, sp)?
+    1u8 ->
+      -- TYPE_CON
+      let qual_s = sym_str(syms, SymId(node.a))
+      let name_s = sym_str(syms, SymId(node.b))
+      case resolve_type_or_class_qual(qual_s, name_s, in_constraint_head, sp, mut ctx, mut syms, mut diags)? of
+        .Some(rq) ->
+          let qidx = ctx.out.push_name(rq)?
+          ctx.out.push_type(PackedNode { tag = RES_TYPE_CON, a = qidx, b = 0u32 }, sp)?
+        .None ->
+          ctx.out.push_type(PackedNode { tag = RES_TYPE_ERROR, a = 0u32, b = 0u32 }, sp)?
+    2u8 ->
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_WILDCARD, a = 0u32, b = 0u32 }, sp)?
+    3u8 ->
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_HOLE, a = node.a, b = 0u32 }, sp)?
+    4u8 ->
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_STRING, a = node.a, b = 0u32 }, sp)?
+    5u8 ->
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_INT, a = node.a, b = node.b }, sp)?
+    6u8 ->
+      -- TYPE_ROW
+      let ex = node.a.to_u64()
+      let fr = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      let rf = resolve_row_fields(ast, fr, src, mut ctx, mut syms, mut diags)?
+      let tail_raw = if node.b == INVALID_AST_ID then INVALID_AST_ID
+      else (resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?).raw
+      let nex = ctx.out.push_extra2(rf.start, rf.len)?
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_ROW, a = nex, b = tail_raw }, sp)?
+    7u8 ->
+      -- TYPE_RECORD
+      let ex = node.a.to_u64()
+      let fr = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      let rf = resolve_row_fields(ast, fr, src, mut ctx, mut syms, mut diags)?
+      let tail_raw = if node.b == INVALID_AST_ID then INVALID_AST_ID
+      else (resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?).raw
+      let nex = ctx.out.push_extra2(rf.start, rf.len)?
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_RECORD, a = nex, b = tail_raw }, sp)?
+    8u8 ->
+      -- TYPE_APP: propagate `in_constraint_head` ONLY to head (e.g. `Eq a` -> `Eq` is class, `a` is type)!
+      let h = resolve_type_node(ast, TypeId(node.a), in_constraint_head, src, mut ctx, mut syms, mut diags)?
+      let a = resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_APP, a = h.raw, b = a.raw }, sp)?
+    9u8 ->
+      -- TYPE_ARROW
+      let d = resolve_type_node(ast, TypeId(node.a), false, src, mut ctx, mut syms, mut diags)?
+      let c = resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_ARROW, a = d.raw, b = c.raw }, sp)?
+    10u8 ->
+      -- TYPE_CONSTRAINED
+      let c = resolve_type_node(ast, TypeId(node.a), true, src, mut ctx, mut syms, mut diags)?
+      let b = resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_CONSTRAINED, a = c.raw, b = b.raw }, sp)?
+    11u8 ->
+      -- TYPE_FORALL
+      ctx.push_ty_scope()
+      let ex = node.a.to_u64()
+      let vr = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      let rv = resolve_type_vars(ast, vr, src, mut ctx, mut syms, mut diags)?
+      let rb = resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?
+      ctx.pop_ty_scope()
+      let nex = ctx.out.push_extra2(rv.start, rv.len)?
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_FORALL, a = nex, b = rb.raw }, sp)?
+    12u8 ->
+      -- TYPE_KINDED
+      let t = resolve_type_node(ast, TypeId(node.a), in_constraint_head, src, mut ctx, mut syms, mut diags)?
+      let k = resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_KINDED, a = t.raw, b = k.raw }, sp)?
+    13u8 ->
+      -- TYPE_OP -> re-associate using separate `NsTypeOp` table!
+      resolve_type_op_chain(ast, tid, src, mut ctx, mut syms, mut diags)?
+    14u8 ->
+      -- TYPE_OP_NAME `(+)` in type position
+      let qual_s = sym_str(syms, SymId(node.a))
+      let op_s = sym_str(syms, SymId(node.b))
+      case ctx.env.lookup(qual_s, op_s, .NsTypeOp) of
+        .FoundOne(b) ->
+          case b.fixity of
+            .Some(f) ->
+              let qidx = ctx.intern_qual(f.target, false, mut syms)?
+              ctx.out.push_type(PackedNode { tag = RES_TYPE_CON, a = qidx, b = 0u32 }, sp)?
+            .None ->
+              ctx.out.push_type(PackedNode { tag = RES_TYPE_ERROR, a = 0u32, b = 0u32 }, sp)?
+        .FoundAmbiguous(_) ->
+          diags.push(Diagnostic.error(
+            .Custom("ScopeConflict"),
+            .Some(FullSpan.new(ctx.env.source_id, sp)),
+            "  Conflicting definitions are in scope for type operator (${op_s}).\n",
+            .Some(ctx.env.module_name.clone()),
+            ctx.env.filename
+          ))
+          ctx.out.push_type(PackedNode { tag = RES_TYPE_ERROR, a = 0u32, b = 0u32 }, sp)?
+        .NotFound ->
+          diags.push(Diagnostic.error(
+            .UnknownName,
+            .Some(FullSpan.new(ctx.env.source_id, sp)),
+            "  Unknown type operator (${op_s})\n",
+            .Some(ctx.env.module_name.clone()),
+            ctx.env.filename
+          ))
+          ctx.out.push_type(PackedNode { tag = RES_TYPE_ERROR, a = 0u32, b = 0u32 }, sp)?
+    _ ->
+      ctx.out.push_type(PackedNode { tag = RES_TYPE_ERROR, a = 0u32, b = 0u32 }, sp)?
+
+-- =============================================================================
+-- Binder Resolution & Record Pun Expansion
+-- =============================================================================
+
+def resolve_binder_slice(
+  ast : AstArena,
+  range : SliceRange,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> SliceRange
+  fails InternalError =
+  if range.is_empty() then return SliceRange.empty()
+  let ids = ast.slice_u32(range)
+  let out_ids : Vec u32 = Vec.with_capacity(ids.len)
+  let i : u64 = 0
+  while i < ids.len
+    let rb = resolve_binder_node(ast, BinderId(ids[i]), src, mut ctx, mut syms, mut diags)?
+    out_ids.push(rb.raw)
+    i += 1
+  commit_u32_vec(mut ctx.out, out_ids)?
+
+pub def resolve_binder_node(
+  ast : AstArena,
+  bid : BinderId,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> BinderId
+  fails InternalError =
+  let node = ast.binder(bid)
+  let sp = ast.binder_span(bid)
+  case node.tag of
+    0u8 ->
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_WILDCARD, a = 0u32, b = 0u32 }, sp)?
+    1u8 ->
+      -- BINDER_VAR
+      ctx.bind_local_val(SymId(node.a))
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_VAR, a = node.a, b = 0u32 }, sp)?
+    2u8 ->
+      -- BINDER_NAMED `x@pat`
+      ctx.bind_local_val(SymId(node.a))
+      let inner = resolve_binder_node(ast, BinderId(node.b), src, mut ctx, mut syms, mut diags)?
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_NAMED, a = node.a, b = inner.raw }, sp)?
+    3u8 ->
+      -- BINDER_CON: extra `[qual, name, args.start, args.len]`
+      let ex = node.a.to_u64()
+      let qual_s = sym_str(syms, SymId(ast.extra[ex]))
+      let name_s = sym_str(syms, SymId(ast.extra[ex + 1]))
+      let ar = SliceRange { start = ast.extra[ex + 2], len = ast.extra[ex + 3] }
+      let rargs = resolve_binder_slice(ast, ar, src, mut ctx, mut syms, mut diags)?
+      case resolve_ctor_qual(qual_s, name_s, sp, mut ctx, mut syms, mut diags)? of
+        .Some(qidx) ->
+          let nex = ctx.out.push_extra3(qidx, rargs.start, rargs.len)?
+          ctx.out.push_binder(PackedNode { tag = RES_BINDER_CON, a = nex, b = 0u32 }, sp)?
+        .None ->
+          ctx.out.push_binder(PackedNode { tag = RES_BINDER_ERROR, a = 0u32, b = 0u32 }, sp)?
+    4u8 ->
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_INT, a = node.a, b = node.b }, sp)?
+    5u8 ->
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_NUMBER, a = node.a, b = node.b }, sp)?
+    6u8 ->
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_STRING, a = node.a, b = 0u32 }, sp)?
+    7u8 ->
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_CHAR, a = node.a, b = 0u32 }, sp)?
+    8u8 ->
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_BOOL, a = node.a, b = 0u32 }, sp)?
+    9u8 ->
+      -- BINDER_ARRAY
+      let er = SliceRange { start = node.a, len = node.b }
+      let re = resolve_binder_slice(ast, er, src, mut ctx, mut syms, mut diags)?
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_ARRAY, a = re.start, b = re.len }, sp)?
+    10u8 ->
+      -- BINDER_RECORD: expand record puns `{ x }` -> `{ x: x }`!
+      let ir = SliceRange { start = node.a, len = node.b }
+      let iids = ast.slice_u32(ir)
+      let fids : Vec u32 = Vec.with_capacity(iids.len)
+      let i : u64 = 0
+      while i < iids.len
+        let item = ast.rec_items[iids[i].to_u64()]
+        case item.kind of
+          .AstRecPun(sym) ->
+            ctx.bind_local_val(sym)
+            let vb = ctx.out.push_binder(PackedNode { tag = RES_BINDER_VAR, a = sym.raw, b = 0u32 }, item.span)?
+            let fidx = checked_u32(ctx.out.rec_fields.len(), "res rec binder pun")?
+            ctx.out.rec_fields.push(ResolvedRecField {
+              label = .LabelIdent(sym),
+              value_id = vb.raw,
+              span = item.span
+            })
+            fids.push(fidx)
+          .AstRecField { label, value_id } ->
+            let rb = resolve_binder_node(ast, BinderId(value_id), src, mut ctx, mut syms, mut diags)?
+            let fidx = checked_u32(ctx.out.rec_fields.len(), "res rec binder field")?
+            ctx.out.rec_fields.push(ResolvedRecField {
+              label,
+              value_id = rb.raw,
+              span = item.span
+            })
+            fids.push(fidx)
+        i += 1
+      let rf = commit_u32_vec(mut ctx.out, fids)?
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_RECORD, a = rf.start, b = rf.len }, sp)?
+    11u8 ->
+      -- BINDER_TYPED
+      let rb = resolve_binder_node(ast, BinderId(node.a), src, mut ctx, mut syms, mut diags)?
+      let rt = resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_TYPED, a = rb.raw, b = rt.raw }, sp)?
+    12u8 ->
+      -- BINDER_OP -> shunting-yard constructor operator re-association!
+      resolve_binder_op_chain(ast, bid, src, mut ctx, mut syms, mut diags)?
+    _ ->
+      ctx.out.push_binder(PackedNode { tag = RES_BINDER_ERROR, a = 0u32, b = 0u32 }, sp)?
+
+-- =============================================================================
+-- Nested Record Update Desugaring & `do` / `ado` Desugaring
+-- =============================================================================
+
+def has_nested_update(ast : AstArena, range : SliceRange) -> bool =
+  let ids = ast.slice_u32(range)
+  let i : u64 = 0
+  while i < ids.len
+    case ast.rec_updates[ids[i].to_u64()].kind of
+      .AstRecUpdateNested { .. } -> return true
+      .AstRecUpdateLeaf { .. }   -> ()
+    i += 1
+  false
+
+--- Recursively lower nested record updates `base { a { b = 1, c { d = 2 } }, e = 3 }`
+--- into flat leaf updates `base { a = (base.a) { b = 1, c = ((base.a).c) { d = 2 } }, e = 3 }`.
+def build_flat_rec_update(
+  ast : AstArena,
+  base_expr : ExprId,
+  updates : SliceRange,
+  span : Span,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  let ids = ast.slice_u32(updates)
+  let out_uids : Vec u32 = Vec.with_capacity(ids.len)
+  let i : u64 = 0
+  while i < ids.len
+    let upd = ast.rec_updates[ids[i].to_u64()]
+    case upd.kind of
+      .AstRecUpdateLeaf { label, expr } ->
+        let re = resolve_expr_inner(ast, expr, src, mut ctx, mut syms, mut diags)?
+        let uid = checked_u32(ctx.out.rec_updates.len(), "flat rec upd leaf")?
+        ctx.out.rec_updates.push(ResolvedRecUpdate { label, expr = re, span = upd.span })
+        out_uids.push(uid)
+      .AstRecUpdateNested { label, updates = inner_upds } ->
+        -- Extract `base.label` and recursively update it!
+        let lidx = ctx.out.push_label(label)?
+        let field_access = ctx.out.push_expr(
+          PackedNode { tag = RES_EXPR_REC_ACCESS, a = base_expr.raw, b = lidx },
+          upd.span
+        )?
+        let nested_val = build_flat_rec_update(ast, field_access, inner_upds, upd.span, src, mut ctx, mut syms, mut diags)?
+        let uid = checked_u32(ctx.out.rec_updates.len(), "flat rec upd nested")?
+        ctx.out.rec_updates.push(ResolvedRecUpdate { label, expr = nested_val, span = upd.span })
+        out_uids.push(uid)
+    i += 1
+  let ur = commit_u32_vec(mut ctx.out, out_uids)?
+  let ex = ctx.out.push_extra2(ur.start, ur.len)?
+  ctx.out.push_expr(PackedNode { tag = RES_EXPR_REC_UPDATE, a = base_expr.raw, b = ex }, span)?
+
+--- Desugar `r { a { b = 1 }, c = 2 }` (and wildcard section `_ { a { b = 1 } }`)
+--- ensuring `r` is evaluated strictly once when nested updates are present!
+def desugar_record_update(
+  ast : AstArena,
+  base_ast : ExprId,
+  updates : SliceRange,
+  span : Span,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  let base_res = resolve_expr_inner(ast, base_ast, src, mut ctx, mut syms, mut diags)?
+  if not has_nested_update(ast, updates) then
+    return build_flat_rec_update(ast, base_res, updates, span, src, mut ctx, mut syms, mut diags)?
+  let base_node = ctx.out.expr(base_res)
+  -- If `base_res` is a wildcard section `_`, overwrite it IN PLACE with `__secN`!
+  if base_node.tag == RES_EXPR_SECTION then
+    let psym = ctx.fresh_sym("__sec", mut syms)?
+    let qidx = ctx.out.push_name(ResolvedQual {
+      module_sym = INVALID_SYM_ID,
+      name_sym = psym,
+      is_local = true,
+      is_ctor = false
+    })?
+    ctx.out.exprs[base_res.raw.to_u64()] = PackedNode { tag = RES_EXPR_VAR, a = qidx, b = 0u32 }
+    let body = build_flat_rec_update(ast, base_res, updates, span, src, mut ctx, mut syms, mut diags)?
+    let pbid = ctx.out.push_binder(PackedNode { tag = RES_BINDER_VAR, a = psym.raw, b = 0u32 }, ctx.out.expr_span(base_res))?
+    let bmark = ctx.out.slices.mark()?
+    ctx.out.slices.push(pbid.raw)
+    let br = ctx.out.slices.commit(bmark)?
+    let lex = ctx.out.push_extra2(br.start, br.len)?
+    return ctx.out.push_expr(PackedNode { tag = RES_EXPR_LAMBDA, a = lex, b = body.raw }, span)?
+  -- If `base_res` is already a simple variable, reuse it directly without a `let`.
+  if base_node.tag == RES_EXPR_VAR then
+    return build_flat_rec_update(ast, base_res, updates, span, src, mut ctx, mut syms, mut diags)?
+  -- Otherwise bind `let __recN = base_res in __recN { ... }` for single evaluation!
+  let tmp_sym = ctx.fresh_sym("__rec", mut syms)?
+  let tmp_var = ctx.local_var_expr(tmp_sym, ctx.out.expr_span(base_res))?
+  let body = build_flat_rec_update(ast, tmp_var, updates, span, src, mut ctx, mut syms, mut diags)?
+  let lbid = checked_u32(ctx.out.let_binds.len(), "rec upd let bind")?
+  ctx.out.let_binds.push(ResolvedLetBind {
+    kind = .ResLetValue { name = tmp_sym, sig = .None, expr = base_res },
+    span = ctx.out.expr_span(base_res)
+  })
+  let lmark = ctx.out.slices.mark()?
+  ctx.out.slices.push(lbid)
+  let lr = ctx.out.slices.commit(lmark)?
+  let lex = ctx.out.push_extra2(lr.start, lr.len)?
+  ctx.out.push_expr(PackedNode { tag = RES_EXPR_LET, a = lex, b = body.raw }, span)?
+
+--- Desugar `do` / `M.do` into nested `bind` / `discard` / `let` applications.
+def desugar_do_expr(
+  ast : AstArena,
+  qual_sym : SymId,
+  stmts_range : SliceRange,
+  span : Span,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  let qual_s = sym_str(syms, qual_sym)
+  let sids = ast.slice_u32(stmts_range)
+  if sids.len == 0 then
+    return ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, span)?
+  desugar_do_from(ast, qual_s, sids, 0, span, src, mut ctx, mut syms, mut diags)?
+
+def desugar_do_from(
+  ast : AstArena,
+  qual_s : view str,
+  sids : [u32],
+  idx : u64,
+  outer_span : Span,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  let st = ast.do_stmts[sids[idx].to_u64()]
+  let is_last = idx + 1 >= sids.len
+  case st.kind of
+    .AstDoDiscard(e) ->
+      let re = resolve_expr_top(ast, e, src, mut ctx, mut syms, mut diags)?
+      if is_last then return re
+      let rest = desugar_do_from(ast, qual_s, sids, idx + 1, outer_span, src, mut ctx, mut syms, mut diags)?
+      let discard_fn = resolve_value_ref(qual_s, "discard", st.span, mut ctx, mut syms, mut diags)?
+      let wb = ctx.out.push_binder(PackedNode { tag = RES_BINDER_WILDCARD, a = 0u32, b = 0u32 }, st.span)?
+      let bmark = ctx.out.slices.mark()?
+      ctx.out.slices.push(wb.raw)
+      let br = ctx.out.slices.commit(bmark)?
+      let lex = ctx.out.push_extra2(br.start, br.len)?
+      let cont = ctx.out.push_expr(PackedNode { tag = RES_EXPR_LAMBDA, a = lex, b = rest.raw }, Span.merge(st.span, outer_span))?
+      let app1 = ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = discard_fn.raw, b = re.raw }, st.span)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = app1.raw, b = cont.raw }, Span.merge(st.span, outer_span))?
+    .AstDoBind { binder, expr } ->
+      let re = resolve_expr_top(ast, expr, src, mut ctx, mut syms, mut diags)?
+      ctx.push_val_scope()
+      let rb = resolve_binder_node(ast, binder, src, mut ctx, mut syms, mut diags)?
+      let rest : ExprId = if is_last then
+        ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, st.span)?
+      else
+        desugar_do_from(ast, qual_s, sids, idx + 1, outer_span, src, mut ctx, mut syms, mut diags)?
+      ctx.pop_val_scope()
+      let bind_fn = resolve_value_ref(qual_s, "bind", st.span, mut ctx, mut syms, mut diags)?
+      let bmark = ctx.out.slices.mark()?
+      ctx.out.slices.push(rb.raw)
+      let br = ctx.out.slices.commit(bmark)?
+      let lex = ctx.out.push_extra2(br.start, br.len)?
+      let cont = ctx.out.push_expr(PackedNode { tag = RES_EXPR_LAMBDA, a = lex, b = rest.raw }, Span.merge(st.span, outer_span))?
+      let app1 = ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = bind_fn.raw, b = re.raw }, st.span)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = app1.raw, b = cont.raw }, Span.merge(st.span, outer_span))?
+    .AstDoLet(binds) ->
+      ctx.push_val_scope()
+      let rbinds = resolve_let_bind_group(ast, binds, src, mut ctx, mut syms, mut diags)?
+      let rest : ExprId = if is_last then
+        ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, st.span)?
+      else
+        desugar_do_from(ast, qual_s, sids, idx + 1, outer_span, src, mut ctx, mut syms, mut diags)?
+      ctx.pop_val_scope()
+      let lex = ctx.out.push_extra2(rbinds.start, rbinds.len)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_LET, a = lex, b = rest.raw }, Span.merge(st.span, outer_span))?
+
+--- Desugar `ado` / `M.ado` into `map` / `apply` / `pure` (and `let` blocks).
+def desugar_ado_expr(
+  ast : AstArena,
+  qual_sym : SymId,
+  stmts_range : SliceRange,
+  result_ast : ExprId,
+  span : Span,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  let qual_s = sym_str(syms, qual_sym)
+  let sids = ast.slice_u32(stmts_range)
+  -- Separate leading `let`s (wrap entire `ado`), bind/discard statements, and inner `let`s (wrap `result`).
+  let leading_lets : Vec SliceRange = Vec.new()
+  let bind_binders : Vec BinderId = Vec.new()
+  let bind_exprs : Vec ExprId = Vec.new()
+  let inner_lets : Vec SliceRange = Vec.new()
+  let scopes_pushed : u64 = 0
+  let seen_bind = false
+  let i : u64 = 0
+  while i < sids.len
+    let st = ast.do_stmts[sids[i].to_u64()]
+    case st.kind of
+      .AstDoLet(binds) ->
+        ctx.push_val_scope()
+        scopes_pushed += 1
+        let rbinds = resolve_let_bind_group(ast, binds, src, mut ctx, mut syms, mut diags)?
+        if not seen_bind then leading_lets.push(rbinds)
+        else inner_lets.push(rbinds)
+      .AstDoBind { binder, expr } ->
+        seen_bind = true
+        -- Notice `expr` in `ado` is resolved BEFORE the binder is introduced (applicative!).
+        let re = resolve_expr_top(ast, expr, src, mut ctx, mut syms, mut diags)?
+        ctx.push_val_scope()
+        scopes_pushed += 1
+        let rb = resolve_binder_node(ast, binder, src, mut ctx, mut syms, mut diags)?
+        bind_binders.push(rb)
+        bind_exprs.push(re)
+      .AstDoDiscard(e) ->
+        seen_bind = true
+        let re = resolve_expr_top(ast, e, src, mut ctx, mut syms, mut diags)?
+        let wb = ctx.out.push_binder(PackedNode { tag = RES_BINDER_WILDCARD, a = 0u32, b = 0u32 }, st.span)?
+        bind_binders.push(wb)
+        bind_exprs.push(re)
+    i += 1
+  let body = resolve_expr_top(ast, result_ast, src, mut ctx, mut syms, mut diags)?
+  -- Wrap trailing `inner_lets` inside the lambda body right-to-left.
+  let li = inner_lets.len()
+  while li > 0
+    li -= 1
+    let lr = inner_lets[li]
+    let lex = ctx.out.push_extra2(lr.start, lr.len)?
+    body = ctx.out.push_expr(PackedNode { tag = RES_EXPR_LET, a = lex, b = body.raw }, span)?
+  -- Pop all `ado` lexical scopes.
+  while scopes_pushed > 0
+    ctx.pop_val_scope()
+    scopes_pushed -= 1
+  let core : ExprId = if bind_exprs.is_empty() then
+    -- 0 binds: `pure body`
+    let pure_fn = resolve_value_ref(qual_s, "pure", span, mut ctx, mut syms, mut diags)?
+    ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = pure_fn.raw, b = body.raw }, span)?
+  else
+    -- `k >= 1` binds: `apply (... (apply (map (\p1 ... pk -> body) e1) e2) ...) ek`
+    let bmark = ctx.out.slices.mark()?
+    for rb in bind_binders
+      ctx.out.slices.push(rb.raw)
+    let br = ctx.out.slices.commit(bmark)?
+    let lam_ex = ctx.out.push_extra2(br.start, br.len)?
+    let fn_lam = ctx.out.push_expr(PackedNode { tag = RES_EXPR_LAMBDA, a = lam_ex, b = body.raw }, span)?
+    let map_fn = resolve_value_ref(qual_s, "map", span, mut ctx, mut syms, mut diags)?
+    let map_app = ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = map_fn.raw, b = fn_lam.raw }, span)?
+    let acc = ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = map_app.raw, b = bind_exprs[0].raw }, span)?
+    let bi : u64 = 1
+    while bi < bind_exprs.len()
+      let apply_fn = resolve_value_ref(qual_s, "apply", span, mut ctx, mut syms, mut diags)?
+      let ap1 = ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = apply_fn.raw, b = acc.raw }, span)?
+      acc = ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = ap1.raw, b = bind_exprs[bi].raw }, span)?
+      bi += 1
+    acc
+  -- Wrap leading `let`s outside the `map`/`apply` chain right-to-left.
+  let ll = leading_lets.len()
+  while ll > 0
+    ll -= 1
+    let lr = leading_lets[ll]
+    let lex = ctx.out.push_extra2(lr.start, lr.len)?
+    core = ctx.out.push_expr(PackedNode { tag = RES_EXPR_LET, a = lex, b = core.raw }, span)?
+  core
+
+-- =============================================================================
+-- Guarded RHS & `let` / `where` Block Resolution (with Multi-Equation Grouping)
+-- =============================================================================
+
+def resolve_guarded_with_where(
+  ast : AstArena,
+  guarded : AstGuarded,
+  where_binds : SliceRange,
+  span : Span,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> AstGuarded
+  fails InternalError =
+  let has_where = not where_binds.is_empty()
+  let rwhere = SliceRange.empty()
+  if has_where then
+    ctx.push_val_scope()
+    rwhere = resolve_let_bind_group(ast, where_binds, src, mut ctx, mut syms, mut diags)?
+  let res : AstGuarded = case guarded of
+    .AstUnguarded(eid) ->
+      let re = resolve_expr_top(ast, eid, src, mut ctx, mut syms, mut diags)?
+      if has_where then
+        let lex = ctx.out.push_extra2(rwhere.start, rwhere.len)?
+        let wrapped = ctx.out.push_expr(PackedNode { tag = RES_EXPR_LET, a = lex, b = re.raw }, span)?
+        .AstUnguarded(wrapped)
+      else
+        .AstUnguarded(re)
+    .AstGuardedBranches(br_range) ->
+      let bids = ast.slice_u32(br_range)
+      let out_bids : Vec u32 = Vec.with_capacity(bids.len)
+      let bi : u64 = 0
+      while bi < bids.len
+        let br = ast.guarded_branches[bids[bi].to_u64()]
+        ctx.push_val_scope()
+        let gids = ast.slice_u32(br.guards)
+        let out_gids : Vec u32 = Vec.with_capacity(gids.len)
+        let gi : u64 = 0
+        while gi < gids.len
+          let gd = ast.guards[gids[gi].to_u64()]
+          let rgkind : AstGuardKind = case gd.kind of
+            .AstGuardExpr(e) ->
+              .AstGuardExpr(resolve_expr_top(ast, e, src, mut ctx, mut syms, mut diags)?)
+            .AstGuardPattern { binder, expr } ->
+              let re = resolve_expr_top(ast, expr, src, mut ctx, mut syms, mut diags)?
+              let rb = resolve_binder_node(ast, binder, src, mut ctx, mut syms, mut diags)?
+              .AstGuardPattern { binder = rb, expr = re }
+          let gidx = checked_u32(ctx.out.guards.len(), "res guard")?
+          ctx.out.guards.push(AstGuard { kind = rgkind, span = gd.span })
+          out_gids.push(gidx)
+          gi += 1
+        let rg = commit_u32_vec(mut ctx.out, out_gids)?
+        let rhs = resolve_expr_top(ast, br.rhs, src, mut ctx, mut syms, mut diags)?
+        let final_rhs = if has_where then
+          let lex = ctx.out.push_extra2(rwhere.start, rwhere.len)?
+          ctx.out.push_expr(PackedNode { tag = RES_EXPR_LET, a = lex, b = rhs.raw }, br.span)?
+        else rhs
+        ctx.pop_val_scope()
+        let bidx = checked_u32(ctx.out.guarded_branches.len(), "res guard branch")?
+        ctx.out.guarded_branches.push(AstGuardedBranch { guards = rg, rhs = final_rhs, span = br.span })
+        out_bids.push(bidx)
+        bi += 1
+      .AstGuardedBranches(commit_u32_vec(mut ctx.out, out_bids)?)
+  if has_where then ctx.pop_val_scope()
+  res
+
+--- Pre-register all variable names bound in a `let`/`where` block (mutually recursive!).
+def preregister_binder_vars(ast : AstArena, bid : BinderId, mut ctx : ResolveCtx) =
+  let node = ast.binder(bid)
+  case node.tag of
+    1u8 -> ctx.bind_local_val(SymId(node.a))
+    2u8 ->
+      ctx.bind_local_val(SymId(node.a))
+      preregister_binder_vars(ast, BinderId(node.b), mut ctx)
+    3u8 ->
+      let ex = node.a.to_u64()
+      let ar = SliceRange { start = ast.extra[ex + 2], len = ast.extra[ex + 3] }
+      let ids = ast.slice_u32(ar)
+      let i : u64 = 0
+      while i < ids.len
+        preregister_binder_vars(ast, BinderId(ids[i]), mut ctx)
+        i += 1
+    9u8 ->
+      let ar = SliceRange { start = node.a, len = node.b }
+      let ids = ast.slice_u32(ar)
+      let i : u64 = 0
+      while i < ids.len
+        preregister_binder_vars(ast, BinderId(ids[i]), mut ctx)
+        i += 1
+    10u8 ->
+      let ir = SliceRange { start = node.a, len = node.b }
+      let ids = ast.slice_u32(ir)
+      let i : u64 = 0
+      while i < ids.len
+        case ast.rec_items[ids[i].to_u64()].kind of
+          .AstRecPun(sym) -> ctx.bind_local_val(sym)
+          .AstRecField { value_id, .. } -> preregister_binder_vars(ast, BinderId(value_id), mut ctx)
+        i += 1
+    11u8 -> preregister_binder_vars(ast, BinderId(node.a), mut ctx)
+    12u8 ->
+      let ex = node.a.to_u64()
+      preregister_binder_vars(ast, BinderId(ast.extra[ex]), mut ctx)
+      preregister_binder_vars(ast, BinderId(ast.extra[ex + 3]), mut ctx)
+    _ -> ()
+
+--- Resolve a `let`/`where` binding group, grouping multi-equation local bindings with their signatures.
+def resolve_let_bind_group(
+  ast : AstArena,
+  range : SliceRange,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> SliceRange
+  fails InternalError =
+  if range.is_empty() then return SliceRange.empty()
+  let ids = ast.slice_u32(range)
+  -- Pass 1: bind all local names into the current scope so mutual recursion works.
+  let sig_names : Vec SymId = Vec.new()
+  let sig_types : Vec TypeId = Vec.new()
+  let i : u64 = 0
+  while i < ids.len
+    let lb = ast.let_binds[ids[i].to_u64()]
+    case lb.kind of
+      .AstLetSig { name, ty } ->
+        let rty = resolve_type_node(ast, ty, false, src, mut ctx, mut syms, mut diags)?
+        sig_names.push(name)
+        sig_types.push(rty)
+      .AstLetValue { name, .. }     -> ctx.bind_local_val(name)
+      .AstLetPattern { binder, .. } -> preregister_binder_vars(ast, binder, mut ctx)
+    i += 1
+  -- Pass 2: group consecutive `AstLetValue` equations for the same name and resolve all binds.
+  let out_ids : Vec u32 = Vec.with_capacity(ids.len)
+  let j : u64 = 0
+  while j < ids.len
+    let lb = ast.let_binds[ids[j].to_u64()]
+    case lb.kind of
+      .AstLetSig { .. } ->
+        j += 1
+      .AstLetPattern { binder, guarded, where_binds } ->
+        let rb = resolve_binder_node(ast, binder, src, mut ctx, mut syms, mut diags)?
+        let rg = resolve_guarded_with_where(ast, guarded, where_binds, lb.span, src, mut ctx, mut syms, mut diags)?
+        let eqs : Vec ResolvedEquation = [ResolvedEquation { binders = SliceRange.empty(), guarded = rg, span = lb.span }]
+        let rhs = combine_value_equations("<pattern>", eqs, lb.span, mut ctx, mut syms, mut diags)?
+        let idx = checked_u32(ctx.out.let_binds.len(), "res let pat")?
+        ctx.out.let_binds.push(ResolvedLetBind {
+          kind = .ResLetPattern { binder = rb, expr = rhs },
+          span = lb.span
+        })
+        out_ids.push(idx)
+        j += 1
+      .AstLetValue { name, .. } ->
+        let eqs : Vec ResolvedEquation = Vec.new()
+        let group_span = lb.span
+        while j < ids.len
+          let cur = ast.let_binds[ids[j].to_u64()]
+          case cur.kind of
+            .AstLetValue { name = cn, binders, guarded, where_binds } ->
+              if cn != name then break
+              group_span = Span.merge(group_span, cur.span)
+              ctx.push_val_scope()
+              let rbinders = resolve_binder_slice(ast, binders, src, mut ctx, mut syms, mut diags)?
+              let rguarded = resolve_guarded_with_where(ast, guarded, where_binds, cur.span, src, mut ctx, mut syms, mut diags)?
+              ctx.pop_val_scope()
+              eqs.push(ResolvedEquation { binders = rbinders, guarded = rguarded, span = cur.span })
+              j += 1
+            _ -> break
+        let sig_opt : Option TypeId = .None
+        let si : u64 = 0
+        while si < sig_names.len()
+          if sig_names[si] == name then
+            sig_opt = .Some(sig_types[si])
+            break
+          si += 1
+        let nstr = sym_str(syms, name)
+        let expr = combine_value_equations(nstr, eqs, group_span, mut ctx, mut syms, mut diags)?
+        let idx = checked_u32(ctx.out.let_binds.len(), "res let val")?
+        ctx.out.let_binds.push(ResolvedLetBind {
+          kind = .ResLetValue { name, sig = sig_opt, expr },
+          span = group_span
+        })
+        out_ids.push(idx)
+  commit_u32_vec(mut ctx.out, out_ids)?
+
+-- =============================================================================
+-- Expression Resolution & Desugaring
+-- =============================================================================
+
+--- Resolve an expression and finalize any wildcard sections (`_`) at its boundary.
+pub def resolve_expr_top(
+  ast : AstArena,
+  eid : ExprId,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  let inner = resolve_expr_inner(ast, eid, src, mut ctx, mut syms, mut diags)?
+  finalize_sections(inner, mut ctx, mut syms)?
+
+--- Resolve an expression without yet finalizing outer wildcard sections (so `_ + 1` and
+--- `_.a.b` lift all sibling sections together into a single outer lambda).
+pub def resolve_expr_inner(
+  ast : AstArena,
+  eid : ExprId,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  let node = ast.expr(eid)
+  let sp = ast.expr_span(eid)
+  case node.tag of
+    0u8 ->
+      -- EXPR_VAR: check lexical local scope first when unqualified!
+      let qual_sym = SymId(node.a)
+      let name_sym = SymId(node.b)
+      if qual_sym == INVALID_SYM_ID and ctx.is_local_val(name_sym) then
+        return ctx.local_var_expr(name_sym, sp)?
+      let qual_s = sym_str(syms, qual_sym)
+      let name_s = sym_str(syms, name_sym)
+      resolve_value_ref(qual_s, name_s, sp, mut ctx, mut syms, mut diags)?
+    1u8 ->
+      -- EXPR_CON
+      let qual_s = sym_str(syms, SymId(node.a))
+      let name_s = sym_str(syms, SymId(node.b))
+      case resolve_ctor_qual(qual_s, name_s, sp, mut ctx, mut syms, mut diags)? of
+        .Some(qidx) -> ctx.out.push_expr(PackedNode { tag = RES_EXPR_CON, a = qidx, b = 0u32 }, sp)?
+        .None       -> ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, sp)?
+    2u8 ->
+      -- EXPR_OP_NAME `(+)` / `M.(+)` -> resolves directly to target value or ctor!
+      let qual_s = sym_str(syms, SymId(node.a))
+      let op_s = sym_str(syms, SymId(node.b))
+      case ctx.env.lookup(qual_s, op_s, .NsValueOp) of
+        .FoundOne(b) ->
+          case b.fixity of
+            .Some(f) ->
+              let qidx = ctx.intern_qual(f.target, f.target_is_ctor, mut syms)?
+              let tag = if f.target_is_ctor then RES_EXPR_CON else RES_EXPR_VAR
+              ctx.out.push_expr(PackedNode { tag, a = qidx, b = 0u32 }, sp)?
+            .None ->
+              ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, sp)?
+        .FoundAmbiguous(_) ->
+          diags.push(Diagnostic.error(
+            .Custom("ScopeConflict"),
+            .Some(FullSpan.new(ctx.env.source_id, sp)),
+            "  Conflicting definitions are in scope for operator (${op_s}).\n",
+            .Some(ctx.env.module_name.clone()),
+            ctx.env.filename
+          ))
+          ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, sp)?
+        .NotFound ->
+          diags.push(Diagnostic.error(
+            .UnknownName,
+            .Some(FullSpan.new(ctx.env.source_id, sp)),
+            "  Unknown value operator (${op_s})\n",
+            .Some(ctx.env.module_name.clone()),
+            ctx.env.filename
+          ))
+          ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, sp)?
+    3u8 ->
+      -- EXPR_SECTION (`_`)
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_SECTION, a = 0u32, b = 0u32 }, sp)?
+    4u8 ->
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_HOLE, a = node.a, b = 0u32 }, sp)?
+    5u8 ->
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_INT, a = node.a, b = node.b }, sp)?
+    6u8 ->
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_NUMBER, a = node.a, b = node.b }, sp)?
+    7u8 ->
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_STRING, a = node.a, b = 0u32 }, sp)?
+    8u8 ->
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_CHAR, a = node.a, b = 0u32 }, sp)?
+    9u8 ->
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_BOOL, a = node.a, b = 0u32 }, sp)?
+    10u8 ->
+      -- EXPR_ARRAY
+      let er = SliceRange { start = node.a, len = node.b }
+      let eids = ast.slice_u32(er)
+      let out_ids : Vec u32 = Vec.with_capacity(eids.len)
+      let i : u64 = 0
+      while i < eids.len
+        let re = resolve_expr_top(ast, ExprId(eids[i]), src, mut ctx, mut syms, mut diags)?
+        out_ids.push(re.raw)
+        i += 1
+      let rr = commit_u32_vec(mut ctx.out, out_ids)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_ARRAY, a = rr.start, b = rr.len }, sp)?
+    11u8 ->
+      -- EXPR_RECORD: expand record puns `{ x, y }` -> `{ x: x, y: y }`!
+      let ir = SliceRange { start = node.a, len = node.b }
+      let iids = ast.slice_u32(ir)
+      let fids : Vec u32 = Vec.with_capacity(iids.len)
+      let i : u64 = 0
+      while i < iids.len
+        let item = ast.rec_items[iids[i].to_u64()]
+        case item.kind of
+          .AstRecPun(sym) ->
+            let ve : ExprId = if ctx.is_local_val(sym) then
+              ctx.local_var_expr(sym, item.span)?
+            else
+              let vname = sym_str(syms, sym)
+              resolve_value_ref("", vname, item.span, mut ctx, mut syms, mut diags)?
+            let fidx = checked_u32(ctx.out.rec_fields.len(), "res rec expr pun")?
+            ctx.out.rec_fields.push(ResolvedRecField {
+              label = .LabelIdent(sym),
+              value_id = ve.raw,
+              span = item.span
+            })
+            fids.push(fidx)
+          .AstRecField { label, value_id } ->
+            let ve = resolve_expr_inner(ast, ExprId(value_id), src, mut ctx, mut syms, mut diags)?
+            let fidx = checked_u32(ctx.out.rec_fields.len(), "res rec expr field")?
+            ctx.out.rec_fields.push(ResolvedRecField {
+              label,
+              value_id = ve.raw,
+              span = item.span
+            })
+            fids.push(fidx)
+        i += 1
+      let rf = commit_u32_vec(mut ctx.out, fids)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_RECORD, a = rf.start, b = rf.len }, sp)?
+    12u8 ->
+      -- EXPR_NEGATE `-e` -> `App(negate, e)`!
+      let inner_id = ExprId(node.a)
+      let inner_sp = ast.expr_span(inner_id)
+      let inner = resolve_expr_inner(ast, inner_id, src, mut ctx, mut syms, mut diags)?
+      if inner_sp.end < sp.end then
+        inner = finalize_sections(inner, mut ctx, mut syms)?
+      let neg_sym = syms.intern("negate")?
+      let neg_fn : ExprId = if ctx.is_local_val(neg_sym) then
+        ctx.local_var_expr(neg_sym, sp)?
+      else
+        resolve_value_ref("", "negate", sp, mut ctx, mut syms, mut diags)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = neg_fn.raw, b = inner.raw }, sp)?
+    13u8 ->
+      -- EXPR_APP: respect parenthesized fn or arg boundaries for wildcard sections!
+      let fn_ast = ExprId(node.a)
+      let arg_ast = ExprId(node.b)
+      let fn_sp = ast.expr_span(fn_ast)
+      let arg_sp = ast.expr_span(arg_ast)
+      let rfn = resolve_expr_inner(ast, fn_ast, src, mut ctx, mut syms, mut diags)?
+      if fn_sp.start > sp.start then
+        rfn = finalize_sections(rfn, mut ctx, mut syms)?
+      let rarg = resolve_expr_inner(ast, arg_ast, src, mut ctx, mut syms, mut diags)?
+      if arg_sp.end < sp.end then
+        rarg = finalize_sections(rarg, mut ctx, mut syms)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_APP, a = rfn.raw, b = rarg.raw }, sp)?
+    14u8 ->
+      -- EXPR_VTA
+      let rfn = resolve_expr_inner(ast, ExprId(node.a), src, mut ctx, mut syms, mut diags)?
+      let rty = resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_VTA, a = rfn.raw, b = rty.raw }, sp)?
+    15u8 ->
+      -- EXPR_REC_ACCESS `e.a.b` -> chain of single-field `RES_EXPR_REC_ACCESS` steps!
+      let base = resolve_expr_inner(ast, ExprId(node.a), src, mut ctx, mut syms, mut diags)?
+      let ex = node.b.to_u64()
+      let lr = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      let lids = ast.slice_u32(lr)
+      let cur = base
+      let i : u64 = 0
+      while i < lids.len
+        let lbl = ast.labels[lids[i].to_u64()]
+        let lidx = ctx.out.push_label(lbl)?
+        cur = ctx.out.push_expr(PackedNode { tag = RES_EXPR_REC_ACCESS, a = cur.raw, b = lidx }, sp)?
+        i += 1
+      cur
+    16u8 ->
+      -- EXPR_REC_UPDATE `r { a { b = 1 }, c = 2 }` -> single-eval flat leaf updates!
+      let ex = node.b.to_u64()
+      let ur = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      desugar_record_update(ast, ExprId(node.a), ur, sp, src, mut ctx, mut syms, mut diags)?
+    17u8 ->
+      -- EXPR_OP -> shunting-yard value operator re-association!
+      resolve_expr_op_chain(ast, eid, src, mut ctx, mut syms, mut diags)?
+    18u8 ->
+      -- EXPR_INFIX ``a `f` b`` -> shunting-yard (precedence 10)!
+      resolve_expr_op_chain(ast, eid, src, mut ctx, mut syms, mut diags)?
+    19u8 ->
+      -- EXPR_TYPED
+      let re = resolve_expr_inner(ast, ExprId(node.a), src, mut ctx, mut syms, mut diags)?
+      let rt = resolve_type_node(ast, TypeId(node.b), false, src, mut ctx, mut syms, mut diags)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_TYPED, a = re.raw, b = rt.raw }, sp)?
+    20u8 ->
+      -- EXPR_LAMBDA
+      let ex = node.a.to_u64()
+      let br = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      ctx.push_val_scope()
+      let rbinders = resolve_binder_slice(ast, br, src, mut ctx, mut syms, mut diags)?
+      let rbody = resolve_expr_top(ast, ExprId(node.b), src, mut ctx, mut syms, mut diags)?
+      ctx.pop_val_scope()
+      let nex = ctx.out.push_extra2(rbinders.start, rbinders.len)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_LAMBDA, a = nex, b = rbody.raw }, sp)?
+    21u8 ->
+      -- EXPR_IF -> lower to `case cond of true -> then_e; false -> else_e`!
+      let ex = node.a.to_u64()
+      let rc = resolve_expr_top(ast, ExprId(ast.extra[ex]), src, mut ctx, mut syms, mut diags)?
+      let rt = resolve_expr_top(ast, ExprId(ast.extra[ex + 1]), src, mut ctx, mut syms, mut diags)?
+      let re = resolve_expr_top(ast, ExprId(ast.extra[ex + 2]), src, mut ctx, mut syms, mut diags)?
+      lower_if_to_case(rc, rt, re, sp, mut ctx)?
+    22u8 ->
+      -- EXPR_CASE
+      let ex = node.a.to_u64()
+      let sr = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      let br = SliceRange { start = ast.extra[ex + 2], len = ast.extra[ex + 3] }
+      let sids = ast.slice_u32(sr)
+      let out_s : Vec u32 = Vec.with_capacity(sids.len)
+      let si : u64 = 0
+      while si < sids.len
+        let rs = resolve_expr_top(ast, ExprId(sids[si]), src, mut ctx, mut syms, mut diags)?
+        out_s.push(rs.raw)
+        si += 1
+      let rscrut = commit_u32_vec(mut ctx.out, out_s)?
+      let bids = ast.slice_u32(br)
+      let out_b : Vec u32 = Vec.with_capacity(bids.len)
+      let bi : u64 = 0
+      while bi < bids.len
+        let cb = ast.case_branches[bids[bi].to_u64()]
+        ctx.push_val_scope()
+        let rbinders = resolve_binder_slice(ast, cb.binders, src, mut ctx, mut syms, mut diags)?
+        let rguarded = resolve_guarded_with_where(ast, cb.guarded, SliceRange.empty(), cb.span, src, mut ctx, mut syms, mut diags)?
+        ctx.pop_val_scope()
+        let cidx = checked_u32(ctx.out.case_branches.len(), "res case branch")?
+        ctx.out.case_branches.push(AstCaseBranch { binders = rbinders, guarded = rguarded, span = cb.span })
+        out_b.push(cidx)
+        bi += 1
+      let rbr = commit_u32_vec(mut ctx.out, out_b)?
+      let nex = ctx.out.push_extra4(rscrut.start, rscrut.len, rbr.start, rbr.len)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_CASE, a = nex, b = 0u32 }, sp)?
+    23u8 ->
+      -- EXPR_LET
+      let ex = node.a.to_u64()
+      let br = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      ctx.push_val_scope()
+      let rbinds = resolve_let_bind_group(ast, br, src, mut ctx, mut syms, mut diags)?
+      let rbody = resolve_expr_top(ast, ExprId(node.b), src, mut ctx, mut syms, mut diags)?
+      ctx.pop_val_scope()
+      let nex = ctx.out.push_extra2(rbinds.start, rbinds.len)?
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_LET, a = nex, b = rbody.raw }, sp)?
+    24u8 ->
+      -- EXPR_DO (`do` / `M.do`)
+      let ex = node.b.to_u64()
+      let sr = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      desugar_do_expr(ast, SymId(node.a), sr, sp, src, mut ctx, mut syms, mut diags)?
+    25u8 ->
+      -- EXPR_ADO (`ado` / `M.ado`)
+      let ex = node.b.to_u64()
+      let sr = SliceRange { start = ast.extra[ex], len = ast.extra[ex + 1] }
+      let res_e = ExprId(ast.extra[ex + 2])
+      desugar_ado_expr(ast, SymId(node.a), sr, res_e, sp, src, mut ctx, mut syms, mut diags)?
+    _ ->
+      ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, sp)?
+
+-- =============================================================================
+-- Attached Deriving Expansion & Top-Level Declaration Resolution
+-- =============================================================================
+
+--- Expand attached `derive (Eq, Ord)` clauses on `data` / `newtype` into standalone
+--- `ResDeclInstance { is_derive = true, ... }` declarations with deterministic names!
+def expand_attached_derivings(
+  ast : AstArena,
+  type_name : SymId,
+  vars : SliceRange, -- resolved `AstTypeVar` idx slice in `ctx.out`
+  derivings : SliceRange, -- `TypeId` slice in `ast`
+  decl_span : Span,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag,
+  mut out_decls : Vec ResolvedDecl
+)
+  fails InternalError =
+  if derivings.is_empty() then return ()
+  let tname_str = sym_str(syms, type_name)
+  let tmod_sym = syms.intern(ctx.env.module_name)?
+  let dids = ast.slice_u32(derivings)
+  let rvar_ids = copy_res_slice(ctx.out, vars)
+  let di : u64 = 0
+  while di < dids.len
+    let dty_id = TypeId(dids[di])
+    let dsp = ast.type_span(dty_id)
+    -- Extract class name from `derive (Class)` (or applied class head `derive (C a)`).
+    let head_id = dty_id
+    while ast.ty(head_id).tag == 8u8
+      head_id = TypeId(ast.ty(head_id).a)
+    let hnode = ast.ty(head_id)
+    let cls_qual_s = if hnode.tag == 1u8 then sym_str(syms, SymId(hnode.a)) else ""
+    let cls_name_s = if hnode.tag == 1u8 then sym_str(syms, SymId(hnode.b)) else ""
+    let cls_rq : ResolvedQual = case resolve_type_or_class_qual(cls_qual_s, cls_name_s, true, dsp, mut ctx, mut syms, mut diags)? of
+      .Some(rq) -> rq
+      .None ->
+        ResolvedQual {
+          module_sym = INVALID_SYM_ID,
+          name_sym = INVALID_SYM_ID,
+          is_local = false,
+          is_ctor = false
+        }
+    let (drop_count, add_wildcard) = attached_derive_arity_info(cls_name_s)
+    let keep_count = if rvar_ids.len() > drop_count then rvar_ids.len() - drop_count else 0
+    -- Build applied data type `T v1 ... vk`
+    let tqidx = ctx.out.push_name(ResolvedQual {
+      module_sym = tmod_sym,
+      name_sym = type_name,
+      is_local = false,
+      is_ctor = false
+    })?
+    let applied_ty = ctx.out.push_type(PackedNode { tag = RES_TYPE_CON, a = tqidx, b = 0u32 }, dsp)?
+    let constraints_vec : Vec u32 = Vec.new()
+    let vi : u64 = 0
+    while vi < keep_count
+      let tv = ctx.out.type_vars[rvar_ids[vi].to_u64()]
+      let vty = ctx.out.push_type(PackedNode { tag = RES_TYPE_VAR, a = tv.name.raw, b = 0u32 }, tv.span)?
+      applied_ty = ctx.out.push_type(PackedNode { tag = RES_TYPE_APP, a = applied_ty.raw, b = vty.raw }, dsp)?
+      -- For standard `*`-kinded classes (`Eq`, `Ord`), add `C vi` constraint per type parameter.
+      if drop_count == 0 and not add_wildcard then
+        let cqidx = ctx.out.push_name(cls_rq)?
+        let ccon = ctx.out.push_type(PackedNode { tag = RES_TYPE_CON, a = cqidx, b = 0u32 }, dsp)?
+        let cvar = ctx.out.push_type(PackedNode { tag = RES_TYPE_VAR, a = tv.name.raw, b = 0u32 }, tv.span)?
+        let cty = ctx.out.push_type(PackedNode { tag = RES_TYPE_APP, a = ccon.raw, b = cvar.raw }, dsp)?
+        constraints_vec.push(cty.raw)
+      vi += 1
+    let head_tys : Vec u32 = [applied_ty.raw]
+    if add_wildcard then
+      let wc = ctx.out.push_type(PackedNode { tag = RES_TYPE_WILDCARD, a = 0u32, b = 0u32 }, dsp)?
+      head_tys.push(wc.raw)
+    let constraints_r = commit_u32_vec(mut ctx.out, constraints_vec)?
+    let tys_r = commit_u32_vec(mut ctx.out, head_tys)?
+    let inst_name = mk_attached_derive_name(cls_name_s, tname_str, mut ctx.used_inst_names)
+    let inst_sym = syms.intern(inst_name)?
+    out_decls.push(.ResDeclInstance {
+      is_else = false,
+      is_derive = true,
+      is_newtype = false,
+      is_generated = true,
+      inst_name = move inst_name,
+      inst_sym,
+      constraints = constraints_r,
+      class_qual = cls_rq,
+      types = tys_r,
+      methods = Vec.new(),
+      span = Span.merge(decl_span, dsp)
+    })
+    di += 1
+
+def resolve_inst_binds(
+  ast : AstArena,
+  range : SliceRange,
+  src : view str,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Vec ResolvedInstMethod
+  fails InternalError =
+  let out : Vec ResolvedInstMethod = Vec.new()
+  if range.is_empty() then return move out
+  let ids = ast.slice_u32(range)
+  let sig_names : Vec SymId = Vec.new()
+  let sig_types : Vec TypeId = Vec.new()
+  let i : u64 = 0
+  while i < ids.len
+    case ast.inst_binds[ids[i].to_u64()].kind of
+      .AstInstSig { name, ty } ->
+        sig_names.push(name)
+        sig_types.push(resolve_type_node(ast, ty, false, src, mut ctx, mut syms, mut diags)?)
+      .AstInstValue { .. } -> ()
+    i += 1
+  let j : u64 = 0
+  while j < ids.len
+    let ib = ast.inst_binds[ids[j].to_u64()]
+    case ib.kind of
+      .AstInstSig { .. } -> j += 1
+      .AstInstValue { name, .. } ->
+        let eqs : Vec ResolvedEquation = Vec.new()
+        let gspan = ib.span
+        while j < ids.len
+          let cur = ast.inst_binds[ids[j].to_u64()]
+          case cur.kind of
+            .AstInstValue { name = cn, binders, guarded, where_binds } ->
+              if cn != name then break
+              gspan = Span.merge(gspan, cur.span)
+              ctx.push_val_scope()
+              let rb = resolve_binder_slice(ast, binders, src, mut ctx, mut syms, mut diags)?
+              let rg = resolve_guarded_with_where(ast, guarded, where_binds, cur.span, src, mut ctx, mut syms, mut diags)?
+              ctx.pop_val_scope()
+              eqs.push(ResolvedEquation { binders = rb, guarded = rg, span = cur.span })
+              j += 1
+            _ -> break
+        let sig_opt : Option TypeId = .None
+        let si : u64 = 0
+        while si < sig_names.len()
+          if sig_names[si] == name then
+            sig_opt = .Some(sig_types[si])
+            break
+          si += 1
+        let expr = combine_value_equations(sym_str(syms, name), eqs, gspan, mut ctx, mut syms, mut diags)?
+        out.push(ResolvedInstMethod { name, sig = sig_opt, expr, span = gspan })
+  move out
+
+def copy_ast_u32_slice(ast : AstArena, range : SliceRange, mut out : ResolvedArena) -> SliceRange
+  fails InternalError =
+  if range.is_empty() then return SliceRange.empty()
+  let ids = ast.slice_u32(range)
+  let mark = out.slices.mark()?
+  let i : u64 = 0
+  while i < ids.len
+    out.slices.push(ids[i])
+    i += 1
+  out.slices.commit(mark)?
+
+--- Resolve and desugar a single `ParsedModule` against its dependencies' `ModuleExports`.
+pub def resolve_module(
+  parsed : ParsedModule,
+  src : view str,
+  filename : Option str,
+  available : Vec ModuleExports,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ResolvedModule
+  fails InternalError =
+  let (env, exports) = build_module_env_and_exports(parsed, filename, syms, available, mut diags)
+  let mname = env.module_name.clone()
+  let mspan = env.module_span
+  let ctx = ResolveCtx.new(
+    move env,
+    parsed.ast.exprs.len(),
+    parsed.ast.types.len(),
+    parsed.ast.binders.len()
+  )
+  -- Copy literal pools (`ints`, `floats`).
+  for bi in parsed.ast.ints
+    ctx.out.ints.push(bi.clone())
+  for fl in parsed.ast.floats
+    ctx.out.floats.push(fl)
+  -- Pre-collect top-level value type signatures (`DECL_VALUE_SIG`) for attachment to grouped `DECL_VALUE`s.
+  let dids = parsed.ast.slice_u32(parsed.decls)
+  let val_sig_names : Vec SymId = Vec.new()
+  let val_sig_tys : Vec TypeId = Vec.new()
+  let foreign_values : Vec str = Vec.new()
+  let si : u64 = 0
+  while si < dids.len
+    let dnode = parsed.ast.decls[dids[si].to_u64()]
+    if dnode.tag == DECL_VALUE_SIG then
+      let rty = resolve_type_node(parsed.ast, TypeId(dnode.b), false, src, mut ctx, mut syms, mut diags)?
+      val_sig_names.push(SymId(dnode.a))
+      val_sig_tys.push(rty)
+    si += 1
+  -- Main pass: resolve all declarations, grouping consecutive `DECL_VALUE` equations & expanding attached `derive`.
+  let decls : Vec ResolvedDecl = Vec.with_capacity(dids.len)
+  let di : u64 = 0
+  while di < dids.len
+    let did = dids[di]
+    let dnode = parsed.ast.decls[did.to_u64()]
+    let dsp = parsed.ast.decl_spans[did.to_u64()]
+    case dnode.tag of
+      0u8 ->
+        -- DECL_DATA
+        let tname = SymId(dnode.a)
+        let ex = dnode.b.to_u64()
+        let vr = SliceRange { start = parsed.ast.extra[ex], len = parsed.ast.extra[ex + 1] }
+        let cr = SliceRange { start = parsed.ast.extra[ex + 2], len = parsed.ast.extra[ex + 3] }
+        let dr = SliceRange { start = parsed.ast.extra[ex + 4], len = parsed.ast.extra[ex + 5] }
+        ctx.push_ty_scope()
+        let rvars = resolve_type_vars(parsed.ast, vr, src, mut ctx, mut syms, mut diags)?
+        let cids = parsed.ast.slice_u32(cr)
+        let out_c : Vec u32 = Vec.with_capacity(cids.len)
+        let ci : u64 = 0
+        while ci < cids.len
+          let dc = parsed.ast.data_ctors[cids[ci].to_u64()]
+          let rf = resolve_type_slice(parsed.ast, dc.fields, false, src, mut ctx, mut syms, mut diags)?
+          let idx = checked_u32(ctx.out.data_ctors.len(), "res data ctor")?
+          ctx.out.data_ctors.push(AstDataCtor { name = dc.name, fields = rf, span = dc.span })
+          out_c.push(idx)
+          ci += 1
+        let rctors = commit_u32_vec(mut ctx.out, out_c)?
+        ctx.pop_ty_scope()
+        decls.push(.ResDeclData { name = tname, vars = rvars, ctors = rctors, span = dsp })
+        expand_attached_derivings(parsed.ast, tname, rvars, dr, dsp, src, mut ctx, mut syms, mut diags, mut decls)?
+        di += 1
+      1u8 ->
+        -- DECL_NEWTYPE
+        let tname = SymId(dnode.a)
+        let ex = dnode.b.to_u64()
+        let vr = SliceRange { start = parsed.ast.extra[ex], len = parsed.ast.extra[ex + 1] }
+        let ctor_name = SymId(parsed.ast.extra[ex + 2])
+        let ctor_ty_ast = TypeId(parsed.ast.extra[ex + 3])
+        let dr = SliceRange { start = parsed.ast.extra[ex + 4], len = parsed.ast.extra[ex + 5] }
+        ctx.push_ty_scope()
+        let rvars = resolve_type_vars(parsed.ast, vr, src, mut ctx, mut syms, mut diags)?
+        let rcty = resolve_type_node(parsed.ast, ctor_ty_ast, false, src, mut ctx, mut syms, mut diags)?
+        ctx.pop_ty_scope()
+        decls.push(.ResDeclNewtype { name = tname, vars = rvars, ctor_name, ctor_ty = rcty, span = dsp })
+        expand_attached_derivings(parsed.ast, tname, rvars, dr, dsp, src, mut ctx, mut syms, mut diags, mut decls)?
+        di += 1
+      2u8 ->
+        -- DECL_TYPE_SYN
+        let tname = SymId(dnode.a)
+        let ex = dnode.b.to_u64()
+        let vr = SliceRange { start = parsed.ast.extra[ex], len = parsed.ast.extra[ex + 1] }
+        let ty_ast = TypeId(parsed.ast.extra[ex + 2])
+        ctx.push_ty_scope()
+        let rvars = resolve_type_vars(parsed.ast, vr, src, mut ctx, mut syms, mut diags)?
+        let rty = resolve_type_node(parsed.ast, ty_ast, false, src, mut ctx, mut syms, mut diags)?
+        ctx.pop_ty_scope()
+        decls.push(.ResDeclTypeSyn { name = tname, vars = rvars, ty = rty, span = dsp })
+        di += 1
+      3u8 ->
+        -- DECL_KIND_SIG
+        let ex = dnode.b.to_u64()
+        let kind_for = parsed.ast.extra[ex].to_u8()
+        let rty = resolve_type_node(parsed.ast, TypeId(parsed.ast.extra[ex + 1]), false, src, mut ctx, mut syms, mut diags)?
+        decls.push(.ResDeclKindSig { kind_for, name = SymId(dnode.a), kind_ty = rty, span = dsp })
+        di += 1
+      4u8 ->
+        -- DECL_TYPE_ROLE
+        let ex = dnode.b.to_u64()
+        let rr = SliceRange { start = parsed.ast.extra[ex], len = parsed.ast.extra[ex + 1] }
+        let rids = parsed.ast.slice_u32(rr)
+        let roles : Vec TypeRole = Vec.with_capacity(rids.len)
+        let ri : u64 = 0
+        while ri < rids.len
+          let role : TypeRole = case rids[ri] of
+            0u32 -> .RoleNominal
+            1u32 -> .RoleRepresentational
+            _    -> .RolePhantom
+          roles.push(role)
+          ri += 1
+        decls.push(.ResDeclTypeRole { name = SymId(dnode.a), roles = move roles, span = dsp })
+        di += 1
+      5u8 ->
+        -- DECL_CLASS
+        let cname = SymId(dnode.a)
+        let ex = dnode.b.to_u64()
+        let sr = SliceRange { start = parsed.ast.extra[ex], len = parsed.ast.extra[ex + 1] }
+        let vr = SliceRange { start = parsed.ast.extra[ex + 2], len = parsed.ast.extra[ex + 3] }
+        let fr = SliceRange { start = parsed.ast.extra[ex + 4], len = parsed.ast.extra[ex + 5] }
+        let mr = SliceRange { start = parsed.ast.extra[ex + 6], len = parsed.ast.extra[ex + 7] }
+        ctx.push_ty_scope()
+        let rvars = resolve_type_vars(parsed.ast, vr, src, mut ctx, mut syms, mut diags)?
+        let rsupers = resolve_type_slice(parsed.ast, sr, true, src, mut ctx, mut syms, mut diags)?
+        let fids = parsed.ast.slice_u32(fr)
+        let out_f : Vec u32 = Vec.with_capacity(fids.len)
+        let fi : u64 = 0
+        while fi < fids.len
+          let fd = parsed.ast.fundeps[fids[fi].to_u64()]
+          let fl = copy_ast_u32_slice(parsed.ast, fd.lhs, mut ctx.out)?
+          let fr_s = copy_ast_u32_slice(parsed.ast, fd.rhs, mut ctx.out)?
+          let idx = checked_u32(ctx.out.fundeps.len(), "res fundep")?
+          ctx.out.fundeps.push(CstFundep { lhs = fl, rhs = fr_s, span = fd.span })
+          out_f.push(idx)
+          fi += 1
+        let rfundeps = commit_u32_vec(mut ctx.out, out_f)?
+        let mids = parsed.ast.slice_u32(mr)
+        let out_m : Vec u32 = Vec.with_capacity(mids.len)
+        let mi : u64 = 0
+        while mi < mids.len
+          let cm = parsed.ast.class_members[mids[mi].to_u64()]
+          let mty = resolve_type_node(parsed.ast, cm.ty, false, src, mut ctx, mut syms, mut diags)?
+          let idx = checked_u32(ctx.out.class_members.len(), "res class member")?
+          ctx.out.class_members.push(ResolvedClassMember { name = cm.name, ty = mty, span = cm.span })
+          out_m.push(idx)
+          mi += 1
+        let rmembers = commit_u32_vec(mut ctx.out, out_m)?
+        ctx.pop_ty_scope()
+        decls.push(.ResDeclClass {
+          supers = rsupers,
+          name = cname,
+          vars = rvars,
+          fundeps = rfundeps,
+          members = rmembers,
+          span = dsp
+        })
+        di += 1
+      6u8 ->
+        -- DECL_INSTANCE
+        let flags = dnode.a
+        let is_else = (flags & 1u32) != 0u32
+        let is_derive = (flags & 2u32) != 0u32
+        let is_newtype = (flags & 4u32) != 0u32
+        let ex = dnode.b.to_u64()
+        let raw_iname = SymId(parsed.ast.extra[ex])
+        let cr = SliceRange { start = parsed.ast.extra[ex + 1], len = parsed.ast.extra[ex + 2] }
+        let cls_qual_s = sym_str(syms, SymId(parsed.ast.extra[ex + 3]))
+        let cls_name_s = sym_str(syms, SymId(parsed.ast.extra[ex + 4]))
+        let tr = SliceRange { start = parsed.ast.extra[ex + 5], len = parsed.ast.extra[ex + 6] }
+        let br = SliceRange { start = parsed.ast.extra[ex + 7], len = parsed.ast.extra[ex + 8] }
+        let cls_rq : ResolvedQual = case resolve_type_or_class_qual(cls_qual_s, cls_name_s, true, dsp, mut ctx, mut syms, mut diags)? of
+          .Some(rq) -> rq
+          .None ->
+            ResolvedQual {
+              module_sym = INVALID_SYM_ID,
+              name_sym = INVALID_SYM_ID,
+              is_local = false,
+              is_ctor = false
+            }
+        let rcons = resolve_type_slice(parsed.ast, cr, true, src, mut ctx, mut syms, mut diags)?
+        let rtys = resolve_type_slice(parsed.ast, tr, false, src, mut ctx, mut syms, mut diags)?
+        let methods = resolve_inst_binds(parsed.ast, br, src, mut ctx, mut syms, mut diags)?
+        let is_gen = raw_iname == INVALID_SYM_ID
+        let inst_name : str = if is_gen then
+          mk_instance_name(cls_name_s, parsed.ast.slice_u32(tr), parsed.ast, syms, mut ctx.used_inst_names)
+        else
+          let explicit_name = sym_str(syms, raw_iname)
+          if not contains_str(ctx.used_inst_names, explicit_name) then
+            ctx.used_inst_names.push(explicit_name.clone())
+          move explicit_name
+        let inst_sym = syms.intern(inst_name)?
+        decls.push(.ResDeclInstance {
+          is_else,
+          is_derive,
+          is_newtype,
+          is_generated = is_gen,
+          inst_name = move inst_name,
+          inst_sym,
+          constraints = rcons,
+          class_qual = cls_rq,
+          types = rtys,
+          methods = move methods,
+          span = dsp
+        })
+        di += 1
+      7u8 ->
+        -- DECL_FOREIGN_VALUE
+        let fname = SymId(dnode.a)
+        foreign_values.push(sym_str(syms, fname))
+        let rty = resolve_type_node(parsed.ast, TypeId(dnode.b), false, src, mut ctx, mut syms, mut diags)?
+        decls.push(.ResDeclForeignValue { name = fname, ty = rty, span = dsp })
+        di += 1
+      8u8 ->
+        -- DECL_FOREIGN_DATA
+        let rty = resolve_type_node(parsed.ast, TypeId(dnode.b), false, src, mut ctx, mut syms, mut diags)?
+        decls.push(.ResDeclForeignData { name = SymId(dnode.a), kind_ty = rty, span = dsp })
+        di += 1
+      9u8 ->
+        -- DECL_FIXITY (already registered in `ModuleEnv` & `ModuleExports`!)
+        di += 1
+      10u8 ->
+        -- DECL_VALUE_SIG (attached to grouped `DECL_VALUE`!)
+        di += 1
+      11u8 ->
+        -- DECL_VALUE: group consecutive equations for the same name!
+        let vname = SymId(dnode.a)
+        let eqs : Vec ResolvedEquation = Vec.new()
+        let gspan = dsp
+        while di < dids.len
+          let cur_id = dids[di]
+          let cur_node = parsed.ast.decls[cur_id.to_u64()]
+          if cur_node.tag != DECL_VALUE or SymId(cur_node.a) != vname then break
+          let cur_sp = parsed.ast.decl_spans[cur_id.to_u64()]
+          gspan = Span.merge(gspan, cur_sp)
+          let ex = cur_node.b.to_u64()
+          let br = SliceRange { start = parsed.ast.extra[ex], len = parsed.ast.extra[ex + 1] }
+          let gtag = parsed.ast.extra[ex + 2]
+          let gval = parsed.ast.extra[ex + 3]
+          let glen = parsed.ast.extra[ex + 4]
+          let wr = SliceRange { start = parsed.ast.extra[ex + 5], len = parsed.ast.extra[ex + 6] }
+          let guarded : AstGuarded = if gtag == 0u32 then .AstUnguarded(ExprId(gval))
+          else .AstGuardedBranches(SliceRange { start = gval, len = glen })
+          ctx.push_val_scope()
+          let rbinders = resolve_binder_slice(parsed.ast, br, src, mut ctx, mut syms, mut diags)?
+          let rguarded = resolve_guarded_with_where(parsed.ast, guarded, wr, cur_sp, src, mut ctx, mut syms, mut diags)?
+          ctx.pop_val_scope()
+          eqs.push(ResolvedEquation { binders = rbinders, guarded = rguarded, span = cur_sp })
+          di += 1
+        let sig_opt : Option TypeId = .None
+        let vsi : u64 = 0
+        while vsi < val_sig_names.len()
+          if val_sig_names[vsi] == vname then
+            sig_opt = .Some(val_sig_tys[vsi])
+            break
+          vsi += 1
+        let expr = combine_value_equations(sym_str(syms, vname), eqs, gspan, mut ctx, mut syms, mut diags)?
+        decls.push(.ResDeclValue { name = vname, sig = sig_opt, expr, span = gspan })
+      _ ->
+        di += 1
+  -- Clone sidecar / line_index cleanly for `ResolvedModule`.
+  let sidecar_out : Option SourceSidecar = case parsed.sidecar of
+    .Some(sc) ->
+      let mdocs : Vec str = Vec.with_capacity(sc.module_docs.len())
+      for s in sc.module_docs
+        mdocs.push(s.clone())
+      let ddocs : Vec bpurs_syntax.DeclDocEntry = Vec.with_capacity(sc.decl_docs.len())
+      for dd in sc.decl_docs
+        ddocs.push(bpurs_syntax.DeclDocEntry {
+          decl_id = dd.decl_id,
+          name = dd.name,
+          span = dd.span,
+          text = dd.text.clone()
+        })
+      .Some(SourceSidecar {
+        module_docs = move mdocs,
+        decl_order = sc.decl_order.clone(),
+        decl_docs = move ddocs,
+        user_sigs = sc.user_sigs.clone()
+      })
+    .None -> .None
+  ResolvedModule {
+    source_id = parsed.source_id,
+    name = parsed.name,
+    module_name = move mname,
+    module_span = mspan,
+    exports = move exports,
+    imports = move ctx.env.resolved_imports,
+    hidden_ctors = move ctx.env.hidden_ctors,
+    foreign_values = move foreign_values,
+    decls = move decls,
+    arena = move ctx.out,
+    sidecar = move sidecar_out,
+    line_index = LineIndex {
+      line_starts = parsed.line_index.line_starts.clone(),
+      byte_len = parsed.line_index.byte_len
+    }
+  }
+
+-- =============================================================================
+-- Multi-Module Resolution Driver (DAG Order + Optional Target-Gated FFI Check)
+-- =============================================================================
+
+pub record ModuleResolveInput
+  pub parsed     : ParsedModule
+  pub src        : str
+  pub filename   : str
+  pub foreign_js : Option str
+
+--- Resolve a complete set of parsed modules in deterministic topological order,
+--- detecting duplicate modules (`DuplicateModule`), cycles (`CycleInModules`),
+--- cross-module imports/exports/fixities/names, and running target-gated FFI validation
+--- when `target_js == true`!
+pub def resolve_modules(
+  inputs : Vec ModuleResolveInput,
+  target_js : bool,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Vec ResolvedModule
+  fails InternalError =
+  -- Step 1: Build module graph in `CompileStrict` mode.
+  let entries : Vec GraphHeaderEntry = Vec.with_capacity(inputs.len())
+  let ii : u64 = 0
+  while ii < inputs.len()
+    let mname = sym_str(syms, inputs[ii].parsed.name)
+    let imp_ids = inputs[ii].parsed.ast.slice_u32(inputs[ii].parsed.imports)
+    let imps : Vec str = Vec.with_capacity(imp_ids.len)
+    let ispans : Vec Span = Vec.with_capacity(imp_ids.len)
+    let ji : u64 = 0
+    while ji < imp_ids.len
+      let ci = inputs[ii].parsed.ast.imports[imp_ids[ji].to_u64()]
+      imps.push(sym_str(syms, ci.module_name))
+      ispans.push(ci.span)
+      ji += 1
+    entries.push(GraphHeaderEntry {
+      source_id = inputs[ii].parsed.source_id,
+      module_name = move mname,
+      filename = inputs[ii].filename.clone(),
+      header_span = inputs[ii].parsed.header_span,
+      imports = move imps,
+      import_spans = move ispans
+    })
+    ii += 1
+  let graph = build_module_graph(entries, .CompileStrict, mut diags)
+  let resolved : Vec ResolvedModule = Vec.with_capacity(graph.topo_order.len())
+  if diags.has_errors() then return move resolved
+  -- Step 2: Resolve each module in deterministic topological order, accumulating `ModuleExports`.
+  let available : Vec ModuleExports = Vec.with_capacity(graph.topo_order.len())
+  for node_idx in graph.topo_order
+    let target_src_id = graph.nodes[node_idx.to_u64()].source_id
+    -- Locate matching input by `source_id`.
+    let k : u64 = 0
+    while k < inputs.len()
+      if inputs[k].parsed.source_id == target_src_id then
+        let fname = inputs[k].filename.clone()
+        let rm = resolve_module(
+          inputs[k].parsed,
+          inputs[k].src,
+          .Some(fname.clone()),
+          available,
+          mut syms,
+          mut diags
+        )?
+        -- Run target-gated FFI validation (skipped cleanly when `target_js == false`).
+        case inputs[k].foreign_js of
+          .Some(js_text) ->
+            let js_slice : view str = js_text[0..js_text.len()]
+            let _ = validate_ffi(
+              target_js,
+              rm.module_name,
+              rm.source_id,
+              rm.module_span,
+              .Some(move fname),
+              rm.foreign_values,
+              .Some(js_slice),
+              mut diags
+            )
+          .None ->
+            let _ = validate_ffi(
+              target_js,
+              rm.module_name,
+              rm.source_id,
+              rm.module_span,
+              .Some(move fname),
+              rm.foreign_values,
+              .None,
+              mut diags
+            )
+        available.push(rm.exports.clone_val())
+        resolved.push(move rm)
+        break
+      k += 1
+  move resolved

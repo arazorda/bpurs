@@ -1,0 +1,806 @@
+--- Resolved AST (`ResolvedModule`, compact 12-byte `ResolvedArena`) & Frontend Desugaring.
+---
+--- Produces a clean, resolved, desugared representation tailored for `bpurs_typecheck`
+--- and `bpurs_elab`:
+---   - Strictly 12-byte `PackedNode`s + parallel `Span` tables + `ResolvedQual` name table
+---   - Qualified `M.do`/`M.ado` & unqualified `do`/`ado` desugaring (`bind`/`discard`/`map`/`apply`/`pure`)
+---   - Record puns (`{ x, y }`) in expressions and binders
+---   - Nested record updates (`r { a { b = 1 }, c = 2 }`) -> single-eval flat leaf updates
+---   - Wildcard sections (`_.foo.bar`, `_ + 1`, `1 + _`, `_ { a = 1 }`) -> synthetic lambdas
+---   - Attached deriving clauses (`derive (Eq, Ord)`) -> standalone `derive instance` decls
+---   - Deterministic PureScript `0.15.17` anonymous instance naming (`eqFoo`, `eq1Box`, ...)
+---   - `if-then-else` -> `case` over `true`/`false`
+---   - Multi-equation value declaration grouping (top-level, `let`/`where`, `instance` methods)
+module bpurs_resolve
+
+import bpurs_base (
+  BigInt,
+  DiagBag,
+  Diagnostic,
+  FullSpan,
+  INVALID_SYM_ID,
+  InternalError,
+  LineIndex,
+  SliceRange,
+  SliceScratch,
+  SourceId,
+  Span,
+  SymId,
+  SymInterner,
+  checked_u32
+)
+
+import bpurs_syntax (
+  AstArena,
+  AstCaseBranch,
+  AstDataCtor,
+  AstGuard,
+  AstGuarded,
+  AstGuardedBranch,
+  AstRowField,
+  AstTypeVar,
+  BinderId,
+  CstFundep,
+  CstLabel,
+  ExprId,
+  PackedNode,
+  SourceSidecar,
+  TypeId,
+  TypeRole
+)
+
+import std.bytes (Bytes)
+
+-- =============================================================================
+-- Resolved Expression, Type & Binder PackedNode Tags (Strictly 12-Byte Nodes)
+-- =============================================================================
+
+-- Resolved expression node tags (`ResolvedArena.exprs`)
+pub const RES_EXPR_VAR : u8 = 0u8 -- a = `ResolvedQual` idx, b = 0
+pub const RES_EXPR_CON : u8 = 1u8 -- a = `ResolvedQual` idx, b = 0
+pub const RES_EXPR_SECTION : u8 = 2u8 -- transient `_` placeholder (eliminated by section lifting)
+pub const RES_EXPR_HOLE : u8 = 3u8 -- a = hole `SymId`
+pub const RES_EXPR_INT : u8 = 4u8 -- a = neg (0/1), b = int_idx
+pub const RES_EXPR_NUMBER : u8 = 5u8 -- a = neg (0/1), b = float_idx
+pub const RES_EXPR_STRING : u8 = 6u8 -- a = `PsStrId.raw`
+pub const RES_EXPR_CHAR : u8 = 7u8 -- a = UTF-16 code unit
+pub const RES_EXPR_BOOL : u8 = 8u8 -- a = 0/1
+pub const RES_EXPR_ARRAY : u8 = 9u8 -- a = slice.start, b = slice.len (`ExprId`)
+pub const RES_EXPR_RECORD : u8 = 10u8 -- a = slice.start, b = slice.len (`ResolvedRecField` idx)
+pub const RES_EXPR_APP : u8 = 11u8 -- a = fn `ExprId`, b = arg `ExprId`
+pub const RES_EXPR_VTA : u8 = 12u8 -- a = fn `ExprId`, b = `TypeId`
+pub const RES_EXPR_REC_ACCESS : u8 = 13u8 -- a = expr `ExprId`, b = `CstLabel` idx (single-field step!)
+pub const RES_EXPR_REC_UPDATE : u8 = 14u8 -- a = expr `ExprId`, b = extra_idx (`[updates.start, updates.len]` flat leaves!)
+pub const RES_EXPR_TYPED : u8 = 15u8 -- a = `ExprId`, b = `TypeId`
+pub const RES_EXPR_LAMBDA : u8 = 16u8 -- a = extra_idx (`[binders.start, binders.len]`), b = body `ExprId`
+pub const RES_EXPR_CASE : u8 = 17u8 -- a = extra_idx (`[scrut.start, scrut.len, branch.start, branch.len]`)
+pub const RES_EXPR_LET : u8 = 18u8 -- a = extra_idx (`[binds.start, binds.len]`), b = body `ExprId`
+pub const RES_EXPR_ERROR : u8 = 255u8
+
+-- Resolved type node tags (`ResolvedArena.types`)
+pub const RES_TYPE_VAR : u8 = 0u8 -- a = `SymId`
+pub const RES_TYPE_CON : u8 = 1u8 -- a = `ResolvedQual` idx, b = 0
+pub const RES_TYPE_WILDCARD : u8 = 2u8
+pub const RES_TYPE_HOLE : u8 = 3u8 -- a = `SymId`
+pub const RES_TYPE_STRING : u8 = 4u8 -- a = `PsStrId.raw`
+pub const RES_TYPE_INT : u8 = 5u8 -- a = neg (0/1), b = int_idx
+pub const RES_TYPE_ROW : u8 = 6u8 -- a = extra_idx (`[fields.start, fields.len]`), b = tail `TypeId` or `INVALID_AST_ID`
+pub const RES_TYPE_RECORD : u8 = 7u8 -- a = extra_idx (`[fields.start, fields.len]`), b = tail `TypeId` or `INVALID_AST_ID`
+pub const RES_TYPE_APP : u8 = 8u8 -- a = head `TypeId`, b = arg `TypeId`
+pub const RES_TYPE_ARROW : u8 = 9u8 -- a = dom `TypeId`, b = cod `TypeId`
+pub const RES_TYPE_CONSTRAINED : u8 = 10u8 -- a = constraint `TypeId`, b = body `TypeId`
+pub const RES_TYPE_FORALL : u8 = 11u8 -- a = extra_idx (`[vars.start, vars.len]`), b = body `TypeId`
+pub const RES_TYPE_KINDED : u8 = 12u8 -- a = `TypeId`, b = kind `TypeId`
+pub const RES_TYPE_ERROR : u8 = 255u8
+
+-- Resolved binder node tags (`ResolvedArena.binders`)
+pub const RES_BINDER_WILDCARD : u8 = 0u8
+pub const RES_BINDER_VAR : u8 = 1u8 -- a = `SymId`
+pub const RES_BINDER_NAMED : u8 = 2u8 -- a = `SymId`, b = inner `BinderId`
+pub const RES_BINDER_CON : u8 = 3u8 -- a = extra_idx (`[qual_idx, args.start, args.len]`)
+pub const RES_BINDER_INT : u8 = 4u8 -- a = neg (0/1), b = int_idx
+pub const RES_BINDER_NUMBER : u8 = 5u8 -- a = neg (0/1), b = float_idx
+pub const RES_BINDER_STRING : u8 = 6u8 -- a = `PsStrId.raw`
+pub const RES_BINDER_CHAR : u8 = 7u8 -- a = UTF-16 code unit
+pub const RES_BINDER_BOOL : u8 = 8u8 -- a = 0/1
+pub const RES_BINDER_ARRAY : u8 = 9u8 -- a = slice.start, b = slice.len (`BinderId`)
+pub const RES_BINDER_RECORD : u8 = 10u8 -- a = slice.start, b = slice.len (`ResolvedRecField` idx, puns expanded!)
+pub const RES_BINDER_TYPED : u8 = 11u8 -- a = `BinderId`, b = `TypeId`
+pub const RES_BINDER_ERROR : u8 = 255u8
+
+-- =============================================================================
+-- Compact Resolved Auxiliary Records & ResolvedArena
+-- =============================================================================
+
+--- Compact 12-byte resolved identifier entry referenced by index from `PackedNode`.
+pub record ResolvedQual
+  pub module_sym : SymId -- defining module (`INVALID_SYM_ID` for local lexical variable)
+  pub name_sym   : SymId -- canonical name
+  pub is_local   : bool
+  pub is_ctor    : bool
+  deriving Copy, Eq
+
+--- Flat record field in both record literals and record patterns (puns already expanded!).
+pub record ResolvedRecField
+  pub label    : CstLabel
+  pub value_id : u32 -- `ExprId` for exprs, `BinderId` for binders
+  pub span     : Span
+  deriving Copy, Eq
+
+--- Flat leaf record update `label = expr` (all nested updates already desugared!).
+pub record ResolvedRecUpdate
+  pub label : CstLabel
+  pub expr  : ExprId
+  pub span  : Span
+  deriving Copy, Eq
+
+pub data ResolvedLetBindKind
+  = ResLetValue { name : SymId, sig : Option TypeId, expr : ExprId }
+  | ResLetPattern { binder : BinderId, expr : ExprId }
+  deriving Copy, Eq
+
+pub record ResolvedLetBind
+  pub kind : ResolvedLetBindKind
+  pub span : Span
+  deriving Copy, Eq
+
+pub record ResolvedInstMethod
+  pub name : SymId
+  pub sig  : Option TypeId
+  pub expr : ExprId
+  pub span : Span
+  deriving Copy, Eq
+
+pub record ResolvedClassMember
+  pub name : SymId
+  pub ty   : TypeId
+  pub span : Span
+  deriving Copy, Eq
+
+--- Compact resolved & desugared AST arena (every expression/type/binder node is 12 bytes).
+pub record ResolvedArena
+  pub exprs : Vec PackedNode
+  pub expr_spans : Vec Span
+  pub types : Vec PackedNode
+  pub type_spans : Vec Span
+  pub binders : Vec PackedNode
+  pub binder_spans : Vec Span
+  pub extra : Vec u32
+  pub slices : SliceScratch u32
+  pub names : Vec ResolvedQual
+  pub labels : Vec CstLabel
+  pub type_vars : Vec AstTypeVar
+  pub row_fields : Vec AstRowField
+  pub data_ctors : Vec AstDataCtor
+  pub fundeps : Vec CstFundep
+  pub class_members : Vec ResolvedClassMember
+  pub guards : Vec AstGuard
+  pub guarded_branches : Vec AstGuardedBranch
+  pub case_branches : Vec AstCaseBranch
+  pub let_binds : Vec ResolvedLetBind
+  pub rec_fields : Vec ResolvedRecField
+  pub rec_updates : Vec ResolvedRecUpdate
+  pub ints : Vec BigInt
+  pub floats : Vec f64
+
+pub def ResolvedArena.with_capacities(expr_cap, type_cap, binder_cap : u64) -> ResolvedArena =
+  ResolvedArena {
+    exprs = Vec.with_capacity(expr_cap + 16),
+    expr_spans = Vec.with_capacity(expr_cap + 16),
+    types = Vec.with_capacity(type_cap + 16),
+    type_spans = Vec.with_capacity(type_cap + 16),
+    binders = Vec.with_capacity(binder_cap + 16),
+    binder_spans = Vec.with_capacity(binder_cap + 16),
+    extra = Vec.with_capacity(expr_cap + type_cap + 32),
+    slices = SliceScratch.with_capacity(64, expr_cap + type_cap + 64),
+    names = Vec.with_capacity(expr_cap / 2 + 16),
+    labels = Vec.new(),
+    type_vars = Vec.new(),
+    row_fields = Vec.new(),
+    data_ctors = Vec.new(),
+    fundeps = Vec.new(),
+    class_members = Vec.new(),
+    guards = Vec.new(),
+    guarded_branches = Vec.new(),
+    case_branches = Vec.new(),
+    let_binds = Vec.new(),
+    rec_fields = Vec.new(),
+    rec_updates = Vec.new(),
+    ints = Vec.new(),
+    floats = Vec.new()
+  }
+
+pub def ResolvedArena.push_expr(mut self : ResolvedArena, node : PackedNode, span : Span) -> ExprId
+  fails InternalError =
+  let id = checked_u32(self.exprs.len(), "res.push_expr")?
+  self.exprs.push(node)
+  self.expr_spans.push(span)
+  ExprId(id)
+
+pub def ResolvedArena.push_type(mut self : ResolvedArena, node : PackedNode, span : Span) -> TypeId
+  fails InternalError =
+  let id = checked_u32(self.types.len(), "res.push_type")?
+  self.types.push(node)
+  self.type_spans.push(span)
+  TypeId(id)
+
+pub def ResolvedArena.push_binder(mut self : ResolvedArena, node : PackedNode, span : Span) -> BinderId
+  fails InternalError =
+  let id = checked_u32(self.binders.len(), "res.push_binder")?
+  self.binders.push(node)
+  self.binder_spans.push(span)
+  BinderId(id)
+
+pub def ResolvedArena.push_name(mut self : ResolvedArena, q : ResolvedQual) -> u32
+  fails InternalError =
+  let id = checked_u32(self.names.len(), "res.push_name")?
+  self.names.push(q)
+  id
+
+pub def ResolvedArena.push_label(mut self : ResolvedArena, lbl : CstLabel) -> u32
+  fails InternalError =
+  let id = checked_u32(self.labels.len(), "res.push_label")?
+  self.labels.push(lbl)
+  id
+
+pub def ResolvedArena.push_extra2(mut self : ResolvedArena, w0, w1 : u32) -> u32
+  fails InternalError =
+  let base = checked_u32(self.extra.len(), "res.push_extra2")?
+  self.extra.push(w0)
+  self.extra.push(w1)
+  base
+
+pub def ResolvedArena.push_extra3(mut self : ResolvedArena, w0, w1, w2 : u32) -> u32
+  fails InternalError =
+  let base = checked_u32(self.extra.len(), "res.push_extra3")?
+  self.extra.push(w0)
+  self.extra.push(w1)
+  self.extra.push(w2)
+  base
+
+pub def ResolvedArena.push_extra4(mut self : ResolvedArena, w0, w1, w2, w3 : u32) -> u32
+  fails InternalError =
+  let base = checked_u32(self.extra.len(), "res.push_extra4")?
+  self.extra.push(w0)
+  self.extra.push(w1)
+  self.extra.push(w2)
+  self.extra.push(w3)
+  base
+
+@inline
+pub def ResolvedArena.expr(self : ResolvedArena, id : ExprId) -> PackedNode = self.exprs[id.raw.to_u64()]
+
+@inline
+pub def ResolvedArena.expr_span(self : ResolvedArena, id : ExprId) -> Span = self.expr_spans[id.raw.to_u64()]
+
+@inline
+pub def ResolvedArena.ty(self : ResolvedArena, id : TypeId) -> PackedNode = self.types[id.raw.to_u64()]
+
+@inline
+pub def ResolvedArena.type_span(self : ResolvedArena, id : TypeId) -> Span = self.type_spans[id.raw.to_u64()]
+
+@inline
+pub def ResolvedArena.binder(self : ResolvedArena, id : BinderId) -> PackedNode = self.binders[id.raw.to_u64()]
+
+@inline
+pub def ResolvedArena.binder_span(self : ResolvedArena, id : BinderId) -> Span = self.binder_spans[id.raw.to_u64()]
+
+@inline
+pub def ResolvedArena.slice_u32(self : ResolvedArena, range : SliceRange) -> [u32] from self =
+  self.slices.slice_view(range)
+
+-- =============================================================================
+-- Clean Resolved Top-Level Declarations & `ResolvedModule` (for `bpurs_typecheck`)
+-- =============================================================================
+
+pub data ResolvedDecl
+  = ResDeclData {
+    name : SymId,
+    vars : SliceRange, -- `AstTypeVar` idx slice
+    ctors : SliceRange, -- `AstDataCtor` idx slice
+    span : Span
+  }
+  | ResDeclNewtype {
+    name : SymId,
+    vars : SliceRange,
+    ctor_name : SymId,
+    ctor_ty : TypeId,
+    span : Span
+  }
+  | ResDeclTypeSyn {
+    name : SymId,
+    vars : SliceRange,
+    ty : TypeId,
+    span : Span
+  }
+  | ResDeclKindSig {
+    kind_for : u8,
+    name : SymId,
+    kind_ty : TypeId,
+    span : Span
+  }
+  | ResDeclTypeRole {
+    name : SymId,
+    roles : Vec TypeRole,
+    span : Span
+  }
+  | ResDeclClass {
+    supers : SliceRange, -- `TypeId` slice
+    name : SymId,
+    vars : SliceRange, -- `AstTypeVar` idx slice
+    fundeps : SliceRange, -- `CstFundep` idx slice
+    members : SliceRange, -- `ResolvedClassMember` idx slice
+    span : Span
+  }
+  | ResDeclInstance {
+    is_else : bool,
+    is_derive : bool,
+    is_newtype : bool,
+    is_generated : bool, -- `true` for anonymous/attached-derive generated names
+    inst_name : str,
+    inst_sym : SymId,
+    constraints : SliceRange, -- `TypeId` slice
+    class_qual : ResolvedQual,
+    types : SliceRange, -- `TypeId` slice
+    methods : Vec ResolvedInstMethod,
+    span : Span
+  }
+  | ResDeclForeignValue {
+    name : SymId,
+    ty : TypeId,
+    span : Span
+  }
+  | ResDeclForeignData {
+    name : SymId,
+    kind_ty : TypeId,
+    span : Span
+  }
+  | ResDeclValue {
+    name : SymId,
+    sig : Option TypeId,
+    expr : ExprId,
+    span : Span
+  }
+
+--- Fully resolved and desugared PureScript `0.15.17` module ready for `bpurs_typecheck` & `bpurs_elab`.
+pub record ResolvedModule
+  pub source_id      : SourceId
+  pub name           : SymId
+  pub module_name    : str
+  pub module_span    : Span
+  pub exports        : ModuleExports
+  pub imports        : Vec ResolvedImport
+  pub hidden_ctors   : Vec HiddenCtorInfo
+  pub foreign_values : Vec str
+  pub decls          : Vec ResolvedDecl
+  pub arena          : ResolvedArena
+  pub sidecar        : Option SourceSidecar
+  pub line_index     : LineIndex
+
+-- =============================================================================
+-- Mutable Resolution Context Shared by `fixity.mbl`, `desugar.mbl`, `resolve.mbl`
+-- =============================================================================
+
+pub record ResolveCtx
+  pub env : ModuleEnv
+  pub out : ResolvedArena
+  pub val_scopes : Vec (Vec SymId)
+  pub ty_scopes : Vec (Vec SymId)
+  pub fresh_counter : u32
+  pub used_inst_names : Vec str
+
+pub def ResolveCtx.new(move env : ModuleEnv, expr_cap, type_cap, binder_cap : u64) -> ResolveCtx =
+  ResolveCtx {
+    env = move env,
+    out = ResolvedArena.with_capacities(expr_cap, type_cap, binder_cap),
+    val_scopes = Vec.new(),
+    ty_scopes = Vec.new(),
+    fresh_counter = 0u32,
+    used_inst_names = Vec.new()
+  }
+
+pub def ResolveCtx.push_val_scope(mut self : ResolveCtx) =
+  self.val_scopes.push(Vec.new())
+
+pub def ResolveCtx.pop_val_scope(mut self : ResolveCtx) =
+  let _ = self.val_scopes.try_pop()
+
+pub def ResolveCtx.bind_local_val(mut self : ResolveCtx, sym : SymId) =
+  if not self.val_scopes.is_empty() then
+    let top = self.val_scopes.len() - 1
+    self.val_scopes[top].push(sym)
+
+pub def ResolveCtx.is_local_val(self : ResolveCtx, sym : SymId) -> bool =
+  let i = self.val_scopes.len()
+  while i > 0
+    i -= 1
+    for s in self.val_scopes[i]
+      if s == sym then return true
+  false
+
+pub def ResolveCtx.push_ty_scope(mut self : ResolveCtx) =
+  self.ty_scopes.push(Vec.new())
+
+pub def ResolveCtx.pop_ty_scope(mut self : ResolveCtx) =
+  let _ = self.ty_scopes.try_pop()
+
+pub def ResolveCtx.bind_local_ty(mut self : ResolveCtx, sym : SymId) =
+  if not self.ty_scopes.is_empty() then
+    let top = self.ty_scopes.len() - 1
+    self.ty_scopes[top].push(sym)
+
+pub def ResolveCtx.fresh_sym(mut self : ResolveCtx, prefix : view str, mut syms : SymInterner) -> SymId
+  fails InternalError =
+  let n = self.fresh_counter
+  self.fresh_counter += 1u32
+  let name = "${prefix}${n}"
+  syms.intern(name)?
+
+pub def ResolveCtx.intern_qual(
+  mut self : ResolveCtx,
+  q : QualName,
+  is_ctor : bool,
+  mut syms : SymInterner
+) -> u32
+  fails InternalError =
+  let msym = syms.intern(q.module_name)?
+  let nsym = syms.intern(q.name)?
+  self.out.push_name(ResolvedQual {
+    module_sym = msym,
+    name_sym = nsym,
+    is_local = false,
+    is_ctor
+  })?
+
+pub def ResolveCtx.local_var_expr(
+  mut self : ResolveCtx,
+  sym : SymId,
+  span : Span
+) -> ExprId
+  fails InternalError =
+  let qidx = self.out.push_name(ResolvedQual {
+    module_sym = INVALID_SYM_ID,
+    name_sym = sym,
+    is_local = true,
+    is_ctor = false
+  })?
+  self.out.push_expr(PackedNode { tag = RES_EXPR_VAR, a = qidx, b = 0u32 }, span)?
+
+-- =============================================================================
+-- Deterministic PureScript `0.15.17` Anonymous Instance Name Generator
+-- =============================================================================
+
+def lower_first_ascii(s : view str) -> str =
+  if s.is_empty() then return ""
+  let b0 = s.byte(0)
+  if b0 >= 65u8 and b0 <= 90u8 then
+    let out = Bytes.with_capacity(s.len())
+    out.push_byte(b0 + 32u8)
+    if s.len() > 1 then out.push_str_range(s, 1, s.len() - 1)
+    out.to_str() ?? s.to_owned()
+  else
+    s.to_owned()
+
+def collect_type_name_parts(ast : AstArena, tid : TypeId, syms : SymInterner, mut out : Bytes) =
+  let node = ast.ty(tid)
+  case node.tag of
+    1u8 ->
+      -- TYPE_CON
+      let s = sym_str(syms, SymId(node.b))
+      out.push_str(s)
+    6u8 -> out.push_str("Row")
+    7u8 -> out.push_str("Record")
+    8u8 ->
+      -- TYPE_APP
+      collect_type_name_parts(ast, TypeId(node.a), syms, mut out)
+      collect_type_name_parts(ast, TypeId(node.b), syms, mut out)
+    9u8 ->
+      -- TYPE_ARROW
+      out.push_str("Function")
+      collect_type_name_parts(ast, TypeId(node.a), syms, mut out)
+      collect_type_name_parts(ast, TypeId(node.b), syms, mut out)
+    12u8 ->
+      -- TYPE_KINDED
+      collect_type_name_parts(ast, TypeId(node.a), syms, mut out)
+    13u8 ->
+      -- TYPE_OP
+      let ex = node.a.to_u64()
+      collect_type_name_parts(ast, TypeId(ast.extra[ex]), syms, mut out)
+      collect_type_name_parts(ast, TypeId(ast.extra[ex + 3]), syms, mut out)
+    _ -> ()
+
+--- Generate a deterministic PureScript `0.15.17` instance name (e.g. `eqFoo`, `eq1Box`, `eqFoo1`).
+pub def mk_instance_name(
+  class_name : view str,
+  head_types : [u32],
+  ast : AstArena,
+  syms : SymInterner,
+  mut used_names : Vec str
+) -> str =
+  let buf = Bytes.with_capacity(32)
+  buf.push_str(lower_first_ascii(class_name))
+  let i : u64 = 0
+  while i < head_types.len
+    collect_type_name_parts(ast, TypeId(head_types[i]), syms, mut buf)
+    i += 1
+  let base = buf.to_str() ?? "instance"
+  let candidate = base.clone()
+  let suffix : u32 = 1u32
+  while contains_str(used_names, candidate)
+    candidate = "${base}${suffix}"
+    suffix += 1u32
+  used_names.push(candidate.clone())
+  move candidate
+
+--- Generate a deterministic instance name for an attached `derive (ClassName)` on `data_type_name`.
+pub def mk_attached_derive_name(
+  class_name : view str,
+  data_type_name : view str,
+  mut used_names : Vec str
+) -> str =
+  let base = "${lower_first_ascii(class_name)}${data_type_name}"
+  let candidate = base.clone()
+  let suffix : u32 = 1u32
+  while contains_str(used_names, candidate)
+    candidate = "${base}${suffix}"
+    suffix += 1u32
+  used_names.push(candidate.clone())
+  move candidate
+
+--- Determine how many trailing type parameters an attached deriving class drops
+--- (`Eq1`/`Functor`/`Foldable`/`Traversable`/`Contravariant`/`Ord1` drop 1;
+--- `Bifunctor`/`Bifoldable`/`Bitraversable`/`Profunctor` drop 2; `Generic`/`Newtype` add a `_` arg).
+pub def attached_derive_arity_info(class_name : view str) -> (u64, bool) =
+  if class_name == "Generic" or class_name == "Newtype" then
+    return (0, true)
+  if class_name == "Eq1"
+    or class_name == "Ord1"
+    or class_name == "Functor"
+    or class_name == "Foldable"
+    or class_name == "Traversable"
+    or class_name == "Contravariant" then
+    return (1, false)
+  if class_name == "Bifunctor"
+    or class_name == "Bifoldable"
+    or class_name == "Bitraversable"
+    or class_name == "Profunctor" then
+    return (2, false)
+  (0, false)
+
+-- =============================================================================
+-- Wildcard Section Lifting (`_.foo.bar`, `_ + 1`, `1 + _`, `_ { a = 1 }`, `f _ x`)
+-- =============================================================================
+
+--- Recursively replace `RES_EXPR_SECTION` placeholders in `eid` IN PLACE (without
+--- crossing lambda/let/case boundaries) with fresh local variables, collecting each
+--- synthetic parameter `SymId` into `params`. Leaves zero dead section nodes in the arena!
+def replace_sections_in(
+  eid : ExprId,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut params : Vec (SymId, Span)
+)
+  fails InternalError =
+  let node = ctx.out.expr(eid)
+  let sp = ctx.out.expr_span(eid)
+  case node.tag of
+    2u8 ->
+      -- RES_EXPR_SECTION -> overwrite IN PLACE with fresh local variable `__secN`!
+      let psym = ctx.fresh_sym("__sec", mut syms)?
+      params.push((psym, sp))
+      let qidx = ctx.out.push_name(ResolvedQual {
+        module_sym = INVALID_SYM_ID,
+        name_sym = psym,
+        is_local = true,
+        is_ctor = false
+      })?
+      ctx.out.exprs[eid.raw.to_u64()] = PackedNode { tag = RES_EXPR_VAR, a = qidx, b = 0u32 }
+    9u8 ->
+      -- RES_EXPR_ARRAY
+      let r = SliceRange { start = node.a, len = node.b }
+      let elems = copy_res_slice(ctx.out, r)
+      for raw in elems
+        replace_sections_in(ExprId(raw), mut ctx, mut syms, mut params)?
+    10u8 ->
+      -- RES_EXPR_RECORD
+      let r = SliceRange { start = node.a, len = node.b }
+      let fids = copy_res_slice(ctx.out, r)
+      for fid in fids
+        let rf = ctx.out.rec_fields[fid.to_u64()]
+        replace_sections_in(ExprId(rf.value_id), mut ctx, mut syms, mut params)?
+    11u8 ->
+      -- RES_EXPR_APP
+      replace_sections_in(ExprId(node.a), mut ctx, mut syms, mut params)?
+      replace_sections_in(ExprId(node.b), mut ctx, mut syms, mut params)?
+    12u8 ->
+      -- RES_EXPR_VTA
+      replace_sections_in(ExprId(node.a), mut ctx, mut syms, mut params)?
+    13u8 ->
+      -- RES_EXPR_REC_ACCESS
+      replace_sections_in(ExprId(node.a), mut ctx, mut syms, mut params)?
+    14u8 ->
+      -- RES_EXPR_REC_UPDATE
+      replace_sections_in(ExprId(node.a), mut ctx, mut syms, mut params)?
+      let ex = node.b.to_u64()
+      let ur = SliceRange { start = ctx.out.extra[ex], len = ctx.out.extra[ex + 1] }
+      let uids = copy_res_slice(ctx.out, ur)
+      for uid in uids
+        let ru = ctx.out.rec_updates[uid.to_u64()]
+        replace_sections_in(ru.expr, mut ctx, mut syms, mut params)?
+    15u8 ->
+      -- RES_EXPR_TYPED
+      replace_sections_in(ExprId(node.a), mut ctx, mut syms, mut params)?
+    _ -> ()
+
+--- If `eid` contains any `RES_EXPR_SECTION` placeholders, rewrite them in place and
+--- wrap `eid` in a synthetic `RES_EXPR_LAMBDA([__sec0, ...], eid)`.
+pub def finalize_sections(
+  eid : ExprId,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner
+) -> ExprId
+  fails InternalError =
+  let params : Vec (SymId, Span) = Vec.new()
+  replace_sections_in(eid, mut ctx, mut syms, mut params)?
+  if params.is_empty() then return eid
+  let sp = ctx.out.expr_span(eid)
+  let mark = ctx.out.slices.mark()?
+  for (psym, psp) in params
+    let bid = ctx.out.push_binder(PackedNode { tag = RES_BINDER_VAR, a = psym.raw, b = 0u32 }, psp)?
+    ctx.out.slices.push(bid.raw)
+  let brange = ctx.out.slices.commit(mark)?
+  let ex = ctx.out.push_extra2(brange.start, brange.len)?
+  ctx.out.push_expr(PackedNode { tag = RES_EXPR_LAMBDA, a = ex, b = eid.raw }, sp)?
+
+-- =============================================================================
+-- Slice Utilities & `if-then-else` Lowering
+-- =============================================================================
+
+pub def copy_res_slice(arena : ResolvedArena, r : SliceRange) -> Vec u32 =
+  let out : Vec u32 = Vec.with_capacity(r.len.to_u64())
+  let view_s = arena.slice_u32(r)
+  let i : u64 = 0
+  while i < view_s.len
+    out.push(view_s[i])
+    i += 1
+  move out
+
+pub def commit_u32_vec(mut arena : ResolvedArena, xs : Vec u32) -> SliceRange
+  fails InternalError =
+  if xs.is_empty() then return SliceRange.empty()
+  let mark = arena.slices.mark()?
+  for x in xs
+    arena.slices.push(x)
+  arena.slices.commit(mark)?
+
+--- Lower `if cond then then_e else else_e` into a 2-branch `RES_EXPR_CASE` over `true`/`false`.
+pub def lower_if_to_case(
+  cond : ExprId,
+  then_e : ExprId,
+  else_e : ExprId,
+  span : Span,
+  mut ctx : ResolveCtx
+) -> ExprId
+  fails InternalError =
+  let smark = ctx.out.slices.mark()?
+  ctx.out.slices.push(cond.raw)
+  let scrut = ctx.out.slices.commit(smark)?
+  -- Branch 1: `true -> then_e`
+  let bt = ctx.out.push_binder(PackedNode { tag = RES_BINDER_BOOL, a = 1u32, b = 0u32 }, ctx.out.expr_span(then_e))?
+  let bt_mark = ctx.out.slices.mark()?
+  ctx.out.slices.push(bt.raw)
+  let bt_range = ctx.out.slices.commit(bt_mark)?
+  let br1_idx = checked_u32(ctx.out.case_branches.len(), "if true branch")?
+  ctx.out.case_branches.push(AstCaseBranch {
+    binders = bt_range,
+    guarded = .AstUnguarded(then_e),
+    span = ctx.out.expr_span(then_e)
+  })
+  -- Branch 2: `false -> else_e`
+  let bf = ctx.out.push_binder(PackedNode { tag = RES_BINDER_BOOL, a = 0u32, b = 0u32 }, ctx.out.expr_span(else_e))?
+  let bf_mark = ctx.out.slices.mark()?
+  ctx.out.slices.push(bf.raw)
+  let bf_range = ctx.out.slices.commit(bf_mark)?
+  let br2_idx = checked_u32(ctx.out.case_branches.len(), "if false branch")?
+  ctx.out.case_branches.push(AstCaseBranch {
+    binders = bf_range,
+    guarded = .AstUnguarded(else_e),
+    span = ctx.out.expr_span(else_e)
+  })
+  let bmark = ctx.out.slices.mark()?
+  ctx.out.slices.push(br1_idx)
+  ctx.out.slices.push(br2_idx)
+  let branches = ctx.out.slices.commit(bmark)?
+  let ex = ctx.out.push_extra4(scrut.start, scrut.len, branches.start, branches.len)?
+  ctx.out.push_expr(PackedNode { tag = RES_EXPR_CASE, a = ex, b = 0u32 }, span)?
+
+-- =============================================================================
+-- Multi-Equation Value Grouping Helper
+-- =============================================================================
+
+pub record ResolvedEquation
+  pub binders : SliceRange -- `BinderId` slice in `ResolvedArena`
+  pub guarded : AstGuarded -- resolved RHS / guarded branches in `ResolvedArena`
+  pub span    : Span
+  deriving Copy, Eq
+
+def all_simple_var_binders(arena : ResolvedArena, r : SliceRange) -> bool =
+  let bids = arena.slice_u32(r)
+  let i : u64 = 0
+  while i < bids.len
+    let tag = arena.binders[bids[i].to_u64()].tag
+    if tag != RES_BINDER_VAR and tag != RES_BINDER_WILDCARD then return false
+    i += 1
+  true
+
+--- Combine one or more equations of the same value binding into a single resolved `ExprId`.
+--- Validates arity consistency (`ArgListLengthsDiffer`) and emits clean lambdas/cases.
+pub def combine_value_equations(
+  name_str : view str,
+  eqs : Vec ResolvedEquation,
+  span : Span,
+  mut ctx : ResolveCtx,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> ExprId
+  fails InternalError =
+  if eqs.is_empty() then
+    return ctx.out.push_expr(PackedNode { tag = RES_EXPR_ERROR, a = 0u32, b = 0u32 }, span)?
+  let arity = eqs[0].binders.len
+  -- Check that all equations have the same arity.
+  let ei : u64 = 1
+  while ei < eqs.len()
+    if eqs[ei].binders.len != arity then
+      diags.push(Diagnostic.error(
+        .Custom("ArgListLengthsDiffer"),
+        .Some(FullSpan.new(ctx.env.source_id, eqs[ei].span)),
+        "  Argument list lengths differ in declaration ${name_str}\n",
+        .Some(ctx.env.module_name.clone()),
+        ctx.env.filename
+      ))
+    ei += 1
+  -- Fast path 1: single 0-arity unguarded equation -> direct RHS expression!
+  if eqs.len() == 1 and arity == 0u32 then
+    case eqs[0].guarded of
+      .AstUnguarded(rhs)     -> return rhs
+      .AstGuardedBranches(_) -> ()
+  -- Fast path 2: single unguarded equation with only variable/wildcard binders -> direct lambda!
+  if eqs.len() == 1 and arity > 0u32 then
+    case eqs[0].guarded of
+      .AstUnguarded(rhs) ->
+        if all_simple_var_binders(ctx.out, eqs[0].binders) then
+          let ex = ctx.out.push_extra2(eqs[0].binders.start, eqs[0].binders.len)?
+          return ctx.out.push_expr(PackedNode { tag = RES_EXPR_LAMBDA, a = ex, b = rhs.raw }, span)?
+      .AstGuardedBranches(_) -> ()
+  -- General path: synthesize `arity` lambda parameters and dispatch via `RES_EXPR_CASE`!
+  let param_syms : Vec SymId = Vec.with_capacity(arity.to_u64())
+  let param_binders : Vec u32 = Vec.with_capacity(arity.to_u64())
+  let scrut_exprs : Vec u32 = Vec.with_capacity(arity.to_u64())
+  let pi : u32 = 0u32
+  while pi < arity
+    let psym = ctx.fresh_sym("__arg", mut syms)?
+    param_syms.push(psym)
+    let pbid = ctx.out.push_binder(PackedNode { tag = RES_BINDER_VAR, a = psym.raw, b = 0u32 }, span)?
+    param_binders.push(pbid.raw)
+    let pexpr = ctx.local_var_expr(psym, span)?
+    scrut_exprs.push(pexpr.raw)
+    pi += 1
+  -- Build case branches for every equation.
+  let bmark = ctx.out.slices.mark()?
+  for eq in eqs
+    let cbid = checked_u32(ctx.out.case_branches.len(), "combine eq branch")?
+    ctx.out.case_branches.push(AstCaseBranch {
+      binders = eq.binders,
+      guarded = eq.guarded,
+      span = eq.span
+    })
+    ctx.out.slices.push(cbid)
+  let branches = ctx.out.slices.commit(bmark)?
+  let scrut = commit_u32_vec(mut ctx.out, scrut_exprs)?
+  let case_ex = ctx.out.push_extra4(scrut.start, scrut.len, branches.start, branches.len)?
+  let case_expr = ctx.out.push_expr(PackedNode { tag = RES_EXPR_CASE, a = case_ex, b = 0u32 }, span)?
+  if arity == 0u32 then
+    return case_expr
+  let lam_binders = commit_u32_vec(mut ctx.out, param_binders)?
+  let lam_ex = ctx.out.push_extra2(lam_binders.start, lam_binders.len)?
+  ctx.out.push_expr(PackedNode { tag = RES_EXPR_LAMBDA, a = lam_ex, b = case_expr.raw }, span)?
