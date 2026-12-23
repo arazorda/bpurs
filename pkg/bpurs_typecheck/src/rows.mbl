@@ -1,0 +1,593 @@
+--- Multiset Rows with Stable Duplicate Order, Open/Shared-Tail Unification,
+--- and `Prim.Row` Operations (`Cons`, `Lacks`, `Union`, `Nub`) (PLAN.md §5.2, §5.3).
+---
+--- Key invariants:
+--- - Arbitrary `PsStrId` labels (including lone UTF-16 surrogates via `PsStrInterner.cmp_utf16`).
+--- - Stable merge-sort normalization by exact UTF-16 code-unit order preserving original
+---   relative order among duplicate labels: `(a :: Int, a :: String) != (a :: String, a :: Int)`.
+--- - Arbitrary row kinds (`Row Type`, `Row Symbol`, `Row Int`, `Row (Type -> Type)`, etc.).
+--- - Open & shared-tail row unification with occurs checks (rejecting `(a :: Int | r) ~ r`
+---   and `(a :: Int | r) ~ (b :: String | r)`).
+--- - Left-biased `RowUnion` including BOTH forward concatenation AND reverse subtraction
+---   from the left end AND from the RIGHT end (`?left + right = union`).
+--- - First-occurrence `RowNub`, forward/reverse `RowCons`, and closed/open `RowLacks`.
+module bpurs_typecheck
+
+import bpurs_base (PsStrId)
+
+--- Flattened, stably UTF-16-sorted view of a multiset row.
+pub record NormalizedRow
+  pub kind   : LocalTypeId
+  pub fields : Vec RowField
+  pub tail   : RowTail
+
+--- Result of a `Prim.Row` constraint step.
+pub data RowOpResult
+  = Solved
+  | Deferred
+  | Conflict { err : TypeError }
+  deriving Eq
+
+-- =============================================================================
+-- Stable Merge Sort by Exact UTF-16 Code-Unit Order (`PsStrInterner.cmp_utf16`)
+-- =============================================================================
+
+--- Stably sort `fields` in place by exact UTF-16 code-unit order, preserving
+--- the original relative order of any duplicate labels. O(n log n) bottom-up
+--- merge sort (zero recursion; handles 200+ / 10,000+ field rows effortlessly).
+pub def stable_sort_row_fields(ctx : CheckCtx, mut fields : Vec RowField) =
+  let n = fields.len()
+  if n <= 1u64 then return
+  let aux : Vec RowField = Vec.with_capacity @RowField(n)
+  let init_i : u64 = 0
+  while init_i < n
+    aux.push(fields[init_i])
+    init_i += 1u64
+  let width : u64 = 1u64
+  while width < n
+    let left : u64 = 0u64
+    while left < n
+      let mid = if left + width < n then left + width else n
+      let right = if left + width * 2u64 < n then left + width * 2u64 else n
+      let i = left
+      let j = mid
+      let k = left
+      while i < mid and j < right
+        let ord = ctx.ps_strings.cmp_utf16(fields[i].label, fields[j].label)
+        -- CRITICAL STABILITY: `.Equal` takes the LEFT element first!
+        if ord != .Greater then
+          aux[k] = fields[i]
+          i += 1u64
+        else
+          aux[k] = fields[j]
+          j += 1u64
+        k += 1u64
+      while i < mid
+        aux[k] = fields[i]
+        i += 1u64
+        k += 1u64
+      while j < right
+        aux[k] = fields[j]
+        j += 1u64
+        k += 1u64
+      let copy_idx = left
+      while copy_idx < right
+        fields[copy_idx] = aux[copy_idx]
+        copy_idx += 1u64
+      left += width * 2u64
+    width *= 2u64
+
+-- =============================================================================
+-- Row Flattening & Stable Normalization
+-- =============================================================================
+
+--- Flatten nested open row tails (expanding synonyms and dereferencing metas),
+--- preserving left-to-right duplicate order, then stably sort by UTF-16 label order.
+pub def normalize_row_id(mut ctx : CheckCtx, rid : RowId, depth : u32) -> NormalizedRow
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let first_entry = ctx.rows[rid.raw.to_u64()]
+  let row_kind = first_entry.kind
+  let collected : Vec RowField = Vec.new()
+  let cur_rid = rid
+  let final_tail : RowTail = .Closed
+  let steps : u64 = 0u64
+  loop
+    if steps >= ctx.work_limit then fail TypeError.WorkLimitExceeded { limit = ctx.work_limit }
+    steps += 1u64
+    let entry = ctx.rows[cur_rid.raw.to_u64()]
+    -- Copy fields out of `row_fields` pool in original order.
+    let fi : u32 = 0u32
+    while fi < entry.fields.len
+      let idx = entry.fields.start.to_u64() + fi.to_u64()
+      collected.push(ctx.row_fields.pool[idx])
+      fi += 1u32
+    case entry.tail of
+      .Closed ->
+        final_tail = .Closed
+        break
+      .Open { tail } ->
+        let resolved_tail = expand_synonym_head(mut ctx, tail, depth + 1u32)?
+        let node = ctx.types[resolved_tail.raw.to_u64()]
+        case node of
+          .Row { row_id = next_rid } ->
+            -- Guard against cyclic row chains.
+            if next_rid == rid then
+              fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+            cur_rid = next_rid
+          _ ->
+            final_tail = .Open { tail = resolved_tail }
+            break
+  stable_sort_row_fields(ctx, mut collected)
+  NormalizedRow {
+    kind = row_kind,
+    fields = move collected,
+    tail = final_tail
+  }
+
+--- If `ty` (after deref & synonym expansion) is a `TypeNode.Row`, normalize it;
+--- otherwise return `.None`.
+pub def normalize_row_type(mut ctx : CheckCtx, ty : LocalTypeId, depth : u32) -> Option NormalizedRow
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let resolved = expand_synonym_head(mut ctx, ty, depth + 1u32)?
+  case ctx.types[resolved.raw.to_u64()] of
+    .Row { row_id } ->
+      let norm = normalize_row_id(mut ctx, row_id, depth + 1u32)?
+      .Some(move norm)
+    _ -> .None
+
+--- Allocate a stably normalized `Row` node from `fields` and `tail`.
+pub def alloc_normalized_row(
+  mut ctx : CheckCtx,
+  kind : LocalTypeId,
+  fields : [RowField],
+  tail : RowTail
+) -> (RowId, LocalTypeId)
+  fails TypeError =
+  let sorted : Vec RowField = Vec.with_capacity @RowField(fields.len)
+  let i : u64 = 0u64
+  while i < fields.len
+    sorted.push(fields[i])
+    i += 1u64
+  stable_sort_row_fields(ctx, mut sorted)
+  ctx.alloc_row(kind, sorted.view_of(), tail, true)?
+
+-- =============================================================================
+-- Open & Shared-Tail Multiset Row Unification
+-- =============================================================================
+
+--- Unify two `RowId`s with stable duplicate-label matching, open-tail extension,
+--- shared-tail fresh meta introduction, and occurs checking.
+pub def unify_rows_at(mut ctx : CheckCtx, ra : RowId, rb : RowId, depth : u32)
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let na = normalize_row_id(mut ctx, ra, depth + 1u32)?
+  let nb = normalize_row_id(mut ctx, rb, depth + 1u32)?
+  -- 1. Unify row element kinds (supports arbitrary row kinds!).
+  unify_kinds_at(mut ctx, na.kind, nb.kind, depth + 1u32)?
+  let row_kind = ctx.deref(na.kind)
+
+  -- 2. Two-pointer merge scan matching identical labels in exact duplicate order.
+  let only_a : Vec RowField = Vec.new()
+  let only_b : Vec RowField = Vec.new()
+  let ia : u64 = 0u64
+  let ib : u64 = 0u64
+  let len_a = na.fields.len()
+  let len_b = nb.fields.len()
+  while ia < len_a and ib < len_b
+    let fa = na.fields[ia]
+    let fb = nb.fields[ib]
+    case ctx.ps_strings.cmp_utf16(fa.label, fb.label) of
+      .Equal ->
+        unify_types_at(mut ctx, fa.ty, fb.ty, depth + 1u32)?
+        ia += 1u64
+        ib += 1u64
+      .Less ->
+        only_a.push(fa)
+        ia += 1u64
+      .Greater ->
+        only_b.push(fb)
+        ib += 1u64
+  while ia < len_a
+    only_a.push(na.fields[ia])
+    ia += 1u64
+  while ib < len_b
+    only_b.push(nb.fields[ib])
+    ib += 1u64
+
+  -- 3. Unify unmatched field remainders and row tails.
+  unify_row_remainders(mut ctx, row_kind, only_a.view_of(), na.tail, only_b.view_of(), nb.tail, depth + 1u32)?
+
+--- Helper used by BOTH `unify_rows_at` and record subsumption (`subsumption.mbl`).
+pub def unify_row_remainders(
+  mut ctx : CheckCtx,
+  row_kind : LocalTypeId,
+  only_a : [RowField],
+  tail_a : RowTail,
+  only_b : [RowField],
+  tail_b : RowTail,
+  depth : u32
+) fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let empty_a = only_a.len == 0u64
+  let empty_b = only_b.len == 0u64
+
+  if empty_a and empty_b then
+    case (tail_a, tail_b) of
+      (.Closed, .Closed) -> ()
+      (.Open { tail = ta }, .Open { tail = tb }) ->
+        unify_types_at(mut ctx, ta, tb, depth + 1u32)?
+      (.Open { tail = ta }, .Closed) ->
+        let (_, empty_ty) = ctx.alloc_empty_row(row_kind)?
+        unify_types_at(mut ctx, ta, empty_ty, depth + 1u32)?
+      (.Closed, .Open { tail = tb }) ->
+        let (_, empty_ty) = ctx.alloc_empty_row(row_kind)?
+        unify_types_at(mut ctx, empty_ty, tb, depth + 1u32)?
+  else if not empty_a and empty_b then
+    case tail_b of
+      .Closed ->
+        fail TypeError.RowLabelMissing { label = only_a[0].label }
+      .Open { tail = tb } ->
+        let (_, rem_a_ty) = ctx.alloc_row(row_kind, only_a, tail_a, true)?
+        unify_types_at(mut ctx, tb, rem_a_ty, depth + 1u32)?
+  else if empty_a and not empty_b then
+    case tail_a of
+      .Closed ->
+        fail TypeError.RowLabelMissing { label = only_b[0].label }
+      .Open { tail = ta } ->
+        let (_, rem_b_ty) = ctx.alloc_row(row_kind, only_b, tail_b, true)?
+        unify_types_at(mut ctx, ta, rem_b_ty, depth + 1u32)?
+  else
+    -- Both sides have unmatched labels: BOTH tails MUST be open AND distinct!
+    case (tail_a, tail_b) of
+      (.Open { tail = ta_raw }, .Open { tail = tb_raw }) ->
+        let ta = ctx.deref(ta_raw)
+        let tb = ctx.deref(tb_raw)
+        if ta == tb then
+          -- Shared tail: `(a :: Int | r) ~ (b :: String | r)` is an infinite row!
+          case ctx.types[ta.raw.to_u64()] of
+            .Meta { id } ->
+              let (_, rem_a_ty) = ctx.alloc_row(row_kind, only_a, tail_a, true)?
+              fail TypeError.InfiniteType { meta = id, ty = rem_a_ty }
+            _ ->
+              fail TypeError.RowLabelMissing { label = only_a[0].label }
+        let tail_level = min_tail_level(ctx, ta, tb)
+        let full_row_kind = ctx.alloc_row_kind(row_kind)?
+        let (_, shared_tail) = ctx.fresh_meta_at(full_row_kind, tail_level)?
+        let (_, row_for_ta) = ctx.alloc_row(row_kind, only_b, .Open { tail = shared_tail }, true)?
+        let (_, row_for_tb) = ctx.alloc_row(row_kind, only_a, .Open { tail = shared_tail }, true)?
+        unify_types_at(mut ctx, ta, row_for_ta, depth + 1u32)?
+        unify_types_at(mut ctx, tb, row_for_tb, depth + 1u32)?
+      (.Closed, _) ->
+        fail TypeError.RowLabelMissing { label = only_b[0].label }
+      (_, .Closed) ->
+        fail TypeError.RowLabelMissing { label = only_a[0].label }
+
+def min_tail_level(ctx : CheckCtx, ta, tb : LocalTypeId) -> u32 =
+  let la = tail_scope_level(ctx, ta)
+  let lb = tail_scope_level(ctx, tb)
+  if la < lb then la else lb
+
+def tail_scope_level(ctx : CheckCtx, t : LocalTypeId) -> u32 =
+  case ctx.types[t.raw.to_u64()] of
+    .Meta { id } -> ctx.metas[id.raw.to_u64()].level
+    .Skolem { scope = sc, .. } -> ctx.scopes[sc.raw.to_u64()].level
+    _ -> ctx.current_level
+
+-- =============================================================================
+-- `Prim.Row.Cons`, `Prim.Row.Lacks`, `Prim.Row.Union`, `Prim.Row.Nub`
+-- =============================================================================
+
+--- Solve `Prim.Row.Cons label field_ty tail_ty out_ty` for rows of element kind `row_kind`.
+--- Supports:
+--- - Forward construction (`tail` concrete or `out` meta): `out ~ (label :: field_ty | tail)`.
+--- - Reverse extraction (`out` concrete containing `label`): extracts the FIRST occurrence
+---   of `label`, preserving any remaining duplicate occurrences in `tail`!
+pub def row_cons(
+  mut ctx : CheckCtx,
+  label : PsStrId,
+  field_ty : LocalTypeId,
+  tail_ty : LocalTypeId,
+  out_ty : LocalTypeId,
+  row_kind : LocalTypeId
+) -> RowOpResult
+  fails TypeError =
+  let snap = ctx.snapshot()?
+  let out_norm_opt = normalize_row_type(mut ctx, out_ty, 0u32)?
+  case out_norm_opt of
+    .Some(out_norm) ->
+      -- Search for the FIRST occurrence of `label` in `out_norm.fields`.
+      let found_ix : Option u64 = .None
+      let i : u64 = 0u64
+      while i < out_norm.fields.len()
+        if ctx.ps_strings.cmp_utf16(out_norm.fields[i].label, label) == .Equal then
+          found_ix = .Some(i)
+          break
+        i += 1u64
+      case found_ix of
+        .Some(idx) ->
+          let matched_ty = out_norm.fields[idx].ty
+          let rem : Vec RowField = Vec.with_capacity @RowField(out_norm.fields.len() - 1u64)
+          let j : u64 = 0u64
+          while j < out_norm.fields.len()
+            if j != idx then rem.push(out_norm.fields[j])
+            j += 1u64
+          case try unify_kinds_at(mut ctx, out_norm.kind, row_kind, 0u32) of
+            .Err(e) ->
+              ctx.rollback(snap)
+              return classify_row_err(move e)?
+            .Ok(()) -> ()
+          case try unify_types_at(mut ctx, field_ty, matched_ty, 0u32) of
+            .Err(e) ->
+              ctx.rollback(snap)
+              return classify_row_err(move e)?
+            .Ok(()) -> ()
+          let (_, rem_row_ty) = ctx.alloc_row(out_norm.kind, rem.view_of(), out_norm.tail, true)?
+          case try unify_types_at(mut ctx, tail_ty, rem_row_ty, 0u32) of
+            .Err(e) ->
+              ctx.rollback(snap)
+              classify_row_err(move e)?
+            .Ok(()) -> .Solved
+        .None ->
+          case out_norm.tail of
+            .Closed ->
+              ctx.rollback(snap)
+              .Conflict { err = TypeError.RowLabelMissing { label } }
+            .Open { .. } ->
+              -- Open output row that doesn't yet list `label`: unify `(label :: field_ty | tail_ty) ~ out_ty`.
+              let cons_fields : [RowField; 1] = [RowField { label, ty = field_ty }]
+              let (_, cons_ty) = ctx.alloc_row(row_kind, cons_fields, .Open { tail = tail_ty }, false)?
+              case try unify_types_at(mut ctx, cons_ty, out_ty, 0u32) of
+                .Err(e) ->
+                  ctx.rollback(snap)
+                  classify_row_err(move e)?
+                .Ok(()) -> .Solved
+    .None ->
+      -- `out_ty` is not yet a concrete row; forward-construct `(label :: field_ty | tail_ty)`.
+      let tail_resolved = expand_synonym_head(mut ctx, tail_ty, 0u32)?
+      let cons_fields : [RowField; 1] = [RowField { label, ty = field_ty }]
+      let (_, cons_ty) = ctx.alloc_row(row_kind, cons_fields, .Open { tail = tail_resolved }, false)?
+      case try unify_types_at(mut ctx, cons_ty, out_ty, 0u32) of
+        .Err(e) ->
+          ctx.rollback(snap)
+          classify_row_err(move e)?
+        .Ok(()) -> .Solved
+
+--- Solve `Prim.Row.Lacks label row_ty`:
+--- - If `label` appears in `row_ty` -> `.Conflict { RowLacksViolation }`
+--- - If `row_ty` is closed and lacks `label` -> `.Solved`
+--- - If `row_ty` is open (or non-row meta/var) -> `.Deferred`
+pub def row_lacks(mut ctx : CheckCtx, label : PsStrId, row_ty : LocalTypeId) -> RowOpResult
+  fails TypeError =
+  case normalize_row_type(mut ctx, row_ty, 0u32)? of
+    .None -> .Deferred
+    .Some(norm) ->
+      let i : u64 = 0u64
+      while i < norm.fields.len()
+        if ctx.ps_strings.cmp_utf16(norm.fields[i].label, label) == .Equal then
+          return .Conflict { err = TypeError.RowLacksViolation { label } }
+        i += 1u64
+      case norm.tail of
+        .Closed      -> .Solved
+        .Open { .. } -> .Deferred
+
+--- Solve `Prim.Row.Union left right union` (left-biased multiset union):
+--- - Forward (`left` closed, `right` concrete): `union ~ left ++ right` (preserving `left` before `right`).
+--- - Reverse from left (`left` closed, `union` concrete, `right` meta/unknown): subtracts `left` from
+---   the LEFT end of each label's duplicate group in `union` to solve `right`.
+--- - Reverse from RIGHT end (`right` closed or sharing tail with `union`, `union` concrete, `left`
+---   meta/unknown): subtracts `right` from the RIGHT end of each label's duplicate group in `union`
+---   to solve `left`!
+pub def row_union(
+  mut ctx : CheckCtx,
+  left_ty : LocalTypeId,
+  right_ty : LocalTypeId,
+  union_ty : LocalTypeId
+) -> RowOpResult
+  fails TypeError =
+  let snap = ctx.snapshot()?
+  let l_opt = normalize_row_type(mut ctx, left_ty, 0u32)?
+  let r_opt = normalize_row_type(mut ctx, right_ty, 0u32)?
+  let u_opt = normalize_row_type(mut ctx, union_ty, 0u32)?
+
+  case l_opt of
+    .Some(l_norm) ->
+      if l_norm.tail is .Closed then
+        case r_opt of
+          .Some(r_norm) ->
+            -- Case A: Forward left-biased union (`left` closed + `right` concrete -> `union`).
+            case try unify_kinds_at(mut ctx, l_norm.kind, r_norm.kind, 0u32) of
+              .Err(e) ->
+                ctx.rollback(snap)
+                return classify_row_err(move e)?
+              .Ok(()) -> ()
+            let combined : Vec RowField = Vec.with_capacity @RowField(l_norm.fields.len() + r_norm.fields.len())
+            let li : u64 = 0u64
+            while li < l_norm.fields.len()
+              combined.push(l_norm.fields[li])
+              li += 1u64
+            let ri : u64 = 0u64
+            while ri < r_norm.fields.len()
+              combined.push(r_norm.fields[ri])
+              ri += 1u64
+            let (_, combined_ty) = alloc_normalized_row(mut ctx, l_norm.kind, combined.view_of(), r_norm.tail)?
+            case try unify_types_at(mut ctx, combined_ty, union_ty, 0u32) of
+              .Err(e) ->
+                ctx.rollback(snap)
+                return classify_row_err(move e)?
+              .Ok(()) -> return .Solved
+          .None ->
+            case u_opt of
+              .Some(u_norm) ->
+                -- Case B: Reverse subtraction from LEFT (`left` closed + `?right` = `union`).
+                return subtract_row_from_union(mut ctx, snap, l_norm, u_norm, right_ty, true, .Closed)?
+              .None ->
+                -- Case D: Forward with opaque tail `right_ty`: `union ~ (left_fields | right_ty)`.
+                let r_res = expand_synonym_head(mut ctx, right_ty, 0u32)?
+                let (_, combined_ty) = ctx.alloc_row(l_norm.kind, l_norm.fields.view_of(), .Open { tail = r_res }, true)?
+                case try unify_types_at(mut ctx, combined_ty, union_ty, 0u32) of
+                  .Err(e) ->
+                    ctx.rollback(snap)
+                    return classify_row_err(move e)?
+                  .Ok(()) -> return .Solved
+      else
+        -- `left` is open; check if Case C applies (reverse subtraction from right).
+        ()
+    .None -> ()
+
+  -- Case C: Reverse subtraction from RIGHT end (`?left` + `right` = `union`).
+  case (r_opt, u_opt) of
+    (.Some(r_norm), .Some(u_norm)) ->
+      let can_sub_tail : Option RowTail =
+        case (r_norm.tail, u_norm.tail) of
+          (.Closed, ut) -> .Some(ut)
+          (.Open { tail = tr }, .Open { tail = tu }) ->
+            if ctx.deref(tr) == ctx.deref(tu) then .Some(.Closed) else .None
+          _ -> .None
+      case can_sub_tail of
+        .Some(result_tail) ->
+          subtract_row_from_union(mut ctx, snap, r_norm, u_norm, left_ty, false, result_tail)?
+        .None ->
+          ctx.rollback(snap)
+          .Deferred
+    _ ->
+      ctx.rollback(snap)
+      .Deferred
+
+--- Subtract a sorted `sub` row from a sorted `union_row`:
+--- - `from_left == true`: match `sub`'s occurrences against the LEFT (front) of each label group in `union_row`.
+--- - `from_left == false`: match `sub`'s occurrences against the RIGHT (back) of each label group in `union_row`!
+def subtract_row_from_union(
+  mut ctx : CheckCtx,
+  snap : CheckSnapshot,
+  sub : NormalizedRow,
+  union_row : NormalizedRow,
+  target_ty : LocalTypeId,
+  from_left : bool,
+  result_tail : RowTail
+) -> RowOpResult
+  fails TypeError =
+  case try unify_kinds_at(mut ctx, sub.kind, union_row.kind, 0u32) of
+    .Err(e) ->
+      ctx.rollback(snap)
+      return classify_row_err(move e)?
+    .Ok(()) -> ()
+  let rem : Vec RowField = Vec.new()
+  let isub : u64 = 0u64
+  let iuni : u64 = 0u64
+  let nsub = sub.fields.len()
+  let nuni = union_row.fields.len()
+
+  while isub < nsub or iuni < nuni
+    if isub >= nsub then
+      rem.push(union_row.fields[iuni])
+      iuni += 1u64
+    else if iuni >= nuni then
+      ctx.rollback(snap)
+      return .Conflict { err = TypeError.RowLabelMissing { label = sub.fields[isub].label } }
+    else
+      let sub_lbl = sub.fields[isub].label
+      let uni_lbl = union_row.fields[iuni].label
+      case ctx.ps_strings.cmp_utf16(sub_lbl, uni_lbl) of
+        .Less ->
+          ctx.rollback(snap)
+          return .Conflict { err = TypeError.RowLabelMissing { label = sub_lbl } }
+        .Greater ->
+          rem.push(union_row.fields[iuni])
+          iuni += 1u64
+        .Equal ->
+          -- Count full duplicate group of `sub_lbl` in both `sub` and `union_row`.
+          let sub_end = isub + 1u64
+          while sub_end < nsub and ctx.ps_strings.cmp_utf16(sub.fields[sub_end].label, sub_lbl) == .Equal
+            sub_end += 1u64
+          let uni_end = iuni + 1u64
+          while uni_end < nuni and ctx.ps_strings.cmp_utf16(union_row.fields[uni_end].label, uni_lbl) == .Equal
+            uni_end += 1u64
+          let k = sub_end - isub
+          let m = uni_end - iuni
+          if m < k then
+            ctx.rollback(snap)
+            return .Conflict { err = TypeError.RowLabelMissing { label = sub_lbl } }
+          let leftover = m - k
+          if from_left then
+            -- Match `sub[isub..sub_end]` against FRONT `union[iuni..iuni+k]`.
+            let t : u64 = 0u64
+            while t < k
+              case try unify_types_at(mut ctx, sub.fields[isub + t].ty, union_row.fields[iuni + t].ty, 0u32) of
+                .Err(e) ->
+                  ctx.rollback(snap)
+                  return classify_row_err(move e)?
+                .Ok(()) -> ()
+              t += 1u64
+            let r_i : u64 = 0u64
+            while r_i < leftover
+              rem.push(union_row.fields[iuni + k + r_i])
+              r_i += 1u64
+          else
+            -- Match `sub[isub..sub_end]` against BACK (rightmost) `union[iuni+leftover..uni_end]`!
+            let r_i : u64 = 0u64
+            while r_i < leftover
+              rem.push(union_row.fields[iuni + r_i])
+              r_i += 1u64
+            let t : u64 = 0u64
+            while t < k
+              case try unify_types_at(mut ctx, sub.fields[isub + t].ty, union_row.fields[iuni + leftover + t].ty, 0u32) of
+                .Err(e) ->
+                  ctx.rollback(snap)
+                  return classify_row_err(move e)?
+                .Ok(()) -> ()
+              t += 1u64
+          isub = sub_end
+          iuni = uni_end
+
+  let final_tail = if from_left then union_row.tail else result_tail
+  let (_, solved_ty) = ctx.alloc_row(union_row.kind, rem.view_of(), final_tail, true)?
+  case try unify_types_at(mut ctx, target_ty, solved_ty, 0u32) of
+    .Err(e) ->
+      ctx.rollback(snap)
+      classify_row_err(move e)?
+    .Ok(()) -> .Solved
+
+--- Solve `Prim.Row.Nub orig nubbed`:
+--- Keeps ONLY the FIRST occurrence of each label (in stable UTF-16 order) from a closed `orig`
+--- row and unifies with `nubbed`. Defers if `orig` is open or non-row.
+pub def row_nub(
+  mut ctx : CheckCtx,
+  orig_ty : LocalTypeId,
+  nubbed_ty : LocalTypeId
+) -> RowOpResult
+  fails TypeError =
+  let snap = ctx.snapshot()?
+  case normalize_row_type(mut ctx, orig_ty, 0u32)? of
+    .None -> .Deferred
+    .Some(norm) ->
+      case norm.tail of
+        .Open { .. } -> .Deferred
+        .Closed ->
+          let deduped : Vec RowField = Vec.with_capacity @RowField(norm.fields.len())
+          let i : u64 = 0u64
+          while i < norm.fields.len()
+            let cur = norm.fields[i]
+            let keep =
+              if deduped.is_empty() then true
+              else
+                let prev = deduped[deduped.len() - 1u64]
+                ctx.ps_strings.cmp_utf16(prev.label, cur.label) != .Equal
+            if keep then deduped.push(cur)
+            i += 1u64
+          let (_, nub_row_ty) = ctx.alloc_row(norm.kind, deduped.view_of(), .Closed, true)?
+          case try unify_types_at(mut ctx, nub_row_ty, nubbed_ty, 0u32) of
+            .Err(e) ->
+              ctx.rollback(snap)
+              classify_row_err(move e)?
+            .Ok(()) -> .Solved
+
+--- Propagate resource/internal errors as `fail`, and surface semantic unification failures as `.Conflict`.
+def classify_row_err(move err : TypeError) -> RowOpResult
+  fails TypeError =
+  case err of
+    .DepthLimitExceeded { .. } -> fail move err
+    .WorkLimitExceeded { .. } -> fail move err
+    .Internal { .. } -> fail move err
+    _ -> .Conflict { err = move err }

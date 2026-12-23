@@ -1,0 +1,991 @@
+--- Transactional Unifier, Occurs Check, Level Adjustment (`promote_level`),
+--- Capture-Avoiding Substitution, Synonym Expansion & Cycle Detection, and
+--- Complete Skolem-Escape Validation Pass (PLAN.md §5.2).
+---
+--- Key invariants:
+--- - Explicit pre-recursion depth guard (`depth >= ctx.depth_limit`) and worklist step
+---   guard (`steps >= ctx.work_limit`) returning typed `TypeError` — NEVER stack overflow!
+--- - Under-saturated type synonyms fail with `PartiallyAppliedSynonym` BEFORE structural
+---   type mismatch checks (matching PureScript `Synonyms.hs` diagnostic precedence).
+--- - Occurs check + level adjustment + skolem-escape check traverse BOTH types AND kinds
+---   (catching `SkolemEscapeKinds` during unification AND via the complete validation pass).
+--- - Skolem equality compares `SkolemId`, NEVER name.
+--- - Distinct `TypeApp` vs `KindApp` nodes fail with `KindVsTypeApp` when mixed.
+module bpurs_typecheck
+
+import bpurs_base (BigInt)
+
+-- =============================================================================
+-- Capture-Avoiding Substitution (`subst_binder` / `subst_many`)
+-- =============================================================================
+
+--- Check whether `needle : BinderId` occurs free inside `root` (types + kinds).
+def binder_occurs_free(ctx : CheckCtx, needle : BinderId, root : LocalTypeId) -> bool
+  fails TypeError =
+  -- Iterative worklist with bound-shadow tracking via small stack of (node, shadowed?).
+  -- For simplicity & exactness with explicit pre-recursion depth guard, use bounded helper.
+  binder_occurs_free_at(ctx, needle, root, 0u32)?
+
+def binder_occurs_free_at(ctx : CheckCtx, needle : BinderId, root : LocalTypeId, depth : u32) -> bool
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let cur = ctx.deref_readonly(root)
+  case ctx.types[cur.raw.to_u64()] of
+    .BoundVar { id, kind, .. } ->
+      if id == needle then true
+      else binder_occurs_free_at(ctx, needle, kind, depth + 1u32)?
+    .Meta { id } ->
+      binder_occurs_free_at(ctx, needle, ctx.metas[id.raw.to_u64()].kind, depth + 1u32)?
+    .Skolem { kind, .. } ->
+      binder_occurs_free_at(ctx, needle, kind, depth + 1u32)?
+    .TypeApp { func, arg } ->
+      if binder_occurs_free_at(ctx, needle, func, depth + 1u32)? then true
+      else binder_occurs_free_at(ctx, needle, arg, depth + 1u32)?
+    .KindApp { func, kind_arg } ->
+      if binder_occurs_free_at(ctx, needle, func, depth + 1u32)? then true
+      else binder_occurs_free_at(ctx, needle, kind_arg, depth + 1u32)?
+    .TypeCon { kind, .. } ->
+      binder_occurs_free_at(ctx, needle, kind, depth + 1u32)?
+    .Forall { binder, kind, body, .. } ->
+      if binder_occurs_free_at(ctx, needle, kind, depth + 1u32)? then true
+      else if binder == needle then false
+      else binder_occurs_free_at(ctx, needle, body, depth + 1u32)?
+    .Constrained { constraint, body } ->
+      let c = ctx.constraints[constraint.raw.to_u64()]
+      let ki : u32 = 0u32
+      while ki < c.kind_args.len
+        let ka = ctx.type_slices.pool[c.kind_args.start.to_u64() + ki.to_u64()]
+        if binder_occurs_free_at(ctx, needle, ka, depth + 1u32)? then return true
+        ki += 1u32
+      let ai : u32 = 0u32
+      while ai < c.args.len
+        let a = ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()]
+        if binder_occurs_free_at(ctx, needle, a, depth + 1u32)? then return true
+        ai += 1u32
+      binder_occurs_free_at(ctx, needle, body, depth + 1u32)?
+    .Fun { dom, cod } ->
+      if binder_occurs_free_at(ctx, needle, dom, depth + 1u32)? then true
+      else binder_occurs_free_at(ctx, needle, cod, depth + 1u32)?
+    .Row { row_id } ->
+      row_binder_occurs_free_at(ctx, needle, row_id, depth + 1u32)?
+    .Record { row_id } ->
+      row_binder_occurs_free_at(ctx, needle, row_id, depth + 1u32)?
+    .SynonymApp { args, .. } ->
+      let i : u32 = 0u32
+      while i < args.len
+        let a = ctx.type_slices.pool[args.start.to_u64() + i.to_u64()]
+        if binder_occurs_free_at(ctx, needle, a, depth + 1u32)? then return true
+        i += 1u32
+      false
+    .TypeHole { kind, .. } ->
+      binder_occurs_free_at(ctx, needle, kind, depth + 1u32)?
+    .KindFun { dom, cod } ->
+      if binder_occurs_free_at(ctx, needle, dom, depth + 1u32)? then true
+      else binder_occurs_free_at(ctx, needle, cod, depth + 1u32)?
+    .TypeLevelString { .. } -> false
+    .TypeLevelInt { .. } -> false
+    .TypeWildcard { .. } -> false
+    .KindType -> false
+    .KindRow -> false
+    .KindSymbol -> false
+    .KindInt -> false
+    .KindConstraint -> false
+
+def row_binder_occurs_free_at(ctx : CheckCtx, needle : BinderId, rid : RowId, depth : u32) -> bool
+  fails TypeError =
+  let entry = ctx.rows[rid.raw.to_u64()]
+  if binder_occurs_free_at(ctx, needle, entry.kind, depth + 1u32)? then return true
+  let i : u32 = 0u32
+  while i < entry.fields.len
+    let f = ctx.row_fields.pool[entry.fields.start.to_u64() + i.to_u64()]
+    if binder_occurs_free_at(ctx, needle, f.ty, depth + 1u32)? then return true
+    i += 1u32
+  case entry.tail of
+    .Closed        -> false
+    .Open { tail } -> binder_occurs_free_at(ctx, needle, tail, depth + 1u32)?
+
+--- Capture-avoiding single-binder substitution `ty[replacement / binder]`.
+pub def subst_binder(
+  mut ctx : CheckCtx,
+  ty : LocalTypeId,
+  binder : BinderId,
+  replacement : LocalTypeId,
+  depth : u32
+) -> LocalTypeId
+  fails TypeError =
+  let bs : [BinderId; 1] = [binder]
+  let rs : [LocalTypeId; 1] = [replacement]
+  subst_many(mut ctx, ty, bs, rs, depth)?
+
+--- Capture-avoiding parallel binder substitution across both types and kinds.
+pub def subst_many(
+  mut ctx : CheckCtx,
+  ty : LocalTypeId,
+  binders : [BinderId],
+  replacements : [LocalTypeId],
+  depth : u32
+) -> LocalTypeId
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  if binders.len == 0u64 then return ty
+  let cur = ctx.deref(ty)
+  let node = ctx.types[cur.raw.to_u64()]
+  case node of
+    .BoundVar { id, name, kind, visibility } ->
+      let i : u64 = 0u64
+      while i < binders.len
+        if binders[i] == id then return replacements[i]
+        i += 1u64
+      let new_kind = subst_many(mut ctx, kind, binders, replacements, depth + 1u32)?
+      if new_kind == kind then cur
+      else ctx.alloc_type(TypeNode.BoundVar { id, name, kind = new_kind, visibility })?
+    .Meta { .. } -> cur
+    .Skolem { id, scope = sc, name, kind } ->
+      let new_kind = subst_many(mut ctx, kind, binders, replacements, depth + 1u32)?
+      if new_kind == kind then cur
+      else ctx.alloc_type(TypeNode.Skolem { id, scope = sc, name, kind = new_kind })?
+    .TypeApp { func, arg } ->
+      let nf = subst_many(mut ctx, func, binders, replacements, depth + 1u32)?
+      let na = subst_many(mut ctx, arg, binders, replacements, depth + 1u32)?
+      if nf == func and na == arg then cur
+      else ctx.alloc_type_app(nf, na)?
+    .KindApp { func, kind_arg } ->
+      let nf = subst_many(mut ctx, func, binders, replacements, depth + 1u32)?
+      let nk = subst_many(mut ctx, kind_arg, binders, replacements, depth + 1u32)?
+      if nf == func and nk == kind_arg then cur
+      else ctx.alloc_kind_app(nf, nk)?
+    .TypeCon { con, kind } ->
+      let nk = subst_many(mut ctx, kind, binders, replacements, depth + 1u32)?
+      if nk == kind then cur
+      else ctx.alloc_type(TypeNode.TypeCon { con, kind = nk })?
+    .Forall { binder = b, name, kind, visibility, body } ->
+      -- Substitute in the binder's kind first (PolyKinds dependency!).
+      let new_kind = subst_many(mut ctx, kind, binders, replacements, depth + 1u32)?
+      -- Filter out `b` if shadowed by this quantifier.
+      let filt_b : Vec BinderId = Vec.with_capacity @BinderId(binders.len)
+      let filt_r : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(replacements.len)
+      let i : u64 = 0u64
+      while i < binders.len
+        if binders[i] != b then
+          filt_b.push(binders[i])
+          filt_r.push(replacements[i])
+        i += 1u64
+      if filt_b.is_empty() then
+        if new_kind == kind then return cur
+        else return ctx.alloc_forall(b, name, new_kind, visibility, body)?
+      -- Capture-avoidance: if `b` occurs free in any active replacement, alpha-rename `b`!
+      let needs_rename = false
+      let ri : u64 = 0u64
+      while ri < filt_r.len()
+        if binder_occurs_free_at(ctx, b, filt_r[ri], depth + 1u32)? then
+          needs_rename = true
+          break
+        ri += 1u64
+      if needs_rename then
+        let (fresh_b, fresh_bv) = ctx.fresh_binder(name, new_kind, visibility)?
+        let renamed_body = subst_binder(mut ctx, body, b, fresh_bv, depth + 1u32)?
+        let new_body = subst_many(mut ctx, renamed_body, filt_b.view_of(), filt_r.view_of(), depth + 1u32)?
+        ctx.alloc_forall(fresh_b, name, new_kind, visibility, new_body)?
+      else
+        let new_body = subst_many(mut ctx, body, filt_b.view_of(), filt_r.view_of(), depth + 1u32)?
+        if new_kind == kind and new_body == body then cur
+        else ctx.alloc_forall(b, name, new_kind, visibility, new_body)?
+    .Constrained { constraint, body } ->
+      let c = ctx.constraints[constraint.raw.to_u64()]
+      let new_kargs : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(c.kind_args.len.to_u64())
+      let changed = false
+      let ki : u32 = 0u32
+      while ki < c.kind_args.len
+        let ka = ctx.type_slices.pool[c.kind_args.start.to_u64() + ki.to_u64()]
+        let nka = subst_many(mut ctx, ka, binders, replacements, depth + 1u32)?
+        if nka != ka then changed = true
+        new_kargs.push(nka)
+        ki += 1u32
+      let new_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(c.args.len.to_u64())
+      let ai : u32 = 0u32
+      while ai < c.args.len
+        let a = ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()]
+        let na = subst_many(mut ctx, a, binders, replacements, depth + 1u32)?
+        if na != a then changed = true
+        new_args.push(na)
+        ai += 1u32
+      let new_body = subst_many(mut ctx, body, binders, replacements, depth + 1u32)?
+      if not changed and new_body == body then cur
+      else
+        let (new_cid, _) = ctx.alloc_constraint(c.class_con, new_kargs.view_of(), new_args.view_of(), c.span)?
+        ctx.alloc_constrained(new_cid, new_body)?
+    .Fun { dom, cod } ->
+      let nd = subst_many(mut ctx, dom, binders, replacements, depth + 1u32)?
+      let nc = subst_many(mut ctx, cod, binders, replacements, depth + 1u32)?
+      if nd == dom and nc == cod then cur
+      else ctx.alloc_fun(nd, nc)?
+    .Row { row_id } ->
+      let new_rid = subst_row(mut ctx, row_id, binders, replacements, depth + 1u32)?
+      if new_rid == row_id then cur
+      else ctx.alloc_type(TypeNode.Row { row_id = new_rid })?
+    .Record { row_id } ->
+      let new_rid = subst_row(mut ctx, row_id, binders, replacements, depth + 1u32)?
+      if new_rid == row_id then cur
+      else ctx.alloc_record(new_rid)?
+    .SynonymApp { syn_id, args } ->
+      let new_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(args.len.to_u64())
+      let changed = false
+      let i : u32 = 0u32
+      while i < args.len
+        let a = ctx.type_slices.pool[args.start.to_u64() + i.to_u64()]
+        let na = subst_many(mut ctx, a, binders, replacements, depth + 1u32)?
+        if na != a then changed = true
+        new_args.push(na)
+        i += 1u32
+      if not changed then cur
+      else ctx.alloc_synonym_app(syn_id, new_args.view_of())?
+    .TypeHole { name, kind } ->
+      let nk = subst_many(mut ctx, kind, binders, replacements, depth + 1u32)?
+      if nk == kind then cur
+      else ctx.alloc_hole(name, nk)?
+    .KindFun { dom, cod } ->
+      let nd = subst_many(mut ctx, dom, binders, replacements, depth + 1u32)?
+      let nc = subst_many(mut ctx, cod, binders, replacements, depth + 1u32)?
+      if nd == dom and nc == cod then cur
+      else ctx.alloc_kind_fun(nd, nc)?
+    .TypeLevelString { .. } -> cur
+    .TypeLevelInt { .. } -> cur
+    .TypeWildcard { .. } -> cur
+    .KindType -> cur
+    .KindRow -> cur
+    .KindSymbol -> cur
+    .KindInt -> cur
+    .KindConstraint -> cur
+
+def subst_row(
+  mut ctx : CheckCtx,
+  rid : RowId,
+  binders : [BinderId],
+  replacements : [LocalTypeId],
+  depth : u32
+) -> RowId
+  fails TypeError =
+  let entry = ctx.rows[rid.raw.to_u64()]
+  let new_kind = subst_many(mut ctx, entry.kind, binders, replacements, depth + 1u32)?
+  let changed = new_kind != entry.kind
+  let new_fields : Vec RowField = Vec.with_capacity @RowField(entry.fields.len.to_u64())
+  let i : u32 = 0u32
+  while i < entry.fields.len
+    let f = ctx.row_fields.pool[entry.fields.start.to_u64() + i.to_u64()]
+    let nf_ty = subst_many(mut ctx, f.ty, binders, replacements, depth + 1u32)?
+    if nf_ty != f.ty then changed = true
+    new_fields.push(RowField { label = f.label, ty = nf_ty })
+    i += 1u32
+  let new_tail : RowTail =
+    case entry.tail of
+      .Closed -> .Closed
+      .Open { tail } ->
+        let nt = subst_many(mut ctx, tail, binders, replacements, depth + 1u32)?
+        if nt != tail then changed = true
+        .Open { tail = nt }
+  if not changed then rid
+  else
+    let (new_rid, _) = ctx.alloc_row(new_kind, new_fields.view_of(), new_tail, entry.normalized)?
+    new_rid
+
+-- =============================================================================
+-- Type Synonym Cycle Detection & Saturated Expansion (Under-Saturation Precedence!)
+-- =============================================================================
+
+--- Detect direct, mutual, and nested cycles across all registered synonyms in `ctx.synonyms`.
+pub def check_synonym_cycles(ctx : CheckCtx)
+  fails TypeError =
+  let n = ctx.synonyms.len()
+  -- 0 = unvisited, 1 = visiting (on active stack), 2 = verified acyclic.
+  let state : Vec u8 = Vec.with_capacity @u8(n)
+  let init_i : u64 = 0u64
+  while init_i < n
+    state.push(0u8)
+    init_i += 1u64
+  let i : u64 = 0u64
+  while i < n
+    if state[i] == 0u8 then
+      visit_syn_cycle(ctx, SynDefId(i.to_u32()), mut state, 0u32)?
+    i += 1u64
+
+def visit_syn_cycle(ctx : CheckCtx, sid : SynDefId, mut state : Vec u8, depth : u32)
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let idx = sid.raw.to_u64()
+  if state[idx] == 1u8 then fail TypeError.CycleInTypeSynonym { syn_id = sid }
+  if state[idx] == 2u8 then return
+  state[idx] = 1u8
+  let body = ctx.synonyms[idx].body
+  scan_type_for_syn_cycles(ctx, body, mut state, depth + 1u32)?
+  state[idx] = 2u8
+
+def scan_type_for_syn_cycles(ctx : CheckCtx, root : LocalTypeId, mut state : Vec u8, depth : u32)
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let cur = ctx.deref_readonly(root)
+  case ctx.types[cur.raw.to_u64()] of
+    .SynonymApp { syn_id, args } ->
+      visit_syn_cycle(ctx, syn_id, mut state, depth + 1u32)?
+      let i : u32 = 0u32
+      while i < args.len
+        let a = ctx.type_slices.pool[args.start.to_u64() + i.to_u64()]
+        scan_type_for_syn_cycles(ctx, a, mut state, depth + 1u32)?
+        i += 1u32
+    .TypeApp { func, arg } ->
+      scan_type_for_syn_cycles(ctx, func, mut state, depth + 1u32)?
+      scan_type_for_syn_cycles(ctx, arg, mut state, depth + 1u32)?
+    .KindApp { func, kind_arg } ->
+      scan_type_for_syn_cycles(ctx, func, mut state, depth + 1u32)?
+      scan_type_for_syn_cycles(ctx, kind_arg, mut state, depth + 1u32)?
+    .Fun { dom, cod } ->
+      scan_type_for_syn_cycles(ctx, dom, mut state, depth + 1u32)?
+      scan_type_for_syn_cycles(ctx, cod, mut state, depth + 1u32)?
+    .Forall { kind, body, .. } ->
+      scan_type_for_syn_cycles(ctx, kind, mut state, depth + 1u32)?
+      scan_type_for_syn_cycles(ctx, body, mut state, depth + 1u32)?
+    .Constrained { constraint, body } ->
+      let c = ctx.constraints[constraint.raw.to_u64()]
+      let ai : u32 = 0u32
+      while ai < c.args.len
+        scan_type_for_syn_cycles(ctx, ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()], mut state, depth + 1u32)?
+        ai += 1u32
+      scan_type_for_syn_cycles(ctx, body, mut state, depth + 1u32)?
+    .Row { row_id } ->
+      scan_row_for_syn_cycles(ctx, row_id, mut state, depth + 1u32)?
+    .Record { row_id } ->
+      scan_row_for_syn_cycles(ctx, row_id, mut state, depth + 1u32)?
+    .KindFun { dom, cod } ->
+      scan_type_for_syn_cycles(ctx, dom, mut state, depth + 1u32)?
+      scan_type_for_syn_cycles(ctx, cod, mut state, depth + 1u32)?
+    _ -> ()
+
+def scan_row_for_syn_cycles(ctx : CheckCtx, rid : RowId, mut state : Vec u8, depth : u32)
+  fails TypeError =
+  let entry = ctx.rows[rid.raw.to_u64()]
+  let i : u32 = 0u32
+  while i < entry.fields.len
+    let f = ctx.row_fields.pool[entry.fields.start.to_u64() + i.to_u64()]
+    scan_type_for_syn_cycles(ctx, f.ty, mut state, depth + 1u32)?
+    i += 1u32
+  case entry.tail of
+    .Closed        -> ()
+    .Open { tail } -> scan_type_for_syn_cycles(ctx, tail, mut state, depth + 1u32)?
+
+--- Dereference `tid` and expand any head `SynonymApp` (including `TypeApp` spines headed
+--- by a `SynonymApp`).
+--- Rejects under-saturated synonyms immediately with `PartiallyAppliedSynonym` (reference
+--- diagnostic precedence per PLAN.md §5.2 `Synonyms.hs`) and guards against cycles.
+pub def expand_synonym_head(mut ctx : CheckCtx, tid : LocalTypeId, depth : u32) -> LocalTypeId
+  fails TypeError =
+  let cur = tid
+  let cur_depth = depth
+  loop
+    if cur_depth >= ctx.depth_limit then
+      fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+    cur = ctx.deref(cur)
+    -- Unwind a `TypeApp` spine ONLY if its head is a `SynonymApp`.
+    let head = cur
+    let extra_args_rev : Vec LocalTypeId = Vec.new()
+    let spine_steps : u32 = 0u32
+    loop
+      if spine_steps >= ctx.depth_limit then
+        fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+      let h = ctx.deref(head)
+      case ctx.types[h.raw.to_u64()] of
+        .TypeApp { func, arg } ->
+          extra_args_rev.push(arg)
+          head = func
+          spine_steps += 1u32
+        _ ->
+          head = h
+          break
+    case ctx.types[head.raw.to_u64()] of
+      .SynonymApp { syn_id, args } ->
+        let syn = ctx.synonyms[syn_id.raw.to_u64()]
+        let arity = syn.params.len
+        let total_u64 = args.len.to_u64() + extra_args_rev.len()
+        if total_u64 < arity.to_u64() then
+          fail TypeError.PartiallyAppliedSynonym {
+            syn_id,
+            expected = arity,
+            found = total_u64.to_u32()
+          }
+        -- Gather all arguments in left-to-right order.
+        let all_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(total_u64)
+        let ai : u32 = 0u32
+        while ai < args.len
+          all_args.push(ctx.type_slices.pool[args.start.to_u64() + ai.to_u64()])
+          ai += 1u32
+        let ei = extra_args_rev.len()
+        while ei > 0u64
+          ei -= 1u64
+          all_args.push(extra_args_rev[ei])
+        -- Collect formal parameter binders and first `arity` arguments.
+        let param_binders : Vec BinderId = Vec.with_capacity @BinderId(arity.to_u64())
+        let subst_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(arity.to_u64())
+        let pi : u32 = 0u32
+        while pi < arity
+          let p = ctx.syn_params.pool[syn.params.start.to_u64() + pi.to_u64()]
+          param_binders.push(p.binder)
+          subst_args.push(all_args[pi.to_u64()])
+          pi += 1u32
+        let expanded = subst_many(mut ctx, syn.body, param_binders.view_of(), subst_args.view_of(), cur_depth + 1u32)?
+        -- Apply any excess arguments beyond `arity` as `TypeApp`.
+        let res = expanded
+        let xi = arity.to_u64()
+        while xi < all_args.len()
+          res = ctx.alloc_type_app(res, all_args[xi])?
+          xi += 1u64
+        cur = res
+        cur_depth += 1u32
+      _ -> break cur
+
+-- =============================================================================
+-- Level Adjustment (`promote_level`), Occurs Check & Skolem Escape Validation
+-- =============================================================================
+
+--- Lower an unbound metavariable's scope level to `max_level` (trailed for rollback).
+@inline
+pub def promote_level(mut ctx : CheckCtx, mid : MetaId, max_level : u32) =
+  let entry = ctx.metas[mid.raw.to_u64()]
+  if entry.level > max_level then
+    ctx.set_meta_trailed(mid, entry.state, max_level, entry.rank)
+
+record WorkItem
+  ty      : LocalTypeId
+  in_kind : bool
+  deriving Copy
+
+--- Iterative occurs check + level adjustment + skolem-escape detection across BOTH
+--- types AND kinds (zero recursion; bounded by `ctx.work_limit`).
+pub def occurs_and_promote(
+  mut ctx : CheckCtx,
+  needle : MetaId,
+  max_level : u32,
+  root : LocalTypeId,
+  is_kind : bool
+) fails TypeError =
+  let work : Vec WorkItem = [WorkItem { ty = root, in_kind = is_kind }]
+  let steps : u64 = 0u64
+  while not work.is_empty()
+    if steps >= ctx.work_limit then fail TypeError.WorkLimitExceeded { limit = ctx.work_limit }
+    steps += 1u64
+    let item = work[work.len() - 1u64]
+    work.truncate(work.len() - 1u64)
+    let cur = ctx.deref(item.ty)
+    let cur_in_kind = item.in_kind
+    let node = ctx.types[cur.raw.to_u64()]
+    case node of
+      .Meta { id } ->
+        if id == needle then
+          if is_kind then fail TypeError.InfiniteKind { meta = needle, ty = cur }
+          else fail TypeError.InfiniteType { meta = needle, ty = cur }
+        let entry = ctx.metas[id.raw.to_u64()]
+        if entry.level > max_level then
+          promote_level(mut ctx, id, max_level)
+        -- Always inspect the meta's kind too (`SkolemEscapeKinds` & kind occurs check!).
+        if entry.kind != cur then
+          work.push(WorkItem { ty = entry.kind, in_kind = true })
+      .Skolem { id, scope = sc, kind, .. } ->
+        let sk_lvl = ctx.scopes[sc.raw.to_u64()].level
+        if sk_lvl > max_level then
+          fail TypeError.EscapedSkolem { skolem = id, scope = sc, in_kind = cur_in_kind }
+        if kind != cur then
+          work.push(WorkItem { ty = kind, in_kind = true })
+      .BoundVar { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .TypeApp { func, arg } ->
+        work.push(WorkItem { ty = func, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = arg, in_kind = cur_in_kind })
+      .KindApp { func, kind_arg } ->
+        work.push(WorkItem { ty = func, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = kind_arg, in_kind = true })
+      .TypeCon { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .Forall { kind, body, .. } ->
+        work.push(WorkItem { ty = kind, in_kind = true })
+        work.push(WorkItem { ty = body, in_kind = cur_in_kind })
+      .Constrained { constraint, body } ->
+        let c = ctx.constraints[constraint.raw.to_u64()]
+        let ki : u32 = 0u32
+        while ki < c.kind_args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[c.kind_args.start.to_u64() + ki.to_u64()], in_kind = true })
+          ki += 1u32
+        let ai : u32 = 0u32
+        while ai < c.args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()], in_kind = cur_in_kind })
+          ai += 1u32
+        work.push(WorkItem { ty = body, in_kind = cur_in_kind })
+      .Fun { dom, cod } ->
+        work.push(WorkItem { ty = dom, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = cod, in_kind = cur_in_kind })
+      .Row { row_id } ->
+        push_row_work(ctx, row_id, cur_in_kind, mut work)
+      .Record { row_id } ->
+        push_row_work(ctx, row_id, cur_in_kind, mut work)
+      .SynonymApp { args, .. } ->
+        let i : u32 = 0u32
+        while i < args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[args.start.to_u64() + i.to_u64()], in_kind = cur_in_kind })
+          i += 1u32
+      .TypeHole { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .KindFun { dom, cod } ->
+        work.push(WorkItem { ty = dom, in_kind = true })
+        work.push(WorkItem { ty = cod, in_kind = true })
+      .TypeLevelString { .. } -> ()
+      .TypeLevelInt { .. } -> ()
+      .TypeWildcard { .. } -> ()
+      .KindType -> ()
+      .KindRow -> ()
+      .KindSymbol -> ()
+      .KindInt -> ()
+      .KindConstraint -> ()
+
+def push_row_work(ctx : CheckCtx, rid : RowId, cur_in_kind : bool, mut work : Vec WorkItem) =
+  let entry = ctx.rows[rid.raw.to_u64()]
+  work.push(WorkItem { ty = entry.kind, in_kind = true })
+  let i : u32 = 0u32
+  while i < entry.fields.len
+    let f = ctx.row_fields.pool[entry.fields.start.to_u64() + i.to_u64()]
+    work.push(WorkItem { ty = f.ty, in_kind = cur_in_kind })
+    i += 1u32
+  case entry.tail of
+    .Closed        -> ()
+    .Open { tail } -> work.push(WorkItem { ty = tail, in_kind = cur_in_kind })
+
+--- Complete skolem-escape validation pass checking that `forbidden_scope` does not occur
+--- anywhere reachable from `root` — across types, kinds (`SkolemEscapeKinds`), rows,
+--- records, constraints, meta kinds, and nested binders!
+pub def check_skolem_escape_for_scope(mut ctx : CheckCtx, root : LocalTypeId, forbidden_scope : ScopeId)
+  fails TypeError =
+  let work : Vec WorkItem = [WorkItem { ty = root, in_kind = false }]
+  let steps : u64 = 0u64
+  while not work.is_empty()
+    if steps >= ctx.work_limit then fail TypeError.WorkLimitExceeded { limit = ctx.work_limit }
+    steps += 1u64
+    let item = work[work.len() - 1u64]
+    work.truncate(work.len() - 1u64)
+    let cur = ctx.deref(item.ty)
+    let cur_in_kind = item.in_kind
+    case ctx.types[cur.raw.to_u64()] of
+      .Skolem { id, scope = sc, kind, .. } ->
+        if sc == forbidden_scope then
+          fail TypeError.EscapedSkolem { skolem = id, scope = sc, in_kind = cur_in_kind }
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .Meta { id } ->
+        let mk = ctx.metas[id.raw.to_u64()].kind
+        if mk != cur then work.push(WorkItem { ty = mk, in_kind = true })
+      .BoundVar { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .TypeApp { func, arg } ->
+        work.push(WorkItem { ty = func, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = arg, in_kind = cur_in_kind })
+      .KindApp { func, kind_arg } ->
+        work.push(WorkItem { ty = func, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = kind_arg, in_kind = true })
+      .TypeCon { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .Forall { kind, body, .. } ->
+        work.push(WorkItem { ty = kind, in_kind = true })
+        work.push(WorkItem { ty = body, in_kind = cur_in_kind })
+      .Constrained { constraint, body } ->
+        let c = ctx.constraints[constraint.raw.to_u64()]
+        let ki : u32 = 0u32
+        while ki < c.kind_args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[c.kind_args.start.to_u64() + ki.to_u64()], in_kind = true })
+          ki += 1u32
+        let ai : u32 = 0u32
+        while ai < c.args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()], in_kind = cur_in_kind })
+          ai += 1u32
+        work.push(WorkItem { ty = body, in_kind = cur_in_kind })
+      .Fun { dom, cod } ->
+        work.push(WorkItem { ty = dom, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = cod, in_kind = cur_in_kind })
+      .Row { row_id } ->
+        push_row_work(ctx, row_id, cur_in_kind, mut work)
+      .Record { row_id } ->
+        push_row_work(ctx, row_id, cur_in_kind, mut work)
+      .SynonymApp { args, .. } ->
+        let i : u32 = 0u32
+        while i < args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[args.start.to_u64() + i.to_u64()], in_kind = cur_in_kind })
+          i += 1u32
+      .TypeHole { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .KindFun { dom, cod } ->
+        work.push(WorkItem { ty = dom, in_kind = true })
+        work.push(WorkItem { ty = cod, in_kind = true })
+      _ -> ()
+
+--- Complete skolem-escape validation pass rejecting ANY skolem whose scope level exceeds `max_level`
+--- across kinds, types, rows, constraints, meta kinds, and nested binders.
+pub def check_skolem_escape_level(mut ctx : CheckCtx, root : LocalTypeId, max_level : u32)
+  fails TypeError =
+  let work : Vec WorkItem = [WorkItem { ty = root, in_kind = false }]
+  let steps : u64 = 0u64
+  while not work.is_empty()
+    if steps >= ctx.work_limit then fail TypeError.WorkLimitExceeded { limit = ctx.work_limit }
+    steps += 1u64
+    let item = work[work.len() - 1u64]
+    work.truncate(work.len() - 1u64)
+    let cur = ctx.deref(item.ty)
+    let cur_in_kind = item.in_kind
+    case ctx.types[cur.raw.to_u64()] of
+      .Skolem { id, scope = sc, kind, .. } ->
+        if ctx.scopes[sc.raw.to_u64()].level > max_level then
+          fail TypeError.EscapedSkolem { skolem = id, scope = sc, in_kind = cur_in_kind }
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .Meta { id } ->
+        let mk = ctx.metas[id.raw.to_u64()].kind
+        if mk != cur then work.push(WorkItem { ty = mk, in_kind = true })
+      .BoundVar { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .TypeApp { func, arg } ->
+        work.push(WorkItem { ty = func, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = arg, in_kind = cur_in_kind })
+      .KindApp { func, kind_arg } ->
+        work.push(WorkItem { ty = func, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = kind_arg, in_kind = true })
+      .TypeCon { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .Forall { kind, body, .. } ->
+        work.push(WorkItem { ty = kind, in_kind = true })
+        work.push(WorkItem { ty = body, in_kind = cur_in_kind })
+      .Constrained { constraint, body } ->
+        let c = ctx.constraints[constraint.raw.to_u64()]
+        let ki : u32 = 0u32
+        while ki < c.kind_args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[c.kind_args.start.to_u64() + ki.to_u64()], in_kind = true })
+          ki += 1u32
+        let ai : u32 = 0u32
+        while ai < c.args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()], in_kind = cur_in_kind })
+          ai += 1u32
+        work.push(WorkItem { ty = body, in_kind = cur_in_kind })
+      .Fun { dom, cod } ->
+        work.push(WorkItem { ty = dom, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = cod, in_kind = cur_in_kind })
+      .Row { row_id } ->
+        push_row_work(ctx, row_id, cur_in_kind, mut work)
+      .Record { row_id } ->
+        push_row_work(ctx, row_id, cur_in_kind, mut work)
+      .SynonymApp { args, .. } ->
+        let i : u32 = 0u32
+        while i < args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[args.start.to_u64() + i.to_u64()], in_kind = cur_in_kind })
+          i += 1u32
+      .TypeHole { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .KindFun { dom, cod } ->
+        work.push(WorkItem { ty = dom, in_kind = true })
+        work.push(WorkItem { ty = cod, in_kind = true })
+      _ -> ()
+
+--- Validate that a finalized scheme contains ZERO skolems anywhere (types OR kinds).
+pub def check_scheme_no_skolems(mut ctx : CheckCtx, root : LocalTypeId)
+  fails TypeError =
+  let work : Vec WorkItem = [WorkItem { ty = root, in_kind = false }]
+  let steps : u64 = 0u64
+  while not work.is_empty()
+    if steps >= ctx.work_limit then fail TypeError.WorkLimitExceeded { limit = ctx.work_limit }
+    steps += 1u64
+    let item = work[work.len() - 1u64]
+    work.truncate(work.len() - 1u64)
+    let cur = ctx.deref(item.ty)
+    let cur_in_kind = item.in_kind
+    case ctx.types[cur.raw.to_u64()] of
+      .Skolem { id, scope = sc, .. } ->
+        fail TypeError.EscapedSkolem { skolem = id, scope = sc, in_kind = cur_in_kind }
+      .Meta { id } ->
+        let mk = ctx.metas[id.raw.to_u64()].kind
+        if mk != cur then work.push(WorkItem { ty = mk, in_kind = true })
+      .BoundVar { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .TypeApp { func, arg } ->
+        work.push(WorkItem { ty = func, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = arg, in_kind = cur_in_kind })
+      .KindApp { func, kind_arg } ->
+        work.push(WorkItem { ty = func, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = kind_arg, in_kind = true })
+      .TypeCon { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .Forall { kind, body, .. } ->
+        work.push(WorkItem { ty = kind, in_kind = true })
+        work.push(WorkItem { ty = body, in_kind = cur_in_kind })
+      .Constrained { constraint, body } ->
+        let c = ctx.constraints[constraint.raw.to_u64()]
+        let ki : u32 = 0u32
+        while ki < c.kind_args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[c.kind_args.start.to_u64() + ki.to_u64()], in_kind = true })
+          ki += 1u32
+        let ai : u32 = 0u32
+        while ai < c.args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()], in_kind = cur_in_kind })
+          ai += 1u32
+        work.push(WorkItem { ty = body, in_kind = cur_in_kind })
+      .Fun { dom, cod } ->
+        work.push(WorkItem { ty = dom, in_kind = cur_in_kind })
+        work.push(WorkItem { ty = cod, in_kind = cur_in_kind })
+      .Row { row_id } ->
+        push_row_work(ctx, row_id, cur_in_kind, mut work)
+      .Record { row_id } ->
+        push_row_work(ctx, row_id, cur_in_kind, mut work)
+      .SynonymApp { args, .. } ->
+        let i : u32 = 0u32
+        while i < args.len
+          work.push(WorkItem { ty = ctx.type_slices.pool[args.start.to_u64() + i.to_u64()], in_kind = cur_in_kind })
+          i += 1u32
+      .TypeHole { kind, .. } ->
+        if kind != cur then work.push(WorkItem { ty = kind, in_kind = true })
+      .KindFun { dom, cod } ->
+        work.push(WorkItem { ty = dom, in_kind = true })
+        work.push(WorkItem { ty = cod, in_kind = true })
+      _ -> ()
+
+-- =============================================================================
+-- Full Transactional Unification (Types & Kinds)
+-- =============================================================================
+
+--- Unify two types with full occurs check, level adjustment, synonym expansion,
+--- multiset row unification, and explicit depth guards.
+pub def unify_types(mut ctx : CheckCtx, lhs, rhs : LocalTypeId)
+  fails TypeError =
+  unify_core(mut ctx, lhs, rhs, false, 0u32)?
+
+pub def unify_types_at(mut ctx : CheckCtx, lhs, rhs : LocalTypeId, depth : u32)
+  fails TypeError =
+  unify_core(mut ctx, lhs, rhs, false, depth)?
+
+--- Unify two kinds (mismatch emits `KindsDoNotUnify`, cycle emits `InfiniteKind`).
+pub def unify_kinds(mut ctx : CheckCtx, lhs, rhs : LocalTypeId)
+  fails TypeError =
+  unify_core(mut ctx, lhs, rhs, true, 0u32)?
+
+pub def unify_kinds_at(mut ctx : CheckCtx, lhs, rhs : LocalTypeId, depth : u32)
+  fails TypeError =
+  unify_core(mut ctx, lhs, rhs, true, depth)?
+
+@inline
+def mismatch_err(lhs, rhs : LocalTypeId, is_kind : bool) -> TypeError =
+  if is_kind then TypeError.KindsDoNotUnify { lhs, rhs }
+  else TypeError.TypesDoNotUnify { lhs, rhs }
+
+def bind_meta_checked(
+  mut ctx : CheckCtx,
+  mid : MetaId,
+  rhs : LocalTypeId,
+  is_kind : bool,
+  depth : u32
+) fails TypeError =
+  let entry = ctx.metas[mid.raw.to_u64()]
+  occurs_and_promote(mut ctx, mid, entry.level, rhs, is_kind)?
+  ctx.set_meta_trailed(mid, .Link { target = rhs }, entry.level, entry.rank)
+  -- Synchronize explicit kinds on non-kind unification to catch kind mismatches & SkolemEscapeKinds.
+  if not is_kind then
+    case ctx.types[rhs.raw.to_u64()] of
+      .Skolem { kind, .. } -> unify_kinds_at(mut ctx, entry.kind, kind, depth + 1u32)?
+      .BoundVar { kind, .. } -> unify_kinds_at(mut ctx, entry.kind, kind, depth + 1u32)?
+      .TypeCon { kind, .. } -> unify_kinds_at(mut ctx, entry.kind, kind, depth + 1u32)?
+      .TypeHole { kind, .. } -> unify_kinds_at(mut ctx, entry.kind, kind, depth + 1u32)?
+      _ -> ()
+
+def unify_core(
+  mut ctx : CheckCtx,
+  lhs_raw : LocalTypeId,
+  rhs_raw : LocalTypeId,
+  is_kind : bool,
+  depth : u32
+) fails TypeError =
+  -- Explicit pre-recursion depth guard (PLAN.md §2.2 rule 3: never stack overflow!).
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+
+  -- Expand synonym heads FIRST so `PartiallyAppliedSynonym` takes diagnostic precedence!
+  let a = expand_synonym_head(mut ctx, lhs_raw, depth + 1u32)?
+  let b = expand_synonym_head(mut ctx, rhs_raw, depth + 1u32)?
+  if a == b then return
+
+  let na = ctx.types[a.raw.to_u64()]
+  let nb = ctx.types[b.raw.to_u64()]
+
+  case na of
+    .Meta { id = ma } ->
+      case nb of
+        .Meta { id = mb } ->
+          if ma == mb then return
+          let ea = ctx.metas[ma.raw.to_u64()]
+          let eb = ctx.metas[mb.raw.to_u64()]
+          let min_lvl = if ea.level < eb.level then ea.level else eb.level
+          -- Union-by-rank preserving the lower scope level, then unify meta kinds!
+          if ea.rank < eb.rank then
+            ctx.set_meta_trailed(ma, .Link { target = b }, ea.level, ea.rank)
+            if eb.level != min_lvl then
+              ctx.set_meta_trailed(mb, eb.state, min_lvl, eb.rank)
+          else if ea.rank > eb.rank then
+            ctx.set_meta_trailed(mb, .Link { target = a }, eb.level, eb.rank)
+            if ea.level != min_lvl then
+              ctx.set_meta_trailed(ma, ea.state, min_lvl, ea.rank)
+          else
+            ctx.set_meta_trailed(mb, .Link { target = a }, eb.level, eb.rank)
+            ctx.set_meta_trailed(ma, ea.state, min_lvl, ea.rank + 1u8)
+          if not is_kind then
+            unify_kinds_at(mut ctx, ea.kind, eb.kind, depth + 1u32)?
+          return
+        _ ->
+          bind_meta_checked(mut ctx, ma, b, is_kind, depth)?
+          return
+    _ ->
+      case nb of
+        .Meta { id = mb } ->
+          bind_meta_checked(mut ctx, mb, a, is_kind, depth)?
+          return
+        _ -> ()
+
+  -- Both sides are non-meta heads.
+  case na of
+    .Skolem { id = sa, kind = ka, .. } ->
+      case nb of
+        .Skolem { id = sb, kind = kb, .. } ->
+          -- Skolem equality compares `SkolemId`, NEVER name!
+          if sa != sb then fail TypeError.SkolemMismatch { lhs = sa, rhs = sb }
+          unify_kinds_at(mut ctx, ka, kb, depth + 1u32)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .BoundVar { id = ba, kind = ka, visibility = va, .. } ->
+      case nb of
+        .BoundVar { id = bb, kind = kb, visibility = vb, .. } ->
+          if va != vb then fail TypeError.VisibilityMismatch { lhs = va, rhs = vb }
+          if ba != bb then fail mismatch_err(a, b, is_kind)
+          unify_kinds_at(mut ctx, ka, kb, depth + 1u32)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .TypeApp { func = fa, arg = aa } ->
+      case nb of
+        .TypeApp { func = fb, arg = ab } ->
+          unify_core(mut ctx, fa, fb, is_kind, depth + 1u32)?
+          unify_core(mut ctx, aa, ab, is_kind, depth + 1u32)?
+        .KindApp { .. } -> fail TypeError.KindVsTypeApp { lhs = a, rhs = b }
+        _ -> fail mismatch_err(a, b, is_kind)
+    .KindApp { func = fa, kind_arg = ka } ->
+      case nb of
+        .KindApp { func = fb, kind_arg = kb } ->
+          unify_core(mut ctx, fa, fb, is_kind, depth + 1u32)?
+          unify_kinds_at(mut ctx, ka, kb, depth + 1u32)?
+        .TypeApp { .. } -> fail TypeError.KindVsTypeApp { lhs = a, rhs = b }
+        _ -> fail mismatch_err(a, b, is_kind)
+    .TypeCon { con = ca, kind = ka } ->
+      case nb of
+        .TypeCon { con = cb, kind = kb } ->
+          if ca != cb then fail mismatch_err(a, b, is_kind)
+          unify_kinds_at(mut ctx, ka, kb, depth + 1u32)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .Fun { dom = da, cod = ca } ->
+      case nb of
+        .Fun { dom = db, cod = cb } ->
+          unify_core(mut ctx, da, db, is_kind, depth + 1u32)?
+          unify_core(mut ctx, ca, cb, is_kind, depth + 1u32)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .Forall { binder = ba, name = name_a, kind = ka, visibility = va, body = body_a } ->
+      case nb of
+        .Forall { binder = bb, kind = kb, visibility = vb, body = body_b, .. } ->
+          if va != vb then fail TypeError.VisibilityMismatch { lhs = va, rhs = vb }
+          unify_kinds_at(mut ctx, ka, kb, depth + 1u32)?
+          -- Alpha-equivalent unification under a fresh rigid skolem scope.
+          let inner_scope = ctx.push_scope()?
+          let (_, sk_ty) = ctx.fresh_skolem(inner_scope, name_a, ka)?
+          let body_a_sk = subst_binder(mut ctx, body_a, ba, sk_ty, depth + 1u32)?
+          let body_b_sk = subst_binder(mut ctx, body_b, bb, sk_ty, depth + 1u32)?
+          let res = try unify_core(mut ctx, body_a_sk, body_b_sk, is_kind, depth + 1u32)
+          ctx.pop_scope()
+          case res of
+            .Err(e) -> fail e
+            .Ok(()) -> ()
+          -- Complete skolem-escape check against the outer quantified types!
+          check_skolem_escape_for_scope(mut ctx, a, inner_scope)?
+          check_skolem_escape_for_scope(mut ctx, b, inner_scope)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .Constrained { constraint = ca, body = body_a } ->
+      case nb of
+        .Constrained { constraint = cb, body = body_b } ->
+          unify_constraints_at(mut ctx, ca, cb, depth + 1u32)?
+          unify_core(mut ctx, body_a, body_b, is_kind, depth + 1u32)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .Row { row_id = ra } ->
+      case nb of
+        .Row { row_id = rb } -> unify_rows_at(mut ctx, ra, rb, depth + 1u32)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .Record { row_id = ra } ->
+      case nb of
+        .Record { row_id = rb } -> unify_rows_at(mut ctx, ra, rb, depth + 1u32)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .TypeLevelString { str_id = sa } ->
+      case nb of
+        .TypeLevelString { str_id = sb } ->
+          if sa != sb then fail mismatch_err(a, b, is_kind)
+        _ -> fail mismatch_err(a, b, is_kind)
+    .TypeLevelInt { int_id = ia } ->
+      case nb of
+        .TypeLevelInt { int_id = ib } ->
+          let va = ctx.type_ints[ia.raw.to_u64()].clone()
+          let vb = ctx.type_ints[ib.raw.to_u64()].clone()
+          if not BigInt.eq(va, vb) then fail mismatch_err(a, b, is_kind)
+        _ -> fail mismatch_err(a, b, is_kind)
+    .TypeWildcard { name = na_opt, kind = wa } ->
+      case nb of
+        .TypeWildcard { name = nb_opt, kind = wb } ->
+          if wa != wb or na_opt != nb_opt then fail mismatch_err(a, b, is_kind)
+        _ -> fail mismatch_err(a, b, is_kind)
+    .TypeHole { name = ha, kind = ka } ->
+      case nb of
+        .TypeHole { name = hb, kind = kb } ->
+          if ha != hb then fail mismatch_err(a, b, is_kind)
+          unify_kinds_at(mut ctx, ka, kb, depth + 1u32)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .KindType ->
+      case nb of
+        .KindType -> ()
+        _         -> fail mismatch_err(a, b, is_kind)
+    .KindRow ->
+      case nb of
+        .KindRow -> ()
+        _        -> fail mismatch_err(a, b, is_kind)
+    .KindSymbol ->
+      case nb of
+        .KindSymbol -> ()
+        _           -> fail mismatch_err(a, b, is_kind)
+    .KindInt ->
+      case nb of
+        .KindInt -> ()
+        _        -> fail mismatch_err(a, b, is_kind)
+    .KindConstraint ->
+      case nb of
+        .KindConstraint -> ()
+        _ -> fail mismatch_err(a, b, is_kind)
+    .KindFun { dom = da, cod = ca } ->
+      case nb of
+        .KindFun { dom = db, cod = cb } ->
+          unify_kinds_at(mut ctx, da, db, depth + 1u32)?
+          unify_kinds_at(mut ctx, ca, cb, depth + 1u32)?
+        _ -> fail mismatch_err(a, b, is_kind)
+    .SynonymApp { .. } -> fail mismatch_err(a, b, is_kind)
+    .Meta { .. }       -> fail mismatch_err(a, b, is_kind)
+
+--- Unify two `ConstraintEntry` nodes structurally (class ref, kind args, type args).
+pub def unify_constraints_at(mut ctx : CheckCtx, ca, cb : ConstraintId, depth : u32)
+  fails TypeError =
+  if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
+  let ea = ctx.constraints[ca.raw.to_u64()]
+  let eb = ctx.constraints[cb.raw.to_u64()]
+  if ea.class_con != eb.class_con or ea.kind_args.len != eb.kind_args.len or ea.args.len != eb.args.len then
+    fail TypeError.TypesDoNotUnify { lhs = ctx.kind_constraint, rhs = ctx.kind_constraint }
+  let ki : u32 = 0u32
+  while ki < ea.kind_args.len
+    let ka = ctx.type_slices.pool[ea.kind_args.start.to_u64() + ki.to_u64()]
+    let kb = ctx.type_slices.pool[eb.kind_args.start.to_u64() + ki.to_u64()]
+    unify_kinds_at(mut ctx, ka, kb, depth + 1u32)?
+    ki += 1u32
+  let ai : u32 = 0u32
+  while ai < ea.args.len
+    let ta = ctx.type_slices.pool[ea.args.start.to_u64() + ai.to_u64()]
+    let tb = ctx.type_slices.pool[eb.args.start.to_u64() + ai.to_u64()]
+    unify_types_at(mut ctx, ta, tb, depth + 1u32)?
+    ai += 1u32
