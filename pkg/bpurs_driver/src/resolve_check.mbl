@@ -1,0 +1,289 @@
+--- End-to-End Frontend Resolution, Fixity, Desugaring & Target-Gated FFI Runner (`bpurs resolve-check`).
+---
+--- Parses all matched `.purs` files, builds the module graph in `CompileStrict` mode,
+--- resolves & desugars all modules in deterministic topological order via
+--- `bpurs_resolve.resolve_modules`, and validates sibling `.js` FFI files via
+--- `bpurs_resolve.validate_ffi` when `js` codegen is active (skipping FFI validation
+--- cleanly when `--codegen corefn,docs` excludes `js`).
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.sys (Clock, Fs, IoError, Stdio)
+import std.time (Timer)
+
+import bpurs_base (
+  DiagBag,
+  Diagnostic,
+  FullSpan,
+  LineIndex,
+  PsStrInterner,
+  ResolvedSpan,
+  SourceId,
+  SymInterner,
+  render_json_errors_into
+)
+
+import bpurs_syntax (parse_module)
+import bpurs_resolve (ModuleResolveInput, resolve_modules)
+
+--- Per-source metadata retained for span-to-line:col resolution and error snippets.
+record ResolveSourceMeta
+  abs_path   : str
+  content    : str
+  line_index : LineIndex
+
+--- Structured result of running `bpurs resolve-check` (for CLI & unit testing).
+pub record ResolveCheckOutput
+  pub exit_code           : u8
+  pub total_files         : u64
+  pub resolved_modules    : u64
+  pub ffi_validated_files : u64
+  pub error_count         : u32
+  pub warning_count       : u32
+  pub elapsed_ms          : u64
+  pub stdout_bytes        : Bytes
+  pub stderr_bytes        : Bytes
+
+--- Compute the sibling `.js` FFI file path for a `.purs` source path, if applicable.
+pub def sibling_js_path(purs_path : view str) -> Option str =
+  if purs_path.ends_with(".purs") and purs_path.len() >= 5 then
+    let stem : view str = purs_path[0..(purs_path.len() - 5)]
+    .Some("${stem}.js")
+  else
+    .None
+
+def resolve_span_from_meta(sources : Vec ResolveSourceMeta, fs : FullSpan) -> Option ResolvedSpan =
+  let idx = fs.source.raw.to_u64()
+  if idx >= sources.len() then return .None
+  let meta = sources[idx]
+  let (sp, ep) = meta.line_index.span_positions(meta.content, fs.span)
+  .Some(ResolvedSpan {
+    filename = meta.abs_path.clone(),
+    start_pos = sp,
+    end_pos = ep
+  })
+
+def format_resolve_errors_text(
+  diags : DiagBag,
+  sources : Vec ResolveSourceMeta,
+  mut out : Bytes
+) =
+  let shown : u64 = 0
+  let total = diags.errors.len()
+  for d in diags.errors
+    if shown >= 50 then
+      out.push_str("  ... (${total - shown} more error(s); run with --json-errors for full output)\n")
+      break
+    let code_s = d.code.as_str()
+    let mod_prefix = case d.module_name of
+      .Some(mn) -> "${mn} "
+      .None     -> ""
+    case d.span of
+      .Some(fs) ->
+        let idx = fs.source.raw.to_u64()
+        if idx < sources.len() then
+          let meta = sources[idx]
+          let (sp, _ep) = meta.line_index.span_positions(meta.content, fs.span)
+          let snippet = extract_source_line(meta.content, meta.line_index, sp.line)
+          out.push_str("  ${mod_prefix}(${meta.abs_path}:${sp.line}:${sp.col}) [${code_s}]: ${d.message.trim()}\n")
+          if not snippet.is_empty() then
+            out.push_str("    | ${snippet}\n")
+        else
+          let fname = d.filename ?? "<unknown>"
+          out.push_str("  ${mod_prefix}(${fname}) [${code_s}]: ${d.message.trim()}\n")
+      .None ->
+        let fname = d.filename ?? "<unknown>"
+        out.push_str("  ${mod_prefix}(${fname}) [${code_s}]: ${d.message.trim()}\n")
+    shown += 1
+  if diags.errors_truncated then
+    out.push_str("  ... (${diags.dropped_errors} additional error(s) truncated)\n")
+
+--- Core `bpurs resolve-check` execution returning structured stdout/stderr buffers and counts.
+pub def execute_resolve_check(flags : CommonFlags) -> ResolveCheckOutput
+  needs Clock, Fs =
+  let timer = Timer.start()
+  let stdout = Bytes.with_capacity(512)
+  let stderr = Bytes.with_capacity(512)
+
+  if flags.globs.is_empty() and flags.source_globs_files.is_empty() then
+    let msg = "bpurs resolve-check: No input files."
+    if flags.json_errors then
+      let bag = DiagBag.new()
+      bag.push(Diagnostic.error(.Custom("NoInputFiles"), .None, "  ${msg}\n"))
+      render_json_errors_into(bag, \_ -> .None, mut stdout)
+      stdout.push_byte(10u8)
+    else
+      stderr.push_str("${msg}\n")
+    return ResolveCheckOutput {
+      exit_code = 1u8,
+      total_files = 0,
+      resolved_modules = 0,
+      ffi_validated_files = 0,
+      error_count = 1u32,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
+
+  let files = case try discover_source_files_sorted(flags.globs, flags.source_globs_files, flags.exclude_files) of
+    .Ok(fs) -> move fs
+    .Err(err) ->
+      let msg = err.message()
+      if flags.json_errors then
+        let bag = DiagBag.new()
+        bag.push(Diagnostic.error(.ErrorParsingModule, .None, "  ${msg}\n"))
+        render_json_errors_into(bag, \_ -> .None, mut stdout)
+        stdout.push_byte(10u8)
+      else
+        stderr.push_str("bpurs resolve-check: ${msg}\n")
+      return ResolveCheckOutput {
+        exit_code = 1u8,
+        total_files = 0,
+        resolved_modules = 0,
+        ffi_validated_files = 0,
+        error_count = 1u32,
+        warning_count = 0u32,
+        elapsed_ms = timer.elapsed_ms(),
+        stdout_bytes = move stdout,
+        stderr_bytes = move stderr
+      }
+
+  let total_files = files.len()
+  let syms = SymInterner.new()
+  let strs = PsStrInterner.new()
+  let diags = DiagBag.new(500u32, 500u32)
+  let sources : Vec ResolveSourceMeta = Vec.with_capacity(total_files)
+  let inputs : Vec ModuleResolveInput = Vec.with_capacity(total_files)
+  let ffi_files_found : u64 = 0
+  let target_js = flags.codegen.js
+
+  let fi : u64 = 0
+  while fi < total_files
+    let path = files[fi]
+    let sid = SourceId(fi.to_u32())
+    let snap = case try snapshot_source_file(path) of
+      .Ok(s) -> move s
+      .Err(err) ->
+        sources.push(ResolveSourceMeta {
+          abs_path = path.clone(),
+          content = "",
+          line_index = LineIndex { line_starts = [0u32], byte_len = 0u32 }
+        })
+        diags.push(Diagnostic.error(
+          .ErrorParsingModule,
+          .None,
+          "  ${err.message()}\n",
+          .None,
+          .Some(path.clone())
+        ))
+        fi += 1
+        continue
+
+    let li = case try LineIndex.build(snap.content) of
+      .Ok(idx) -> move idx
+      .Err(_)  -> LineIndex { line_starts = [0u32], byte_len = 0u32 }
+
+    let abs_path = snap.abs_path.clone()
+    let src_copy = snap.content.clone()
+    sources.push(ResolveSourceMeta {
+      abs_path = abs_path.clone(),
+      content = move src_copy,
+      line_index = move li
+    })
+
+    let parsed_res = try parse_module(snap.content, sid, flags.extract_sidecar, mut syms, mut strs, mut diags)
+    case move parsed_res of
+      .Err(ie) ->
+        diags.push_internal(ie)
+      .Ok(pm_opt) ->
+        case move pm_opt of
+          .None ->
+            if not diags.has_errors() then
+              diags.push(Diagnostic.error(
+                .ErrorParsingModule,
+                .None,
+                "  parse_module returned None without diagnostics.\n",
+                .None,
+                .Some(abs_path.clone())
+              ))
+          .Some(pm) ->
+            -- Discover and snapshot sibling `.js` FFI file ONLY when `js` codegen is active!
+            let foreign_js : Option str = .None
+            if target_js then
+              case sibling_js_path(path) of
+                .Some(js_path) ->
+                  case try Fs.stat(js_path) of
+                    .Ok(st) ->
+                      if st.kind == .File or st.kind == .Symlink then
+                        case try snapshot_source_file(js_path) of
+                          .Ok(js_snap) ->
+                            foreign_js = .Some(move js_snap.content)
+                            ffi_files_found += 1
+                          .Err(jerr) ->
+                            diags.push(Diagnostic.error(
+                              .ErrorParsingModule,
+                              .None,
+                              "  ${jerr.message()}\n",
+                              .None,
+                              .Some(js_path)
+                            ))
+                    .Err(_) -> ()
+                .None -> ()
+            inputs.push(ModuleResolveInput {
+              parsed = move pm,
+              src = move snap.content,
+              filename = move abs_path,
+              foreign_js = move foreign_js
+            })
+    fi += 1
+
+  let resolved_count : u64 = 0
+  let ffi_validated : u64 = 0
+  if not diags.has_errors() then
+    case try resolve_modules(inputs, target_js, mut syms, mut diags) of
+      .Ok(resolved_mods) ->
+        resolved_count = resolved_mods.len()
+        if target_js then
+          ffi_validated = ffi_files_found
+      .Err(ie) ->
+        diags.push_internal(ie)
+
+  let elapsed_ms = timer.elapsed_ms()
+  let err_count = diags.total_error_count()
+  let warn_count = diags.total_warning_count()
+  let exit_code : u8 = if diags.has_errors() then 1u8 else 0u8
+
+  if flags.json_errors then
+    render_json_errors_into(diags, \fs -> resolve_span_from_meta(sources, fs), mut stdout)
+    stdout.push_byte(10u8)
+  else
+    stdout.push_str(
+      "resolve-check: resolved ${resolved_count}/${total_files} modules, FFI validated ${ffi_validated} files, ${err_count} errors in ${elapsed_ms} ms\n"
+    )
+    if diags.has_errors() then
+      stderr.push_str("\nResolution errors (${err_count}):\n")
+      format_resolve_errors_text(diags, sources, mut stderr)
+
+  ResolveCheckOutput {
+    exit_code,
+    total_files,
+    resolved_modules = resolved_count,
+    ffi_validated_files = ffi_validated,
+    error_count = err_count,
+    warning_count = warn_count,
+    elapsed_ms,
+    stdout_bytes = move stdout,
+    stderr_bytes = move stderr
+  }
+
+--- Run `bpurs resolve-check` CLI subcommand writing directly to host `Stdio`.
+pub def run_resolve_check_cmd(flags : CommonFlags) -> u8
+  needs Clock, Fs, Stdio
+  fails IoError =
+  let res = execute_resolve_check(flags)
+  if not res.stdout_bytes.is_empty() then
+    Stdio.write_out(res.stdout_bytes.view_of())?
+  if not res.stderr_bytes.is_empty() then
+    Stdio.write_err_bytes(res.stderr_bytes.view_of())?
+  res.exit_code
