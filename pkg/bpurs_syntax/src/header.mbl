@@ -1,0 +1,415 @@
+--- Fast PureScript `0.15.17` Module Header Parser (matching `purs graph`).
+---
+--- Extracts the module name, export list summary, and all contiguous `import`
+--- declarations (with module names, spans, aliases, hiding/explicit flags) WITHOUT
+--- parsing module declarations/body. Body syntax errors are ignored; header syntax
+--- errors are surfaced with exact 1-indexed spans (`DiagCode.ErrorParsingModule`).
+module bpurs_syntax
+
+import bpurs_base (
+  DiagBag,
+  Diagnostic,
+  FullSpan,
+  InternalError,
+  KW_AS,
+  KW_CLASS,
+  KW_HIDING,
+  KW_IMPORT,
+  KW_MODULE,
+  KW_TYPE,
+  KW_WHERE,
+  LineIndex,
+  PsStrInterner,
+  SourceId,
+  Span,
+  SymId,
+  SymInterner
+)
+
+--- Summary of a single export item in `module M (...) where`.
+pub data HeaderExportKind
+  = ExportValue SymId
+  | ExportOp SymId
+  | ExportType { name : SymId, all_ctors : bool, ctor_count : u32 }
+  | ExportTypeOp SymId
+  | ExportClass SymId
+  | ExportModule SymId
+  deriving Copy, Eq
+
+pub record HeaderExportItem
+  pub kind : HeaderExportKind
+  pub span : Span
+  deriving Copy, Eq
+
+--- Export list summary (`AllImplicit` when omitted, `Explicit` when parenthesized).
+pub data ExportSummary
+  = AllImplicit
+  | Explicit (Vec HeaderExportItem)
+
+--- Summary of a single `import` declaration for fast module-graph construction.
+pub record ImportDeclSummary
+  pub module_name : SymId
+  pub module_span : Span
+  pub full_span : Span
+  pub alias : Option SymId
+  pub alias_span : Option Span
+  pub is_hiding : bool
+  pub has_explicit_list : bool
+  pub item_count : u32
+  deriving Copy, Eq
+
+--- Complete fast-parsed module header matching `purs graph`.
+pub record ModuleHeader
+  pub source_id         : SourceId
+  pub module_name       : SymId
+  pub module_span       : Span
+  pub header_span       : Span
+  pub exports           : ExportSummary
+  pub imports           : Vec ImportDeclSummary
+  pub doc_comment_spans : Vec Span
+  pub line_index        : LineIndex
+
+record HeaderCursor
+  tokens    : Vec Token
+  quals     : Vec QualToken
+  pos       : u64
+  source_id : SourceId
+
+def HeaderCursor.peek(self : HeaderCursor) -> Token =
+  if self.pos < self.tokens.len() then self.tokens[self.pos]
+  else Token { kind = .TokEof, flags = TOK_FLAG_NONE, span = Span.empty(), payload = 0u32 }
+
+def HeaderCursor.peek_at(self : HeaderCursor, delta : u64) -> Token =
+  let idx = self.pos + delta
+  if idx < self.tokens.len() then self.tokens[idx]
+  else Token { kind = .TokEof, flags = TOK_FLAG_NONE, span = Span.empty(), payload = 0u32 }
+
+def HeaderCursor.advance(mut self : HeaderCursor) -> Token =
+  let tok = self.peek()
+  if self.pos < self.tokens.len() then self.pos += 1
+  tok
+
+def HeaderCursor.is_kw(self : HeaderCursor, kw : SymId) -> bool =
+  let t = self.peek()
+  t.kind == .TokLowerName and not t.is_qualified() and t.sym_id() == kw
+
+def HeaderCursor.err(self : HeaderCursor, span : Span, msg : str, mut diags : DiagBag) =
+  diags.push(Diagnostic.error(.ErrorParsingModule, .Some(FullSpan.new(self.source_id, span)), msg))
+
+--- Reconstruct a dotted module name `SymId` from a `TokUpperName` (qualified or unqualified).
+def HeaderCursor.read_module_name(
+  mut self : HeaderCursor,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Option (SymId, Span)
+  fails InternalError =
+  let t = self.peek()
+  if t.kind != .TokUpperName then
+    self.err(t.span, "Expected module name, found ${token_kind_desc(t.kind)}", mut diags)
+    return .None
+  let _ = self.advance()
+  if not t.is_qualified() then
+    return .Some((t.sym_id(), t.span))
+  let qt = self.quals[t.payload.to_u64()]
+  let q_str = (syms.resolve(qt.qualifier) ?? "").to_owned()
+  let n_str = (syms.resolve(qt.name) ?? "").to_owned()
+  let full = "${q_str}.${n_str}"
+  let full_sym = syms.intern(full)?
+  .Some((full_sym, t.span))
+
+--- Parse a parenthesized operator symbol `(op)` (including `(:)`).
+def HeaderCursor.parse_paren_op(mut self : HeaderCursor, mut diags : DiagBag) -> Option (SymId, Span) =
+  let lp = self.peek()
+  if lp.kind != .TokLeftParen then
+    self.err(lp.span, "Expected '(' for operator name", mut diags)
+    return .None
+  let _ = self.advance()
+  let op = self.peek()
+  if (op.kind != .TokOperator and op.kind != .TokColon) or op.is_qualified() then
+    self.err(op.span, "Expected operator inside parentheses, found ${token_kind_desc(op.kind)}", mut diags)
+    return .None
+  let _ = self.advance()
+  let rp = self.peek()
+  if rp.kind != .TokRightParen then
+    self.err(rp.span, "Expected ')' after operator name", mut diags)
+    return .None
+  let _ = self.advance()
+  .Some((op.sym_id(), Span.merge(lp.span, rp.span)))
+
+--- Parse a single export item inside `module M ( ... ) where`.
+def HeaderCursor.parse_export_item(
+  mut self : HeaderCursor,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Option HeaderExportItem
+  fails InternalError =
+  let t = self.peek()
+  -- `module Foo.Bar`
+  if self.is_kw(KW_MODULE) then
+    let start = self.advance().span
+    case self.read_module_name(mut syms, mut diags)? of
+      .Some((mname, mspan)) ->
+        return .Some(HeaderExportItem { kind = .ExportModule(mname), span = Span.merge(start, mspan) })
+      .None -> return .None
+  -- `class Foo`
+  if self.is_kw(KW_CLASS) then
+    let start = self.advance().span
+    let nt = self.peek()
+    if nt.kind != .TokUpperName or nt.is_qualified() then
+      self.err(nt.span, "Expected class name after 'class' in export list", mut diags)
+      return .None
+    let _ = self.advance()
+    return .Some(HeaderExportItem { kind = .ExportClass(nt.sym_id()), span = Span.merge(start, nt.span) })
+  -- `type (+)`
+  if self.is_kw(KW_TYPE) then
+    let start = self.advance().span
+    case self.parse_paren_op(mut diags) of
+      .Some((op_sym, op_span)) ->
+        return .Some(HeaderExportItem { kind = .ExportTypeOp(op_sym), span = Span.merge(start, op_span) })
+      .None -> return .None
+  -- `(+)` value operator
+  if t.kind == .TokLeftParen then
+    case self.parse_paren_op(mut diags) of
+      .Some((op_sym, op_span)) ->
+        return .Some(HeaderExportItem { kind = .ExportOp(op_sym), span = op_span })
+      .None -> return .None
+  -- `TypeName` or `TypeName(..)` or `TypeName(A, B)`
+  if t.kind == .TokUpperName and not t.is_qualified() then
+    let _ = self.advance()
+    let end_span = t.span
+    let all_ctors = false
+    let ctor_count : u32 = 0u32
+    if self.peek().kind == .TokLeftParen then
+      let _ = self.advance()
+      if self.peek().kind == .TokDotDot then
+        let _ = self.advance()
+        all_ctors = true
+      else if self.peek().kind != .TokRightParen then
+        loop
+          let ct = self.peek()
+          if ct.kind != .TokUpperName or ct.is_qualified() then
+            self.err(ct.span, "Expected constructor name in export list", mut diags)
+            return .None
+          let _ = self.advance()
+          ctor_count += 1u32
+          if self.peek().kind == .TokComma then
+            let _ = self.advance()
+          else break
+      if self.peek().kind != .TokRightParen then
+        self.err(self.peek().span, "Expected ')' to close constructor export list", mut diags)
+        return .None
+      end_span = self.advance().span
+    return .Some(HeaderExportItem {
+      kind = .ExportType { name = t.sym_id(), all_ctors, ctor_count },
+      span = Span.merge(t.span, end_span)
+    })
+  -- `valueName`
+  if t.kind == .TokLowerName and not t.is_qualified() then
+    let _ = self.advance()
+    return .Some(HeaderExportItem { kind = .ExportValue(t.sym_id()), span = t.span })
+  self.err(t.span, "Unexpected token ${token_kind_desc(t.kind)} in module export list", mut diags)
+  .None
+
+--- Parse a single import item inside `import M ( ... )` (returns `true` on success).
+def HeaderCursor.parse_import_item(mut self : HeaderCursor, mut diags : DiagBag) -> bool =
+  let t = self.peek()
+  if self.is_kw(KW_CLASS) then
+    let _ = self.advance()
+    let nt = self.peek()
+    if nt.kind != .TokUpperName or nt.is_qualified() then
+      self.err(nt.span, "Expected class name after 'class' in import list", mut diags)
+      return false
+    let _ = self.advance()
+    return true
+  if self.is_kw(KW_TYPE) then
+    let _ = self.advance()
+    return self.parse_paren_op(mut diags) is .Some(_)
+  if t.kind == .TokLeftParen then
+    return self.parse_paren_op(mut diags) is .Some(_)
+  if t.kind == .TokUpperName and not t.is_qualified() then
+    let _ = self.advance()
+    if self.peek().kind == .TokLeftParen then
+      let _ = self.advance()
+      if self.peek().kind == .TokDotDot then
+        let _ = self.advance()
+      else if self.peek().kind != .TokRightParen then
+        loop
+          let ct = self.peek()
+          if ct.kind != .TokUpperName or ct.is_qualified() then
+            self.err(ct.span, "Expected constructor name in import list", mut diags)
+            return false
+          let _ = self.advance()
+          if self.peek().kind == .TokComma then
+            let _ = self.advance()
+          else break
+      if self.peek().kind != .TokRightParen then
+        self.err(self.peek().span, "Expected ')' to close constructor import list", mut diags)
+        return false
+      let _ = self.advance()
+    return true
+  if t.kind == .TokLowerName and not t.is_qualified() then
+    let _ = self.advance()
+    return true
+  self.err(t.span, "Unexpected token ${token_kind_desc(t.kind)} in import list", mut diags)
+  false
+
+--- Parse a single `import` declaration summary.
+def HeaderCursor.parse_import_decl(
+  mut self : HeaderCursor,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Option ImportDeclSummary
+  fails InternalError =
+  let imp_tok = self.advance()
+  let (mod_sym, mod_span) = case self.read_module_name(mut syms, mut diags)? of
+    .Some(pair) -> pair
+    .None       -> return .None
+  let end_span = mod_span
+  let is_hiding = false
+  let has_explicit = false
+  let item_count : u32 = 0u32
+  if self.is_kw(KW_HIDING) then
+    is_hiding = true
+    let _ = self.advance()
+    if self.peek().kind != .TokLeftParen then
+      self.err(self.peek().span, "Expected '(' after 'hiding' in import declaration", mut diags)
+      return .None
+  if self.peek().kind == .TokLeftParen then
+    has_explicit = true
+    let _ = self.advance()
+    if self.peek().kind != .TokRightParen then
+      loop
+        if not self.parse_import_item(mut diags) then return .None
+        item_count += 1u32
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+    if self.peek().kind != .TokRightParen then
+      self.err(self.peek().span, "Expected ')' to close import list", mut diags)
+      return .None
+    end_span = self.advance().span
+  let alias : Option SymId = .None
+  let alias_span : Option Span = .None
+  if self.is_kw(KW_AS) then
+    let _ = self.advance()
+    case self.read_module_name(mut syms, mut diags)? of
+      .Some((a_sym, a_span)) ->
+        alias = .Some(a_sym)
+        alias_span = .Some(a_span)
+        end_span = a_span
+      .None -> return .None
+  .Some(ImportDeclSummary {
+    module_name = mod_sym,
+    module_span = mod_span,
+    full_span = Span.merge(imp_tok.span, end_span),
+    alias,
+    alias_span,
+    is_hiding,
+    has_explicit_list = has_explicit,
+    item_count
+  })
+
+--- Fast-parse ONLY the module header and contiguous `import` declarations.
+--- Ignores any lexical or syntax errors occurring in the module body after the last `import`.
+pub def parse_module_header(
+  src : view str,
+  source_id : SourceId,
+  mut syms : SymInterner,
+  mut strs : PsStrInterner,
+  mut diags : DiagBag
+) -> Option ModuleHeader
+  fails InternalError =
+  -- Lex into a temporary diagnostic bag so body-only lex errors (after the import section)
+  -- do NOT fail `purs graph`-compatible header parsing!
+  let lex_diags = DiagBag.new()
+  let raw = lex_source(src, source_id, mut syms, mut strs, mut lex_diags)?
+  let doc_spans : Vec Span = Vec.new()
+  for tr in raw.trivia
+    if tr.kind == .DocComment and tr.next_tok == 0u32 then
+      doc_spans.push(tr.span)
+  let stream = insert_layout(src, move raw)
+  let line_index = move stream.line_index
+  let cur = HeaderCursor {
+    tokens = move stream.tokens,
+    quals = move stream.quals,
+    pos = 0,
+    source_id
+  }
+  -- Expect `module`
+  if not cur.is_kw(KW_MODULE) then
+    let t = cur.peek()
+    -- Forward any lex error that occurred at or before the start of the header.
+    forward_lex_diags_before(lex_diags, t.span.end, mut diags)
+    if not diags.has_errors() then
+      cur.err(t.span, "Expected 'module' keyword at start of file, found ${token_kind_desc(t.kind)}", mut diags)
+    return .None
+  let mod_kw = cur.advance()
+  let (mod_sym, mod_span) = case cur.read_module_name(mut syms, mut diags)? of
+    .Some(pair) -> pair
+    .None       -> return .None
+  -- Optional export list `(...)`
+  let exports : ExportSummary = if cur.peek().kind == .TokLeftParen then
+    let _ = cur.advance()
+    let items : Vec HeaderExportItem = Vec.new()
+    if cur.peek().kind != .TokRightParen then
+      loop
+        case cur.parse_export_item(mut syms, mut diags)? of
+          .Some(item) -> items.push(item)
+          .None       -> return .None
+        if cur.peek().kind == .TokComma then
+          let _ = cur.advance()
+        else break
+    if cur.peek().kind != .TokRightParen then
+      cur.err(cur.peek().span, "Expected ')' to close module export list", mut diags)
+      return .None
+    let _ = cur.advance()
+    .Explicit(move items)
+  else
+    .AllImplicit
+  -- Expect `where`
+  if not cur.is_kw(KW_WHERE) then
+    cur.err(cur.peek().span, "Expected 'where' after module header", mut diags)
+    return .None
+  let where_tok = cur.advance()
+  let header_end = where_tok.span.end
+  -- Consume virtual `TokLayoutStart` opened by `where`
+  if cur.peek().kind == .TokLayoutStart then
+    let _ = cur.advance()
+  -- Parse all contiguous `import` declarations, then STOP immediately before module body!
+  let imports : Vec ImportDeclSummary = Vec.new()
+  loop
+    while cur.peek().kind == .TokLayoutSep
+      let _ = cur.advance()
+    if not cur.is_kw(KW_IMPORT) then break
+    case cur.parse_import_decl(mut syms, mut diags)? of
+      .Some(imp) ->
+        if imp.full_span.end > header_end then header_end = imp.full_span.end
+        imports.push(imp)
+      .None -> return .None
+    -- After a valid import, must see separator, layout end, or EOF (otherwise malformed trailing tokens on import line).
+    let next = cur.peek()
+    if next.kind != .TokLayoutSep and next.kind != .TokLayoutEnd and next.kind != .TokEof then
+      cur.err(next.span, "Unexpected token ${token_kind_desc(next.kind)} after import declaration", mut diags)
+      return .None
+  -- Surface only lex errors that occurred INSIDE the header/import region (`<= header_end`).
+  forward_lex_diags_before(lex_diags, header_end, mut diags)
+  if diags.has_errors() then return .None
+  .Some(ModuleHeader {
+    source_id,
+    module_name = mod_sym,
+    module_span = mod_span,
+    header_span = Span.new(mod_kw.span.start, header_end),
+    exports = move exports,
+    imports = move imports,
+    doc_comment_spans = move doc_spans,
+    line_index = move line_index
+  })
+
+def forward_lex_diags_before(lex_diags : DiagBag, cutoff_end : u32, mut out : DiagBag) =
+  for d in lex_diags.errors
+    case d.span of
+      .Some(fs) ->
+        if fs.span.start <= cutoff_end then
+          out.push(d.clone())
+      .None ->
+        out.push(d.clone())

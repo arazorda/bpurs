@@ -1,0 +1,2447 @@
+--- Transactional Full PureScript `0.15.17` CST Parser.
+---
+--- Key properties (PLAN.md §2.2, §4.6, §5.1):
+--- - O(1) speculative checkpoints + full pool high-water rollback (`CstArena.rollback`)
+---   for all unbounded-lookahead productions (`do`/`ado`/guard binder-vs-expr prefixes,
+---   class-head superclass vs name lookahead, row vs parenthesized type, record literal
+---   vs nested record update, standalone kind signatures vs declarations).
+--- - Explicit pre-recursion nesting-depth guard (`max_depth`) returning a typed
+---   `DiagCode.ParserBudgetExceeded` error diagnostic (NEVER stack overflow / SIGBUS).
+--- - Complete `0.15.17` syntax coverage including attached `derive (Eq, Ord)` (rejecting
+---   attached `derive newtype` with a clear diagnostic), visible type applications
+---   (`@Type`, `@_`, `forall @a.`, `(@a :: K)`), separate value & type fixities, `type role`,
+---   `instance` / `else instance` / `derive [newtype] instance`, `M.do` / `M.ado`,
+---   multi-scrutinee `case` with pattern guards, record puns & nested updates, wildcard
+---   sections `_.foo.bar`, `as`-patterns, and type-level negative ints & strings.
+module bpurs_syntax
+
+import bpurs_base (
+  DiagBag,
+  Diagnostic,
+  FullSpan,
+  INVALID_SYM_ID,
+  InternalError,
+  KW_ADO,
+  KW_AS,
+  KW_CASE,
+  KW_CLASS,
+  KW_DATA,
+  KW_DERIVE,
+  KW_DO,
+  KW_ELSE,
+  KW_FALSE,
+  KW_FOREIGN,
+  KW_HIDING,
+  KW_IF,
+  KW_IMPORT,
+  KW_IN,
+  KW_INFIX,
+  KW_INFIXL,
+  KW_INFIXR,
+  KW_INSTANCE,
+  KW_LET,
+  KW_MODULE,
+  KW_NEWTYPE,
+  KW_NOMINAL,
+  KW_OF,
+  KW_PHANTOM,
+  KW_REPRESENTATIONAL,
+  KW_ROLE,
+  KW_THEN,
+  KW_TRUE,
+  KW_TYPE,
+  KW_WHERE,
+  PsStrInterner,
+  SliceRange,
+  SourceId,
+  Span,
+  SymId,
+  SymInterner,
+  checked_u32
+)
+
+pub const DEFAULT_MAX_PARSE_DEPTH : u32 = 256u32
+
+pub record ParseConfig
+  pub max_depth : u32
+  deriving Copy, Eq
+
+pub def ParseConfig.default() -> ParseConfig =
+  ParseConfig { max_depth = DEFAULT_MAX_PARSE_DEPTH }
+
+--- O(1) transactional parser checkpoint (cursor + diagnostics + all CST pools).
+pub record ParserCheckpoint
+  pub pos           : u64
+  pub diag_errors   : u64
+  pub diag_warnings : u64
+  pub cst_cp        : CstCheckpoint
+  deriving Eq
+
+record Parser
+  tokens : Vec Token
+  quals : Vec QualToken
+  pos : u64
+  source_id : SourceId
+  depth : u32
+  max_depth : u32
+  budget_exceeded : bool
+  minus_sym : SymId
+  arena : CstArena
+
+-- =============================================================================
+-- Cursor, Checkpointing & Depth Guard Helpers
+-- =============================================================================
+
+@inline
+def Parser.peek(self : Parser) -> Token =
+  if self.pos < self.tokens.len() then self.tokens[self.pos]
+  else Token { kind = .TokEof, flags = TOK_FLAG_NONE, span = Span.empty(), payload = 0u32 }
+
+@inline
+def Parser.peek_at(self : Parser, delta : u64) -> Token =
+  let idx = self.pos + delta
+  if idx < self.tokens.len() then self.tokens[idx]
+  else Token { kind = .TokEof, flags = TOK_FLAG_NONE, span = Span.empty(), payload = 0u32 }
+
+@inline
+def Parser.advance(mut self : Parser) -> Token =
+  let t = self.peek()
+  if self.pos < self.tokens.len() then self.pos += 1
+  t
+
+@inline
+def Parser.is_kw(self : Parser, kw : SymId) -> bool =
+  let t = self.peek()
+  t.kind == .TokLowerName and not t.is_qualified() and t.sym_id() == kw
+
+@inline
+def Parser.is_kw_at(self : Parser, delta : u64, kw : SymId) -> bool =
+  let t = self.peek_at(delta)
+  t.kind == .TokLowerName and not t.is_qualified() and t.sym_id() == kw
+
+@inline
+def Parser.is_minus(self : Parser, tok : Token) -> bool =
+  tok.kind == .TokOperator and not tok.is_qualified() and tok.sym_id() == self.minus_sym
+
+@inline
+def Parser.is_reserved_expr_kw(self : Parser, sym : SymId) -> bool =
+  sym == KW_CASE or sym == KW_CLASS or sym == KW_DATA or sym == KW_DERIVE
+    or sym == KW_DO or sym == KW_ELSE or sym == KW_FALSE or sym == KW_FOREIGN
+    or sym == KW_IF or sym == KW_IMPORT or sym == KW_IN or sym == KW_INFIX
+    or sym == KW_INFIXL or sym == KW_INFIXR or sym == KW_INSTANCE or sym == KW_LET
+    or sym == KW_MODULE or sym == KW_NEWTYPE or sym == KW_OF or sym == KW_THEN
+    or sym == KW_TRUE or sym == KW_TYPE or sym == KW_WHERE or sym == KW_ADO
+
+def Parser.err(self : Parser, span : Span, msg : str, mut diags : DiagBag) =
+  diags.push(Diagnostic.error(.ErrorParsingModule, .Some(FullSpan.new(self.source_id, span)), msg))
+
+--- Explicit pre-recursion nesting-depth guard (PLAN.md §2.2 rule 3 & §4.6).
+def Parser.enter_depth(mut self : Parser, span : Span, mut diags : DiagBag) -> bool =
+  if self.budget_exceeded then return false
+  if self.depth >= self.max_depth then
+    self.budget_exceeded = true
+    diags.push(Diagnostic.error(
+      .ParserBudgetExceeded,
+      .Some(FullSpan.new(self.source_id, span)),
+      "Maximum parser nesting depth (${self.max_depth}) exceeded"
+    ))
+    return false
+  self.depth += 1u32
+  true
+
+@inline
+def Parser.leave_depth(mut self : Parser) =
+  if self.depth > 0u32 then self.depth -= 1u32
+
+--- Capture an O(1) transactional checkpoint covering cursor, diagnostics, and all CST pools.
+def Parser.checkpoint(self : Parser, diags : DiagBag) -> ParserCheckpoint
+  fails InternalError =
+  ParserCheckpoint {
+    pos = self.pos,
+    diag_errors = diags.errors.len(),
+    diag_warnings = diags.warnings.len(),
+    cst_cp = self.arena.checkpoint()?
+  }
+
+--- Roll back cursor, diagnostics (unless budget was exceeded), and every CST arena / `SliceScratch` pool to `cp`.
+def Parser.rollback(mut self : Parser, cp : ParserCheckpoint, mut diags : DiagBag) =
+  self.pos = cp.pos
+  if not self.budget_exceeded then
+    diags.errors.truncate(cp.diag_errors)
+    diags.warnings.truncate(cp.diag_warnings)
+  self.arena.rollback(cp.cst_cp)
+
+def Parser.expect(mut self : Parser, kind : TokenKind, mut diags : DiagBag) -> Option Token =
+  let t = self.peek()
+  if t.kind == kind then
+    .Some(self.advance())
+  else
+    self.err(t.span, "Expected ${token_kind_desc(kind)}, found ${token_kind_desc(t.kind)}", mut diags)
+    .None
+
+def Parser.expect_kw(mut self : Parser, kw : SymId, desc : str, mut diags : DiagBag) -> Option Token =
+  if self.is_kw(kw) then .Some(self.advance())
+  else
+    let t = self.peek()
+    self.err(t.span, "Expected '${desc}', found ${token_kind_desc(t.kind)}", mut diags)
+    .None
+
+def Parser.tok_to_cst_name(self : Parser, tok : Token) -> CstName =
+  if tok.is_qualified() then
+    let qt = self.quals[tok.payload.to_u64()]
+    CstName { qualifier = qt.qualifier, name = qt.name, span = tok.span }
+  else
+    CstName { qualifier = INVALID_SYM_ID, name = tok.sym_id(), span = tok.span }
+
+def Parser.read_module_name(
+  mut self : Parser,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Option (SymId, Span)
+  fails InternalError =
+  let t = self.peek()
+  if t.kind != .TokUpperName then
+    self.err(t.span, "Expected module name, found ${token_kind_desc(t.kind)}", mut diags)
+    return .None
+  let _ = self.advance()
+  if not t.is_qualified() then return .Some((t.sym_id(), t.span))
+  let qt = self.quals[t.payload.to_u64()]
+  let q_str = (syms.resolve(qt.qualifier) ?? "").to_owned()
+  let n_str = (syms.resolve(qt.name) ?? "").to_owned()
+  let full = "${q_str}.${n_str}"
+  let full_sym = syms.intern(full)?
+  .Some((full_sym, t.span))
+
+--- Parse a record/row label: any unqualified lower name/keyword, `forall`, or string literal.
+def Parser.parse_label(mut self : Parser, mut diags : DiagBag) -> Option (CstLabel, Span) =
+  let t = self.peek()
+  if t.kind == .TokLowerName and not t.is_qualified() then
+    let _ = self.advance()
+    return .Some((.LabelIdent(t.sym_id()), t.span))
+  if t.kind == .TokForall then
+    let _ = self.advance()
+    return .Some((.LabelIdent(t.sym_id()), t.span))
+  if t.kind == .TokString then
+    let _ = self.advance()
+    return .Some((.LabelString(t.ps_str_id()), t.span))
+  self.err(t.span, "Expected record/row label, found ${token_kind_desc(t.kind)}", mut diags)
+  .None
+
+def Parser.is_label_start(self : Parser) -> bool =
+  let t = self.peek()
+  (t.kind == .TokLowerName and not t.is_qualified()) or t.kind == .TokForall or t.kind == .TokString
+
+def Parser.parse_paren_op_unqual(mut self : Parser, mut diags : DiagBag) -> Option (SymId, Span) =
+  let lp = case self.expect(.TokLeftParen, mut diags) of
+    .Some(tok) -> tok
+    .None      -> return .None
+  let op = self.peek()
+  if (op.kind != .TokOperator and op.kind != .TokColon) or op.is_qualified() then
+    self.err(op.span, "Expected operator inside parentheses", mut diags)
+    return .None
+  let _ = self.advance()
+  let rp = case self.expect(.TokRightParen, mut diags) of
+    .Some(tok) -> tok
+    .None      -> return .None
+  .Some((op.sym_id(), Span.merge(lp.span, rp.span)))
+
+-- =============================================================================
+-- Exports & Imports (Full CST)
+-- =============================================================================
+
+def Parser.parse_data_members(mut self : Parser, mut diags : DiagBag) -> Option (CstDataMembers, Span)
+  fails InternalError =
+  let lp = self.advance()
+  if self.peek().kind == .TokDotDot then
+    let _ = self.advance()
+    let rp = case self.expect(.TokRightParen, mut diags) of
+      .Some(t) -> t
+      .None    -> return .None
+    return .Some((.MembersAll, Span.merge(lp.span, rp.span)))
+  let mark = self.arena.ids.mark()?
+  if self.peek().kind != .TokRightParen then
+    loop
+      let ct = self.peek()
+      if ct.kind != .TokUpperName or ct.is_qualified() then
+        self.arena.ids.abort(mark)
+        self.err(ct.span, "Expected constructor name in member list", mut diags)
+        return .None
+      let _ = self.advance()
+      self.arena.ids.push(ct.sym_id().raw)
+      if self.peek().kind == .TokComma then
+        let _ = self.advance()
+      else break
+  let rp = case self.expect(.TokRightParen, mut diags) of
+    .Some(t) -> t
+    .None ->
+      self.arena.ids.abort(mark)
+      return .None
+  let range = self.arena.ids.commit(mark)?
+  .Some((.MembersExplicit(range), Span.merge(lp.span, rp.span)))
+
+def Parser.parse_export(
+  mut self : Parser,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Option CstExportId
+  fails InternalError =
+  let t = self.peek()
+  let exp : CstExport = if self.is_kw(KW_MODULE) then
+    let kw = self.advance()
+    let (mname, mspan) = case self.read_module_name(mut syms, mut diags)? of
+      .Some(p) -> p
+      .None    -> return .None
+    CstExport { kind = .CstExportModule(mname), span = Span.merge(kw.span, mspan) }
+  else if self.is_kw(KW_CLASS) then
+    let kw = self.advance()
+    let nt = self.peek()
+    if nt.kind != .TokUpperName or nt.is_qualified() then
+      self.err(nt.span, "Expected class name after 'class' in export list", mut diags)
+      return .None
+    let _ = self.advance()
+    CstExport { kind = .CstExportClass(nt.sym_id()), span = Span.merge(kw.span, nt.span) }
+  else if self.is_kw(KW_TYPE) then
+    let kw = self.advance()
+    let (op, opspan) = case self.parse_paren_op_unqual(mut diags) of
+      .Some(p) -> p
+      .None    -> return .None
+    CstExport { kind = .CstExportTypeOp(op), span = Span.merge(kw.span, opspan) }
+  else if t.kind == .TokLeftParen then
+    let (op, opspan) = case self.parse_paren_op_unqual(mut diags) of
+      .Some(p) -> p
+      .None    -> return .None
+    CstExport { kind = .CstExportOp(op), span = opspan }
+  else if t.kind == .TokUpperName and not t.is_qualified() then
+    let _ = self.advance()
+    let end_span = t.span
+    let members : CstDataMembers = if self.peek().kind == .TokLeftParen then
+      case self.parse_data_members(mut diags)? of
+        .Some((m, mspan)) ->
+          end_span = mspan
+          m
+        .None -> return .None
+    else .MembersNone
+    CstExport { kind = .CstExportType { name = t.sym_id(), members }, span = Span.merge(t.span, end_span) }
+  else if t.kind == .TokLowerName and not t.is_qualified() then
+    let _ = self.advance()
+    CstExport { kind = .CstExportValue(t.sym_id()), span = t.span }
+  else
+    self.err(t.span, "Unexpected token ${token_kind_desc(t.kind)} in export list", mut diags)
+    return .None
+  let id = checked_u32(self.arena.exports.len(), "parse_export")?
+  self.arena.exports.push(exp)
+  .Some(CstExportId(id))
+
+def Parser.parse_import_item(mut self : Parser, mut diags : DiagBag) -> Option CstImportItemId
+  fails InternalError =
+  let t = self.peek()
+  let item : CstImportItem = if self.is_kw(KW_CLASS) then
+    let kw = self.advance()
+    let nt = self.peek()
+    if nt.kind != .TokUpperName or nt.is_qualified() then
+      self.err(nt.span, "Expected class name after 'class' in import list", mut diags)
+      return .None
+    let _ = self.advance()
+    CstImportItem { kind = .CstImportClass(nt.sym_id()), span = Span.merge(kw.span, nt.span) }
+  else if self.is_kw(KW_TYPE) then
+    let kw = self.advance()
+    let (op, opspan) = case self.parse_paren_op_unqual(mut diags) of
+      .Some(p) -> p
+      .None    -> return .None
+    CstImportItem { kind = .CstImportTypeOp(op), span = Span.merge(kw.span, opspan) }
+  else if t.kind == .TokLeftParen then
+    let (op, opspan) = case self.parse_paren_op_unqual(mut diags) of
+      .Some(p) -> p
+      .None    -> return .None
+    CstImportItem { kind = .CstImportOp(op), span = opspan }
+  else if t.kind == .TokUpperName and not t.is_qualified() then
+    let _ = self.advance()
+    let end_span = t.span
+    let members : CstDataMembers = if self.peek().kind == .TokLeftParen then
+      case self.parse_data_members(mut diags)? of
+        .Some((m, mspan)) ->
+          end_span = mspan
+          m
+        .None -> return .None
+    else .MembersNone
+    CstImportItem { kind = .CstImportType { name = t.sym_id(), members }, span = Span.merge(t.span, end_span) }
+  else if t.kind == .TokLowerName and not t.is_qualified() then
+    let _ = self.advance()
+    CstImportItem { kind = .CstImportValue(t.sym_id()), span = t.span }
+  else
+    self.err(t.span, "Unexpected token ${token_kind_desc(t.kind)} in import list", mut diags)
+    return .None
+  let id = checked_u32(self.arena.import_items.len(), "parse_import_item")?
+  self.arena.import_items.push(item)
+  .Some(CstImportItemId(id))
+
+def Parser.parse_import(
+  mut self : Parser,
+  mut syms : SymInterner,
+  mut diags : DiagBag
+) -> Option CstImportId
+  fails InternalError =
+  let imp_tok = self.advance()
+  let (mod_sym, mod_span) = case self.read_module_name(mut syms, mut diags)? of
+    .Some(p) -> p
+    .None    -> return .None
+  let end_span = mod_span
+  let is_hiding = false
+  let has_list = false
+  let items = SliceRange.empty()
+  if self.is_kw(KW_HIDING) then
+    is_hiding = true
+    let _ = self.advance()
+    if self.peek().kind != .TokLeftParen then
+      self.err(self.peek().span, "Expected '(' after 'hiding'", mut diags)
+      return .None
+  if self.peek().kind == .TokLeftParen then
+    has_list = true
+    let _ = self.advance()
+    let mark = self.arena.ids.mark()?
+    if self.peek().kind != .TokRightParen then
+      loop
+        case self.parse_import_item(mut diags)? of
+          .Some(iid) -> self.arena.ids.push(iid.raw)
+          .None ->
+            self.arena.ids.abort(mark)
+            return .None
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+    let rp = case self.expect(.TokRightParen, mut diags) of
+      .Some(t) -> t
+      .None ->
+        self.arena.ids.abort(mark)
+        return .None
+    items = self.arena.ids.commit(mark)?
+    end_span = rp.span
+  let alias : Option SymId = .None
+  if self.is_kw(KW_AS) then
+    let _ = self.advance()
+    case self.read_module_name(mut syms, mut diags)? of
+      .Some((asym, aspan)) ->
+        alias = .Some(asym)
+        end_span = aspan
+      .None -> return .None
+  let id = checked_u32(self.arena.imports.len(), "parse_import")?
+  self.arena.imports.push(CstImport {
+    module_name = mod_sym,
+    module_span = mod_span,
+    is_hiding,
+    has_list,
+    items,
+    alias,
+    span = Span.merge(imp_tok.span, end_span)
+  })
+  .Some(CstImportId(id))
+
+-- =============================================================================
+-- Types (Full 0.15.17 Grammar incl. PolyKinds, VTAs, Rows, Records, Type Ops)
+-- =============================================================================
+
+--- Parse a type variable binder: `a`, `@a`, `(a :: K)`, or `(@a :: K)`.
+def Parser.parse_type_var_binder(
+  mut self : Parser,
+  allow_visible : bool,
+  mut diags : DiagBag
+) -> Option CstTypeVarId
+  fails InternalError =
+  let t = self.peek()
+  -- Parenthesized kinded binder `(a :: K)` or `(@a :: K)`
+  if t.kind == .TokLeftParen then
+    let lp = self.advance()
+    let vis = false
+    if allow_visible and self.peek().kind == .TokAt then
+      vis = true
+      let _ = self.advance()
+    let nt = self.peek()
+    if nt.kind != .TokLowerName or nt.is_qualified() then
+      self.err(nt.span, "Expected type variable name in kinded binder", mut diags)
+      return .None
+    let _ = self.advance()
+    if self.expect(.TokDoubleColon, mut diags) is .None then return .None
+    let kind_ty = case self.parse_type(mut diags)? of
+      .Some(k) -> k
+      .None    -> return .None
+    let rp = case self.expect(.TokRightParen, mut diags) of
+      .Some(r) -> r
+      .None    -> return .None
+    let id = checked_u32(self.arena.type_vars.len(), "parse_type_var_binder kinded")?
+    self.arena.type_vars.push(CstTypeVar {
+      name = nt.sym_id(),
+      visible = vis,
+      kind = .Some(kind_ty),
+      span = Span.merge(lp.span, rp.span)
+    })
+    return .Some(CstTypeVarId(id))
+  -- Unparenthesized visible binder `@a`
+  if allow_visible and t.kind == .TokAt then
+    let at_tok = self.advance()
+    let nt = self.peek()
+    if nt.kind != .TokLowerName or nt.is_qualified() then
+      self.err(nt.span, "Expected type variable name after '@'", mut diags)
+      return .None
+    let _ = self.advance()
+    let id = checked_u32(self.arena.type_vars.len(), "parse_type_var_binder vis")?
+    self.arena.type_vars.push(CstTypeVar {
+      name = nt.sym_id(),
+      visible = true,
+      kind = .None,
+      span = Span.merge(at_tok.span, nt.span)
+    })
+    return .Some(CstTypeVarId(id))
+  -- Plain type variable `a`
+  if t.kind == .TokLowerName and not t.is_qualified() and not self.is_reserved_expr_kw(t.sym_id()) then
+    let _ = self.advance()
+    let id = checked_u32(self.arena.type_vars.len(), "parse_type_var_binder plain")?
+    self.arena.type_vars.push(CstTypeVar {
+      name = t.sym_id(),
+      visible = false,
+      kind = .None,
+      span = t.span
+    })
+    return .Some(CstTypeVarId(id))
+  .None
+
+--- Parse row body `label :: Type, ... (| tail)?` after opening `(` or `{`.
+def Parser.parse_row_body(
+  mut self : Parser,
+  close_kind : TokenKind,
+  mut diags : DiagBag
+) -> Option (SliceRange, Option CstTypeId, Span)
+  fails InternalError =
+  let mark = self.arena.ids.mark()?
+  let tail : Option CstTypeId = .None
+  if self.peek().kind != close_kind then
+    if self.peek().kind == .TokPipe then
+      let _ = self.advance()
+      case self.parse_type(mut diags)? of
+        .Some(tt) -> tail = .Some(tt)
+        .None ->
+          self.arena.ids.abort(mark)
+          return .None
+    else
+      loop
+        let (lbl, lspan) = case self.parse_label(mut diags) of
+          .Some(p) -> p
+          .None ->
+            self.arena.ids.abort(mark)
+            return .None
+        if self.expect(.TokDoubleColon, mut diags) is .None then
+          self.arena.ids.abort(mark)
+          return .None
+        let fty = case self.parse_type(mut diags)? of
+          .Some(ty) -> ty
+          .None ->
+            self.arena.ids.abort(mark)
+            return .None
+        let fspan = Span.merge(lspan, self.arena.types[fty.raw.to_u64()].span)
+        let fid = checked_u32(self.arena.row_fields.len(), "parse_row_body field")?
+        self.arena.row_fields.push(CstRowField { label = lbl, ty = fty, span = fspan })
+        self.arena.ids.push(fid)
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else if self.peek().kind == .TokPipe then
+          let _ = self.advance()
+          case self.parse_type(mut diags)? of
+            .Some(tt) -> tail = .Some(tt)
+            .None ->
+              self.arena.ids.abort(mark)
+              return .None
+          break
+        else break
+  let close_tok = case self.expect(close_kind, mut diags) of
+    .Some(t) -> t
+    .None ->
+      self.arena.ids.abort(mark)
+      return .None
+  let fields = self.arena.ids.commit(mark)?
+  .Some((fields, tail, close_tok.span))
+
+--- Parse a type atom (variables, constructors, wildcards, holes, literals, records, rows, parens).
+def Parser.parse_type_atom(mut self : Parser, mut diags : DiagBag) -> Option CstTypeId
+  fails InternalError =
+  let t = self.peek()
+  if not self.enter_depth(t.span, mut diags) then return .None
+  defer self.leave_depth()
+  if t.kind == .TokUnderscore then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_type(CstType { kind = .TyWildcard, span = t.span })?)
+  if t.kind == .TokHole then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_type(CstType { kind = .TyHole(t.sym_id()), span = t.span })?)
+  if t.kind == .TokString then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_type(CstType { kind = .TyString(t.ps_str_id()), span = t.span })?)
+  if t.kind == .TokInt then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_type(CstType { kind = .TyInt { neg = false, int_idx = t.payload }, span = t.span })?)
+  if self.is_minus(t) and self.peek_at(1).kind == .TokInt then
+    let minus_tok = self.advance()
+    let int_tok = self.advance()
+    return .Some(self.arena.alloc_type(CstType {
+      kind = .TyInt { neg = true, int_idx = int_tok.payload },
+      span = Span.merge(minus_tok.span, int_tok.span)
+    })?)
+  if t.kind == .TokUpperName then
+    let _ = self.advance()
+    let nm = self.tok_to_cst_name(t)
+    return .Some(self.arena.alloc_type(CstType { kind = .TyCon(nm), span = t.span })?)
+  if t.kind == .TokSymbolName then
+    let _ = self.advance()
+    let nm = self.tok_to_cst_name(t)
+    return .Some(self.arena.alloc_type(CstType { kind = .TyOpName(nm), span = t.span })?)
+  if t.kind == .TokLowerName and not t.is_qualified() and not self.is_reserved_expr_kw(t.sym_id()) then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_type(CstType { kind = .TyVar(t.sym_id()), span = t.span })?)
+  -- Record type `{ a :: Int | r }` or `{}`
+  if t.kind == .TokLeftBrace then
+    let lb = self.advance()
+    let (fields, tail, rb_span) = case self.parse_row_body(.TokRightBrace, mut diags)? of
+      .Some(triple) -> triple
+      .None         -> return .None
+    return .Some(self.arena.alloc_type(CstType {
+      kind = .TyRecord { fields, tail },
+      span = Span.merge(lb.span, rb_span)
+    })?)
+  -- Parenthesized type OR row `( a :: Int | r )` OR empty row `()` OR type operator `(+)`
+  if t.kind == .TokLeftParen then
+    let lp = self.advance()
+    -- `()` empty row
+    if self.peek().kind == .TokRightParen then
+      let rp = self.advance()
+      return .Some(self.arena.alloc_type(CstType {
+        kind = .TyRow { fields = SliceRange.empty(), tail = .None },
+        span = Span.merge(lp.span, rp.span)
+      })?)
+    -- `(+)` / `(:)` operator name in type position
+    let p0 = self.peek()
+    let p1 = self.peek_at(1)
+    if (p0.kind == .TokOperator or p0.kind == .TokColon) and not p0.is_qualified() and p1.kind == .TokRightParen then
+      let _ = self.advance()
+      let rp = self.advance()
+      let nm = CstName { qualifier = INVALID_SYM_ID, name = p0.sym_id(), span = Span.merge(lp.span, rp.span) }
+      return .Some(self.arena.alloc_type(CstType { kind = .TyOpName(nm), span = nm.span })?)
+    -- Open empty row `( | r )`
+    if p0.kind == .TokPipe then
+      let (fields, tail, rp_span) = case self.parse_row_body(.TokRightParen, mut diags)? of
+        .Some(triple) -> triple
+        .None         -> return .None
+      return .Some(self.arena.alloc_type(CstType {
+        kind = .TyRow { fields, tail },
+        span = Span.merge(lp.span, rp_span)
+      })?)
+    -- Speculative row parse when `label ::` appears at start of `(...)`
+    if self.is_label_start() and p1.kind == .TokDoubleColon then
+      let cp = self.checkpoint(diags)?
+      case self.parse_row_body(.TokRightParen, mut diags)? of
+        .Some((fields, tail, rp_span)) ->
+          return .Some(self.arena.alloc_type(CstType {
+            kind = .TyRow { fields, tail },
+            span = Span.merge(lp.span, rp_span)
+          })?)
+        .None ->
+          self.rollback(cp, mut diags)
+    -- General parenthesized type `(T)`
+    let inner = case self.parse_type(mut diags)? of
+      .Some(ty) -> ty
+      .None     -> return .None
+    let rp = case self.expect(.TokRightParen, mut diags) of
+      .Some(r) -> r
+      .None    -> return .None
+    return .Some(self.arena.alloc_type(CstType {
+      kind = .TyParens(inner),
+      span = Span.merge(lp.span, rp.span)
+    })?)
+  .None
+
+--- Parse type application `F a b`.
+def Parser.parse_type_app(mut self : Parser, mut diags : DiagBag) -> Option CstTypeId
+  fails InternalError =
+  let head = case self.parse_type_atom(mut diags)? of
+    .Some(t) -> t
+    .None    -> return .None
+  loop
+    let next = self.peek()
+    -- Type application argument cannot start with binary type operator `-` (e.g. `Proxy -1` is infix `-`).
+    if self.is_minus(next) then break
+    let cp = self.checkpoint(diags)?
+    case self.parse_type_atom(mut diags)? of
+      .Some(arg) ->
+        let span = Span.merge(self.arena.types[head.raw.to_u64()].span, self.arena.types[arg.raw.to_u64()].span)
+        head = self.arena.alloc_type(CstType { kind = .TyApp { head, arg }, span })?
+      .None ->
+        self.rollback(cp, mut diags)
+        if self.budget_exceeded then return .None
+        break
+  .Some(head)
+
+--- Parse type operator chain `A /\ B \/ C` (left-associated in CST; `bpurs_resolve` applies fixities).
+def Parser.parse_type_op(mut self : Parser, mut diags : DiagBag) -> Option CstTypeId
+  fails InternalError =
+  let lhs = case self.parse_type_app(mut diags)? of
+    .Some(t) -> t
+    .None    -> return .None
+  loop
+    let t = self.peek()
+    if t.kind == .TokOperator or t.kind == .TokColon then
+      let op_tok = self.advance()
+      let op_name = self.tok_to_cst_name(op_tok)
+      let rhs = case self.parse_type_app(mut diags)? of
+        .Some(r) -> r
+        .None ->
+          self.err(self.peek().span, "Expected type after type operator", mut diags)
+          return .None
+      let span = Span.merge(self.arena.types[lhs.raw.to_u64()].span, self.arena.types[rhs.raw.to_u64()].span)
+      lhs = self.arena.alloc_type(CstType { kind = .TyOp { lhs, op = op_name, rhs }, span })?
+    else break
+  .Some(lhs)
+
+--- Parse full PureScript `0.15.17` type: `forall ... . T`, `(C1, C2) => T`, `C => T`, `A -> B`, `T :: K`.
+def Parser.parse_type(mut self : Parser, mut diags : DiagBag) -> Option CstTypeId
+  fails InternalError =
+  let start_tok = self.peek()
+  if not self.enter_depth(start_tok.span, mut diags) then return .None
+  defer self.leave_depth()
+  let base = case self.parse_type_no_kind(mut diags)? of
+    .Some(ty) -> ty
+    .None     -> return .None
+  -- Optional kind annotation `T :: K`
+  if self.peek().kind == .TokDoubleColon then
+    let _ = self.advance()
+    let kind_ty = case self.parse_type(mut diags)? of
+      .Some(k) -> k
+      .None    -> return .None
+    let span = Span.merge(self.arena.types[base.raw.to_u64()].span, self.arena.types[kind_ty.raw.to_u64()].span)
+    return .Some(self.arena.alloc_type(CstType { kind = .TyKinded { ty = base, kind = kind_ty }, span })?)
+  .Some(base)
+
+def Parser.parse_type_no_kind(mut self : Parser, mut diags : DiagBag) -> Option CstTypeId
+  fails InternalError =
+  let t = self.peek()
+  -- `forall a @b (c :: K). body`
+  if t.kind == .TokForall then
+    let fa = self.advance()
+    let mark = self.arena.ids.mark()?
+    loop
+      case self.parse_type_var_binder(true, mut diags)? of
+        .Some(vid) -> self.arena.ids.push(vid.raw)
+        .None      -> break
+    if self.expect(.TokDot, mut diags) is .None then
+      self.arena.ids.abort(mark)
+      return .None
+    let vars = self.arena.ids.commit(mark)?
+    let body = case self.parse_type(mut diags)? of
+      .Some(b) -> b
+      .None    -> return .None
+    let span = Span.merge(fa.span, self.arena.types[body.raw.to_u64()].span)
+    return .Some(self.arena.alloc_type(CstType { kind = .TyForall { vars, body }, span })?)
+  -- Speculative multi-constraint tuple `(C1, C2) => body`
+  if t.kind == .TokLeftParen then
+    let cp = self.checkpoint(diags)?
+    let lp = self.advance()
+    let constraints : Vec CstTypeId = Vec.new()
+    let ok_tuple = true
+    if self.peek().kind == .TokRightParen then
+      let _ = self.advance()
+    else
+      loop
+        case self.parse_type(mut diags)? of
+          .Some(c) -> constraints.push(c)
+          .None ->
+            ok_tuple = false
+            break
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+      if ok_tuple and self.peek().kind == .TokRightParen then
+        let _ = self.advance()
+      else
+        ok_tuple = false
+    if ok_tuple and self.peek().kind == .TokRightFatArrow then
+      let _ = self.advance()
+      let body = case self.parse_type(mut diags)? of
+        .Some(b) -> b
+        .None    -> return .None
+      let res = body
+      let ci = constraints.len()
+      while ci > 0
+        ci -= 1
+        let c = constraints[ci]
+        let span = Span.merge(lp.span, self.arena.types[res.raw.to_u64()].span)
+        res = self.arena.alloc_type(CstType { kind = .TyConstrained { constraint = c, body = res }, span })?
+      return .Some(res)
+    self.rollback(cp, mut diags)
+  -- Type operator / application head followed by optional `->` or `=>`
+  let lhs = case self.parse_type_op(mut diags)? of
+    .Some(ty) -> ty
+    .None     -> return .None
+  if self.peek().kind == .TokRightArrow then
+    let _ = self.advance()
+    let cod = case self.parse_type(mut diags)? of
+      .Some(c) -> c
+      .None    -> return .None
+    let span = Span.merge(self.arena.types[lhs.raw.to_u64()].span, self.arena.types[cod.raw.to_u64()].span)
+    return .Some(self.arena.alloc_type(CstType { kind = .TyArrow { dom = lhs, cod }, span })?)
+  if self.peek().kind == .TokRightFatArrow then
+    let _ = self.advance()
+    let body = case self.parse_type(mut diags)? of
+      .Some(b) -> b
+      .None    -> return .None
+    let span = Span.merge(self.arena.types[lhs.raw.to_u64()].span, self.arena.types[body.raw.to_u64()].span)
+    return .Some(self.arena.alloc_type(CstType { kind = .TyConstrained { constraint = lhs, body }, span })?)
+  .Some(lhs)
+
+-- =============================================================================
+-- Binders / Patterns (Full 0.15.17 Grammar incl. as-patterns, ops, records)
+-- =============================================================================
+
+def Parser.parse_binder_atom(mut self : Parser, mut diags : DiagBag) -> Option CstBinderId
+  fails InternalError =
+  let t = self.peek()
+  if not self.enter_depth(t.span, mut diags) then return .None
+  defer self.leave_depth()
+  if t.kind == .TokUnderscore then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindWildcard, span = t.span })?)
+  if t.kind == .TokString then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindString(t.ps_str_id()), span = t.span })?)
+  if t.kind == .TokChar then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindChar(t.payload), span = t.span })?)
+  if t.kind == .TokInt then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindInt { neg = false, int_idx = t.payload }, span = t.span })?)
+  if t.kind == .TokNumber then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindNumber { neg = false, float_idx = t.payload }, span = t.span })?)
+  -- Negative numeric literal binder (`-2147483648`, `-1.5`)
+  if self.is_minus(t) then
+    let next = self.peek_at(1)
+    if next.kind == .TokInt then
+      let m = self.advance()
+      let it = self.advance()
+      return .Some(self.arena.alloc_binder(CstBinder {
+        kind = .BindInt { neg = true, int_idx = it.payload },
+        span = Span.merge(m.span, it.span)
+      })?)
+    if next.kind == .TokNumber then
+      let m = self.advance()
+      let ft = self.advance()
+      return .Some(self.arena.alloc_binder(CstBinder {
+        kind = .BindNumber { neg = true, float_idx = ft.payload },
+        span = Span.merge(m.span, ft.span)
+      })?)
+  -- `true` / `false`
+  if self.is_kw(KW_TRUE) then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindBool(true), span = t.span })?)
+  if self.is_kw(KW_FALSE) then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindBool(false), span = t.span })?)
+  -- Lowercase variable or `x@pat` as-pattern
+  if t.kind == .TokLowerName and not t.is_qualified() and not self.is_reserved_expr_kw(t.sym_id()) then
+    let _ = self.advance()
+    if self.peek().kind == .TokAt then
+      let _ = self.advance()
+      let inner = case self.parse_binder_atom(mut diags)? of
+        .Some(b) -> b
+        .None ->
+          self.err(self.peek().span, "Expected pattern after '@' in as-pattern", mut diags)
+          return .None
+      let span = Span.merge(t.span, self.arena.binders[inner.raw.to_u64()].span)
+      return .Some(self.arena.alloc_binder(CstBinder { kind = .BindNamed { name = t.sym_id(), binder = inner }, span })?)
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindVar(t.sym_id()), span = t.span })?)
+  -- Nullary constructor atom (arguments parsed in `parse_binder_app`)
+  if t.kind == .TokUpperName then
+    let _ = self.advance()
+    let nm = self.tok_to_cst_name(t)
+    return .Some(self.arena.alloc_binder(CstBinder {
+      kind = .BindCon { name = nm, args = SliceRange.empty() },
+      span = t.span
+    })?)
+  -- Array pattern `[p1, p2]`
+  if t.kind == .TokLeftSquare then
+    let ls = self.advance()
+    let mark = self.arena.ids.mark()?
+    if self.peek().kind != .TokRightSquare then
+      loop
+        case self.parse_binder(mut diags)? of
+          .Some(b) -> self.arena.ids.push(b.raw)
+          .None ->
+            self.arena.ids.abort(mark)
+            return .None
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+    let rs = case self.expect(.TokRightSquare, mut diags) of
+      .Some(r) -> r
+      .None ->
+        self.arena.ids.abort(mark)
+        return .None
+    let elems = self.arena.ids.commit(mark)?
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindArray(elems), span = Span.merge(ls.span, rs.span) })?)
+  -- Record pattern `{ a, b: p, "c": q }`
+  if t.kind == .TokLeftBrace then
+    let lb = self.advance()
+    let mark = self.arena.ids.mark()?
+    if self.peek().kind != .TokRightBrace then
+      loop
+        let (lbl, lspan) = case self.parse_label(mut diags) of
+          .Some(p) -> p
+          .None ->
+            self.arena.ids.abort(mark)
+            return .None
+        if self.peek().kind == .TokColon then
+          let _ = self.advance()
+          let pb = case self.parse_binder(mut diags)? of
+            .Some(b) -> b
+            .None ->
+              self.arena.ids.abort(mark)
+              return .None
+          let ispan = Span.merge(lspan, self.arena.binders[pb.raw.to_u64()].span)
+          let rid = checked_u32(self.arena.rec_items.len(), "parse_binder rec field")?
+          self.arena.rec_items.push(CstRecItem { kind = .RecField { label = lbl, value_id = pb.raw }, span = ispan })
+          self.arena.ids.push(rid)
+        else
+          case lbl of
+            .LabelIdent(sym) ->
+              let rid = checked_u32(self.arena.rec_items.len(), "parse_binder rec pun")?
+              self.arena.rec_items.push(CstRecItem { kind = .RecPun(sym), span = lspan })
+              self.arena.ids.push(rid)
+            .LabelString(_) ->
+              self.arena.ids.abort(mark)
+              self.err(lspan, "String record label requires ': pattern' in record pattern", mut diags)
+              return .None
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+    let rb = case self.expect(.TokRightBrace, mut diags) of
+      .Some(r) -> r
+      .None ->
+        self.arena.ids.abort(mark)
+        return .None
+    let items = self.arena.ids.commit(mark)?
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindRecord(items), span = Span.merge(lb.span, rb.span) })?)
+  -- Parenthesized pattern `(p)`
+  if t.kind == .TokLeftParen then
+    let lp = self.advance()
+    let inner = case self.parse_binder(mut diags)? of
+      .Some(b) -> b
+      .None    -> return .None
+    let rp = case self.expect(.TokRightParen, mut diags) of
+      .Some(r) -> r
+      .None    -> return .None
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindParens(inner), span = Span.merge(lp.span, rp.span) })?)
+  .None
+
+def Parser.parse_binder_app(mut self : Parser, mut diags : DiagBag) -> Option CstBinderId
+  fails InternalError =
+  let t = self.peek()
+  if t.kind == .TokUpperName then
+    let _ = self.advance()
+    let nm = self.tok_to_cst_name(t)
+    let mark = self.arena.ids.mark()?
+    let end_span = t.span
+    loop
+      let cp = self.checkpoint(diags)?
+      case self.parse_binder_atom(mut diags)? of
+        .Some(arg) ->
+          end_span = self.arena.binders[arg.raw.to_u64()].span
+          self.arena.ids.push(arg.raw)
+        .None ->
+          self.rollback(cp, mut diags)
+          break
+    let args = self.arena.ids.commit(mark)?
+    return .Some(self.arena.alloc_binder(CstBinder {
+      kind = .BindCon { name = nm, args },
+      span = Span.merge(t.span, end_span)
+    })?)
+  self.parse_binder_atom(mut diags)?
+
+def Parser.parse_binder_op(mut self : Parser, mut diags : DiagBag) -> Option CstBinderId
+  fails InternalError =
+  let lhs = case self.parse_binder_app(mut diags)? of
+    .Some(b) -> b
+    .None    -> return .None
+  loop
+    let t = self.peek()
+    if t.kind == .TokOperator or t.kind == .TokColon then
+      let op_tok = self.advance()
+      let op_name = self.tok_to_cst_name(op_tok)
+      let rhs = case self.parse_binder_app(mut diags)? of
+        .Some(r) -> r
+        .None ->
+          self.err(self.peek().span, "Expected pattern after operator", mut diags)
+          return .None
+      let span = Span.merge(self.arena.binders[lhs.raw.to_u64()].span, self.arena.binders[rhs.raw.to_u64()].span)
+      lhs = self.arena.alloc_binder(CstBinder { kind = .BindOp { lhs, op = op_name, rhs }, span })?
+    else break
+  .Some(lhs)
+
+def Parser.parse_binder(mut self : Parser, mut diags : DiagBag) -> Option CstBinderId
+  fails InternalError =
+  let t = self.peek()
+  if not self.enter_depth(t.span, mut diags) then return .None
+  defer self.leave_depth()
+  let b = case self.parse_binder_op(mut diags)? of
+    .Some(x) -> x
+    .None    -> return .None
+  if self.peek().kind == .TokDoubleColon then
+    let _ = self.advance()
+    let ty = case self.parse_type(mut diags)? of
+      .Some(ty_id) -> ty_id
+      .None        -> return .None
+    let span = Span.merge(self.arena.binders[b.raw.to_u64()].span, self.arena.types[ty.raw.to_u64()].span)
+    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindTyped { binder = b, ty }, span })?)
+  .Some(b)
+
+-- =============================================================================
+-- Expressions, Guards, Let/Where, Case, Do/Ado, Record Updates & VTAs
+-- =============================================================================
+
+--- Parse record update block `{ a = e, b { c = e2 } }` (requires >= 1 update item).
+def Parser.parse_rec_update_block(mut self : Parser, mut diags : DiagBag) -> Option (SliceRange, Span)
+  fails InternalError =
+  let lb = self.peek()
+  if lb.kind != .TokLeftBrace then return .None
+  if not self.enter_depth(lb.span, mut diags) then return .None
+  defer self.leave_depth()
+  let _ = self.advance()
+  if self.peek().kind == .TokRightBrace then return .None
+  let mark = self.arena.ids.mark()?
+  loop
+    let (lbl, lspan) = case self.parse_label(mut diags) of
+      .Some(p) -> p
+      .None ->
+        self.arena.ids.abort(mark)
+        return .None
+    if self.peek().kind == .TokEquals then
+      let _ = self.advance()
+      let rhs = case self.parse_expr(mut diags)? of
+        .Some(e) -> e
+        .None ->
+          self.arena.ids.abort(mark)
+          return .None
+      let uspan = Span.merge(lspan, self.arena.exprs[rhs.raw.to_u64()].span)
+      let uid = checked_u32(self.arena.rec_updates.len(), "parse_rec_update leaf")?
+      self.arena.rec_updates.push(CstRecUpdate { kind = .RecUpdateLeaf { label = lbl, expr = rhs }, span = uspan })
+      self.arena.ids.push(uid)
+    else if self.peek().kind == .TokLeftBrace then
+      case self.parse_rec_update_block(mut diags)? of
+        .Some((nested, nspan)) ->
+          let uspan = Span.merge(lspan, nspan)
+          let uid = checked_u32(self.arena.rec_updates.len(), "parse_rec_update nested")?
+          self.arena.rec_updates.push(CstRecUpdate { kind = .RecUpdateNested { label = lbl, updates = nested }, span = uspan })
+          self.arena.ids.push(uid)
+        .None ->
+          self.arena.ids.abort(mark)
+          return .None
+    else
+      self.arena.ids.abort(mark)
+      return .None
+    if self.peek().kind == .TokComma then
+      let _ = self.advance()
+    else break
+  let rb = case self.expect(.TokRightBrace, mut diags) of
+    .Some(r) -> r
+    .None ->
+      self.arena.ids.abort(mark)
+      return .None
+  let updates = self.arena.ids.commit(mark)?
+  .Some((updates, Span.merge(lb.span, rb.span)))
+
+--- Parse a single guard (`p <- e` via transactional lookahead, falling back to boolean `e`).
+def Parser.parse_guard(mut self : Parser, mut diags : DiagBag) -> Option CstGuardId
+  fails InternalError =
+  -- Unbounded-lookahead: try `binder <- expr`, rollback completely if `<-` does not follow!
+  let cp = self.checkpoint(diags)?
+  case self.parse_binder(mut diags)? of
+    .Some(b) ->
+      if self.peek().kind == .TokLeftArrow then
+        let _ = self.advance()
+        let e = case self.parse_expr(mut diags)? of
+          .Some(ex) -> ex
+          .None     -> return .None
+        let span = Span.merge(self.arena.binders[b.raw.to_u64()].span, self.arena.exprs[e.raw.to_u64()].span)
+        let gid = checked_u32(self.arena.guards.len(), "parse_guard pat")?
+        self.arena.guards.push(CstGuard { kind = .GuardPattern { binder = b, expr = e }, span })
+        return .Some(CstGuardId(gid))
+      self.rollback(cp, mut diags)
+    .None ->
+      self.rollback(cp, mut diags)
+  let e = case self.parse_expr(mut diags)? of
+    .Some(ex) -> ex
+    .None     -> return .None
+  let span = self.arena.exprs[e.raw.to_u64()].span
+  let gid = checked_u32(self.arena.guards.len(), "parse_guard expr")?
+  self.arena.guards.push(CstGuard { kind = .GuardExpr(e), span })
+  .Some(CstGuardId(gid))
+
+--- Parse `= expr` / `-> expr` OR one or more guarded branches `| g1, g2 (=|->) expr`.
+def Parser.parse_guarded(
+  mut self : Parser,
+  sep_kind : TokenKind,
+  mut diags : DiagBag
+) -> Option CstGuarded
+  fails InternalError =
+  if self.peek().kind == sep_kind then
+    let _ = self.advance()
+    let rhs = case self.parse_expr(mut diags)? of
+      .Some(e) -> e
+      .None    -> return .None
+    return .Some(.Unguarded(rhs))
+  if self.peek().kind == .TokPipe then
+    let mark = self.arena.ids.mark()?
+    while self.peek().kind == .TokPipe
+      let pipe_tok = self.advance()
+      let gmark = self.arena.ids.mark()?
+      loop
+        case self.parse_guard(mut diags)? of
+          .Some(gid) -> self.arena.ids.push(gid.raw)
+          .None ->
+            self.arena.ids.abort(gmark)
+            self.arena.ids.abort(mark)
+            return .None
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+      let guards = self.arena.ids.commit(gmark)?
+      if self.expect(sep_kind, mut diags) is .None then
+        self.arena.ids.abort(mark)
+        return .None
+      let rhs = case self.parse_expr(mut diags)? of
+        .Some(e) -> e
+        .None ->
+          self.arena.ids.abort(mark)
+          return .None
+      let bspan = Span.merge(pipe_tok.span, self.arena.exprs[rhs.raw.to_u64()].span)
+      let bid = checked_u32(self.arena.guarded_branches.len(), "parse_guarded branch")?
+      self.arena.guarded_branches.push(CstGuardedBranch { guards, rhs, span = bspan })
+      self.arena.ids.push(bid)
+    let branches = self.arena.ids.commit(mark)?
+    return .Some(.Guarded(branches))
+  self.err(self.peek().span, "Expected ${token_kind_desc(sep_kind)} or '|'", mut diags)
+  .None
+
+--- Parse a single `let`/`where` binding (`x :: T`, `f p1 p2 = e`, or `pat = e`).
+def Parser.parse_let_binding(mut self : Parser, mut diags : DiagBag) -> Option CstLetBindId
+  fails InternalError =
+  let t = self.peek()
+  -- 1. Type signature `name :: Type`
+  if t.kind == .TokLowerName and not t.is_qualified() and not self.is_reserved_expr_kw(t.sym_id()) and self.peek_at(1).kind == .TokDoubleColon then
+    let name_tok = self.advance()
+    let _ = self.advance()
+    let ty = case self.parse_type(mut diags)? of
+      .Some(ty_id) -> ty_id
+      .None        -> return .None
+    let span = Span.merge(name_tok.span, self.arena.types[ty.raw.to_u64()].span)
+    let id = checked_u32(self.arena.let_binds.len(), "parse_let_binding sig")?
+    self.arena.let_binds.push(CstLetBind { kind = .LetSig { name = name_tok.sym_id(), ty }, span })
+    return .Some(CstLetBindId(id))
+  -- 2. Try function/value binding `name binder* (= | |) ...` (rollback if e.g. `x@pat = ...` or `x : xs = ...`)
+  if t.kind == .TokLowerName and not t.is_qualified() and not self.is_reserved_expr_kw(t.sym_id()) then
+    let cp = self.checkpoint(diags)?
+    let name_tok = self.advance()
+    let bmark = self.arena.ids.mark()?
+    let ok_val = true
+    while self.peek().kind != .TokEquals and self.peek().kind != .TokPipe
+      case self.parse_binder_atom(mut diags)? of
+        .Some(b) -> self.arena.ids.push(b.raw)
+        .None ->
+          ok_val = false
+          break
+    if ok_val and (self.peek().kind == .TokEquals or self.peek().kind == .TokPipe) then
+      let binders = self.arena.ids.commit(bmark)?
+      let guarded = case self.parse_guarded(.TokEquals, mut diags)? of
+        .Some(g) -> g
+        .None    -> return .None
+      let where_binds = self.parse_optional_where(mut diags)?
+      let end_span = self.guarded_end_span(guarded, name_tok.span)
+      let id = checked_u32(self.arena.let_binds.len(), "parse_let_binding val")?
+      self.arena.let_binds.push(CstLetBind {
+        kind = .LetValue { name = name_tok.sym_id(), binders, guarded, where_binds },
+        span = Span.merge(name_tok.span, end_span)
+      })
+      return .Some(CstLetBindId(id))
+    self.arena.ids.abort(bmark)
+    self.rollback(cp, mut diags)
+  -- 3. Pattern binding `pat (= | |) ...`
+  let pat = case self.parse_binder(mut diags)? of
+    .Some(b) -> b
+    .None ->
+      self.err(self.peek().span, "Expected binding in let/where block", mut diags)
+      return .None
+  let guarded = case self.parse_guarded(.TokEquals, mut diags)? of
+    .Some(g) -> g
+    .None    -> return .None
+  let where_binds = self.parse_optional_where(mut diags)?
+  let pspan = self.arena.binders[pat.raw.to_u64()].span
+  let end_span = self.guarded_end_span(guarded, pspan)
+  let id = checked_u32(self.arena.let_binds.len(), "parse_let_binding pat")?
+  self.arena.let_binds.push(CstLetBind {
+    kind = .LetPattern { binder = pat, guarded, where_binds },
+    span = Span.merge(pspan, end_span)
+  })
+  .Some(CstLetBindId(id))
+
+def Parser.guarded_end_span(self : Parser, guarded : CstGuarded, fallback : Span) -> Span =
+  case guarded of
+    .Unguarded(eid) -> self.arena.exprs[eid.raw.to_u64()].span
+    .Guarded(range) ->
+      if range.len == 0u32 then fallback
+      else
+        let last_id = self.arena.ids.slice_view(range)[(range.len - 1u32).to_u64()]
+        self.arena.guarded_branches[last_id.to_u64()].span
+
+def Parser.parse_let_block(mut self : Parser, mut diags : DiagBag) -> Option SliceRange
+  fails InternalError =
+  if self.expect(.TokLayoutStart, mut diags) is .None then return .None
+  let mark = self.arena.ids.mark()?
+  while self.peek().kind != .TokLayoutEnd and self.peek().kind != .TokEof
+    while self.peek().kind == .TokLayoutSep
+      let _ = self.advance()
+    if self.peek().kind == .TokLayoutEnd or self.peek().kind == .TokEof then break
+    case self.parse_let_binding(mut diags)? of
+      .Some(bid) -> self.arena.ids.push(bid.raw)
+      .None ->
+        self.arena.ids.abort(mark)
+        return .None
+    if self.peek().kind == .TokLayoutSep then
+      let _ = self.advance()
+  if self.peek().kind == .TokLayoutEnd then
+    let _ = self.advance()
+  .Some(self.arena.ids.commit(mark)?)
+
+def Parser.parse_optional_where(mut self : Parser, mut diags : DiagBag) -> SliceRange
+  fails InternalError =
+  if not self.is_kw(KW_WHERE) then return SliceRange.empty()
+  let _ = self.advance()
+  case self.parse_let_block(mut diags)? of
+    .Some(r) -> r
+    .None    -> SliceRange.empty()
+
+--- Parse `do` / `M.do` / `ado` / `M.ado` statement block with transactional binder-vs-expr lookahead.
+def Parser.parse_do_stmts(mut self : Parser, mut diags : DiagBag) -> Option SliceRange
+  fails InternalError =
+  if self.expect(.TokLayoutStart, mut diags) is .None then return .None
+  let mark = self.arena.ids.mark()?
+  while self.peek().kind != .TokLayoutEnd and self.peek().kind != .TokEof
+    while self.peek().kind == .TokLayoutSep
+      let _ = self.advance()
+    if self.peek().kind == .TokLayoutEnd or self.peek().kind == .TokEof then break
+    if self.is_kw(KW_LET) then
+      let let_tok = self.advance()
+      let binds = case self.parse_let_block(mut diags)? of
+        .Some(b) -> b
+        .None ->
+          self.arena.ids.abort(mark)
+          return .None
+      let sid = checked_u32(self.arena.do_stmts.len(), "parse_do_stmts let")?
+      self.arena.do_stmts.push(CstDoStmt { kind = .DoLet(binds), span = let_tok.span })
+      self.arena.ids.push(sid)
+    else
+      -- Transactional lookahead: try `binder <- expr`; rollback completely if no `<-`.
+      let cp = self.checkpoint(diags)?
+      let matched_bind = false
+      case self.parse_binder(mut diags)? of
+        .Some(b) ->
+          if self.peek().kind == .TokLeftArrow then
+            let _ = self.advance()
+            let rhs = case self.parse_expr(mut diags)? of
+              .Some(e) -> e
+              .None ->
+                self.arena.ids.abort(mark)
+                return .None
+            let span = Span.merge(self.arena.binders[b.raw.to_u64()].span, self.arena.exprs[rhs.raw.to_u64()].span)
+            let sid = checked_u32(self.arena.do_stmts.len(), "parse_do_stmts bind")?
+            self.arena.do_stmts.push(CstDoStmt { kind = .DoBind { binder = b, expr = rhs }, span })
+            self.arena.ids.push(sid)
+            matched_bind = true
+          else
+            self.rollback(cp, mut diags)
+        .None ->
+          self.rollback(cp, mut diags)
+      if not matched_bind then
+        let e = case self.parse_expr(mut diags)? of
+          .Some(ex) -> ex
+          .None ->
+            self.arena.ids.abort(mark)
+            return .None
+        let span = self.arena.exprs[e.raw.to_u64()].span
+        let sid = checked_u32(self.arena.do_stmts.len(), "parse_do_stmts discard")?
+        self.arena.do_stmts.push(CstDoStmt { kind = .DoDiscard(e), span })
+        self.arena.ids.push(sid)
+    if self.peek().kind == .TokLayoutSep then
+      let _ = self.advance()
+  if self.peek().kind == .TokLayoutEnd then
+    let _ = self.advance()
+  .Some(self.arena.ids.commit(mark)?)
+
+--- Parse an expression atom.
+def Parser.parse_expr_atom(mut self : Parser, mut diags : DiagBag) -> Option CstExprId
+  fails InternalError =
+  let t = self.peek()
+  if not self.enter_depth(t.span, mut diags) then return .None
+  defer self.leave_depth()
+  if t.kind == .TokUnderscore then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprSection, span = t.span })?)
+  if t.kind == .TokHole then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprHole(t.sym_id()), span = t.span })?)
+  if t.kind == .TokInt then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprInt { neg = false, int_idx = t.payload }, span = t.span })?)
+  if t.kind == .TokNumber then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprNumber { neg = false, float_idx = t.payload }, span = t.span })?)
+  if t.kind == .TokString then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprString(t.ps_str_id()), span = t.span })?)
+  if t.kind == .TokChar then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprChar(t.payload), span = t.span })?)
+  if t.kind == .TokSymbolName then
+    let _ = self.advance()
+    let nm = self.tok_to_cst_name(t)
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprOpName(nm), span = t.span })?)
+  if t.kind == .TokUpperName then
+    let _ = self.advance()
+    let nm = self.tok_to_cst_name(t)
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprCon(nm), span = t.span })?)
+  if self.is_kw(KW_TRUE) then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprBool(true), span = t.span })?)
+  if self.is_kw(KW_FALSE) then
+    let _ = self.advance()
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprBool(false), span = t.span })?)
+  -- Qualified `M.do` or plain `do`
+  if t.kind == .TokQualDo or self.is_kw(KW_DO) then
+    let dtok = self.advance()
+    let qual = if dtok.is_qualified() then self.quals[dtok.payload.to_u64()].qualifier else INVALID_SYM_ID
+    let stmts = case self.parse_do_stmts(mut diags)? of
+      .Some(s) -> s
+      .None    -> return .None
+    let end_span = if stmts.len > 0u32 then
+      let last_sid = self.arena.ids.slice_view(stmts)[(stmts.len - 1u32).to_u64()]
+      self.arena.do_stmts[last_sid.to_u64()].span
+    else dtok.span
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprDo { qual, stmts }, span = Span.merge(dtok.span, end_span) })?)
+  -- Qualified `M.ado` or plain `ado`
+  if t.kind == .TokQualAdo or self.is_kw(KW_ADO) then
+    let atok = self.advance()
+    let qual = if atok.is_qualified() then self.quals[atok.payload.to_u64()].qualifier else INVALID_SYM_ID
+    let stmts = case self.parse_do_stmts(mut diags)? of
+      .Some(s) -> s
+      .None    -> return .None
+    if self.expect_kw(KW_IN, "in", mut diags) is .None then return .None
+    let res = case self.parse_expr(mut diags)? of
+      .Some(e) -> e
+      .None    -> return .None
+    let span = Span.merge(atok.span, self.arena.exprs[res.raw.to_u64()].span)
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprAdo { qual, stmts, result = res }, span })?)
+  -- Lambda `\p1 p2 -> body`
+  if t.kind == .TokBackslash then
+    let bs = self.advance()
+    let mark = self.arena.ids.mark()?
+    while self.peek().kind != .TokRightArrow and self.peek().kind != .TokEof
+      case self.parse_binder_atom(mut diags)? of
+        .Some(b) -> self.arena.ids.push(b.raw)
+        .None ->
+          self.arena.ids.abort(mark)
+          self.err(self.peek().span, "Expected binder in lambda expression", mut diags)
+          return .None
+    if self.expect(.TokRightArrow, mut diags) is .None then
+      self.arena.ids.abort(mark)
+      return .None
+    let binders = self.arena.ids.commit(mark)?
+    let body = case self.parse_expr(mut diags)? of
+      .Some(e) -> e
+      .None    -> return .None
+    let span = Span.merge(bs.span, self.arena.exprs[body.raw.to_u64()].span)
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprLambda { binders, body }, span })?)
+  -- `if c then t else e`
+  if self.is_kw(KW_IF) then
+    let if_tok = self.advance()
+    let cond = case self.parse_expr(mut diags)? of
+      .Some(e) -> e
+      .None    -> return .None
+    if self.expect_kw(KW_THEN, "then", mut diags) is .None then return .None
+    let then_e = case self.parse_expr(mut diags)? of
+      .Some(e) -> e
+      .None    -> return .None
+    if self.expect_kw(KW_ELSE, "else", mut diags) is .None then return .None
+    let else_e = case self.parse_expr(mut diags)? of
+      .Some(e) -> e
+      .None    -> return .None
+    let span = Span.merge(if_tok.span, self.arena.exprs[else_e.raw.to_u64()].span)
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprIf { cond, then_e, else_e }, span })?)
+  -- `let ... in body`
+  if self.is_kw(KW_LET) then
+    let let_tok = self.advance()
+    let binds = case self.parse_let_block(mut diags)? of
+      .Some(b) -> b
+      .None    -> return .None
+    if self.expect_kw(KW_IN, "in", mut diags) is .None then return .None
+    let body = case self.parse_expr(mut diags)? of
+      .Some(e) -> e
+      .None    -> return .None
+    let span = Span.merge(let_tok.span, self.arena.exprs[body.raw.to_u64()].span)
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprLet { binds, body }, span })?)
+  -- Multi-scrutinee `case e1, e2 of ...`
+  if self.is_kw(KW_CASE) then
+    let case_tok = self.advance()
+    let smark = self.arena.ids.mark()?
+    loop
+      case self.parse_expr(mut diags)? of
+        .Some(sc) -> self.arena.ids.push(sc.raw)
+        .None ->
+          self.arena.ids.abort(smark)
+          return .None
+      if self.peek().kind == .TokComma then
+        let _ = self.advance()
+      else break
+    let scrutinees = self.arena.ids.commit(smark)?
+    if self.expect_kw(KW_OF, "of", mut diags) is .None then return .None
+    if self.expect(.TokLayoutStart, mut diags) is .None then return .None
+    let bmark = self.arena.ids.mark()?
+    let end_span = case_tok.span
+    while self.peek().kind != .TokLayoutEnd and self.peek().kind != .TokEof
+      while self.peek().kind == .TokLayoutSep
+        let _ = self.advance()
+      if self.peek().kind == .TokLayoutEnd or self.peek().kind == .TokEof then break
+      let pmark = self.arena.ids.mark()?
+      let first_b_span = self.peek().span
+      loop
+        case self.parse_binder(mut diags)? of
+          .Some(b) -> self.arena.ids.push(b.raw)
+          .None ->
+            self.arena.ids.abort(pmark)
+            self.arena.ids.abort(bmark)
+            self.err(self.peek().span, "Expected pattern in case branch", mut diags)
+            return .None
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+      let binders = self.arena.ids.commit(pmark)?
+      let guarded = case self.parse_guarded(.TokRightArrow, mut diags)? of
+        .Some(g) -> g
+        .None ->
+          self.arena.ids.abort(bmark)
+          return .None
+      let br_end = self.guarded_end_span(guarded, first_b_span)
+      end_span = br_end
+      let cbid = checked_u32(self.arena.case_branches.len(), "parse_expr case branch")?
+      self.arena.case_branches.push(CstCaseBranch { binders, guarded, span = Span.merge(first_b_span, br_end) })
+      self.arena.ids.push(cbid)
+      if self.peek().kind == .TokLayoutSep then
+        let _ = self.advance()
+    if self.peek().kind == .TokLayoutEnd then
+      let _ = self.advance()
+    let branches = self.arena.ids.commit(bmark)?
+    return .Some(self.arena.alloc_expr(CstExpr {
+      kind = .ExprCase { scrutinees, branches },
+      span = Span.merge(case_tok.span, end_span)
+    })?)
+  -- Identifier variable (qualified `M.x` or unqualified non-keyword `x`)
+  if t.kind == .TokLowerName and (t.is_qualified() or not self.is_reserved_expr_kw(t.sym_id())) then
+    let _ = self.advance()
+    let nm = self.tok_to_cst_name(t)
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprVar(nm), span = t.span })?)
+  -- Array literal `[e1, e2]`
+  if t.kind == .TokLeftSquare then
+    let ls = self.advance()
+    let mark = self.arena.ids.mark()?
+    if self.peek().kind != .TokRightSquare then
+      loop
+        case self.parse_expr(mut diags)? of
+          .Some(e) -> self.arena.ids.push(e.raw)
+          .None ->
+            self.arena.ids.abort(mark)
+            return .None
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+    let rs = case self.expect(.TokRightSquare, mut diags) of
+      .Some(r) -> r
+      .None ->
+        self.arena.ids.abort(mark)
+        return .None
+    let elems = self.arena.ids.commit(mark)?
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprArray(elems), span = Span.merge(ls.span, rs.span) })?)
+  -- Record literal `{ a, b: 1, "c": 2 }` or `{}`
+  if t.kind == .TokLeftBrace then
+    let lb = self.advance()
+    let mark = self.arena.ids.mark()?
+    if self.peek().kind != .TokRightBrace then
+      loop
+        let (lbl, lspan) = case self.parse_label(mut diags) of
+          .Some(p) -> p
+          .None ->
+            self.arena.ids.abort(mark)
+            return .None
+        if self.peek().kind == .TokColon then
+          let _ = self.advance()
+          let ve = case self.parse_expr(mut diags)? of
+            .Some(e) -> e
+            .None ->
+              self.arena.ids.abort(mark)
+              return .None
+          let ispan = Span.merge(lspan, self.arena.exprs[ve.raw.to_u64()].span)
+          let rid = checked_u32(self.arena.rec_items.len(), "parse_expr rec field")?
+          self.arena.rec_items.push(CstRecItem { kind = .RecField { label = lbl, value_id = ve.raw }, span = ispan })
+          self.arena.ids.push(rid)
+        else
+          case lbl of
+            .LabelIdent(sym) ->
+              let rid = checked_u32(self.arena.rec_items.len(), "parse_expr rec pun")?
+              self.arena.rec_items.push(CstRecItem { kind = .RecPun(sym), span = lspan })
+              self.arena.ids.push(rid)
+            .LabelString(_) ->
+              self.arena.ids.abort(mark)
+              self.err(lspan, "String record label requires ': expr' in record literal", mut diags)
+              return .None
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+    let rb = case self.expect(.TokRightBrace, mut diags) of
+      .Some(r) -> r
+      .None ->
+        self.arena.ids.abort(mark)
+        return .None
+    let items = self.arena.ids.commit(mark)?
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprRecord(items), span = Span.merge(lb.span, rb.span) })?)
+  -- Parenthesized expression `(e)` OR operator-as-value `(+)` / `(:)`
+  if t.kind == .TokLeftParen then
+    let lp = self.advance()
+    let p0 = self.peek()
+    let p1 = self.peek_at(1)
+    if (p0.kind == .TokOperator or p0.kind == .TokColon) and not p0.is_qualified() and p1.kind == .TokRightParen then
+      let _ = self.advance()
+      let rp = self.advance()
+      let nm = CstName { qualifier = INVALID_SYM_ID, name = p0.sym_id(), span = Span.merge(lp.span, rp.span) }
+      return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprOpName(nm), span = nm.span })?)
+    let inner = case self.parse_expr(mut diags)? of
+      .Some(e) -> e
+      .None    -> return .None
+    let rp = case self.expect(.TokRightParen, mut diags) of
+      .Some(r) -> r
+      .None    -> return .None
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprParens(inner), span = Span.merge(lp.span, rp.span) })?)
+  .None
+
+--- Parse postfix record access (`e.a.b`, `_.foo.bar`) and transactional nested record updates (`e { a { b = 1 } }`).
+def Parser.parse_expr_postfix(mut self : Parser, mut diags : DiagBag) -> Option CstExprId
+  fails InternalError =
+  let base = case self.parse_expr_atom(mut diags)? of
+    .Some(e) -> e
+    .None    -> return .None
+  loop
+    -- Record field access chain `.a.b`
+    if self.peek().kind == .TokDot then
+      let lmark = self.arena.ids.mark()?
+      let end_span = self.arena.exprs[base.raw.to_u64()].span
+      while self.peek().kind == .TokDot
+        let _ = self.advance()
+        let (lbl, lspan) = case self.parse_label(mut diags) of
+          .Some(p) -> p
+          .None ->
+            self.arena.ids.abort(lmark)
+            return .None
+        end_span = lspan
+        let lid = checked_u32(self.arena.labels.len(), "parse_expr_postfix label")?
+        self.arena.labels.push(lbl)
+        self.arena.ids.push(lid)
+      let labels = self.arena.ids.commit(lmark)?
+      let span = Span.merge(self.arena.exprs[base.raw.to_u64()].span, end_span)
+      base = self.arena.alloc_expr(CstExpr { kind = .ExprRecordAccess { expr = base, labels }, span })?
+      continue
+    -- Speculative record update `{ a = 1, b { c = 2 } }`; rollback cleanly if it's a record literal arg!
+    if self.peek().kind == .TokLeftBrace then
+      let cp = self.checkpoint(diags)?
+      case self.parse_rec_update_block(mut diags)? of
+        .Some((updates, uspan)) ->
+          let span = Span.merge(self.arena.exprs[base.raw.to_u64()].span, uspan)
+          base = self.arena.alloc_expr(CstExpr { kind = .ExprRecordUpdate { expr = base, updates }, span })?
+          continue
+        .None ->
+          self.rollback(cp, mut diags)
+          break
+    break
+  .Some(base)
+
+--- Parse function application and Visible Type Applications (`f @Int @_ a b`).
+def Parser.parse_expr_app(mut self : Parser, mut diags : DiagBag) -> Option CstExprId
+  fails InternalError =
+  let head = case self.parse_expr_postfix(mut diags)? of
+    .Some(e) -> e
+    .None    -> return .None
+  loop
+    if self.peek().kind == .TokAt then
+      let _ = self.advance()
+      let ty = case self.parse_type_atom(mut diags)? of
+        .Some(ty_id) -> ty_id
+        .None ->
+          self.err(self.peek().span, "Expected type atom after '@' in visible type application", mut diags)
+          return .None
+      let span = Span.merge(self.arena.exprs[head.raw.to_u64()].span, self.arena.types[ty.raw.to_u64()].span)
+      head = self.arena.alloc_expr(CstExpr { kind = .ExprVisibleTypeApp { fn_expr = head, ty }, span })?
+      continue
+    let cp = self.checkpoint(diags)?
+    case self.parse_expr_postfix(mut diags)? of
+      .Some(arg) ->
+        let span = Span.merge(self.arena.exprs[head.raw.to_u64()].span, self.arena.exprs[arg.raw.to_u64()].span)
+        head = self.arena.alloc_expr(CstExpr { kind = .ExprApp { fn_expr = head, arg }, span })?
+      .None ->
+        self.rollback(cp, mut diags)
+        if self.budget_exceeded then return .None
+        break
+  .Some(head)
+
+--- Parse unary negation (`-2147483648`, `-1.5`, `-x`) or application.
+def Parser.parse_expr_prefix(mut self : Parser, mut diags : DiagBag) -> Option CstExprId
+  fails InternalError =
+  let t = self.peek()
+  if self.is_minus(t) then
+    let minus_tok = self.advance()
+    let next = self.peek()
+    if next.kind == .TokInt then
+      let it = self.advance()
+      return .Some(self.arena.alloc_expr(CstExpr {
+        kind = .ExprInt { neg = true, int_idx = it.payload },
+        span = Span.merge(minus_tok.span, it.span)
+      })?)
+    if next.kind == .TokNumber then
+      let ft = self.advance()
+      return .Some(self.arena.alloc_expr(CstExpr {
+        kind = .ExprNumber { neg = true, float_idx = ft.payload },
+        span = Span.merge(minus_tok.span, ft.span)
+      })?)
+    let inner = case self.parse_expr_prefix(mut diags)? of
+      .Some(e) -> e
+      .None ->
+        self.err(self.peek().span, "Expected expression after unary '-'", mut diags)
+        return .None
+    let span = Span.merge(minus_tok.span, self.arena.exprs[inner.raw.to_u64()].span)
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprNegate(inner), span })?)
+  self.parse_expr_app(mut diags)?
+
+--- Parse infix operators (`+`, `:`, `M.+`) and backtick infix calls (``a `f` b``).
+def Parser.parse_expr_op(mut self : Parser, mut diags : DiagBag) -> Option CstExprId
+  fails InternalError =
+  let lhs = case self.parse_expr_prefix(mut diags)? of
+    .Some(e) -> e
+    .None    -> return .None
+  loop
+    let t = self.peek()
+    if t.kind == .TokOperator or t.kind == .TokColon then
+      let op_tok = self.advance()
+      let op_name = self.tok_to_cst_name(op_tok)
+      let rhs = case self.parse_expr_prefix(mut diags)? of
+        .Some(r) -> r
+        .None ->
+          self.err(self.peek().span, "Expected expression after operator", mut diags)
+          return .None
+      let span = Span.merge(self.arena.exprs[lhs.raw.to_u64()].span, self.arena.exprs[rhs.raw.to_u64()].span)
+      lhs = self.arena.alloc_expr(CstExpr { kind = .ExprOp { lhs, op = op_name, rhs }, span })?
+    else if t.kind == .TokTick then
+      let _ = self.advance()
+      let op_expr = case self.parse_expr_prefix(mut diags)? of
+        .Some(oe) -> oe
+        .None     -> return .None
+      if self.expect(.TokTick, mut diags) is .None then return .None
+      let rhs = case self.parse_expr_prefix(mut diags)? of
+        .Some(r) -> r
+        .None ->
+          self.err(self.peek().span, "Expected expression after backtick infix operator", mut diags)
+          return .None
+      let span = Span.merge(self.arena.exprs[lhs.raw.to_u64()].span, self.arena.exprs[rhs.raw.to_u64()].span)
+      lhs = self.arena.alloc_expr(CstExpr { kind = .ExprInfix { lhs, op_expr, rhs }, span })?
+    else break
+  .Some(lhs)
+
+--- Parse full PureScript `0.15.17` expression including optional `:: Type` annotation.
+def Parser.parse_expr(mut self : Parser, mut diags : DiagBag) -> Option CstExprId
+  fails InternalError =
+  let t = self.peek()
+  if not self.enter_depth(t.span, mut diags) then return .None
+  defer self.leave_depth()
+  let base = case self.parse_expr_op(mut diags)? of
+    .Some(e) -> e
+    .None    -> return .None
+  if self.peek().kind == .TokDoubleColon then
+    let _ = self.advance()
+    let ty = case self.parse_type(mut diags)? of
+      .Some(ty_id) -> ty_id
+      .None        -> return .None
+    let span = Span.merge(self.arena.exprs[base.raw.to_u64()].span, self.arena.types[ty.raw.to_u64()].span)
+    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprTyped { expr = base, ty }, span })?)
+  .Some(base)
+
+-- =============================================================================
+-- Top-Level Declarations (Complete 0.15.17 Grammar)
+-- =============================================================================
+
+--- Parse optional attached `derive (Eq, Ord)` clause(s) on `data` / `newtype`.
+--- Cleanly rejects attached `derive newtype (...)` with an explicit diagnostic!
+def Parser.parse_attached_deriving(mut self : Parser, mut diags : DiagBag) -> (SliceRange, Option Span)
+  fails InternalError =
+  if not self.is_kw(KW_DERIVE) then return (SliceRange.empty(), .None)
+  let mark = self.arena.ids.mark()?
+  let last_span : Option Span = .None
+  while self.is_kw(KW_DERIVE)
+    let drv_tok = self.advance()
+    if self.is_kw(KW_NEWTYPE) then
+      let nt_tok = self.advance()
+      self.err(
+        Span.merge(drv_tok.span, nt_tok.span),
+        "Attached 'derive newtype' is not supported in PureScript 0.15.17; use standalone 'derive newtype instance'",
+        mut diags
+      )
+      -- Recover cleanly by skipping parenthesized list if present.
+      if self.peek().kind == .TokLeftParen then
+        let _ = self.advance()
+        let pdepth : u32 = 1u32
+        while pdepth > 0u32 and self.peek().kind != .TokEof
+          let pt = self.advance()
+          if pt.kind == .TokLeftParen then pdepth += 1u32
+          else if pt.kind == .TokRightParen then pdepth -= 1u32
+        last_span = .Some(nt_tok.span)
+      continue
+    if self.expect(.TokLeftParen, mut diags) is .None then
+      self.arena.ids.abort(mark)
+      return (SliceRange.empty(), last_span)
+    if self.peek().kind != .TokRightParen then
+      loop
+        case self.parse_type(mut diags)? of
+          .Some(cls_ty) -> self.arena.ids.push(cls_ty.raw)
+          .None ->
+            self.arena.ids.abort(mark)
+            return (SliceRange.empty(), last_span)
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+    case self.expect(.TokRightParen, mut diags) of
+      .Some(rp) -> last_span = .Some(rp.span)
+      .None ->
+        self.arena.ids.abort(mark)
+        return (SliceRange.empty(), last_span)
+  let range = self.arena.ids.commit(mark)?
+  (range, last_span)
+
+--- Parse `data T :: K` OR `data T a b = A | B Int derive (Eq, Ord)` OR `data Void`.
+def Parser.parse_decl_data(mut self : Parser, mut diags : DiagBag) -> Option CstDeclId
+  fails InternalError =
+  let kw = self.advance()
+  let nt = self.peek()
+  if nt.kind != .TokUpperName or nt.is_qualified() then
+    self.err(nt.span, "Expected type name after 'data'", mut diags)
+    return .None
+  let _ = self.advance()
+  -- Standalone kind signature `data T :: K`
+  if self.peek().kind == .TokDoubleColon then
+    let _ = self.advance()
+    let kind_ty = case self.parse_type(mut diags)? of
+      .Some(k) -> k
+      .None    -> return .None
+    let span = Span.merge(kw.span, self.arena.types[kind_ty.raw.to_u64()].span)
+    return .Some(self.arena.alloc_decl(CstDecl {
+      kind = .DeclKindSig { kind_for = 0u8, name = nt.sym_id(), kind_ty },
+      span
+    })?)
+  let vmark = self.arena.ids.mark()?
+  let end_span = nt.span
+  loop
+    case self.parse_type_var_binder(false, mut diags)? of
+      .Some(vid) ->
+        end_span = self.arena.type_vars[vid.raw.to_u64()].span
+        self.arena.ids.push(vid.raw)
+      .None -> break
+  let vars = self.arena.ids.commit(vmark)?
+  let ctors = SliceRange.empty()
+  if self.peek().kind == .TokEquals then
+    let _ = self.advance()
+    let cmark = self.arena.ids.mark()?
+    loop
+      let ct = self.peek()
+      if ct.kind != .TokUpperName or ct.is_qualified() then
+        self.arena.ids.abort(cmark)
+        self.err(ct.span, "Expected data constructor name", mut diags)
+        return .None
+      let _ = self.advance()
+      let fmark = self.arena.ids.mark()?
+      let c_end = ct.span
+      loop
+        let cp = self.checkpoint(diags)?
+        if self.is_kw(KW_DERIVE) then break
+        case self.parse_type_atom(mut diags)? of
+          .Some(fty) ->
+            c_end = self.arena.types[fty.raw.to_u64()].span
+            self.arena.ids.push(fty.raw)
+          .None ->
+            self.rollback(cp, mut diags)
+            break
+      let fields = self.arena.ids.commit(fmark)?
+      let cid = checked_u32(self.arena.data_ctors.len(), "parse_decl_data ctor")?
+      self.arena.data_ctors.push(CstDataCtor { name = ct.sym_id(), fields, span = Span.merge(ct.span, c_end) })
+      self.arena.ids.push(cid)
+      end_span = c_end
+      if self.peek().kind == .TokPipe then
+        let _ = self.advance()
+      else break
+    ctors = self.arena.ids.commit(cmark)?
+  let (derivings, dspan) = self.parse_attached_deriving(mut diags)?
+  case dspan of
+    .Some(ds) -> end_span = ds
+    .None     -> ()
+  .Some(self.arena.alloc_decl(CstDecl {
+    kind = .DeclData { name = nt.sym_id(), vars, ctors, derivings },
+    span = Span.merge(kw.span, end_span)
+  })?)
+
+--- Parse `newtype N :: K` OR `newtype N a = N T derive (Eq)`.
+def Parser.parse_decl_newtype(mut self : Parser, mut diags : DiagBag) -> Option CstDeclId
+  fails InternalError =
+  let kw = self.advance()
+  let nt = self.peek()
+  if nt.kind != .TokUpperName or nt.is_qualified() then
+    self.err(nt.span, "Expected type name after 'newtype'", mut diags)
+    return .None
+  let _ = self.advance()
+  if self.peek().kind == .TokDoubleColon then
+    let _ = self.advance()
+    let kind_ty = case self.parse_type(mut diags)? of
+      .Some(k) -> k
+      .None    -> return .None
+    let span = Span.merge(kw.span, self.arena.types[kind_ty.raw.to_u64()].span)
+    return .Some(self.arena.alloc_decl(CstDecl {
+      kind = .DeclKindSig { kind_for = 1u8, name = nt.sym_id(), kind_ty },
+      span
+    })?)
+  let vmark = self.arena.ids.mark()?
+  loop
+    case self.parse_type_var_binder(false, mut diags)? of
+      .Some(vid) -> self.arena.ids.push(vid.raw)
+      .None      -> break
+  let vars = self.arena.ids.commit(vmark)?
+  if self.expect(.TokEquals, mut diags) is .None then return .None
+  let ct = self.peek()
+  if ct.kind != .TokUpperName or ct.is_qualified() then
+    self.err(ct.span, "Expected newtype constructor name", mut diags)
+    return .None
+  let _ = self.advance()
+  let ctor_ty = case self.parse_type(mut diags)? of
+    .Some(ty) -> ty
+    .None     -> return .None
+  let end_span = self.arena.types[ctor_ty.raw.to_u64()].span
+  let (derivings, dspan) = self.parse_attached_deriving(mut diags)?
+  case dspan of
+    .Some(ds) -> end_span = ds
+    .None     -> ()
+  .Some(self.arena.alloc_decl(CstDecl {
+    kind = .DeclNewtype { name = nt.sym_id(), vars, ctor_name = ct.sym_id(), ctor_ty, derivings },
+    span = Span.merge(kw.span, end_span)
+  })?)
+
+--- Parse `type role T ...`, `type S :: K`, OR `type S a = T`.
+def Parser.parse_decl_type(mut self : Parser, mut diags : DiagBag) -> Option CstDeclId
+  fails InternalError =
+  let kw = self.advance()
+  -- `type role T nominal representational phantom`
+  if self.is_kw(KW_ROLE) then
+    let _ = self.advance()
+    let nt = self.peek()
+    if nt.kind != .TokUpperName or nt.is_qualified() then
+      self.err(nt.span, "Expected type name after 'type role'", mut diags)
+      return .None
+    let _ = self.advance()
+    let rmark = self.arena.ids.mark()?
+    let end_span = nt.span
+    loop
+      if self.is_kw(KW_NOMINAL) then
+        end_span = self.advance().span
+        self.arena.ids.push(0u32)
+      else if self.is_kw(KW_REPRESENTATIONAL) then
+        end_span = self.advance().span
+        self.arena.ids.push(1u32)
+      else if self.is_kw(KW_PHANTOM) then
+        end_span = self.advance().span
+        self.arena.ids.push(2u32)
+      else break
+    let roles = self.arena.ids.commit(rmark)?
+    return .Some(self.arena.alloc_decl(CstDecl {
+      kind = .DeclTypeRole { name = nt.sym_id(), roles },
+      span = Span.merge(kw.span, end_span)
+    })?)
+  let nt = self.peek()
+  if nt.kind != .TokUpperName or nt.is_qualified() then
+    self.err(nt.span, "Expected type name after 'type'", mut diags)
+    return .None
+  let _ = self.advance()
+  if self.peek().kind == .TokDoubleColon then
+    let _ = self.advance()
+    let kind_ty = case self.parse_type(mut diags)? of
+      .Some(k) -> k
+      .None    -> return .None
+    let span = Span.merge(kw.span, self.arena.types[kind_ty.raw.to_u64()].span)
+    return .Some(self.arena.alloc_decl(CstDecl {
+      kind = .DeclKindSig { kind_for = 2u8, name = nt.sym_id(), kind_ty },
+      span
+    })?)
+  let vmark = self.arena.ids.mark()?
+  loop
+    case self.parse_type_var_binder(false, mut diags)? of
+      .Some(vid) -> self.arena.ids.push(vid.raw)
+      .None      -> break
+  let vars = self.arena.ids.commit(vmark)?
+  if self.expect(.TokEquals, mut diags) is .None then return .None
+  let ty = case self.parse_type(mut diags)? of
+    .Some(t) -> t
+    .None    -> return .None
+  let span = Span.merge(kw.span, self.arena.types[ty.raw.to_u64()].span)
+  .Some(self.arena.alloc_decl(CstDecl {
+    kind = .DeclTypeSyn { name = nt.sym_id(), vars, ty },
+    span
+  })?)
+
+--- Parse a comma-separated constraint list `(C1, C2)` or single constraint `C` followed by `arrow_kind` (`<=` or `=>`).
+--- Transactional: rolls back cleanly if `arrow_kind` does not follow!
+def Parser.try_parse_constraints(
+  mut self : Parser,
+  arrow_kind : TokenKind,
+  mut diags : DiagBag
+) -> Option SliceRange
+  fails InternalError =
+  let cp = self.checkpoint(diags)?
+  let mark = self.arena.ids.mark()?
+  let ok = true
+  if self.peek().kind == .TokLeftParen then
+    let _ = self.advance()
+    if self.peek().kind != .TokRightParen then
+      loop
+        case self.parse_type(mut diags)? of
+          .Some(c) -> self.arena.ids.push(c.raw)
+          .None ->
+            ok = false
+            break
+        if self.peek().kind == .TokComma then
+          let _ = self.advance()
+        else break
+    if ok and self.peek().kind == .TokRightParen then
+      let _ = self.advance()
+    else
+      ok = false
+  else
+    case self.parse_type_op(mut diags)? of
+      .Some(c) -> self.arena.ids.push(c.raw)
+      .None    -> ok = false
+  if ok and self.peek().kind == arrow_kind then
+    let _ = self.advance()
+    return .Some(self.arena.ids.commit(mark)?)
+  self.arena.ids.abort(mark)
+  self.rollback(cp, mut diags)
+  .None
+
+--- Parse `class C :: K` OR `class (S1, S2) <= C a b | a -> b where ...`.
+def Parser.parse_decl_class(mut self : Parser, mut diags : DiagBag) -> Option CstDeclId
+  fails InternalError =
+  let kw = self.advance()
+  -- Standalone kind signature `class C :: K`
+  if self.peek().kind == .TokUpperName and not self.peek().is_qualified() and self.peek_at(1).kind == .TokDoubleColon then
+    let nt = self.advance()
+    let _ = self.advance()
+    let kind_ty = case self.parse_type(mut diags)? of
+      .Some(k) -> k
+      .None    -> return .None
+    let span = Span.merge(kw.span, self.arena.types[kind_ty.raw.to_u64()].span)
+    return .Some(self.arena.alloc_decl(CstDecl {
+      kind = .DeclKindSig { kind_for = 3u8, name = nt.sym_id(), kind_ty },
+      span
+    })?)
+  -- Optional superclasses `(A a, B a) <=` or `A a <=` via transactional lookahead
+  let supers = case self.try_parse_constraints(.TokLeftFatArrow, mut diags)? of
+    .Some(r) -> r
+    .None    -> SliceRange.empty()
+  let nt = self.peek()
+  if nt.kind != .TokUpperName or nt.is_qualified() then
+    self.err(nt.span, "Expected class name in class declaration", mut diags)
+    return .None
+  let _ = self.advance()
+  let end_span = nt.span
+  let vmark = self.arena.ids.mark()?
+  loop
+    case self.parse_type_var_binder(false, mut diags)? of
+      .Some(vid) ->
+        end_span = self.arena.type_vars[vid.raw.to_u64()].span
+        self.arena.ids.push(vid.raw)
+      .None -> break
+  let vars = self.arena.ids.commit(vmark)?
+  -- Optional functional dependencies `| a b -> c, -> d`
+  let fundeps = SliceRange.empty()
+  if self.peek().kind == .TokPipe then
+    let _ = self.advance()
+    let fdmark = self.arena.ids.mark()?
+    loop
+      let fd_start = self.peek().span
+      let lmark = self.arena.ids.mark()?
+      while self.peek().kind == .TokLowerName and not self.peek().is_qualified() and not self.is_reserved_expr_kw(self.peek().sym_id())
+        let vt = self.advance()
+        self.arena.ids.push(vt.sym_id().raw)
+      let lhs = self.arena.ids.commit(lmark)?
+      if self.expect(.TokRightArrow, mut diags) is .None then
+        self.arena.ids.abort(fdmark)
+        return .None
+      let rmark = self.arena.ids.mark()?
+      let fd_end = fd_start
+      while self.peek().kind == .TokLowerName and not self.peek().is_qualified() and not self.is_reserved_expr_kw(self.peek().sym_id())
+        let vt = self.advance()
+        fd_end = vt.span
+        self.arena.ids.push(vt.sym_id().raw)
+      let rhs = self.arena.ids.commit(rmark)?
+      let fid = checked_u32(self.arena.fundeps.len(), "parse_decl_class fundep")?
+      self.arena.fundeps.push(CstFundep { lhs, rhs, span = Span.merge(fd_start, fd_end) })
+      self.arena.ids.push(fid)
+      end_span = fd_end
+      if self.peek().kind == .TokComma then
+        let _ = self.advance()
+      else break
+    fundeps = self.arena.ids.commit(fdmark)?
+  -- Optional `where` member signatures
+  let members = SliceRange.empty()
+  if self.is_kw(KW_WHERE) then
+    let _ = self.advance()
+    if self.expect(.TokLayoutStart, mut diags) is .None then return .None
+    let mmark = self.arena.ids.mark()?
+    while self.peek().kind != .TokLayoutEnd and self.peek().kind != .TokEof
+      while self.peek().kind == .TokLayoutSep
+        let _ = self.advance()
+      if self.peek().kind == .TokLayoutEnd or self.peek().kind == .TokEof then break
+      let mt = self.peek()
+      if mt.kind != .TokLowerName or mt.is_qualified() then
+        self.arena.ids.abort(mmark)
+        self.err(mt.span, "Expected class member name", mut diags)
+        return .None
+      let _ = self.advance()
+      if self.expect(.TokDoubleColon, mut diags) is .None then
+        self.arena.ids.abort(mmark)
+        return .None
+      let mty = case self.parse_type(mut diags)? of
+        .Some(ty) -> ty
+        .None ->
+          self.arena.ids.abort(mmark)
+          return .None
+      let mspan = Span.merge(mt.span, self.arena.types[mty.raw.to_u64()].span)
+      end_span = mspan
+      let mid = checked_u32(self.arena.class_members.len(), "parse_decl_class member")?
+      self.arena.class_members.push(CstClassMember { name = mt.sym_id(), ty = mty, span = mspan })
+      self.arena.ids.push(mid)
+      if self.peek().kind == .TokLayoutSep then
+        let _ = self.advance()
+    if self.peek().kind == .TokLayoutEnd then
+      let _ = self.advance()
+    members = self.arena.ids.commit(mmark)?
+  .Some(self.arena.alloc_decl(CstDecl {
+    kind = .DeclClass { supers, name = nt.sym_id(), vars, fundeps, members },
+    span = Span.merge(kw.span, end_span)
+  })?)
+
+--- Parse `instance`, `else instance`, `derive instance`, `derive newtype instance`.
+def Parser.parse_decl_instance(mut self : Parser, mut diags : DiagBag) -> Option CstDeclId
+  fails InternalError =
+  let start_span = self.peek().span
+  let is_else = false
+  let is_derive = false
+  let is_newtype = false
+  if self.is_kw(KW_ELSE) then
+    is_else = true
+    let _ = self.advance()
+  if self.is_kw(KW_DERIVE) then
+    is_derive = true
+    let _ = self.advance()
+    if self.is_kw(KW_NEWTYPE) then
+      is_newtype = true
+      let _ = self.advance()
+  if self.expect_kw(KW_INSTANCE, "instance", mut diags) is .None then return .None
+  -- Optional instance name `instName ::`
+  let inst_name : Option SymId = .None
+  let pt = self.peek()
+  if pt.kind == .TokLowerName and not pt.is_qualified() and self.peek_at(1).kind == .TokDoubleColon then
+    inst_name = .Some(pt.sym_id())
+    let _ = self.advance()
+    let _ = self.advance()
+  -- Optional constraints `(Eq a, Ord a) =>` or `Eq a =>`
+  let constraints = case self.try_parse_constraints(.TokRightFatArrow, mut diags)? of
+    .Some(r) -> r
+    .None    -> SliceRange.empty()
+  -- Class name (possibly qualified `Data.Eq.Eq`)
+  let ct = self.peek()
+  if ct.kind != .TokUpperName then
+    self.err(ct.span, "Expected class name in instance head", mut diags)
+    return .None
+  let _ = self.advance()
+  let class_name = self.tok_to_cst_name(ct)
+  let end_span = ct.span
+  -- Instance type arguments
+  let tmark = self.arena.ids.mark()?
+  loop
+    if self.is_kw(KW_WHERE) or self.peek().kind == .TokLayoutSep or self.peek().kind == .TokLayoutEnd or self.peek().kind == .TokEof then
+      break
+    let cp = self.checkpoint(diags)?
+    case self.parse_type_atom(mut diags)? of
+      .Some(ty) ->
+        end_span = self.arena.types[ty.raw.to_u64()].span
+        self.arena.ids.push(ty.raw)
+      .None ->
+        self.rollback(cp, mut diags)
+        if self.budget_exceeded then return .None
+        break
+  let types = self.arena.ids.commit(tmark)?
+  -- Optional `where` instance body (not present on `derive [newtype] instance`)
+  let binds = SliceRange.empty()
+  if not is_derive and self.is_kw(KW_WHERE) then
+    let _ = self.advance()
+    if self.expect(.TokLayoutStart, mut diags) is .None then return .None
+    let bmark = self.arena.ids.mark()?
+    while self.peek().kind != .TokLayoutEnd and self.peek().kind != .TokEof
+      while self.peek().kind == .TokLayoutSep
+        let _ = self.advance()
+      if self.peek().kind == .TokLayoutEnd or self.peek().kind == .TokEof then break
+      let mt = self.peek()
+      if mt.kind != .TokLowerName or mt.is_qualified() then
+        self.arena.ids.abort(bmark)
+        self.err(mt.span, "Expected instance member name", mut diags)
+        return .None
+      let _ = self.advance()
+      if self.peek().kind == .TokDoubleColon then
+        let _ = self.advance()
+        let mty = case self.parse_type(mut diags)? of
+          .Some(ty) -> ty
+          .None ->
+            self.arena.ids.abort(bmark)
+            return .None
+        let bspan = Span.merge(mt.span, self.arena.types[mty.raw.to_u64()].span)
+        end_span = bspan
+        let iid = checked_u32(self.arena.inst_binds.len(), "parse_decl_instance sig")?
+        self.arena.inst_binds.push(CstInstBind { kind = .InstSig { name = mt.sym_id(), ty = mty }, span = bspan })
+        self.arena.ids.push(iid)
+      else
+        let pmark = self.arena.ids.mark()?
+        while self.peek().kind != .TokEquals and self.peek().kind != .TokPipe and self.peek().kind != .TokEof
+          case self.parse_binder_atom(mut diags)? of
+            .Some(b) -> self.arena.ids.push(b.raw)
+            .None ->
+              self.arena.ids.abort(pmark)
+              self.arena.ids.abort(bmark)
+              self.err(self.peek().span, "Expected binder or '=' in instance member", mut diags)
+              return .None
+        let binders = self.arena.ids.commit(pmark)?
+        let guarded = case self.parse_guarded(.TokEquals, mut diags)? of
+          .Some(g) -> g
+          .None ->
+            self.arena.ids.abort(bmark)
+            return .None
+        let where_binds = self.parse_optional_where(mut diags)?
+        let bend = self.guarded_end_span(guarded, mt.span)
+        end_span = bend
+        let iid = checked_u32(self.arena.inst_binds.len(), "parse_decl_instance val")?
+        self.arena.inst_binds.push(CstInstBind {
+          kind = .InstValue { name = mt.sym_id(), binders, guarded, where_binds },
+          span = Span.merge(mt.span, bend)
+        })
+        self.arena.ids.push(iid)
+      if self.peek().kind == .TokLayoutSep then
+        let _ = self.advance()
+    if self.peek().kind == .TokLayoutEnd then
+      let _ = self.advance()
+    binds = self.arena.ids.commit(bmark)?
+  .Some(self.arena.alloc_decl(CstDecl {
+    kind = .DeclInstance {
+      is_else,
+      is_derive,
+      is_newtype,
+      inst_name,
+      constraints,
+      class_name,
+      types,
+      binds
+    },
+    span = Span.merge(start_span, end_span)
+  })?)
+
+--- Parse `foreign import data Name :: Kind` OR `foreign import name :: Type`.
+def Parser.parse_decl_foreign(mut self : Parser, mut diags : DiagBag) -> Option CstDeclId
+  fails InternalError =
+  let kw = self.advance()
+  if self.expect_kw(KW_IMPORT, "import", mut diags) is .None then return .None
+  if self.is_kw(KW_DATA) then
+    let _ = self.advance()
+    let nt = self.peek()
+    if nt.kind != .TokUpperName or nt.is_qualified() then
+      self.err(nt.span, "Expected type name after 'foreign import data'", mut diags)
+      return .None
+    let _ = self.advance()
+    if self.expect(.TokDoubleColon, mut diags) is .None then return .None
+    let kind_ty = case self.parse_type(mut diags)? of
+      .Some(k) -> k
+      .None    -> return .None
+    return .Some(self.arena.alloc_decl(CstDecl {
+      kind = .DeclForeignData { name = nt.sym_id(), kind_ty },
+      span = Span.merge(kw.span, self.arena.types[kind_ty.raw.to_u64()].span)
+    })?)
+  let vt = self.peek()
+  if vt.kind != .TokLowerName or vt.is_qualified() then
+    self.err(vt.span, "Expected value name after 'foreign import'", mut diags)
+    return .None
+  let _ = self.advance()
+  if self.expect(.TokDoubleColon, mut diags) is .None then return .None
+  let ty = case self.parse_type(mut diags)? of
+    .Some(t) -> t
+    .None    -> return .None
+  .Some(self.arena.alloc_decl(CstDecl {
+    kind = .DeclForeignValue { name = vt.sym_id(), ty },
+    span = Span.merge(kw.span, self.arena.types[ty.raw.to_u64()].span)
+  })?)
+
+--- Parse `infix|infixl|infixr <prec> [type] <target> as <op>`.
+def Parser.parse_decl_fixity(
+  mut self : Parser,
+  assoc : FixityAssoc,
+  ints : [bpurs_base.BigInt],
+  mut diags : DiagBag
+) -> Option CstDeclId
+  fails InternalError =
+  let kw = self.advance()
+  let pt = self.peek()
+  if pt.kind != .TokInt then
+    self.err(pt.span, "Expected precedence integer after fixity keyword", mut diags)
+    return .None
+  let _ = self.advance()
+  let prec : u8 = case ints[pt.payload.to_u64()].to_i32_checked() of
+    .Some(v) ->
+      if v >= 0i32 and v <= 9i32 then v.to_u8()
+      else
+        self.err(pt.span, "Operator precedence must be between 0 and 9", mut diags)
+        0u8
+    .None ->
+      self.err(pt.span, "Operator precedence out of range", mut diags)
+      0u8
+  let is_type = false
+  if self.is_kw(KW_TYPE) then
+    is_type = true
+    let _ = self.advance()
+  let target_tok = self.peek()
+  if target_tok.kind != .TokLowerName and target_tok.kind != .TokUpperName then
+    self.err(target_tok.span, "Expected target identifier or type name in fixity declaration", mut diags)
+    return .None
+  let _ = self.advance()
+  let target = self.tok_to_cst_name(target_tok)
+  if self.expect_kw(KW_AS, "as", mut diags) is .None then return .None
+  let op_tok = self.peek()
+  if (op_tok.kind != .TokOperator and op_tok.kind != .TokColon) or op_tok.is_qualified() then
+    self.err(op_tok.span, "Expected operator symbol after 'as' in fixity declaration", mut diags)
+    return .None
+  let _ = self.advance()
+  .Some(self.arena.alloc_decl(CstDecl {
+    kind = .DeclFixity { assoc, precedence = prec, is_type, target, op = op_tok.sym_id() },
+    span = Span.merge(kw.span, op_tok.span)
+  })?)
+
+--- Parse top-level value type signature `foo :: T` or value equation `foo p1 p2 = e where ...`.
+def Parser.parse_decl_value(mut self : Parser, mut diags : DiagBag) -> Option CstDeclId
+  fails InternalError =
+  let nt = self.peek()
+  if nt.kind != .TokLowerName or nt.is_qualified() then
+    self.err(nt.span, "Unexpected token ${token_kind_desc(nt.kind)} at start of declaration", mut diags)
+    return .None
+  let _ = self.advance()
+  if self.peek().kind == .TokDoubleColon then
+    let _ = self.advance()
+    let ty = case self.parse_type(mut diags)? of
+      .Some(t) -> t
+      .None    -> return .None
+    return .Some(self.arena.alloc_decl(CstDecl {
+      kind = .DeclValueSig { name = nt.sym_id(), ty },
+      span = Span.merge(nt.span, self.arena.types[ty.raw.to_u64()].span)
+    })?)
+  let bmark = self.arena.ids.mark()?
+  while self.peek().kind != .TokEquals and self.peek().kind != .TokPipe and self.peek().kind != .TokEof
+    case self.parse_binder_atom(mut diags)? of
+      .Some(b) -> self.arena.ids.push(b.raw)
+      .None ->
+        self.arena.ids.abort(bmark)
+        self.err(self.peek().span, "Expected pattern binder, '=', or '|' in value declaration", mut diags)
+        return .None
+  let binders = self.arena.ids.commit(bmark)?
+  let guarded = case self.parse_guarded(.TokEquals, mut diags)? of
+    .Some(g) -> g
+    .None    -> return .None
+  let where_binds = self.parse_optional_where(mut diags)?
+  let end_span = self.guarded_end_span(guarded, nt.span)
+  .Some(self.arena.alloc_decl(CstDecl {
+    kind = .DeclValue { name = nt.sym_id(), binders, guarded, where_binds },
+    span = Span.merge(nt.span, end_span)
+  })?)
+
+def Parser.parse_decl(
+  mut self : Parser,
+  ints : [bpurs_base.BigInt],
+  mut diags : DiagBag
+) -> Option CstDeclId
+  fails InternalError =
+  let t = self.peek()
+  if not self.enter_depth(t.span, mut diags) then return .None
+  defer self.leave_depth()
+  if self.is_kw(KW_DATA) then return self.parse_decl_data(mut diags)?
+  if self.is_kw(KW_NEWTYPE) then return self.parse_decl_newtype(mut diags)?
+  if self.is_kw(KW_TYPE) then return self.parse_decl_type(mut diags)?
+  if self.is_kw(KW_CLASS) then return self.parse_decl_class(mut diags)?
+  if self.is_kw(KW_INSTANCE) or self.is_kw(KW_DERIVE) or self.is_kw(KW_ELSE) then
+    return self.parse_decl_instance(mut diags)?
+  if self.is_kw(KW_FOREIGN) then return self.parse_decl_foreign(mut diags)?
+  if self.is_kw(KW_INFIX) then return self.parse_decl_fixity(.InfixNone, ints, mut diags)?
+  if self.is_kw(KW_INFIXL) then return self.parse_decl_fixity(.InfixLeft, ints, mut diags)?
+  if self.is_kw(KW_INFIXR) then return self.parse_decl_fixity(.InfixRight, ints, mut diags)?
+  self.parse_decl_value(mut diags)?
+
+--- Skip tokens up to the next top-level `TokLayoutSep`, `TokLayoutEnd`, or `TokEof` for error recovery.
+def Parser.sync_top_decl(mut self : Parser) =
+  let depth : u32 = 0u32
+  while self.peek().kind != .TokEof
+    let k = self.peek().kind
+    if k == .TokLayoutStart then
+      depth += 1u32
+      let _ = self.advance()
+    else if k == .TokLayoutEnd then
+      if depth == 0u32 then break
+      depth -= 1u32
+      let _ = self.advance()
+    else if k == .TokLayoutSep and depth == 0u32 then
+      break
+    else
+      let _ = self.advance()
+
+-- =============================================================================
+-- Full Module CST Entry Point
+-- =============================================================================
+
+--- Lex, run exact `0.15.17` layout insertion, and parse a full PureScript module into a `CstModule`.
+--- Returns `(Option CstModule, Vec Trivia)` so `lower_cst_to_ast` can extract `SourceSidecar` doc comments.
+pub def parse_cst_with_config(
+  src : view str,
+  source_id : SourceId,
+  config : ParseConfig,
+  mut syms : SymInterner,
+  mut strs : PsStrInterner,
+  mut diags : DiagBag
+) -> (Option CstModule, Vec Trivia)
+  fails InternalError =
+  let minus_sym = syms.intern("-")?
+  let raw = lex_source(src, source_id, mut syms, mut strs, mut diags)?
+  let stream = insert_layout(src, move raw)
+  let trivia = move stream.trivia
+  let ints = move stream.ints
+  let floats = move stream.floats
+  let line_index = move stream.line_index
+  let p = Parser {
+    tokens = move stream.tokens,
+    quals = move stream.quals,
+    pos = 0,
+    source_id,
+    depth = 0u32,
+    max_depth = config.max_depth,
+    budget_exceeded = false,
+    minus_sym,
+    arena = CstArena.with_source_bytes(src.len())
+  }
+  -- Module header
+  let mod_kw = case p.expect_kw(KW_MODULE, "module", mut diags) of
+    .Some(t) -> t
+    .None    -> return (.None, move trivia)
+  let (mod_name, mod_span) = case p.read_module_name(mut syms, mut diags)? of
+    .Some(pair) -> pair
+    .None       -> return (.None, move trivia)
+  let has_exports = false
+  let exports = SliceRange.empty()
+  if p.peek().kind == .TokLeftParen then
+    has_exports = true
+    let _ = p.advance()
+    let emark = p.arena.ids.mark()?
+    if p.peek().kind != .TokRightParen then
+      loop
+        case p.parse_export(mut syms, mut diags)? of
+          .Some(eid) -> p.arena.ids.push(eid.raw)
+          .None ->
+            p.arena.ids.abort(emark)
+            return (.None, move trivia)
+        if p.peek().kind == .TokComma then
+          let _ = p.advance()
+        else break
+    if p.expect(.TokRightParen, mut diags) is .None then
+      p.arena.ids.abort(emark)
+      return (.None, move trivia)
+    exports = p.arena.ids.commit(emark)?
+  let where_tok = case p.expect_kw(KW_WHERE, "where", mut diags) of
+    .Some(t) -> t
+    .None    -> return (.None, move trivia)
+  let header_span = Span.merge(mod_kw.span, where_tok.span)
+  if p.peek().kind == .TokLayoutStart then
+    let _ = p.advance()
+  -- Contiguous imports
+  let imark = p.arena.ids.mark()?
+  loop
+    while p.peek().kind == .TokLayoutSep
+      let _ = p.advance()
+    if not p.is_kw(KW_IMPORT) then break
+    case p.parse_import(mut syms, mut diags)? of
+      .Some(iid) -> p.arena.ids.push(iid.raw)
+      .None      -> p.sync_top_decl()
+  let imports = p.arena.ids.commit(imark)?
+  -- Top-level declarations
+  let dmark = p.arena.ids.mark()?
+  while p.peek().kind != .TokLayoutEnd and p.peek().kind != .TokEof and not p.budget_exceeded
+    while p.peek().kind == .TokLayoutSep
+      let _ = p.advance()
+    if p.peek().kind == .TokLayoutEnd or p.peek().kind == .TokEof then break
+    case p.parse_decl(ints.view_of(), mut diags)? of
+      .Some(did) -> p.arena.ids.push(did.raw)
+      .None ->
+        if p.budget_exceeded then break
+        p.sync_top_decl()
+    if p.peek().kind == .TokLayoutSep then
+      let _ = p.advance()
+    else if p.peek().kind != .TokLayoutEnd and p.peek().kind != .TokEof and not p.budget_exceeded then
+      p.err(p.peek().span, "Unexpected trailing token ${token_kind_desc(p.peek().kind)} in declaration", mut diags)
+      p.sync_top_decl()
+  let decls = p.arena.ids.commit(dmark)?
+  if p.peek().kind == .TokLayoutEnd then
+    let _ = p.advance()
+  if not p.budget_exceeded and p.peek().kind != .TokEof then
+    p.err(p.peek().span, "Unexpected token ${token_kind_desc(p.peek().kind)} after module body", mut diags)
+  let cst_mod = CstModule {
+    source_id,
+    name = mod_name,
+    name_span = mod_span,
+    header_span,
+    has_exports,
+    exports,
+    imports,
+    decls,
+    arena = move p.arena,
+    ints = move ints,
+    floats = move floats,
+    line_index = move line_index
+  }
+  (.Some(move cst_mod), move trivia)
+
+pub def parse_cst(
+  src : view str,
+  source_id : SourceId,
+  mut syms : SymInterner,
+  mut strs : PsStrInterner,
+  mut diags : DiagBag
+) -> (Option CstModule, Vec Trivia)
+  fails InternalError =
+  parse_cst_with_config(src, source_id, ParseConfig.default(), mut syms, mut strs, mut diags)?
