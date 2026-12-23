@@ -1,0 +1,527 @@
+--- End-to-End PureScript `0.15.17` Compilation Pipeline (`bpurs compile`, PLAN.md §4.1, §5.5, §7 Phase 2).
+---
+--- Orchestrates:
+--- 1. Source discovery (`Glob`, `--source-globs-file`, `-x`/`--exclude-files`, `+RTS` already stripped).
+--- 2. Safe bounded source snapshotting + CST/AST parsing (`bpurs_syntax.parse_module`).
+--- 3. Strict module graph (`DuplicateModule`, `CycleInModules`), topological resolution & desugaring,
+---    and codegen-target-gated 3-way FFI validation (skipped cleanly when `js` is excluded!).
+--- 4. Output directory prep: stock `cache-db.json` invalidation (`bpurs_cache.prepare_output_dir`)
+---    and ESM `<output>/package.json` (`{"type":"module"}\n`).
+--- 5. Topological typechecking (`bpurs_typecheck.check_resolved_module` with `Vec<Shared<ModuleInterface>>`),
+---    elaboration (`bpurs_elab.elaborate_checked_module`), and target emission into
+---    `<output>/<ModuleName>/{index.js, index.js.map, foreign.js, corefn.json, docs.json}`.
+--- 6. Exact stock `purs compile` streams:
+---    - `--json-errors`: `{"warnings":[...],"errors":[...]}\n` on **stdout**; progress `[k of N] Compiling ...` on **stderr**.
+---    - Text mode: progress + human diagnostics on **stderr**.
+---    - Exit 0 on zero errors (even with warnings), exit 1 on errors.
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.path (host_flavor, join_in)
+import std.sync (Shared)
+import std.sys (Clock, Fs, IoError, Stdio)
+import std.time (Timer)
+
+import bpurs_base (
+  DiagBag,
+  Diagnostic,
+  FullSpan,
+  LineIndex,
+  PsStrInterner,
+  ResolvedSpan,
+  SourceId,
+  SymInterner,
+  render_json_errors_into
+)
+
+import bpurs_syntax (parse_module)
+import bpurs_resolve (ModuleResolveInput, resolve_modules)
+
+import bpurs_typecheck (
+  ModuleInterface,
+  check_resolved_module,
+  release_module_ifaces,
+  share_module_deps
+)
+
+import bpurs_elab (
+  elaborate_checked_module,
+  emit_corefn_json_bytes,
+  emit_docs_json_bytes,
+  lower_module_to_js
+)
+
+import bpurs_js (
+  JsEmitOptions,
+  emit_module_bytes,
+  emit_module_with_sourcemap,
+  esm_package_json_bytes
+)
+
+import bpurs_cache (prepare_output_dir)
+
+--- Per-source metadata retained for span resolution, sourcemaps, CoreFn/Docs, and verbatim FFI copying.
+record CompileSourceMeta
+  rel_path   : str
+  abs_path   : str
+  content    : str
+  line_index : LineIndex
+  foreign_js : Option str
+
+--- Structured result of executing `bpurs compile` (for CLI & unit tests).
+pub record CompileRunOutput
+  pub exit_code        : u8
+  pub total_files      : u64
+  pub compiled_modules : u64
+  pub error_count      : u32
+  pub warning_count    : u32
+  pub elapsed_ms       : u64
+  pub stdout_bytes     : Bytes
+  pub stderr_bytes     : Bytes
+
+def join_out_path(base, child : view str) -> str =
+  if base.is_empty() then child.to_owned()
+  else join_in(host_flavor(), base.to_owned(), child.to_owned())
+
+def resolve_compile_span(sources : Vec CompileSourceMeta, fs : FullSpan) -> Option ResolvedSpan =
+  let idx = fs.source.raw.to_u64()
+  if idx >= sources.len() then return .None
+  let meta = sources[idx]
+  let (sp, ep) = meta.line_index.span_positions(meta.content, fs.span)
+  .Some(ResolvedSpan {
+    filename = meta.abs_path.clone(),
+    start_pos = sp,
+    end_pos = ep
+  })
+
+def format_compile_diag_list_text(
+  label : view str,
+  items : Vec Diagnostic,
+  sources : Vec CompileSourceMeta,
+  mut out : Bytes
+) =
+  let shown : u64 = 0
+  let total = items.len()
+  for d in items
+    if shown >= 50 then
+      out.push_str("  ... (${total - shown} more ${label}(s); run with --json-errors for full output)\n")
+      break
+    let code_s = d.code.as_str()
+    let mod_prefix = case d.module_name of
+      .Some(mn) -> "in module ${mn}\n"
+      .None     -> ""
+    out.push_str("${label} found:\n")
+    if not mod_prefix.is_empty() then out.push_str(mod_prefix)
+    case d.span of
+      .Some(fs) ->
+        let idx = fs.source.raw.to_u64()
+        if idx < sources.len() then
+          let meta = sources[idx]
+          let (sp, ep) = meta.line_index.span_positions(meta.content, fs.span)
+          out.push_str("at ${meta.abs_path}:${sp.line}:${sp.col} - ${ep.line}:${ep.col} [${code_s}]\n\n")
+        else
+          let fname = d.filename ?? "<unknown>"
+          out.push_str("at ${fname} [${code_s}]\n\n")
+      .None ->
+        let fname = d.filename ?? "<unknown>"
+        out.push_str("at ${fname} [${code_s}]\n\n")
+    out.push_str(d.message)
+    out.push_str("\nSee ${d.code.error_link()} for more information.\n\n")
+    shown += 1
+
+def write_artifact_file(
+  dest : str,
+  data : [u8],
+  module_name : str,
+  mut diags : DiagBag
+) -> bool
+  needs Fs =
+  case try Fs.write_atomic(dest, data) of
+    .Ok(()) -> true
+    .Err(err) ->
+      diags.push(Diagnostic.error(
+        .Custom("FileIOError"),
+        .None,
+        "  Failed to write '${dest}': ${err.kind.message()}\n",
+        .Some(module_name.clone()),
+        .Some(dest.clone())
+      ))
+      false
+
+--- Core `bpurs compile` execution returning structured stdout/stderr buffers, counts, and exit code.
+pub def execute_compile(flags : CommonFlags) -> CompileRunOutput
+  needs Clock, Fs =
+  let timer = Timer.start()
+  let stdout = Bytes.with_capacity(512)
+  let stderr = Bytes.with_capacity(512)
+
+  if flags.globs.is_empty() and flags.source_globs_files.is_empty() then
+    let msg = "bpurs compile: No input files."
+    if flags.json_errors then
+      let bag = DiagBag.new()
+      bag.push(Diagnostic.error(.Custom("NoInputFiles"), .None, "  ${msg}\n"))
+      render_json_errors_into(bag, \_ -> .None, mut stdout)
+      stdout.push_byte(10u8)
+    else
+      stderr.push_str("${msg}\n")
+    return CompileRunOutput {
+      exit_code = 1u8,
+      total_files = 0,
+      compiled_modules = 0,
+      error_count = 1u32,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
+
+  let files = case try discover_source_files_sorted(flags.globs, flags.source_globs_files, flags.exclude_files) of
+    .Ok(fs) -> move fs
+    .Err(err) ->
+      let msg = err.message()
+      if flags.json_errors then
+        let bag = DiagBag.new()
+        bag.push(Diagnostic.error(.ErrorParsingModule, .None, "  ${msg}\n"))
+        render_json_errors_into(bag, \_ -> .None, mut stdout)
+        stdout.push_byte(10u8)
+      else
+        stderr.push_str("bpurs compile: ${msg}\n")
+      return CompileRunOutput {
+        exit_code = 1u8,
+        total_files = 0,
+        compiled_modules = 0,
+        error_count = 1u32,
+        warning_count = 0u32,
+        elapsed_ms = timer.elapsed_ms(),
+        stdout_bytes = move stdout,
+        stderr_bytes = move stderr
+      }
+
+  let total_files = files.len()
+  let syms = SymInterner.new()
+  let strs = PsStrInterner.new()
+  let diags = DiagBag.new(500u32, 500u32)
+  let sources : Vec CompileSourceMeta = Vec.with_capacity(total_files)
+  let inputs : Vec ModuleResolveInput = Vec.with_capacity(total_files)
+  let target_js = flags.codegen.js
+  let need_sidecar = flags.extract_sidecar or flags.codegen.docs or flags.codegen.corefn
+
+  -- 1. Snapshot and parse every discovered `.purs` file (and sibling `.js` ONLY when `target_js`).
+  let fi : u64 = 0
+  while fi < total_files
+    let path = files[fi]
+    let sid = SourceId(fi.to_u32())
+    let snap = case try snapshot_source_file(path) of
+      .Ok(s) -> move s
+      .Err(err) ->
+        sources.push(CompileSourceMeta {
+          rel_path = path.clone(),
+          abs_path = path.clone(),
+          content = "",
+          line_index = LineIndex { line_starts = [0u32], byte_len = 0u32 },
+          foreign_js = .None
+        })
+        diags.push(Diagnostic.error(
+          .ErrorParsingModule,
+          .None,
+          "  ${err.message()}\n",
+          .None,
+          .Some(path.clone())
+        ))
+        fi += 1
+        continue
+
+    let li = case try LineIndex.build(snap.content) of
+      .Ok(idx) -> move idx
+      .Err(_)  -> LineIndex { line_starts = [0u32], byte_len = 0u32 }
+
+    -- Snapshot sibling `.js` FFI file ONLY when `js` (or `sourcemaps`) codegen is requested.
+    let foreign_js_copy : Option str = .None
+    let foreign_js_input : Option str = .None
+    if target_js then
+      case sibling_js_path(path) of
+        .Some(js_path) ->
+          case try Fs.stat(js_path) of
+            .Ok(st) ->
+              if st.kind == .File or st.kind == .Symlink then
+                case try snapshot_source_file(js_path) of
+                  .Ok(js_snap) ->
+                    foreign_js_copy = .Some(js_snap.content.clone())
+                    foreign_js_input = .Some(move js_snap.content)
+                  .Err(jerr) ->
+                    diags.push(Diagnostic.error(
+                      .ErrorParsingModule,
+                      .None,
+                      "  ${jerr.message()}\n",
+                      .None,
+                      .Some(js_path)
+                    ))
+            .Err(_) -> ()
+        .None -> ()
+
+    let abs_path = snap.abs_path.clone()
+    let rel_path = snap.path.clone()
+    let src_copy = snap.content.clone()
+    sources.push(CompileSourceMeta {
+      rel_path = move rel_path,
+      abs_path = abs_path.clone(),
+      content = move src_copy,
+      line_index = move li,
+      foreign_js = move foreign_js_copy
+    })
+
+    let file_diags = DiagBag.new(16u32, 64u32)
+    let parsed_res = try parse_module(snap.content, sid, need_sidecar, mut syms, mut strs, mut file_diags)
+    if file_diags.has_errors() then
+      -- Stock `purs 0.15.17` stops parsing a file on the first `ErrorParsingModule`.
+      diags.push(file_diags.errors[0].clone())
+    else
+      for w in file_diags.warnings
+        diags.push(w.clone())
+    case move parsed_res of
+      .Err(ie) ->
+        diags.push_internal(ie)
+      .Ok(pm_opt) ->
+        case move pm_opt of
+          .None ->
+            if not file_diags.has_errors() and not diags.has_errors() then
+              diags.push(Diagnostic.error(
+                .ErrorParsingModule,
+                .None,
+                "  parse_module returned None without diagnostics.\n",
+                .None,
+                .Some(abs_path.clone())
+              ))
+          .Some(pm) ->
+            if not file_diags.has_errors() then
+              inputs.push(ModuleResolveInput {
+                parsed = move pm,
+                src = move snap.content,
+                filename = move abs_path,
+                foreign_js = move foreign_js_input
+              })
+    fi += 1
+
+  -- 2. Build strict module graph, resolve & desugar in topological order, validate FFI if `target_js`.
+  let compiled_count : u64 = 0
+  if not diags.has_errors() then
+    let resolved_mods = case try resolve_modules(inputs, target_js, mut syms, mut diags) of
+      .Ok(mods) -> move mods
+      .Err(ie) ->
+        diags.push_internal(ie)
+        Vec.new()
+
+    if not diags.has_errors() and not resolved_mods.is_empty() then
+      -- 3. Prepare `<output>` dir, invalidate stock `cache-db.json`, and write ESM `package.json`.
+      let out_ready = case try prepare_output_dir(flags.output_dir) of
+        .Ok(_) -> true
+        .Err(cerr) ->
+          let reason = case cerr of
+            .IoFailed { detail, .. } -> detail
+            _ -> "cache preparation failed"
+          diags.push(Diagnostic.error(
+            .Custom("FileIOError"),
+            .None,
+            "  Failed to prepare output directory '${flags.output_dir}': ${reason}\n"
+          ))
+          false
+
+      if out_ready then
+        let pkg_path = join_out_path(flags.output_dir, "package.json")
+        let pkg_bytes = esm_package_json_bytes()
+        let _ = write_artifact_file(pkg_path, pkg_bytes.view_of(), "", mut diags)
+
+      -- 4. Typecheck, elaborate, and emit artifacts in deterministic topological order!
+      let compiled_ifaces : Vec (Shared ModuleInterface) = Vec.new_linear @(Shared ModuleInterface)()
+      let total_mods = resolved_mods.len()
+      let mi : u64 = 0
+      while mi < total_mods and not diags.has_errors()
+        let rm = resolved_mods[mi]
+        let src_idx = rm.source_id.raw.to_u64()
+        let src_abs = if src_idx < sources.len() then sources[src_idx].abs_path.clone() else ""
+        let src_rel = if src_idx < sources.len() then sources[src_idx].rel_path.clone() else ""
+        let src_text = if src_idx < sources.len() then sources[src_idx].content.clone() else ""
+        let src_foreign : Option str = if src_idx < sources.len() then
+          case sources[src_idx].foreign_js of
+            .Some(f) -> .Some(f.clone())
+            .None    -> .None
+        else
+          .None
+
+        stderr.push_str("[${mi + 1} of ${total_mods}] Compiling ${rm.module_name}\n")
+
+        -- Share all previously compiled module interfaces for cross-module lookup.
+        let dep_indices : Vec u64 = Vec.with_capacity(compiled_ifaces.len())
+        let dk : u64 = 0
+        while dk < compiled_ifaces.len()
+          dep_indices.push(dk)
+          dk += 1
+        let dep_ifaces = share_module_deps(compiled_ifaces, dep_indices.view_of())
+
+        let checked = check_resolved_module(
+          rm,
+          syms,
+          strs,
+          dep_ifaces,
+          mut diags,
+          mi.to_u32(),
+          .Some(src_abs.clone())
+        )
+        if not checked.ok or diags.has_errors() then
+          checked.release()
+          release_module_ifaces(move dep_ifaces)
+          break
+
+        let elab_res = try elaborate_checked_module(
+          rm,
+          checked,
+          syms,
+          mut strs,
+          dep_ifaces,
+          src_abs,
+          mut diags,
+          true
+        )
+        case move elab_res of
+          .Err(ie) ->
+            diags.push_internal(ie)
+            checked.release()
+            release_module_ifaces(move dep_ifaces)
+            break
+          .Ok(elab) ->
+            if diags.has_errors() then
+              checked.release()
+              release_module_ifaces(move dep_ifaces)
+              break
+
+            -- Emit requested artifacts into `<output>/<ModuleName>/`
+            let mod_dir = join_out_path(flags.output_dir, rm.module_name)
+            let dir_ok = case try Fs.make_dir_all(mod_dir) of
+              .Ok(()) -> true
+              .Err(err) ->
+                diags.push(Diagnostic.error(
+                  .Custom("FileIOError"),
+                  .None,
+                  "  Failed to create output directory '${mod_dir}': ${err.kind.message()}\n",
+                  .Some(rm.module_name.clone()),
+                  .Some(mod_dir.clone())
+                ))
+                false
+
+            if dir_ok then
+              if flags.codegen.js then
+                let js_opts = JsEmitOptions {
+                  no_prefix = flags.no_prefix,
+                  emit_comments = flags.comments,
+                  sourcemap_url = if flags.codegen.sourcemaps then .Some("index.js.map") else .None
+                }
+                let js_res = try lower_module_to_js(
+                  elab.arena,
+                  strs,
+                  elab.module_,
+                  elab.lazy_plan,
+                  elab.tco_plan,
+                  .Some(rm.line_index.clone()),
+                  src_text
+                )
+                case move js_res of
+                  .Err(ie) ->
+                    diags.push_internal(ie)
+                  .Ok((js_arena, js_mod)) ->
+                    if flags.codegen.sourcemaps then
+                      let emitted = emit_module_with_sourcemap(
+                        js_arena,
+                        strs,
+                        js_mod,
+                        "index.js",
+                        src_rel,
+                        rm.line_index,
+                        src_text,
+                        js_opts
+                      )
+                      let js_dest = join_out_path(mod_dir, "index.js")
+                      let _ = write_artifact_file(js_dest, emitted.js.view_of(), rm.module_name.clone(), mut diags)
+                      case emitted.sourcemap of
+                        .Some(sm_bytes) ->
+                          let map_dest = join_out_path(mod_dir, "index.js.map")
+                          let _ = write_artifact_file(map_dest, sm_bytes.view_of(), rm.module_name.clone(), mut diags)
+                        .None -> ()
+                    else
+                      let js_bytes = emit_module_bytes(js_arena, strs, js_mod, js_opts)
+                      let js_dest = join_out_path(mod_dir, "index.js")
+                      let _ = write_artifact_file(js_dest, js_bytes.view_of(), rm.module_name.clone(), mut diags)
+
+                -- Copy raw `foreign.js` verbatim when `js` requested and `.js` exists!
+                case src_foreign of
+                  .Some(raw_fjs) ->
+                    let fdest = join_out_path(mod_dir, "foreign.js")
+                    let fbuf = Bytes.with_capacity(raw_fjs.len())
+                    fbuf.push_str(raw_fjs)
+                    let _ = write_artifact_file(fdest, fbuf.view_of(), rm.module_name.clone(), mut diags)
+                  .None -> ()
+
+              if flags.codegen.corefn then
+                let cfn_bytes = emit_corefn_json_bytes(
+                  elab.arena,
+                  strs,
+                  elab.module_,
+                  .Some(rm.line_index.clone()),
+                  src_text
+                )
+                let cfn_dest = join_out_path(mod_dir, "corefn.json")
+                let _ = write_artifact_file(cfn_dest, cfn_bytes.view_of(), rm.module_name.clone(), mut diags)
+
+              if flags.codegen.docs then
+                let docs_bytes = emit_docs_json_bytes(
+                  elab.arena,
+                  elab.module_,
+                  .Some(rm.line_index.clone()),
+                  src_text
+                )
+                let docs_dest = join_out_path(mod_dir, "docs.json")
+                let _ = write_artifact_file(docs_dest, docs_bytes.view_of(), rm.module_name.clone(), mut diags)
+
+            release_module_ifaces(move dep_ifaces)
+            compiled_ifaces.push_linear(checked.into_iface())
+            if not diags.has_errors() then
+              compiled_count += 1
+        mi += 1
+
+      release_module_ifaces(move compiled_ifaces)
+
+  let elapsed_ms = timer.elapsed_ms()
+  let err_count = diags.total_error_count()
+  let warn_count = diags.total_warning_count()
+  let exit_code : u8 = if diags.has_errors() then 1u8 else 0u8
+
+  if flags.json_errors then
+    -- Stock `purs compile --json-errors`: JSON goes to stdout!
+    render_json_errors_into(diags, \fs -> resolve_compile_span(sources, fs), mut stdout)
+    stdout.push_byte(10u8)
+  else
+    if not diags.warnings.is_empty() then
+      format_compile_diag_list_text("Warning", diags.warnings, sources, mut stderr)
+    if not diags.errors.is_empty() then
+      format_compile_diag_list_text("Error", diags.errors, sources, mut stderr)
+
+  CompileRunOutput {
+    exit_code,
+    total_files,
+    compiled_modules = compiled_count,
+    error_count = err_count,
+    warning_count = warn_count,
+    elapsed_ms,
+    stdout_bytes = move stdout,
+    stderr_bytes = move stderr
+  }
+
+--- Run `bpurs compile` CLI subcommand writing directly to host `Stdio`.
+pub def run_compile_cmd(flags : CommonFlags) -> u8
+  needs Clock, Fs, Stdio
+  fails IoError =
+  let res = execute_compile(flags)
+  if not res.stdout_bytes.is_empty() then
+    Stdio.write_out(res.stdout_bytes.view_of())?
+  if not res.stderr_bytes.is_empty() then
+    Stdio.write_err_bytes(res.stderr_bytes.view_of())?
+  res.exit_code
