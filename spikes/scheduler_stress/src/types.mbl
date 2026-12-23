@@ -1,0 +1,179 @@
+--- Core data structures, promoted interfaces, linear job payloads,
+--- and zero-allocation cross-module lookup for the Phase 0B scheduler spike.
+module scheduler_stress.types
+
+import std.sync (Atomic, Shared)
+
+--- Compact 12-byte packed IR/type entry (PLAN.md §2.2 rule 4).
+pub record TypeEntry
+  pub tag : u8
+  pub a   : u32
+  pub b   : u32
+  deriving Copy, Eq
+
+--- Compact 8-byte cross-module type reference (PLAN.md §4.3).
+pub record ForeignTypeRef
+  pub iface_ix : u32
+  pub type_id  : u32
+  deriving Copy, Eq
+
+--- Promoted immutable module interface shared across workers via `Shared Iface`.
+--- Holds real heap allocations (`types` + `payload_bytes`) so ASan/LSan and
+--- `live_ifaces` accounting both verify 100% deterministic reclamation.
+pub record Iface
+  pub mod_id        : u32
+  pub stage         : u8
+  pub semantic_hash : u64
+  pub opt_hash      : u64
+  pub types         : Vec TypeEntry
+  pub payload_bytes : Vec u8
+
+--- Heap-backed Elaborated IR retained between Stage A and Stage B (PLAN.md §4.1/§4.2).
+pub record ElaboratedIr
+  pub mod_id : u32
+  pub bytes  : u64
+  pub nodes  : Vec u64
+
+--- Build stage for two-stage readiness (PLAN.md §4.1).
+pub data Stage
+  = StageA
+  | StageB
+  deriving Copy, Eq
+
+--- Fault injection modes for stress tests.
+pub data ErrorMode
+  = NoError
+  | InjectTypeError
+  | InjectDepthOverflow
+  | InjectSolverFuelExhausted
+  deriving Copy, Eq
+
+--- Typed compiler/worker failure kinds (PLAN.md §2.2 rule 3 & §4.6).
+pub data ErrorKind
+  = TypeError
+  | RecursionDepthExceeded
+  | SolverFuelExhausted
+  deriving Copy, Eq
+
+--- Typed worker failure routed cleanly through results (never SIGBUS / trap).
+pub record WorkerError
+  pub mod_id : u32
+  pub stage  : Stage
+  pub kind   : ErrorKind
+  pub depth  : u32
+  pub code   : u32
+  deriving Copy, Eq
+
+--- Input specification for one module node in the coordinator-owned DAG.
+pub record ModuleSpec
+  pub mod_id        : u32
+  pub deps          : Vec u32
+  pub stage_a_bytes : u64
+  pub elab_bytes    : u64
+  pub stage_b_bytes : u64
+  pub needs_stage_b : bool
+  pub work_steps    : u32
+  pub max_depth     : u32
+  pub inject_error  : ErrorMode
+
+--- Scheduler & stress-test configuration.
+pub record SchedulerConfig
+  pub workers : u64 = 4
+  pub work_cap : u64 = 4
+  pub results_cap : u64 = 4
+  pub max_active_bytes : u64 = 1024
+  pub spill_threshold_bytes : u64 = 0
+  pub fail_fast : bool = true
+  pub cancel_after_dispatched : u64 = 0
+  pub cancel_when_work_full : bool = false
+  pub pause_after_stage_a : u64 = 0
+  pub cancel_when_results_full : bool = false
+  pub delay_stage_b_until_dependents_a_done : bool = false
+  pub verify_budget_in_worker : bool = true
+  deriving Copy
+
+--- Summary report returned by a scheduler run.
+pub record BuildReport
+  pub total_modules : u64
+  pub stage_a_completed : u64
+  pub stage_b_completed : u64
+  pub committed_modules : Vec u32
+  pub errors : Vec WorkerError
+  pub cancelled : bool
+  pub cancelled_jobs : u64
+  pub drained_work_jobs : u64
+  pub spilled_elabs : u64
+  pub max_in_flight : u64
+  pub max_reserved_bytes : u64
+  pub final_in_flight : u64
+  pub final_reserved_bytes : u64
+  pub final_live_ifaces : u64
+  pub final_live_elabs : u64
+  pub work_full_observed : bool
+  pub results_full_observed : bool
+  pub oversized_a_completed : u64
+  pub oversized_a_exclusive_violation : bool
+  pub stage_b_admitted_under_pressure : u64
+  pub budget_scans_completed : u64
+  pub credit_invariant_violated : bool
+  pub stuck_invariant_violated : bool
+
+--- Allocates a tracked `Shared Iface` and increments `live_ifaces`.
+pub def make_shared_iface(move iface : Iface, live_ifaces : Atomic u64) -> Shared Iface =
+  let _ = live_ifaces.fetch_add(1, .AcqRel)
+  Shared.new(move iface)
+
+--- Releases one `Shared Iface` handle; decrements `live_ifaces` ONLY when strong count hits 0.
+pub def release_iface(move s : Shared Iface, live_ifaces : Atomic u64) =
+  Shared.release_with(move s) \(move _iface) ->
+    let _ = live_ifaces.fetch_sub(1, .AcqRel)
+
+--- Releases every `Shared Iface` in a linear `Vec`.
+pub def release_iface_vec(move xs : Vec (Shared Iface), live_ifaces : Atomic u64) =
+  Vec.drain_with(move xs) \(move s) ->
+    release_iface(move s, live_ifaces)
+
+--- Allocates a tracked `ElaboratedIr` and increments `live_elabs`.
+pub def make_elab(mod_id : u32, bytes : u64, live_elabs : Atomic u64) -> ElaboratedIr =
+  let _ = live_elabs.fetch_add(1, .AcqRel)
+  let count : u64 = if bytes / 8 < 4 then 4 else if bytes / 8 > 64 then 64 else bytes / 8
+  let nodes : Vec u64 = Vec.with_capacity(count)
+  loop go(i : u64 = 0) =
+    if i < count then
+      nodes.push(mod_id.to_u64() * 31 + i)
+      go(i + 1)
+  ElaboratedIr { mod_id = mod_id, bytes = bytes, nodes = move nodes }
+
+--- Releases a tracked `ElaboratedIr` and decrements `live_elabs`.
+pub def drop_elab(move _e : ElaboratedIr, live_elabs : Atomic u64) =
+  let _ = live_elabs.fetch_sub(1, .AcqRel)
+
+--- Releases an optional tracked `ElaboratedIr`.
+pub def drop_opt_elab(move opt : Option ElaboratedIr, live_elabs : Atomic u64) =
+  case move opt of
+    .Some(e) -> drop_elab(move e, live_elabs)
+    .None    -> ()
+
+--- Cross-module type lookup copying compact `Copy` `TypeEntry` out of `Shared.with` (PLAN.md §4.3).
+pub def lookup_foreign_type(deps : [Shared Iface], fref : ForeignTypeRef) -> TypeEntry =
+  let idx = fref.iface_ix.to_u64()
+  if idx >= deps.len() then
+    TypeEntry { tag = 0, a = 0, b = 0 }
+  else
+    Shared.with(deps[idx]) \iface ->
+      let tid = fref.type_id.to_u64()
+      if tid < iface.types.len() then
+        iface.types[tid]
+      else
+        TypeEntry { tag = 0, a = 0, b = 0 }
+
+--- Zero-heap-allocation dependency scan verified inside worker threads (PLAN.md §2.2 rule 5).
+@budget(max_heap_allocs = 0)
+pub def verify_zero_alloc_dep_scan(deps : [Shared Iface]) -> u64 =
+  let n = deps.len()
+  loop go(i : u64 = 0, sum : u64 = 0) =
+    if i >= n then sum
+    else
+      let entry = lookup_foreign_type(deps, ForeignTypeRef { iface_ix = i.to_u32(), type_id = 0 })
+      let step = entry.tag.to_u64() + entry.a.to_u64() + entry.b.to_u64()
+      go(i + 1, sum + step)
