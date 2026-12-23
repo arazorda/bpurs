@@ -1,0 +1,1970 @@
+--- Checked AST (`ResolvedModule` + `CheckedModule` + `SourceSidecar`) -> `ElabArena` / `ElabModule`
+--- Lowering (PLAN.md §5.4, §6.1, §6.2, §7 Phase 2).
+---
+--- Lowers a typechecked PureScript `0.15.17` module into pre-optimization Elaborated IR,
+--- then runs:
+--- 1. `regroup_module_bindings` (iterative Tarjan SCC + strict `CycleInDeclaration` check)
+--- 2. `run_dict_cse` (hoisting closed pure dictionary apps with `/* #__PURE__ */`)
+--- 3. `plan_lazy_init` (JS-only `$runtime_lazy` planning, leaving CoreFn `Rec` groups intact)
+--- 4. `analyze_tco` (reference-compatible exact-arity self & mutual TCO)
+module bpurs_elab
+
+import std.bytes (Bytes)
+import std.sync (Shared)
+
+import bpurs_base (
+  DiagBag,
+  INVALID_SYM_ID,
+  InternalError,
+  PsStrId,
+  PsStrInterner,
+  SliceRange,
+  Span,
+  SymId,
+  SymInterner
+)
+
+import bpurs_syntax (
+  BinderId,
+  CstLabel,
+  ExprId,
+  TypeId,
+  TypeRole
+)
+
+import bpurs_resolve (
+  RES_BINDER_VAR,
+  RES_BINDER_WILDCARD,
+  RES_TYPE_APP,
+  RES_TYPE_CON,
+  RES_TYPE_RECORD,
+  ResolvedModule
+)
+
+import bpurs_typecheck (
+  CheckedModule,
+  CheckedValueDecl,
+  ModuleInterface,
+  PromotedEvidence,
+  PromotedEvidenceId,
+  PromotedTypeConRef,
+  PromotedTypeId
+)
+
+-- ============================================================================
+-- Public Result Record
+-- ============================================================================
+
+--- Complete elaborated output ready for Baseline JS, SourceMap, CoreFn, and Docs emitters.
+pub record ElaboratedResult
+  pub arena     : ElabArena
+  pub module_   : ElabModule
+  pub lazy_plan : LazyInitPlan
+  pub tco_plan  : TcoPlan
+
+-- ============================================================================
+-- Auxiliary Metadata Tables Built From Local Decls & `deps`
+-- ============================================================================
+
+record CtorMeta
+  module_name : str
+  type_name   : str
+  ctor_name   : str
+  tag         : u32
+  arity       : u32
+  is_newtype  : bool
+  is_product  : bool
+
+record ClassMeta
+  module_name      : str
+  class_name       : str
+  superclass_names : Vec str
+
+record InstMeta
+  module_name  : str
+  inst_name    : str
+  class_module : str
+  class_name   : str
+
+record EvVarRef
+  id   : u32
+  name : str
+
+record LowerFromCheckedCtx
+  current_mod : str
+  current_mod_id : ElabTextId
+  ctors : Vec CtorMeta
+  classes : Vec ClassMeta
+  instances : Vec InstMeta
+  foreign_values : Vec str
+  used_import_mods : Vec str
+  fresh_counter : u32
+
+def LowerFromCheckedCtx.fresh_name(mut self : LowerFromCheckedCtx, prefix : view str) -> str =
+  let n = self.fresh_counter
+  self.fresh_counter += 1u32
+  "${prefix}${n}"
+
+def LowerFromCheckedCtx.mark_import_mod(mut self : LowerFromCheckedCtx, mod_name : view str) =
+  if mod_name.is_empty() or mod_name == self.current_mod then return ()
+  let i : u64 = 0
+  while i < self.used_import_mods.len()
+    if self.used_import_mods[i] == mod_name then return ()
+    i += 1
+  self.used_import_mods.push(mod_name.to_owned())
+
+def LowerFromCheckedCtx.is_foreign_val(self : LowerFromCheckedCtx, name : view str) -> bool =
+  let i : u64 = 0
+  while i < self.foreign_values.len()
+    if self.foreign_values[i] == name then return true
+    i += 1
+  false
+
+def LowerFromCheckedCtx.find_ctor(self : LowerFromCheckedCtx, mod_name, ctor_name : view str) -> Option CtorMeta =
+  let i : u64 = 0
+  while i < self.ctors.len()
+    let c = self.ctors[i]
+    if c.module_name == mod_name and c.ctor_name == ctor_name then
+      return .Some(CtorMeta {
+        module_name = c.module_name.clone(),
+        type_name = c.type_name.clone(),
+        ctor_name = c.ctor_name.clone(),
+        tag = c.tag,
+        arity = c.arity,
+        is_newtype = c.is_newtype,
+        is_product = c.is_product
+      })
+    i += 1
+  .None
+
+def LowerFromCheckedCtx.find_class_super_names(self : LowerFromCheckedCtx, mod_name, cls_name : view str) -> Vec str =
+  let i : u64 = 0
+  while i < self.classes.len()
+    if self.classes[i].module_name == mod_name and self.classes[i].class_name == cls_name then
+      let out : Vec str = Vec.with_capacity(self.classes[i].superclass_names.len())
+      let j : u64 = 0
+      while j < self.classes[i].superclass_names.len()
+        out.push(self.classes[i].superclass_names[j].clone())
+        j += 1
+      return move out
+    i += 1
+  Vec.new()
+
+def LowerFromCheckedCtx.find_instance_module(
+  self : LowerFromCheckedCtx,
+  class_mod, class_name, inst_name : view str
+) -> str =
+  -- Prefer exact `(class_module, class_name, inst_name)` match; fall back to `inst_name` match.
+  let fallback : Option str = .None
+  let i : u64 = 0
+  while i < self.instances.len()
+    let ins = self.instances[i]
+    if ins.inst_name == inst_name then
+      if (class_name.is_empty() or ins.class_name == class_name) and (class_mod.is_empty() or ins.class_module == class_mod) then
+        return ins.module_name.clone()
+      if fallback is .None then
+        fallback = .Some(ins.module_name.clone())
+    i += 1
+  fallback ?? self.current_mod.clone()
+
+-- ============================================================================
+-- Symbol & Promoted TypeCon Resolution Helpers
+-- ============================================================================
+
+def fc_sym_str(syms : SymInterner, sym : SymId) -> str =
+  if sym == INVALID_SYM_ID then return ""
+  case syms.resolve(sym) of
+    .Some(v) -> v.to_owned()
+    .None    -> ""
+
+def fc_role_str(r : TypeRole) -> str =
+  case r of
+    .RoleNominal          -> "Nominal"
+    .RoleRepresentational -> "Representational"
+    .RolePhantom          -> "Phantom"
+
+def resolve_promoted_con_qual(
+  iface_mod : view str,
+  con : PromotedTypeConRef,
+  checked : CheckedModule,
+  deps : Vec (Shared ModuleInterface)
+) -> (str, str) =
+  case con of
+    .PLocalCon { name_ix } ->
+      let name : str = checked.iface.with \mi ->
+        let ix = name_ix.raw.to_u64()
+        if ix < mi.arena.strings.len() then mi.arena.strings[ix].clone() else ""
+      (iface_mod.to_owned(), move name)
+    .PForeignType { iface, ty } ->
+      let di = iface.raw.to_u64()
+      if di >= deps.len() then return ("", "")
+      deps[di].with \mi ->
+        let ti = ty.raw.to_u64()
+        let mname = mi.module_name.clone()
+        if ti < mi.arena.types.len() then
+          case mi.arena.types[ti] of
+            .PTypeCon { con = .PLocalCon { name_ix }, .. } ->
+              let ix = name_ix.raw.to_u64()
+              let n = if ix < mi.arena.strings.len() then mi.arena.strings[ix].clone() else ""
+              (move mname, move n)
+            _ -> (move mname, "")
+        else
+          (move mname, "")
+
+def resolve_dep_con_qual(
+  dep_idx : u64,
+  con : PromotedTypeConRef,
+  deps : Vec (Shared ModuleInterface)
+) -> (str, str) =
+  if dep_idx >= deps.len() then return ("", "")
+  case con of
+    .PLocalCon { name_ix } ->
+      deps[dep_idx].with \mi ->
+        let ix = name_ix.raw.to_u64()
+        let n = if ix < mi.arena.strings.len() then mi.arena.strings[ix].clone() else ""
+        (mi.module_name.clone(), move n)
+    .PForeignType { iface, ty } ->
+      let di = iface.raw.to_u64()
+      if di >= deps.len() then return ("", "")
+      deps[di].with \mi ->
+        let ti = ty.raw.to_u64()
+        let mname = mi.module_name.clone()
+        if ti < mi.arena.types.len() then
+          case mi.arena.types[ti] of
+            .PTypeCon { con = .PLocalCon { name_ix }, .. } ->
+              let ix = name_ix.raw.to_u64()
+              let n = if ix < mi.arena.strings.len() then mi.arena.strings[ix].clone() else ""
+              (move mname, move n)
+            _ -> (move mname, "")
+        else
+          (move mname, "")
+
+def peel_res_type_con_name(resolved : ResolvedModule, syms : SymInterner, tid : TypeId) -> str =
+  let cur = tid
+  let steps : u32 = 0u32
+  while steps < 64u32
+    let node = resolved.arena.ty(cur)
+    if node.tag == RES_TYPE_APP then
+      cur = TypeId(node.a)
+    else if node.tag == RES_TYPE_CON then
+      let q = resolved.arena.names[node.a.to_u64()]
+      return fc_sym_str(syms, q.name_sym)
+    else
+      break
+    steps += 1u32
+  ""
+
+def build_meta_tables(
+  resolved : ResolvedModule,
+  checked : CheckedModule,
+  syms : SymInterner,
+  deps : Vec (Shared ModuleInterface),
+  mut ctx : LowerFromCheckedCtx
+) =
+  -- 1. Local constructors, classes, and foreign values
+  let fi : u64 = 0
+  while fi < resolved.foreign_values.len()
+    ctx.foreign_values.push(resolved.foreign_values[fi].clone())
+    fi += 1
+
+  let di : u64 = 0
+  while di < resolved.decls.len()
+    case resolved.decls[di] of
+      .ResDeclData { name, ctors, .. } ->
+        let tname = fc_sym_str(syms, name)
+        let cids = resolved.arena.slice_u32(ctors)
+        let is_prod = cids.len == 1
+        let ci : u64 = 0
+        while ci < cids.len
+          let dc = resolved.arena.data_ctors[cids[ci].to_u64()]
+          ctx.ctors.push(CtorMeta {
+            module_name = resolved.module_name.clone(),
+            type_name = tname.clone(),
+            ctor_name = fc_sym_str(syms, dc.name),
+            tag = ci.to_u32(),
+            arity = dc.fields.len,
+            is_newtype = false,
+            is_product = is_prod
+          })
+          ci += 1
+      .ResDeclNewtype { name, ctor_name, .. } ->
+        ctx.ctors.push(CtorMeta {
+          module_name = resolved.module_name.clone(),
+          type_name = fc_sym_str(syms, name),
+          ctor_name = fc_sym_str(syms, ctor_name),
+          tag = 0u32,
+          arity = 1u32,
+          is_newtype = true,
+          is_product = false
+        })
+      .ResDeclClass { supers, name, .. } ->
+        let cname = fc_sym_str(syms, name)
+        let sids = resolved.arena.slice_u32(supers)
+        let sc_names : Vec str = Vec.with_capacity(sids.len)
+        let si : u64 = 0
+        while si < sids.len
+          sc_names.push(peel_res_type_con_name(resolved, syms, TypeId(sids[si])))
+          si += 1
+        ctx.classes.push(ClassMeta {
+          module_name = resolved.module_name.clone(),
+          class_name = move cname,
+          superclass_names = move sc_names
+        })
+      _ -> ()
+    di += 1
+
+  -- Local instances
+  let ii : u64 = 0
+  while ii < checked.instance_decls.len()
+    let inst = checked.instance_decls[ii]
+    ctx.instances.push(InstMeta {
+      module_name = resolved.module_name.clone(),
+      inst_name = inst.inst_name.clone(),
+      class_module = inst.class_module.clone(),
+      class_name = inst.class_name.clone()
+    })
+    ii += 1
+
+  -- 2. Imported dependency constructors, classes, and instances
+  let dpi : u64 = 0
+  while dpi < deps.len()
+    let dep_ctors : Vec CtorMeta = deps[dpi].with \mi ->
+      let out : Vec CtorMeta = Vec.new()
+      let mname = mi.module_name.clone()
+      let ti : u64 = 0
+      while ti < mi.arena.type_decls.len()
+        let td = mi.arena.type_decls[ti]
+        let tname = mi.arena.strings[td.name_ix.raw.to_u64()].clone()
+        let cs = td.ctors.start.to_u64()
+        let clen = td.ctors.len.to_u64()
+        let ci : u64 = 0
+        while ci < clen
+          let c = mi.arena.ctors[cs + ci]
+          let cname = mi.arena.strings[c.name_ix.raw.to_u64()].clone()
+          out.push(CtorMeta {
+            module_name = mname.clone(),
+            type_name = tname.clone(),
+            ctor_name = move cname,
+            tag = ci.to_u32(),
+            arity = c.arity,
+            is_newtype = c.is_newtype,
+            is_product = (not c.is_newtype) and clen == 1
+          })
+          ci += 1
+        ti += 1
+      move out
+    let ci2 : u64 = 0
+    while ci2 < dep_ctors.len()
+      ctx.ctors.push(CtorMeta {
+        module_name = dep_ctors[ci2].module_name.clone(),
+        type_name = dep_ctors[ci2].type_name.clone(),
+        ctor_name = dep_ctors[ci2].ctor_name.clone(),
+        tag = dep_ctors[ci2].tag,
+        arity = dep_ctors[ci2].arity,
+        is_newtype = dep_ctors[ci2].is_newtype,
+        is_product = dep_ctors[ci2].is_product
+      })
+      ci2 += 1
+
+    -- Classes + superclass names from dep
+    let (dep_mod_name, dep_cls_raw) : (str, Vec (str, Vec PromotedTypeConRef)) = deps[dpi].with \mi ->
+      let out : Vec (str, Vec PromotedTypeConRef) = Vec.with_capacity(mi.arena.classes.len())
+      let cli : u64 = 0
+      while cli < mi.arena.classes.len()
+        let cl = mi.arena.classes[cli]
+        let cname = mi.arena.strings[cl.name_ix.raw.to_u64()].clone()
+        let scons : Vec PromotedTypeConRef = Vec.with_capacity(cl.superclasses.len.to_u64())
+        let ss = cl.superclasses.start.to_u64()
+        let slen = cl.superclasses.len.to_u64()
+        let si : u64 = 0
+        while si < slen
+          scons.push(mi.arena.constraints[ss + si].class_con)
+          si += 1
+        out.push((move cname, move scons))
+        cli += 1
+      (mi.module_name.clone(), move out)
+    let cli2 : u64 = 0
+    while cli2 < dep_cls_raw.len()
+      let (cname, scons) = (dep_cls_raw[cli2].0.clone(), dep_cls_raw[cli2].1.clone())
+      let snames : Vec str = Vec.with_capacity(scons.len())
+      let si : u64 = 0
+      while si < scons.len()
+        let (_, scn) = resolve_dep_con_qual(dpi, scons[si], deps)
+        snames.push(move scn)
+        si += 1
+      ctx.classes.push(ClassMeta {
+        module_name = dep_mod_name.clone(),
+        class_name = move cname,
+        superclass_names = move snames
+      })
+      cli2 += 1
+
+    -- Instances from dep
+    let dep_insts : Vec (str, PromotedTypeConRef) = deps[dpi].with \mi ->
+      let out : Vec (str, PromotedTypeConRef) = Vec.with_capacity(mi.arena.instances.len())
+      let ji : u64 = 0
+      while ji < mi.arena.instances.len()
+        let ins = mi.arena.instances[ji]
+        let iname = mi.arena.strings[ins.name_ix.raw.to_u64()].clone()
+        out.push((move iname, ins.class_con))
+        ji += 1
+      move out
+    let ji2 : u64 = 0
+    while ji2 < dep_insts.len()
+      let (cmod, cname) = resolve_dep_con_qual(dpi, dep_insts[ji2].1, deps)
+      ctx.instances.push(InstMeta {
+        module_name = dep_mod_name.clone(),
+        inst_name = dep_insts[ji2].0.clone(),
+        class_module = move cmod,
+        class_name = move cname
+      })
+      ji2 += 1
+    dpi += 1
+
+-- ============================================================================
+-- Dictionary Parameter Discovery for Constrained Values & Instances
+-- ============================================================================
+
+def count_leading_constraints_in_scheme(checked : CheckedModule, scheme : PromotedTypeId) -> u64 =
+  checked.iface.with \mi ->
+    let count : u64 = 0
+    let cur = scheme
+    let steps : u32 = 0u32
+    while steps < 128u32
+      let idx = cur.raw.to_u64()
+      if idx >= mi.arena.types.len() then break
+      case mi.arena.types[idx] of
+        .PForall { body, .. } ->
+          cur = body
+        .PConstrained { body, .. } ->
+          count += 1
+          cur = body
+        _ -> break
+      steps += 1u32
+    count
+
+def push_unique_ev_var(mut out : Vec EvVarRef, id : u32, move name : str) =
+  let i : u64 = 0
+  while i < out.len()
+    if out[i].id == id then return ()
+    i += 1
+  out.push(EvVarRef { id, name = move name })
+
+def collect_ev_vars_in_pevid(
+  checked : CheckedModule,
+  peid : PromotedEvidenceId,
+  mut out : Vec EvVarRef,
+  depth : u32
+) =
+  if depth > 64u32 then return ()
+  let (tag, id_v, name_v, sub_a, sub_b, args_list) : (u8, u32, str, PromotedEvidenceId, PromotedEvidenceId, Vec PromotedEvidenceId) =
+    checked.iface.with \mi ->
+      let ix = peid.raw.to_u64()
+      if ix >= mi.arena.evidence.len() then
+        return (0u8, 0u32, "", PromotedEvidenceId(0u32), PromotedEvidenceId(0u32), Vec.new())
+      case mi.arena.evidence[ix] of
+        .PEvVar { id, name_ix } ->
+          let n = mi.arena.strings[name_ix.raw.to_u64()].clone()
+          (1u8, id, move n, PromotedEvidenceId(0u32), PromotedEvidenceId(0u32), Vec.new())
+        .PEvDict { args, .. } ->
+          let al : Vec PromotedEvidenceId = Vec.with_capacity(args.len.to_u64())
+          let s = args.start.to_u64()
+          let i : u64 = 0
+          while i < args.len.to_u64()
+            al.push(mi.arena.ev_pool[s + i])
+            i += 1
+          (2u8, 0u32, "", PromotedEvidenceId(0u32), PromotedEvidenceId(0u32), move al)
+        .PEvApp { func, arg } ->
+          (3u8, 0u32, "", func, arg, Vec.new())
+        .PEvSuperclass { dict, .. } ->
+          (4u8, 0u32, "", dict, PromotedEvidenceId(0u32), Vec.new())
+  case tag of
+    1u8 -> push_unique_ev_var(mut out, id_v, move name_v)
+    2u8 ->
+      let i : u64 = 0
+      while i < args_list.len()
+        collect_ev_vars_in_pevid(checked, args_list[i], mut out, depth + 1u32)
+        i += 1
+    3u8 ->
+      collect_ev_vars_in_pevid(checked, sub_a, mut out, depth + 1u32)
+      collect_ev_vars_in_pevid(checked, sub_b, mut out, depth + 1u32)
+    4u8 ->
+      collect_ev_vars_in_pevid(checked, sub_a, mut out, depth + 1u32)
+    _ -> ()
+
+def collect_ev_vars_in_expr(
+  resolved : ResolvedModule,
+  checked : CheckedModule,
+  root : ExprId,
+  mut out : Vec EvVarRef
+) =
+  let work : Vec ExprId = Vec.with_capacity(16)
+  work.push(root)
+  let steps : u32 = 0u32
+  while not work.is_empty() and steps < 65536u32
+    steps += 1u32
+    case work.try_pop() of
+      .None -> break
+      .Some(eid) ->
+        -- Collect evidence vars attached to `eid`
+        let ei : u64 = 0
+        while ei < checked.expr_evidence.len()
+          if checked.expr_evidence[ei].expr_id == eid then
+            collect_ev_vars_in_pevid(checked, checked.expr_evidence[ei].evidence, mut out, 0u32)
+          ei += 1
+        let node = resolved.arena.expr(eid)
+        case node.tag of
+          9u8 -> -- RES_EXPR_ARRAY
+            let ids = resolved.arena.slice_u32(SliceRange { start = node.a, len = node.b })
+            let i : u64 = 0
+            while i < ids.len
+              work.push(ExprId(ids[i]))
+              i += 1
+          10u8 -> -- RES_EXPR_RECORD
+            let ids = resolved.arena.slice_u32(SliceRange { start = node.a, len = node.b })
+            let i : u64 = 0
+            while i < ids.len
+              work.push(ExprId(resolved.arena.rec_fields[ids[i].to_u64()].value_id))
+              i += 1
+          11u8 -> -- RES_EXPR_APP
+            work.push(ExprId(node.a))
+            work.push(ExprId(node.b))
+          12u8 -> -- RES_EXPR_VTA
+            work.push(ExprId(node.a))
+          13u8 -> -- RES_EXPR_REC_ACCESS
+            work.push(ExprId(node.a))
+          14u8 -> -- RES_EXPR_REC_UPDATE
+            work.push(ExprId(node.a))
+            let ex = node.b.to_u64()
+            let ur = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+            let uids = resolved.arena.slice_u32(ur)
+            let i : u64 = 0
+            while i < uids.len
+              work.push(resolved.arena.rec_updates[uids[i].to_u64()].expr)
+              i += 1
+          15u8 -> -- RES_EXPR_TYPED
+            work.push(ExprId(node.a))
+          16u8 -> -- RES_EXPR_LAMBDA
+            work.push(ExprId(node.b))
+          17u8 -> -- RES_EXPR_CASE
+            let ex = node.a.to_u64()
+            let sr = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+            let br = SliceRange { start = resolved.arena.extra[ex + 2], len = resolved.arena.extra[ex + 3] }
+            let sids = resolved.arena.slice_u32(sr)
+            let si : u64 = 0
+            while si < sids.len
+              work.push(ExprId(sids[si]))
+              si += 1
+            let bids = resolved.arena.slice_u32(br)
+            let bi : u64 = 0
+            while bi < bids.len
+              let cb = resolved.arena.case_branches[bids[bi].to_u64()]
+              case cb.guarded of
+                .AstUnguarded(rhs) -> work.push(rhs)
+                .AstGuardedBranches(gr) ->
+                  let gbids = resolved.arena.slice_u32(gr)
+                  let gi : u64 = 0
+                  while gi < gbids.len
+                    let gb = resolved.arena.guarded_branches[gbids[gi].to_u64()]
+                    let gids = resolved.arena.slice_u32(gb.guards)
+                    let k : u64 = 0
+                    while k < gids.len
+                      case resolved.arena.guards[gids[k].to_u64()].kind of
+                        .AstGuardExpr(ge) -> work.push(ge)
+                        .AstGuardPattern { expr, .. } -> work.push(expr)
+                      k += 1
+                    work.push(gb.rhs)
+                    gi += 1
+              bi += 1
+          18u8 -> -- RES_EXPR_LET
+            let ex = node.a.to_u64()
+            let lr = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+            let lbids = resolved.arena.slice_u32(lr)
+            let i : u64 = 0
+            while i < lbids.len
+              case resolved.arena.let_binds[lbids[i].to_u64()].kind of
+                .ResLetValue { expr, .. }   -> work.push(expr)
+                .ResLetPattern { expr, .. } -> work.push(expr)
+              i += 1
+            work.push(ExprId(node.b))
+          _ -> ()
+
+def sort_ev_vars_asc(mut xs : Vec EvVarRef) =
+  let i : u64 = 1
+  while i < xs.len()
+    let key_id = xs[i].id
+    let key_name = xs[i].name.clone()
+    let j = i
+    while j > 0 and xs[j - 1].id > key_id
+      xs[j] = EvVarRef { id = xs[j - 1].id, name = xs[j - 1].name.clone() }
+      j -= 1
+    xs[j] = EvVarRef { id = key_id, name = move key_name }
+    i += 1
+
+def resolve_dict_params_for_count(
+  found : Vec EvVarRef,
+  expected_count : u64,
+  mut ev_cursor : u32
+) -> Vec str =
+  if expected_count == 0 then return Vec.new()
+  let sorted : Vec EvVarRef = Vec.with_capacity(found.len())
+  let i : u64 = 0
+  while i < found.len()
+    sorted.push(EvVarRef { id = found[i].id, name = found[i].name.clone() })
+    i += 1
+  sort_ev_vars_asc(mut sorted)
+
+  -- Best case: exact count match -> use sorted `PEvVar` names directly!
+  if sorted.len() == expected_count then
+    let out : Vec str = Vec.with_capacity(expected_count)
+    let k : u64 = 0
+    while k < expected_count
+      out.push(sorted[k].name.clone())
+      if sorted[k].id >= ev_cursor then ev_cursor = sorted[k].id + 1u32
+      k += 1
+    return move out
+
+  -- Otherwise synthesize contiguous `dict{base + k}` from `ev_cursor` (anchored to `sorted` if present).
+  let base = ev_cursor
+  if not sorted.is_empty() and sorted[0].id < base then
+    base = sorted[0].id
+  let out : Vec str = Vec.with_capacity(expected_count)
+  let k : u64 = 0
+  while k < expected_count
+    let id = base + k.to_u32()
+    out.push("dict${id}")
+    k += 1
+  ev_cursor = base + expected_count.to_u32()
+  move out
+
+-- ============================================================================
+-- Promoted Evidence -> `ElabExprId` Lowering
+-- ============================================================================
+
+def lower_promoted_evidence(
+  peid : PromotedEvidenceId,
+  span : Span,
+  checked : CheckedModule,
+  deps : Vec (Shared ModuleInterface),
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  if depth > 64u32 then return arena.expr_local_var("dict", span)?
+  let ev_node : PromotedEvidence = checked.iface.with \mi ->
+    let ix = peid.raw.to_u64()
+    if ix < mi.arena.evidence.len() then mi.arena.evidence[ix]
+    else PromotedEvidence.PEvVar { id = 0u32, name_ix = bpurs_typecheck.PromotedStrId(0u32) }
+
+  case ev_node of
+    .PEvVar { name_ix, .. } ->
+      let vname : str = checked.iface.with \mi ->
+        let ix = name_ix.raw.to_u64()
+        if ix < mi.arena.strings.len() then mi.arena.strings[ix].clone() else "dict"
+      arena.expr_local_var(vname, span)?
+    .PEvDict { class_con, instance_name_ix, args } ->
+      let iname : str = checked.iface.with \mi ->
+        let ix = instance_name_ix.raw.to_u64()
+        if ix < mi.arena.strings.len() then mi.arena.strings[ix].clone() else ""
+      let (cmod, cname) = resolve_promoted_con_qual(ctx.current_mod, class_con, checked, deps)
+      let def_mod = ctx.find_instance_module(cmod, cname, iname)
+      let head_e : ElabExprId = if def_mod == ctx.current_mod then
+        arena.expr_top_var(iname, span)?
+      else
+        ctx.mark_import_mod(def_mod)
+        arena.expr_imported_var(def_mod, iname, span)?
+      let arg_ids : Vec PromotedEvidenceId = checked.iface.with \mi ->
+        let out : Vec PromotedEvidenceId = Vec.with_capacity(args.len.to_u64())
+        let s = args.start.to_u64()
+        let i : u64 = 0
+        while i < args.len.to_u64()
+          out.push(mi.arena.ev_pool[s + i])
+          i += 1
+        move out
+      let cur = head_e
+      let i : u64 = 0
+      while i < arg_ids.len()
+        let ae = lower_promoted_evidence(arg_ids[i], span, checked, deps, mut ctx, mut arena, depth + 1u32)?
+        cur = arena.expr_app(cur, ae, .AppDict, span)?
+        i += 1
+      cur
+    .PEvApp { func, arg } ->
+      let fe = lower_promoted_evidence(func, span, checked, deps, mut ctx, mut arena, depth + 1u32)?
+      let ae = lower_promoted_evidence(arg, span, checked, deps, mut ctx, mut arena, depth + 1u32)?
+      arena.expr_app(fe, ae, .AppDict, span)?
+    .PEvSuperclass { dict, superclass_con, index } ->
+      let de = lower_promoted_evidence(dict, span, checked, deps, mut ctx, mut arena, depth + 1u32)?
+      let (_, sc_name) = resolve_promoted_con_qual(ctx.current_mod, superclass_con, checked, deps)
+      let field_tid = arena.intern_text("${sc_name}${index}")?
+      arena.expr_dict_proj(de, field_tid, true, span)?
+
+-- ============================================================================
+-- Label Helpers (UTF-8 fast path + lone-surrogate `PsStrId` path)
+-- ============================================================================
+
+def cst_label_is_slow_ps(strs : PsStrInterner, lbl : CstLabel) -> bool =
+  case lbl of
+    .LabelIdent(_)      -> false
+    .LabelString(ps_id) -> ps_id.is_utf16_slow()
+
+def cst_label_to_utf8(syms : SymInterner, strs : PsStrInterner, lbl : CstLabel) -> str =
+  case lbl of
+    .LabelIdent(sym)    -> fc_sym_str(syms, sym)
+    .LabelString(ps_id) -> (strs.as_utf8(ps_id) ?? "").to_owned()
+
+def cst_label_to_ps(syms : SymInterner, mut strs : PsStrInterner, lbl : CstLabel) -> PsStrId
+  fails InternalError =
+  case lbl of
+    .LabelIdent(sym)    -> strs.intern_utf8(fc_sym_str(syms, sym))?
+    .LabelString(ps_id) -> ps_id
+
+def checked_ps_to_local_ps(
+  checked : CheckedModule,
+  checked_ps : PsStrId,
+  mut strs : PsStrInterner
+) -> (bool, str, PsStrId)
+  fails InternalError =
+  if checked_ps.is_utf16_slow() then
+    let units : Vec u16 = checked.iface.with \mi -> mi.arena.ps_strings.to_utf16_vec(checked_ps)
+    let local_id = strs.intern_utf16(units.view_of())?
+    (true, "", local_id)
+  else
+    let s : str = checked.iface.with \mi -> (mi.arena.ps_strings.as_utf8(checked_ps) ?? "").to_owned()
+    let local_id = strs.intern_utf8(s)?
+    (false, move s, local_id)
+
+-- ============================================================================
+-- Binder Lowering (`BinderId` -> `ElabBinderId`)
+-- ============================================================================
+
+def lower_res_binder(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  bid : BinderId,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabBinderId
+  fails InternalError =
+  if depth > 256u32 then return arena.binder_wildcard()?
+  let node = resolved.arena.binder(bid)
+  let sp = resolved.arena.binder_span(bid)
+  case node.tag of
+    0u8 -> -- RES_BINDER_WILDCARD
+      arena.binder_wildcard(sp)?
+    1u8 -> -- RES_BINDER_VAR
+      let tid = arena.intern_text(fc_sym_str(syms, SymId(node.a)))?
+      arena.binder_var(tid, sp)?
+    2u8 -> -- RES_BINDER_NAMED
+      let tid = arena.intern_text(fc_sym_str(syms, SymId(node.a)))?
+      let inner = lower_res_binder(resolved, syms, strs, BinderId(node.b), mut ctx, mut arena, depth + 1u32)?
+      arena.binder_named(tid, inner, sp)?
+    3u8 -> -- RES_BINDER_CON
+      let ex = node.a.to_u64()
+      let q = resolved.arena.names[resolved.arena.extra[ex].to_u64()]
+      let ar = SliceRange { start = resolved.arena.extra[ex + 1], len = resolved.arena.extra[ex + 2] }
+      let aids = resolved.arena.slice_u32(ar)
+      let subs : Vec ElabBinderId = Vec.with_capacity(aids.len)
+      let i : u64 = 0
+      while i < aids.len
+        subs.push(lower_res_binder(resolved, syms, strs, BinderId(aids[i]), mut ctx, mut arena, depth + 1u32)?)
+        i += 1
+      let mod_s = fc_sym_str(syms, q.module_sym)
+      let cname = fc_sym_str(syms, q.name_sym)
+      let mod_tid : ElabTextId = if mod_s == ctx.current_mod then
+        INVALID_ELAB_TEXT
+      else
+        ctx.mark_import_mod(mod_s)
+        arena.intern_text(mod_s)?
+      let ctor_tid = arena.intern_text(cname)?
+      case ctx.find_ctor(mod_s, cname) of
+        .Some(cm) ->
+          let type_tid = arena.intern_text(cm.type_name)?
+          let shape : ElabCtorShape = if cm.is_newtype then .CtorNewtype
+          else if cm.is_product then .CtorProduct
+          else .CtorSum
+          arena.binder_ctor(mod_tid, type_tid, ctor_tid, cm.tag, cm.arity, shape, subs.view_of(), sp)?
+        .None ->
+          arena.binder_ctor(mod_tid, ctor_tid, ctor_tid, 0u32, subs.len().to_u32(), .CtorSum, subs.view_of(), sp)?
+    4u8 -> -- RES_BINDER_INT
+      let raw_v = resolved.arena.ints[node.b.to_u64()].clone()
+      let val = if node.a != 0u32 then raw_v.negate() else move raw_v
+      let v32 = val.to_i32_checked() ?? 0i32
+      arena.binder_int(v32, sp)?
+    5u8 -> -- RES_BINDER_NUMBER
+      let raw_f = resolved.arena.floats[node.b.to_u64()]
+      let val = if node.a != 0u32 then 0.0 - raw_f else raw_f
+      arena.binder_num(val, sp)?
+    6u8 -> -- RES_BINDER_STRING
+      arena.binder_str(PsStrId(node.a), sp)?
+    7u8 -> -- RES_BINDER_CHAR
+      arena.binder_char(node.a, sp)?
+    8u8 -> -- RES_BINDER_BOOL
+      arena.binder_bool(node.a != 0u32, sp)?
+    9u8 -> -- RES_BINDER_ARRAY
+      let ids = resolved.arena.slice_u32(SliceRange { start = node.a, len = node.b })
+      let elems : Vec ElabBinderId = Vec.with_capacity(ids.len)
+      let i : u64 = 0
+      while i < ids.len
+        elems.push(lower_res_binder(resolved, syms, strs, BinderId(ids[i]), mut ctx, mut arena, depth + 1u32)?)
+        i += 1
+      arena.binder_array(elems.view_of(), sp)?
+    10u8 -> -- RES_BINDER_RECORD
+      let ids = resolved.arena.slice_u32(SliceRange { start = node.a, len = node.b })
+      let fbs : Vec ElabFieldBinder = Vec.with_capacity(ids.len)
+      let i : u64 = 0
+      while i < ids.len
+        let rf = resolved.arena.rec_fields[ids[i].to_u64()]
+        let sub_b = lower_res_binder(resolved, syms, strs, BinderId(rf.value_id), mut ctx, mut arena, depth + 1u32)?
+        if cst_label_is_slow_ps(strs, rf.label) then
+          case rf.label of
+            .LabelString(ps_id) -> fbs.push(elab_field_binder_ps(ps_id, sub_b))
+            .LabelIdent(_)      -> fbs.push(arena.field_binder_utf8(cst_label_to_utf8(syms, strs, rf.label), sub_b)?)
+        else
+          fbs.push(arena.field_binder_utf8(cst_label_to_utf8(syms, strs, rf.label), sub_b)?)
+        i += 1
+      arena.binder_record(fbs.view_of(), sp)?
+    11u8 -> -- RES_BINDER_TYPED
+      lower_res_binder(resolved, syms, strs, BinderId(node.a), mut ctx, mut arena, depth + 1u32)?
+    _ ->
+      arena.binder_wildcard(sp)?
+
+-- ============================================================================
+-- Expression Lowering (`ExprId` -> `ElabExprId`) + Evidence Application
+-- ============================================================================
+
+def is_foreign_head_expr(arena : ElabArena, eid : ElabExprId) -> bool =
+  let (head, _) = collect_app_spine(arena, eid)
+  let hnode = arena.exprs[head.raw.to_u64()]
+  hnode.tag == EE_VAR and elab_var_kind_from_u8(hnode.aux) == .VarForeign
+
+--- Lower `eid` AND apply any resolved dictionary evidence attached in `checked.expr_evidence`.
+def lower_res_expr(
+  resolved : ResolvedModule,
+  checked : CheckedModule,
+  syms : SymInterner,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  eid : ExprId,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  if depth > 256u32 then return arena.expr_int(0i32)?
+  let base = lower_res_expr_base(resolved, checked, syms, mut strs, deps, eid, mut ctx, mut arena, depth)?
+  let sp = resolved.arena.expr_span(eid)
+  let cur = base
+  let i : u64 = 0
+  while i < checked.expr_evidence.len()
+    if checked.expr_evidence[i].expr_id == eid then
+      let ev_e = lower_promoted_evidence(checked.expr_evidence[i].evidence, sp, checked, deps, mut ctx, mut arena, 0u32)?
+      cur = arena.expr_app(cur, ev_e, .AppDict, sp)?
+    i += 1
+  cur
+
+def lower_res_expr_base(
+  resolved : ResolvedModule,
+  checked : CheckedModule,
+  syms : SymInterner,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  eid : ExprId,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  let node = resolved.arena.expr(eid)
+  let sp = resolved.arena.expr_span(eid)
+  case node.tag of
+    0u8 -> -- RES_EXPR_VAR
+      let q = resolved.arena.names[node.a.to_u64()]
+      let name = fc_sym_str(syms, q.name_sym)
+      if q.is_local then
+        arena.expr_local_var(name, sp)?
+      else
+        let mod_s = fc_sym_str(syms, q.module_sym)
+        if mod_s == ctx.current_mod then
+          if ctx.is_foreign_val(name) then
+            arena.expr_foreign_var(name, sp)?
+          else
+            arena.expr_top_var(name, sp)?
+        else
+          ctx.mark_import_mod(mod_s)
+          arena.expr_imported_var(mod_s, name, sp)?
+    1u8 -> -- RES_EXPR_CON
+      let q = resolved.arena.names[node.a.to_u64()]
+      let mod_s = fc_sym_str(syms, q.module_sym)
+      let cname = fc_sym_str(syms, q.name_sym)
+      let mod_tid : ElabTextId = if mod_s == ctx.current_mod then
+        INVALID_ELAB_TEXT
+      else
+        ctx.mark_import_mod(mod_s)
+        arena.intern_text(mod_s)?
+      let ctor_tid = arena.intern_text(cname)?
+      case ctx.find_ctor(mod_s, cname) of
+        .Some(cm) ->
+          if cm.is_newtype then
+            arena.expr_newtype_ctor_var(mod_tid, ctor_tid, sp)?
+          else
+            arena.expr_adt_ctor_var(mod_tid, ctor_tid, cm.arity, sp, cm.is_product)?
+        .None ->
+          arena.expr_adt_ctor_var(mod_tid, ctor_tid, 0u32, sp, false)?
+    4u8 -> -- RES_EXPR_INT
+      let raw_v = resolved.arena.ints[node.b.to_u64()].clone()
+      let val = if node.a != 0u32 then raw_v.negate() else move raw_v
+      let v32 = val.to_i32_checked() ?? 0i32
+      arena.expr_int(v32, sp)?
+    5u8 -> -- RES_EXPR_NUMBER
+      let raw_f = resolved.arena.floats[node.b.to_u64()]
+      let val = if node.a != 0u32 then 0.0 - raw_f else raw_f
+      arena.expr_num(val, sp)?
+    6u8 -> -- RES_EXPR_STRING
+      arena.expr_str(PsStrId(node.a), sp)?
+    7u8 -> -- RES_EXPR_CHAR
+      arena.expr_char(node.a, sp)?
+    8u8 -> -- RES_EXPR_BOOL
+      arena.expr_bool(node.a != 0u32, sp)?
+    9u8 -> -- RES_EXPR_ARRAY
+      let ids = resolved.arena.slice_u32(SliceRange { start = node.a, len = node.b })
+      let elems : Vec ElabExprId = Vec.with_capacity(ids.len)
+      let i : u64 = 0
+      while i < ids.len
+        elems.push(lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(ids[i]), mut ctx, mut arena, depth + 1u32)?)
+        i += 1
+      arena.expr_array(elems.view_of(), sp)?
+    10u8 -> -- RES_EXPR_RECORD
+      let ids = resolved.arena.slice_u32(SliceRange { start = node.a, len = node.b })
+      let fields : Vec ElabFieldEntry = Vec.with_capacity(ids.len)
+      let i : u64 = 0
+      while i < ids.len
+        let rf = resolved.arena.rec_fields[ids[i].to_u64()]
+        let ve = lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(rf.value_id), mut ctx, mut arena, depth + 1u32)?
+        if cst_label_is_slow_ps(strs, rf.label) then
+          case rf.label of
+            .LabelString(ps_id) -> fields.push(elab_field_ps(ps_id, ve))
+            .LabelIdent(_)      -> fields.push(arena.field_utf8(cst_label_to_utf8(syms, strs, rf.label), ve)?)
+        else
+          fields.push(arena.field_utf8(cst_label_to_utf8(syms, strs, rf.label), ve)?)
+        i += 1
+      arena.expr_object(fields.view_of(), sp)?
+    11u8 -> -- RES_EXPR_APP
+      let fn_e = lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(node.a), mut ctx, mut arena, depth + 1u32)?
+      let arg_e = lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(node.b), mut ctx, mut arena, depth + 1u32)?
+      let kind : ElabAppKind = if is_foreign_head_expr(arena, fn_e) then .AppNormal else .AppPure
+      arena.expr_app(fn_e, arg_e, kind, sp)?
+    12u8 -> -- RES_EXPR_VTA (erased at runtime)
+      lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(node.a), mut ctx, mut arena, depth + 1u32)?
+    13u8 -> -- RES_EXPR_REC_ACCESS
+      let base_e = lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(node.a), mut ctx, mut arena, depth + 1u32)?
+      let lbl = resolved.arena.labels[node.b.to_u64()]
+      if cst_label_is_slow_ps(strs, lbl) then
+        case lbl of
+          .LabelString(ps_id) -> arena.expr_accessor_ps(base_e, ps_id, sp)?
+          .LabelIdent(_)      -> arena.expr_accessor_utf8(base_e, cst_label_to_utf8(syms, strs, lbl), sp)?
+      else
+        arena.expr_accessor_utf8(base_e, cst_label_to_utf8(syms, strs, lbl), sp)?
+    14u8 -> -- RES_EXPR_REC_UPDATE (closed-row vs open-row driven by `checked.rec_update_kind`)
+      lower_rec_update_expr(resolved, checked, syms, mut strs, deps, eid, node, sp, mut ctx, mut arena, depth)?
+    15u8 -> -- RES_EXPR_TYPED (erased at runtime)
+      lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(node.a), mut ctx, mut arena, depth + 1u32)?
+    16u8 -> -- RES_EXPR_LAMBDA
+      let ex = node.a.to_u64()
+      let br = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+      let bids = resolved.arena.slice_u32(br)
+      let body_e = lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(node.b), mut ctx, mut arena, depth + 1u32)?
+      let cur = body_e
+      let k = bids.len
+      while k > 0
+        k -= 1
+        let bid = BinderId(bids[k])
+        let bnode = resolved.arena.binder(bid)
+        let bsp = resolved.arena.binder_span(bid)
+        if bnode.tag == RES_BINDER_VAR then
+          let p_tid = arena.intern_text(fc_sym_str(syms, SymId(bnode.a)))?
+          cur = arena.expr_abs(p_tid, cur, false, sp)?
+        else if bnode.tag == RES_BINDER_WILDCARD then
+          let p_tid = arena.intern_text(ctx.fresh_name("v"))?
+          cur = arena.expr_abs(p_tid, cur, false, sp)?
+        else
+          let p_name = ctx.fresh_name("v")
+          let p_tid = arena.intern_text(p_name)?
+          let p_ref = arena.expr_local_var(p_name, bsp)?
+          let eb = lower_res_binder(resolved, syms, strs, bid, mut ctx, mut arena, depth + 1u32)?
+          let alt = arena.alt_unguarded([eb], cur, bsp)?
+          let c_expr = arena.expr_case([p_ref], [alt], false, sp)?
+          cur = arena.expr_abs(p_tid, c_expr, false, sp)?
+      cur
+    17u8 -> -- RES_EXPR_CASE
+      lower_case_expr(resolved, checked, syms, mut strs, deps, node, sp, mut ctx, mut arena, depth)?
+    18u8 -> -- RES_EXPR_LET
+      lower_let_expr(resolved, checked, syms, mut strs, deps, node, sp, mut ctx, mut arena, depth)?
+    _ ->
+      arena.expr_int(0i32, sp)?
+
+def lower_rec_update_expr(
+  resolved : ResolvedModule,
+  checked : CheckedModule,
+  syms : SymInterner,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  eid : ExprId,
+  node : bpurs_syntax.PackedNode,
+  sp : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  let target_e = lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(node.a), mut ctx, mut arena, depth + 1u32)?
+  let ex = node.b.to_u64()
+  let ur = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+  let uids = resolved.arena.slice_u32(ur)
+
+  -- Lower updated field expressions & detect if any label requires slow UTF-16 `PsStrId`.
+  let upd_vals : Vec ElabExprId = Vec.with_capacity(uids.len)
+  let any_slow_ps = false
+  let i : u64 = 0
+  while i < uids.len
+    let ru = resolved.arena.rec_updates[uids[i].to_u64()]
+    if cst_label_is_slow_ps(strs, ru.label) then any_slow_ps = true
+    upd_vals.push(lower_res_expr(resolved, checked, syms, mut strs, deps, ru.expr, mut ctx, mut arena, depth + 1u32)?)
+    i += 1
+
+  case checked.rec_update_kind(eid) of
+    .Some(.ClosedUpdate { all_fields }) ->
+      -- Check if any closed-row label from `checked` requires slow UTF-16 `PsStrId`.
+      let all_slow : Vec bool = Vec.with_capacity(all_fields.len())
+      let all_utf8 : Vec str = Vec.with_capacity(all_fields.len())
+      let all_ps : Vec PsStrId = Vec.with_capacity(all_fields.len())
+      let fi : u64 = 0
+      while fi < all_fields.len()
+        let (is_slow, s_utf8, local_ps) = checked_ps_to_local_ps(checked, all_fields[fi], mut strs)?
+        if is_slow then any_slow_ps = true
+        all_slow.push(is_slow)
+        all_utf8.push(move s_utf8)
+        all_ps.push(local_ps)
+        fi += 1
+
+      if any_slow_ps then
+        let upd_entries : Vec ElabFieldEntry = Vec.with_capacity(uids.len)
+        let upd_ps_ids : Vec PsStrId = Vec.with_capacity(uids.len)
+        let ui : u64 = 0
+        while ui < uids.len
+          let ru = resolved.arena.rec_updates[uids[ui].to_u64()]
+          let lps = cst_label_to_ps(syms, mut strs, ru.label)?
+          upd_ps_ids.push(lps)
+          upd_entries.push(elab_field_ps(lps, upd_vals[ui]))
+          ui += 1
+        let copy_labels : Vec ElabLabel = Vec.new()
+        let ci : u64 = 0
+        while ci < all_ps.len()
+          let p = all_ps[ci]
+          let is_updated = false
+          let uj : u64 = 0
+          while uj < upd_ps_ids.len()
+            if upd_ps_ids[uj] == p then
+              is_updated = true
+              break
+            uj += 1
+          if not is_updated then copy_labels.push(elab_label_ps(p))
+          ci += 1
+        arena.expr_object_update_closed(target_e, copy_labels.view_of(), upd_entries.view_of(), sp)?
+      else
+        let upd_entries : Vec ElabFieldEntry = Vec.with_capacity(uids.len)
+        let upd_names : Vec str = Vec.with_capacity(uids.len)
+        let ui : u64 = 0
+        while ui < uids.len
+          let ru = resolved.arena.rec_updates[uids[ui].to_u64()]
+          let lname = cst_label_to_utf8(syms, strs, ru.label)
+          upd_entries.push(arena.field_utf8(lname, upd_vals[ui])?)
+          upd_names.push(move lname)
+          ui += 1
+        let copy_labels : Vec ElabLabel = Vec.new()
+        let ci : u64 = 0
+        while ci < all_utf8.len()
+          let cname = all_utf8[ci]
+          let is_updated = false
+          let uj : u64 = 0
+          while uj < upd_names.len()
+            if upd_names[uj] == cname then
+              is_updated = true
+              break
+            uj += 1
+          if not is_updated then copy_labels.push(arena.label_utf8(cname)?)
+          ci += 1
+        arena.expr_object_update_closed(target_e, copy_labels.view_of(), upd_entries.view_of(), sp)?
+    _ ->
+      -- Open-row update: emit stock own-property copy loop!
+      let upd_entries : Vec ElabFieldEntry = Vec.with_capacity(uids.len)
+      let ui : u64 = 0
+      while ui < uids.len
+        let ru = resolved.arena.rec_updates[uids[ui].to_u64()]
+        if cst_label_is_slow_ps(strs, ru.label) then
+          let lps = cst_label_to_ps(syms, mut strs, ru.label)?
+          upd_entries.push(elab_field_ps(lps, upd_vals[ui]))
+        else
+          let lname = cst_label_to_utf8(syms, strs, ru.label)
+          upd_entries.push(arena.field_utf8(lname, upd_vals[ui])?)
+        ui += 1
+      arena.expr_object_update_open(target_e, upd_entries.view_of(), sp)?
+
+def lower_case_expr(
+  resolved : ResolvedModule,
+  checked : CheckedModule,
+  syms : SymInterner,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  node : bpurs_syntax.PackedNode,
+  sp : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  let ex = node.a.to_u64()
+  let sr = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+  let br = SliceRange { start = resolved.arena.extra[ex + 2], len = resolved.arena.extra[ex + 3] }
+  let sids = resolved.arena.slice_u32(sr)
+  let scruts : Vec ElabExprId = Vec.with_capacity(sids.len)
+  let si : u64 = 0
+  while si < sids.len
+    scruts.push(lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(sids[si]), mut ctx, mut arena, depth + 1u32)?)
+    si += 1
+
+  let bids = resolved.arena.slice_u32(br)
+  let alts : Vec ElabCaseAlt = Vec.with_capacity(bids.len)
+  let bi : u64 = 0
+  while bi < bids.len
+    let cb = resolved.arena.case_branches[bids[bi].to_u64()]
+    let pbids = resolved.arena.slice_u32(cb.binders)
+    let ebinders : Vec ElabBinderId = Vec.with_capacity(pbids.len)
+    let pi : u64 = 0
+    while pi < pbids.len
+      ebinders.push(lower_res_binder(resolved, syms, strs, BinderId(pbids[pi]), mut ctx, mut arena, depth + 1u32)?)
+      pi += 1
+    case cb.guarded of
+      .AstUnguarded(rhs) ->
+        let rhs_e = lower_res_expr(resolved, checked, syms, mut strs, deps, rhs, mut ctx, mut arena, depth + 1u32)?
+        alts.push(arena.alt_unguarded(ebinders.view_of(), rhs_e, cb.span)?)
+      .AstGuardedBranches(gr) ->
+        let gbids = resolved.arena.slice_u32(gr)
+        let has_pat_guard = false
+        let gbi : u64 = 0
+        while gbi < gbids.len
+          let gb = resolved.arena.guarded_branches[gbids[gbi].to_u64()]
+          let gids = resolved.arena.slice_u32(gb.guards)
+          let gi : u64 = 0
+          while gi < gids.len
+            if resolved.arena.guards[gids[gi].to_u64()].kind is .AstGuardPattern { .. } then
+              has_pat_guard = true
+            gi += 1
+          gbi += 1
+        if not has_pat_guard then
+          let g_entries : Vec ElabGuardedExpr = Vec.with_capacity(gbids.len)
+          let gbi2 : u64 = 0
+          while gbi2 < gbids.len
+            let gb = resolved.arena.guarded_branches[gbids[gbi2].to_u64()]
+            let gids = resolved.arena.slice_u32(gb.guards)
+            let cond_e : ElabExprId = if gids.len == 0 then
+              arena.expr_bool(true, gb.span)?
+            else
+              let cur_cond : ElabExprId = case resolved.arena.guards[gids[gids.len - 1].to_u64()].kind of
+                .AstGuardExpr(ge) -> lower_res_expr(resolved, checked, syms, mut strs, deps, ge, mut ctx, mut arena, depth + 1u32)?
+                _ -> arena.expr_bool(true, gb.span)?
+              let gk = gids.len - 1
+              while gk > 0
+                gk -= 1
+                let g_e = case resolved.arena.guards[gids[gk].to_u64()].kind of
+                  .AstGuardExpr(ge) -> lower_res_expr(resolved, checked, syms, mut strs, deps, ge, mut ctx, mut arena, depth + 1u32)?
+                  _ -> arena.expr_bool(true, gb.span)?
+                let b_true = arena.binder_bool(true, gb.span)?
+                let b_false = arena.binder_bool(false, gb.span)?
+                let f_lit = arena.expr_bool(false, gb.span)?
+                let a1 = arena.alt_unguarded([b_true], cur_cond, gb.span)?
+                let a2 = arena.alt_unguarded([b_false], f_lit, gb.span)?
+                cur_cond = arena.expr_case([g_e], [a1, a2], false, gb.span)?
+              cur_cond
+            let rhs_e = lower_res_expr(resolved, checked, syms, mut strs, deps, gb.rhs, mut ctx, mut arena, depth + 1u32)?
+            g_entries.push(ElabGuardedExpr { guard = cond_e, body = rhs_e, span = gb.span })
+            gbi2 += 1
+          alts.push(arena.alt_guarded(ebinders.view_of(), g_entries.view_of(), cb.span)?)
+        else
+          -- Lower pattern guards as nested `case` chain falling through across guarded branches!
+          let fallthrough = arena.expr_case([], [], true, cb.span)?
+          let cur_body = fallthrough
+          let gbi3 = gbids.len
+          while gbi3 > 0
+            gbi3 -= 1
+            let gb = resolved.arena.guarded_branches[gbids[gbi3].to_u64()]
+            let gids = resolved.arena.slice_u32(gb.guards)
+            let rhs_e = lower_res_expr(resolved, checked, syms, mut strs, deps, gb.rhs, mut ctx, mut arena, depth + 1u32)?
+            let branch_body = rhs_e
+            let gk = gids.len
+            while gk > 0
+              gk -= 1
+              let gd = resolved.arena.guards[gids[gk].to_u64()]
+              case gd.kind of
+                .AstGuardExpr(ge) ->
+                  let ge_e = lower_res_expr(resolved, checked, syms, mut strs, deps, ge, mut ctx, mut arena, depth + 1u32)?
+                  let b_t = arena.binder_bool(true, gd.span)?
+                  let b_w = arena.binder_wildcard(gd.span)?
+                  let a1 = arena.alt_unguarded([b_t], branch_body, gd.span)?
+                  let a2 = arena.alt_unguarded([b_w], cur_body, gd.span)?
+                  branch_body = arena.expr_case([ge_e], [a1, a2], false, gd.span)?
+                .AstGuardPattern { binder, expr } ->
+                  let pe = lower_res_expr(resolved, checked, syms, mut strs, deps, expr, mut ctx, mut arena, depth + 1u32)?
+                  let pb = lower_res_binder(resolved, syms, strs, binder, mut ctx, mut arena, depth + 1u32)?
+                  let bw = arena.binder_wildcard(gd.span)?
+                  let a1 = arena.alt_unguarded([pb], branch_body, gd.span)?
+                  let a2 = arena.alt_unguarded([bw], cur_body, gd.span)?
+                  branch_body = arena.expr_case([pe], [a1, a2], false, gd.span)?
+            cur_body = branch_body
+          alts.push(arena.alt_unguarded(ebinders.view_of(), cur_body, cb.span)?)
+    bi += 1
+  arena.expr_case(scruts.view_of(), alts.view_of(), false, sp)?
+
+def lower_let_expr(
+  resolved : ResolvedModule,
+  checked : CheckedModule,
+  syms : SymInterner,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  node : bpurs_syntax.PackedNode,
+  sp : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  let ex = node.a.to_u64()
+  let lr = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+  let lbids = resolved.arena.slice_u32(lr)
+  let body_e = lower_res_expr(resolved, checked, syms, mut strs, deps, ExprId(node.b), mut ctx, mut arena, depth + 1u32)?
+
+  -- Fast path: check if any non-var pattern binding exists.
+  let has_pat = false
+  let ci : u64 = 0
+  while ci < lbids.len
+    case resolved.arena.let_binds[lbids[ci].to_u64()].kind of
+      .ResLetPattern { binder, .. } ->
+        if resolved.arena.binder(binder).tag != RES_BINDER_VAR then has_pat = true
+      _ -> ()
+    ci += 1
+
+  if not has_pat then
+    let binds : Vec ElabBind = Vec.with_capacity(lbids.len)
+    let i : u64 = 0
+    while i < lbids.len
+      let lb = resolved.arena.let_binds[lbids[i].to_u64()]
+      case lb.kind of
+        .ResLetValue { name, expr, .. } ->
+          let tid = arena.intern_text(fc_sym_str(syms, name))?
+          let rhs_e = lower_res_expr(resolved, checked, syms, mut strs, deps, expr, mut ctx, mut arena, depth + 1u32)?
+          binds.push(ElabBind { name = tid, expr = rhs_e, span = lb.span, is_dict = false, is_ctor = false, is_hoisted_cse = false })
+        .ResLetPattern { binder, expr } ->
+          let bnode = resolved.arena.binder(binder)
+          let tid = arena.intern_text(fc_sym_str(syms, SymId(bnode.a)))?
+          let rhs_e = lower_res_expr(resolved, checked, syms, mut strs, deps, expr, mut ctx, mut arena, depth + 1u32)?
+          binds.push(ElabBind { name = tid, expr = rhs_e, span = lb.span, is_dict = false, is_ctor = false, is_hoisted_cse = false })
+      i += 1
+    let br = arena.push_binds(binds.view_of())?
+    return arena.expr_let([ElabBindGroup { is_rec = true, binds = br }], body_e, sp)?
+
+  -- Mixed value + pattern bindings: wrap right-to-left (batching adjacent value binds).
+  let cur = body_e
+  let pending_vals : Vec ElabBind = Vec.new()
+  let k = lbids.len
+  while k > 0
+    k -= 1
+    let lb = resolved.arena.let_binds[lbids[k].to_u64()]
+    case lb.kind of
+      .ResLetValue { name, expr, .. } ->
+        let tid = arena.intern_text(fc_sym_str(syms, name))?
+        let rhs_e = lower_res_expr(resolved, checked, syms, mut strs, deps, expr, mut ctx, mut arena, depth + 1u32)?
+        pending_vals.push(ElabBind { name = tid, expr = rhs_e, span = lb.span, is_dict = false, is_ctor = false, is_hoisted_cse = false })
+      .ResLetPattern { binder, expr } ->
+        if not pending_vals.is_empty() then
+          let br = arena.push_binds(pending_vals.view_of())?
+          cur = arena.expr_let([ElabBindGroup { is_rec = true, binds = br }], cur, sp)?
+          pending_vals.clear()
+        let rhs_e = lower_res_expr(resolved, checked, syms, mut strs, deps, expr, mut ctx, mut arena, depth + 1u32)?
+        let eb = lower_res_binder(resolved, syms, strs, binder, mut ctx, mut arena, depth + 1u32)?
+        let alt = arena.alt_unguarded([eb], cur, lb.span)?
+        cur = arena.expr_case([rhs_e], [alt], false, lb.span)?
+  if not pending_vals.is_empty() then
+    let br = arena.push_binds(pending_vals.view_of())?
+    cur = arena.expr_let([ElabBindGroup { is_rec = true, binds = br }], cur, sp)?
+  cur
+
+-- ============================================================================
+-- Type Rendering Helper for `docs.json` (`ElabSourceMeta`)
+-- ============================================================================
+
+def render_res_type(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  tid : TypeId,
+  depth : u32
+) -> str =
+  if depth > 32u32 then return "_"
+  let node = resolved.arena.ty(tid)
+  case node.tag of
+    0u8 -> -- RES_TYPE_VAR
+      fc_sym_str(syms, SymId(node.a))
+    1u8 -> -- RES_TYPE_CON
+      let q = resolved.arena.names[node.a.to_u64()]
+      let ms = fc_sym_str(syms, q.module_sym)
+      let ns = fc_sym_str(syms, q.name_sym)
+      if ms == "Prim" or ms.is_empty() then ns else "${ms}.${ns}"
+    2u8 -> "_"
+    3u8 -> "?${fc_sym_str(syms, SymId(node.a))}"
+    4u8 -> "\"${strs.as_utf8(PsStrId(node.a)) ?? ""}\""
+    5u8 ->
+      let raw_v = resolved.arena.ints[node.b.to_u64()].clone()
+      let val = if node.a != 0u32 then raw_v.negate() else move raw_v
+      case val.to_i32_checked() of
+        .Some(v) -> "${v}"
+        .None    -> "0"
+    8u8 -> -- RES_TYPE_APP
+      let h = render_res_type(resolved, syms, strs, TypeId(node.a), depth + 1u32)
+      let a = render_res_type(resolved, syms, strs, TypeId(node.b), depth + 1u32)
+      "${h} ${a}"
+    9u8 -> -- RES_TYPE_ARROW
+      let d = render_res_type(resolved, syms, strs, TypeId(node.a), depth + 1u32)
+      let c = render_res_type(resolved, syms, strs, TypeId(node.b), depth + 1u32)
+      "${d} -> ${c}"
+    10u8 -> -- RES_TYPE_CONSTRAINED
+      let c = render_res_type(resolved, syms, strs, TypeId(node.a), depth + 1u32)
+      let b = render_res_type(resolved, syms, strs, TypeId(node.b), depth + 1u32)
+      "${c} => ${b}"
+    11u8 -> -- RES_TYPE_FORALL
+      let ex = node.a.to_u64()
+      let vr = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+      let vids = resolved.arena.slice_u32(vr)
+      let buf = Bytes.with_capacity(32)
+      buf.push_str("forall")
+      let i : u64 = 0
+      while i < vids.len
+        let tv = resolved.arena.type_vars[vids[i].to_u64()]
+        buf.push_byte(32u8)
+        if tv.visible then buf.push_byte(64u8)
+        buf.push_str(fc_sym_str(syms, tv.name))
+        i += 1
+      buf.push_str(". ")
+      buf.push_str(render_res_type(resolved, syms, strs, TypeId(node.b), depth + 1u32))
+      buf.into_str_lossy()
+    12u8 -> -- RES_TYPE_KINDED
+      render_res_type(resolved, syms, strs, TypeId(node.a), depth + 1u32)
+    6u8 | 7u8 -> -- RES_TYPE_ROW | RES_TYPE_RECORD
+      let ex = node.a.to_u64()
+      let fr = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+      let fids = resolved.arena.slice_u32(fr)
+      let buf = Bytes.with_capacity(32)
+      buf.push_str(if node.tag == RES_TYPE_RECORD then "{ " else "( ")
+      let i : u64 = 0
+      while i < fids.len
+        if i > 0 then buf.push_str(", ")
+        let rf = resolved.arena.row_fields[fids[i].to_u64()]
+        buf.push_str(cst_label_to_utf8(syms, strs, rf.label))
+        buf.push_str(" :: ")
+        buf.push_str(render_res_type(resolved, syms, strs, rf.ty, depth + 1u32))
+        i += 1
+      buf.push_str(if node.tag == RES_TYPE_RECORD then " }" else " )")
+      buf.into_str_lossy()
+    _ -> "_"
+
+def find_decl_doc(resolved : ResolvedModule, syms : SymInterner, target_name : view str) -> Option str =
+  case resolved.sidecar of
+    .None -> .None
+    .Some(sc) ->
+      let i : u64 = 0
+      while i < sc.decl_docs.len()
+        if fc_sym_str(syms, sc.decl_docs[i].name) == target_name then
+          return .Some(sc.decl_docs[i].text.clone())
+        i += 1
+      .None
+
+def find_type_roles(resolved : ResolvedModule, syms : SymInterner, target_name : view str) -> Vec str =
+  let i : u64 = 0
+  while i < resolved.decls.len()
+    case resolved.decls[i] of
+      .ResDeclTypeRole { name, roles, .. } ->
+        if fc_sym_str(syms, name) == target_name then
+          let out : Vec str = Vec.with_capacity(roles.len())
+          let ri : u64 = 0
+          while ri < roles.len()
+            out.push(fc_role_str(roles[ri]))
+            ri += 1
+          return move out
+      _ -> ()
+    i += 1
+  Vec.new()
+
+def build_source_meta(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  module_path : str
+) -> ElabSourceMeta =
+  let mod_doc : Option str = case resolved.sidecar of
+    .None -> .None
+    .Some(sc) ->
+      if sc.module_docs.is_empty() then .None
+      else
+        let buf = Bytes.with_capacity(64)
+        let i : u64 = 0
+        while i < sc.module_docs.len()
+          buf.push_str(sc.module_docs[i])
+          i += 1
+        .Some(buf.into_str_lossy())
+
+  let doc_decls : Vec ElabDocDecl = Vec.new()
+  let di : u64 = 0
+  while di < resolved.decls.len()
+    case resolved.decls[di] of
+      .ResDeclData { name, vars, ctors, span } ->
+        let tname = fc_sym_str(syms, name)
+        let vids = resolved.arena.slice_u32(vars)
+        let targs : Vec str = Vec.with_capacity(vids.len)
+        let vi : u64 = 0
+        while vi < vids.len
+          targs.push(fc_sym_str(syms, resolved.arena.type_vars[vids[vi].to_u64()].name))
+          vi += 1
+        let cids = resolved.arena.slice_u32(ctors)
+        let children : Vec ElabDocChild = Vec.with_capacity(cids.len)
+        let ci : u64 = 0
+        while ci < cids.len
+          let dc = resolved.arena.data_ctors[cids[ci].to_u64()]
+          let fids = resolved.arena.slice_u32(dc.fields)
+          let fts : Vec str = Vec.with_capacity(fids.len)
+          let fi : u64 = 0
+          while fi < fids.len
+            fts.push(render_res_type(resolved, syms, strs, TypeId(fids[fi]), 0u32))
+            fi += 1
+          let cname = fc_sym_str(syms, dc.name)
+          children.push(ElabDocChild {
+            title = cname,
+            comments = .None,
+            kind = .DocDataCtor { args = move fts },
+            span = dc.span
+          })
+          ci += 1
+        let roles = find_type_roles(resolved, syms, tname)
+        let ddoc = find_decl_doc(resolved, syms, tname)
+        doc_decls.push(ElabDocDecl {
+          title = move tname,
+          comments = move ddoc,
+          kind = .DocData { is_newtype = false, type_args = move targs, roles = move roles },
+          kind_sig = .None,
+          children = move children,
+          span
+        })
+      .ResDeclNewtype { name, vars, ctor_name, ctor_ty, span } ->
+        let tname = fc_sym_str(syms, name)
+        let vids = resolved.arena.slice_u32(vars)
+        let targs : Vec str = Vec.with_capacity(vids.len)
+        let vi : u64 = 0
+        while vi < vids.len
+          targs.push(fc_sym_str(syms, resolved.arena.type_vars[vids[vi].to_u64()].name))
+          vi += 1
+        let cname = fc_sym_str(syms, ctor_name)
+        let wty = render_res_type(resolved, syms, strs, ctor_ty, 0u32)
+        let child = ElabDocChild {
+          title = move cname,
+          comments = .None,
+          kind = .DocDataCtor { args = [move wty] },
+          span
+        }
+        let roles = find_type_roles(resolved, syms, tname)
+        let ddoc = find_decl_doc(resolved, syms, tname)
+        doc_decls.push(ElabDocDecl {
+          title = move tname,
+          comments = move ddoc,
+          kind = .DocData { is_newtype = true, type_args = move targs, roles = move roles },
+          kind_sig = .None,
+          children = [move child],
+          span
+        })
+      .ResDeclTypeSyn { name, vars, ty, span } ->
+        let tname = fc_sym_str(syms, name)
+        let vids = resolved.arena.slice_u32(vars)
+        let targs : Vec str = Vec.with_capacity(vids.len)
+        let vi : u64 = 0
+        while vi < vids.len
+          targs.push(fc_sym_str(syms, resolved.arena.type_vars[vids[vi].to_u64()].name))
+          vi += 1
+        let rhs = render_res_type(resolved, syms, strs, ty, 0u32)
+        let ddoc = find_decl_doc(resolved, syms, tname)
+        doc_decls.push(ElabDocDecl {
+          title = move tname,
+          comments = move ddoc,
+          kind = .DocTypeSynonym { type_args = move targs, rhs_type = move rhs },
+          kind_sig = .None,
+          children = Vec.new(),
+          span
+        })
+      .ResDeclClass { supers, name, vars, members, span, .. } ->
+        let cname = fc_sym_str(syms, name)
+        let vids = resolved.arena.slice_u32(vars)
+        let targs : Vec str = Vec.with_capacity(vids.len)
+        let vi : u64 = 0
+        while vi < vids.len
+          targs.push(fc_sym_str(syms, resolved.arena.type_vars[vids[vi].to_u64()].name))
+          vi += 1
+        let sids = resolved.arena.slice_u32(supers)
+        let scs : Vec str = Vec.with_capacity(sids.len)
+        let si : u64 = 0
+        while si < sids.len
+          scs.push(render_res_type(resolved, syms, strs, TypeId(sids[si]), 0u32))
+          si += 1
+        let mids = resolved.arena.slice_u32(members)
+        let children : Vec ElabDocChild = Vec.with_capacity(mids.len)
+        let mi : u64 = 0
+        while mi < mids.len
+          let cm = resolved.arena.class_members[mids[mi].to_u64()]
+          let mname = fc_sym_str(syms, cm.name)
+          let msig = render_res_type(resolved, syms, strs, cm.ty, 0u32)
+          children.push(ElabDocChild {
+            title = move mname,
+            comments = .None,
+            kind = .DocClassMember { type_sig = move msig },
+            span = cm.span
+          })
+          mi += 1
+        let ddoc = find_decl_doc(resolved, syms, cname)
+        doc_decls.push(ElabDocDecl {
+          title = move cname,
+          comments = move ddoc,
+          kind = .DocTypeClass { type_args = move targs, superclasses = move scs },
+          kind_sig = .None,
+          children = move children,
+          span
+        })
+      .ResDeclForeignData { name, kind_ty, span } ->
+        let tname = fc_sym_str(syms, name)
+        let ksig = render_res_type(resolved, syms, strs, kind_ty, 0u32)
+        let ddoc = find_decl_doc(resolved, syms, tname)
+        doc_decls.push(ElabDocDecl {
+          title = move tname,
+          comments = move ddoc,
+          kind = .DocExternData { kind_sig = move ksig },
+          kind_sig = .None,
+          children = Vec.new(),
+          span
+        })
+      .ResDeclForeignValue { name, ty, span } ->
+        let vname = fc_sym_str(syms, name)
+        let tsig = render_res_type(resolved, syms, strs, ty, 0u32)
+        let ddoc = find_decl_doc(resolved, syms, vname)
+        doc_decls.push(ElabDocDecl {
+          title = move vname,
+          comments = move ddoc,
+          kind = .DocValue { type_sig = move tsig },
+          kind_sig = .None,
+          children = Vec.new(),
+          span
+        })
+      .ResDeclValue { name, sig, span, .. } ->
+        let vname = fc_sym_str(syms, name)
+        let tsig = case sig of
+          .Some(st) -> render_res_type(resolved, syms, strs, st, 0u32)
+          .None     -> "_"
+        let ddoc = find_decl_doc(resolved, syms, vname)
+        doc_decls.push(ElabDocDecl {
+          title = move vname,
+          comments = move ddoc,
+          kind = .DocValue { type_sig = move tsig },
+          kind_sig = .None,
+          children = Vec.new(),
+          span
+        })
+      _ -> ()
+    di += 1
+
+  ElabSourceMeta {
+    module_path = module_path.clone(),
+    module_doc = move mod_doc,
+    comments = Vec.new(),
+    doc_decls = move doc_decls,
+    module_span = resolved.module_span
+  }
+
+-- ============================================================================
+-- Main Elaboration Driver (`elaborate_checked_module`)
+-- ============================================================================
+
+def push_unique_export(mut exports : Vec ElabExport, exp : ElabExport) =
+  let i : u64 = 0
+  while i < exports.len()
+    if exports[i].name == exp.name then return ()
+    i += 1
+  exports.push(exp)
+
+def push_unique_reexport(mut reexports : Vec ElabReExport, re : ElabReExport) =
+  let i : u64 = 0
+  while i < reexports.len()
+    if reexports[i].source_module == re.source_module and reexports[i].name == re.name then
+      return ()
+    i += 1
+  reexports.push(re)
+
+def push_unique_import(mut imports : Vec ElabImport, imp : ElabImport) =
+  let i : u64 = 0
+  while i < imports.len()
+    if imports[i].module_name == imp.module_name then return ()
+    i += 1
+  imports.push(imp)
+
+def find_res_instance_constraint_count(resolved : ResolvedModule, inst_name : view str) -> u64 =
+  let i : u64 = 0
+  while i < resolved.decls.len()
+    case resolved.decls[i] of
+      .ResDeclInstance { inst_name = rn, constraints, .. } ->
+        if rn == inst_name then return constraints.len.to_u64()
+      _ -> ()
+    i += 1
+  0
+
+def find_checked_value_decl(checked : CheckedModule, vname : view str) -> Option CheckedValueDecl =
+  let i : u64 = 0
+  while i < checked.value_decls.len()
+    if checked.value_decls[i].name == vname then
+      let vd = checked.value_decls[i]
+      return .Some(CheckedValueDecl {
+        name = vd.name.clone(),
+        scheme = vd.scheme,
+        expr = vd.expr,
+        had_sig = vd.had_sig,
+        span = vd.span
+      })
+    i += 1
+  .None
+
+--- Lower `(ResolvedModule, CheckedModule, SourceSidecar)` into `(ElabArena, ElabModule)`,
+--- run regrouping (catching `CycleInDeclaration`), dictionary CSE, lazy-init planning, and TCO.
+pub def elaborate_checked_module(
+  resolved : ResolvedModule,
+  checked : CheckedModule,
+  syms : SymInterner,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  module_path : str,
+  mut diags : DiagBag,
+  enable_tco : bool = true
+) -> ElaboratedResult
+  fails InternalError =
+  let expr_cap = resolved.arena.exprs.len() * 2 + 64
+  let binder_cap = resolved.arena.binders.len() + 32
+  let arena = ElabArena.with_capacity(expr_cap, binder_cap)
+  let mod_tid = arena.intern_text(resolved.module_name)?
+  let m = ElabModule.new(mod_tid, module_path)
+
+  let ctx = LowerFromCheckedCtx {
+    current_mod = resolved.module_name.clone(),
+    current_mod_id = mod_tid,
+    ctors = Vec.new(),
+    classes = Vec.new(),
+    instances = Vec.new(),
+    foreign_values = Vec.new(),
+    used_import_mods = Vec.new(),
+    fresh_counter = 0u32
+  }
+  build_meta_tables(resolved, checked, syms, deps, mut ctx)
+
+  let ev_cursor : u32 = 1u32
+  let top_binds : Vec ElabBind = Vec.new()
+
+  -- 1. Lower data types, newtypes, foreign values, class member projections, and value decls
+  let di : u64 = 0
+  while di < resolved.decls.len()
+    case resolved.decls[di] of
+      .ResDeclData { name, vars, ctors, span } ->
+        let tname = fc_sym_str(syms, name)
+        let t_tid = arena.intern_text(tname)?
+        let vids = resolved.arena.slice_u32(vars)
+        let targs : Vec str = Vec.with_capacity(vids.len)
+        let vi : u64 = 0
+        while vi < vids.len
+          targs.push(fc_sym_str(syms, resolved.arena.type_vars[vids[vi].to_u64()].name))
+          vi += 1
+        let cids = resolved.arena.slice_u32(ctors)
+        let ectors : Vec ElabCtor = Vec.with_capacity(cids.len)
+        let ci : u64 = 0
+        while ci < cids.len
+          let dc = resolved.arena.data_ctors[cids[ci].to_u64()]
+          let cname = fc_sym_str(syms, dc.name)
+          let c_tid = arena.intern_text(cname)?
+          let fids = resolved.arena.slice_u32(dc.fields)
+          let fts : Vec str = Vec.with_capacity(fids.len)
+          let fi : u64 = 0
+          while fi < fids.len
+            fts.push(render_res_type(resolved, syms, strs, TypeId(fids[fi]), 0u32))
+            fi += 1
+          ectors.push(ElabCtor {
+            name = c_tid,
+            tag = ci.to_u32(),
+            arity = fids.len.to_u32(),
+            field_types = move fts,
+            doc = .None,
+            span = dc.span
+          })
+          ci += 1
+        let roles = find_type_roles(resolved, syms, tname)
+        let ddoc = find_decl_doc(resolved, syms, tname)
+        m.data_types.push(ElabDataType {
+          name = t_tid,
+          type_args = move targs,
+          roles = move roles,
+          ctors = move ectors,
+          doc = move ddoc,
+          span
+        })
+
+      .ResDeclNewtype { name, vars, ctor_name, ctor_ty, span } ->
+        let tname = fc_sym_str(syms, name)
+        let t_tid = arena.intern_text(tname)?
+        let c_tid = arena.intern_text(fc_sym_str(syms, ctor_name))?
+        let vids = resolved.arena.slice_u32(vars)
+        let targs : Vec str = Vec.with_capacity(vids.len)
+        let vi : u64 = 0
+        while vi < vids.len
+          targs.push(fc_sym_str(syms, resolved.arena.type_vars[vids[vi].to_u64()].name))
+          vi += 1
+        let wty = render_res_type(resolved, syms, strs, ctor_ty, 0u32)
+        let ddoc = find_decl_doc(resolved, syms, tname)
+        m.newtypes.push(ElabNewtype {
+          name = t_tid,
+          type_args = move targs,
+          ctor_name = c_tid,
+          wrapped_type = move wty,
+          doc = move ddoc,
+          span
+        })
+
+      .ResDeclForeignValue { name, ty, span } ->
+        let fname = fc_sym_str(syms, name)
+        let f_tid = arena.intern_text(fname)?
+        let tsig = render_res_type(resolved, syms, strs, ty, 0u32)
+        let ddoc = find_decl_doc(resolved, syms, fname)
+        m.foreigns.push(ElabForeign {
+          name = f_tid,
+          type_sig = move tsig,
+          doc = move ddoc,
+          span
+        })
+
+      .ResDeclClass { members, .. } ->
+        let mids = resolved.arena.slice_u32(members)
+        let dict_tid = arena.intern_text("dict")?
+        let mi : u64 = 0
+        while mi < mids.len
+          let cm = resolved.arena.class_members[mids[mi].to_u64()]
+          let mname = fc_sym_str(syms, cm.name)
+          let m_tid = arena.intern_text(mname)?
+          let dict_ref = arena.expr_local_var("dict", cm.span)?
+          let proj = arena.expr_dict_proj(dict_ref, m_tid, false, cm.span)?
+          let accessor_fn = arena.expr_abs(dict_tid, proj, false, cm.span)?
+          top_binds.push(ElabBind {
+            name = m_tid,
+            expr = accessor_fn,
+            span = cm.span,
+            is_dict = false,
+            is_ctor = false,
+            is_hoisted_cse = false
+          })
+          mi += 1
+
+      .ResDeclValue { name, expr, span, .. } ->
+        let vname = fc_sym_str(syms, name)
+        let v_tid = arena.intern_text(vname)?
+        let body_e = lower_res_expr(resolved, checked, syms, mut strs, deps, expr, mut ctx, mut arena, 0u32)?
+        -- Wrap leading constraint dictionary parameters if this value has class constraints!
+        let n_cons : u64 = case find_checked_value_decl(checked, vname) of
+          .Some(vd) -> count_leading_constraints_in_scheme(checked, vd.scheme)
+          .None     -> 0
+        let final_e = body_e
+        if n_cons > 0 then
+          let found_evs : Vec EvVarRef = Vec.new()
+          collect_ev_vars_in_expr(resolved, checked, expr, mut found_evs)
+          let dparams = resolve_dict_params_for_count(found_evs, n_cons, mut ev_cursor)
+          let pk = dparams.len()
+          while pk > 0
+            pk -= 1
+            let p_tid = arena.intern_text(dparams[pk])?
+            final_e = arena.expr_abs(p_tid, final_e, false, span)?
+        top_binds.push(ElabBind {
+          name = v_tid,
+          expr = final_e,
+          span,
+          is_dict = false,
+          is_ctor = false,
+          is_hoisted_cse = false
+        })
+
+      _ -> ()
+    di += 1
+
+  -- 2. Lower typeclass instance declarations into `EE_DICT_CTOR` bindings!
+  let ii : u64 = 0
+  while ii < checked.instance_decls.len()
+    let inst = checked.instance_decls[ii]
+    if not inst.is_derive then
+      let n_cons = find_res_instance_constraint_count(resolved, inst.inst_name)
+      let found_evs : Vec EvVarRef = Vec.new()
+      let mi_scan : u64 = 0
+      while mi_scan < inst.methods.len()
+        collect_ev_vars_in_expr(resolved, checked, inst.methods[mi_scan].expr, mut found_evs)
+        mi_scan += 1
+      let si_scan : u64 = 0
+      while si_scan < inst.super_evidence.len()
+        collect_ev_vars_in_pevid(checked, inst.super_evidence[si_scan], mut found_evs, 0u32)
+        si_scan += 1
+      let dparam_strs = resolve_dict_params_for_count(found_evs, n_cons, mut ev_cursor)
+      let dparam_tids : Vec ElabTextId = Vec.with_capacity(dparam_strs.len())
+      let pi : u64 = 0
+      while pi < dparam_strs.len()
+        dparam_tids.push(arena.intern_text(dparam_strs[pi])?)
+        pi += 1
+
+      -- Lower method fields
+      let fields : Vec ElabFieldEntry = Vec.with_capacity(inst.methods.len() + inst.super_evidence.len())
+      let mi : u64 = 0
+      while mi < inst.methods.len()
+        let meth = inst.methods[mi]
+        let me = lower_res_expr(resolved, checked, syms, mut strs, deps, meth.expr, mut ctx, mut arena, 0u32)?
+        fields.push(arena.field_utf8(meth.name, me)?)
+        mi += 1
+
+      -- Lower superclass thunks (`SuperClass0: function (_) { return superDict; }`)
+      let sc_names = ctx.find_class_super_names(inst.class_module, inst.class_name)
+      let unused_tid = arena.intern_text(r"$__unused")?
+      let si : u64 = 0
+      while si < inst.super_evidence.len()
+        let sup_e = lower_promoted_evidence(inst.super_evidence[si], inst.span, checked, deps, mut ctx, mut arena, 0u32)?
+        let thunk_e = arena.expr_abs(unused_tid, sup_e, false, inst.span)?
+        let sc_label = if si < sc_names.len() then "${sc_names[si]}${si}" else "Super${si}"
+        fields.push(arena.field_utf8(sc_label, thunk_e)?)
+        si += 1
+
+      let cls_mod_tid = arena.intern_text(inst.class_module)?
+      let cls_name_tid = arena.intern_text(inst.class_name)?
+      let dict_expr = arena.expr_dict_ctor(cls_mod_tid, cls_name_tid, dparam_tids.view_of(), fields.view_of(), inst.span)?
+      let inst_tid = arena.intern_text(inst.inst_name)?
+      top_binds.push(ElabBind {
+        name = inst_tid,
+        expr = dict_expr,
+        span = inst.span,
+        is_dict = true,
+        is_ctor = false,
+        is_hoisted_cse = false
+      })
+    ii += 1
+
+  if not top_binds.is_empty() then
+    let br = arena.push_binds(top_binds.view_of())?
+    m.bind_groups.push(ElabBindGroup { is_rec = true, binds = br })
+
+  -- 3. Populate exports & re-exports
+  -- 3a. Exported values (local vs re-exported)
+  let evi : u64 = 0
+  while evi < resolved.exports.values.len()
+    let v = resolved.exports.values[evi]
+    if v.origin.module_name == resolved.module_name then
+      let v_tid = arena.intern_text(v.name)?
+      push_unique_export(mut m.exports, ElabExport {
+        name = v_tid,
+        is_ctor = false,
+        is_foreign = ctx.is_foreign_val(v.name)
+      })
+    else
+      let sm_tid = arena.intern_text(v.origin.module_name)?
+      let nm_tid = arena.intern_text(v.origin.name)?
+      ctx.mark_import_mod(v.origin.module_name)
+      push_unique_reexport(mut m.re_exports, ElabReExport { source_module = sm_tid, name = nm_tid })
+    evi += 1
+
+  -- 3b. Exported constructors (local vs re-exported)
+  let eci : u64 = 0
+  while eci < resolved.exports.ctors.len()
+    let c = resolved.exports.ctors[eci]
+    if c.origin.module_name == resolved.module_name then
+      let c_tid = arena.intern_text(c.name)?
+      push_unique_export(mut m.exports, ElabExport {
+        name = c_tid,
+        is_ctor = true,
+        is_foreign = false
+      })
+    else
+      let sm_tid = arena.intern_text(c.origin.module_name)?
+      let nm_tid = arena.intern_text(c.origin.name)?
+      ctx.mark_import_mod(c.origin.module_name)
+      push_unique_reexport(mut m.re_exports, ElabReExport { source_module = sm_tid, name = nm_tid })
+    eci += 1
+
+  -- 3c. All local instances are ALWAYS exported in PureScript 0.15.17!
+  let eii : u64 = 0
+  while eii < checked.instance_decls.len()
+    if not checked.instance_decls[eii].is_derive then
+      let itid = arena.intern_text(checked.instance_decls[eii].inst_name)?
+      push_unique_export(mut m.exports, ElabExport {
+        name = itid,
+        is_ctor = false,
+        is_foreign = false
+      })
+    eii += 1
+
+  -- 4. Populate imports (explicit + all transitively referenced origin modules + self + Prim for CoreFn)
+  let imi : u64 = 0
+  while imi < resolved.imports.len()
+    let imp = resolved.imports[imi]
+    let mtid = arena.intern_text(imp.module_name)?
+    push_unique_import(mut m.imports, ElabImport {
+      module_name = mtid,
+      alias = INVALID_ELAB_TEXT,
+      span = imp.span
+    })
+    imi += 1
+
+  let ui : u64 = 0
+  while ui < ctx.used_import_mods.len()
+    let mtid = arena.intern_text(ctx.used_import_mods[ui])?
+    push_unique_import(mut m.imports, ElabImport {
+      module_name = mtid,
+      alias = INVALID_ELAB_TEXT,
+      span = resolved.module_span
+    })
+    ui += 1
+
+  -- Include self-module and `Prim` in `m.imports` (matching CoreFn; `to_js.mbl` strips self & Prim!).
+  push_unique_import(mut m.imports, ElabImport {
+    module_name = mod_tid,
+    alias = INVALID_ELAB_TEXT,
+    span = resolved.module_span
+  })
+  let prim_tid = arena.intern_text("Prim")?
+  push_unique_import(mut m.imports, ElabImport {
+    module_name = prim_tid,
+    alias = INVALID_ELAB_TEXT,
+    span = resolved.module_span
+  })
+
+  -- 5. Populate `ElabSourceMeta` for `docs.json` & `corefn.json`
+  m.source_meta = build_source_meta(resolved, syms, strs, module_path)
+
+  -- 6. Post-lowering passes: regrouping (CycleInDeclaration), dict CSE, lazy-init plan, TCO!
+  regroup_module_bindings(mut arena, mut m, mut diags, resolved.source_id)?
+  let _ = run_dict_cse(mut arena, mut m)?
+  let lazy_plan = plan_lazy_init(arena, m)
+  let tco_plan = if enable_tco then analyze_tco(arena, m, lazy_plan) else TcoPlan.empty()
+
+  ElaboratedResult {
+    arena = move arena,
+    module_ = move m,
+    lazy_plan = move lazy_plan,
+    tco_plan = move tco_plan
+  }
