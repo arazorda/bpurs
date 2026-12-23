@@ -1,0 +1,913 @@
+--- Day-One Type Representation, Disjoint `CheckCtx` Arenas, and O(1) Snapshot /
+--- O(mutations) Transactional Rollback (PLAN.md §4.3, §4.4, §5.2).
+---
+--- Key invariants:
+--- - Strictly disjoint arenas inside `CheckCtx` (`types`, `metas`, `scopes`, `rows`,
+---   `row_fields`, `constraints`, `evidence`, `synonyms`, `syn_params`, `type_ints`,
+---   `type_slices`, `ev_slices`, `trail`, `diags`) so mutating one store never conflicts
+---   with reading another.
+--- - Distinct `Meta`, `Skolem` (identity by `SkolemId`, NEVER name), `BoundVar`
+---   (preserving binder order & `Invisible | Visible` VTA visibility), `TypeApp` vs
+---   `KindApp`, `TypeCon` (local & cross-module `ForeignType`), `Forall`, `Constrained`,
+---   `Fun`, `Row`, `Record`, `TypeLevelString`, `TypeLevelInt`, `SynonymApp`,
+---   `TypeWildcard` (distinct from VTA `@_`), `TypeHole`, and built-in kinds.
+--- - O(1) `snapshot()` / O(mutations) `rollback()` unwinds ALL meta links/levels/ranks,
+---   evidence mutations, row normalizations, arena lengths, `SliceScratch` pool & scratch
+---   high-water marks, diagnostics, and ID counters with zero escaping speculative IDs.
+module bpurs_typecheck
+
+import bpurs_base (BigInt, DiagBag, DiagCode, Diagnostic, FullSpan, InternalError, PsStrId, PsStrInterner, SliceRange, SliceScratch, SymId, SymInterner, checked_u32)
+
+-- =============================================================================
+-- Typed IDs & Cross-Module References
+-- =============================================================================
+
+pub newtype LocalTypeId = u32
+  deriving Copy, Eq, Ord, Hash
+
+pub newtype MetaId = u32
+  deriving Copy, Eq, Ord, Hash
+
+pub newtype SkolemId = u32
+  deriving Copy, Eq, Ord, Hash
+
+pub newtype BinderId = u32
+  deriving Copy, Eq, Ord, Hash
+
+pub newtype ScopeId = u32
+  deriving Copy, Eq, Ord, Hash
+
+pub newtype RowId = u32
+  deriving Copy, Eq, Ord, Hash
+
+pub newtype ConstraintId = u32
+  deriving Copy, Eq, Ord, Hash
+
+pub newtype EvidenceId = u32
+  deriving Copy, Eq, Ord, Hash
+
+pub newtype SynDefId = u32
+  deriving Copy, Eq, Ord, Hash
+
+pub newtype BigIntId = u32
+  deriving Copy, Eq, Ord, Hash
+
+--- Index into a worker job's `Vec (Shared ModuleInterface)` dependency slice.
+pub newtype InterfaceIx = u32
+  deriving Copy, Eq, Ord, Hash
+
+--- Index into a promoted `ModuleInterface`'s `InterfaceArena.types`.
+pub newtype InterfaceTypeId = u32
+  deriving Copy, Eq, Ord, Hash
+
+--- Compact 8-byte Copy cross-module foreign type reference (PLAN.md §4.3).
+pub record ForeignTypeRef
+  pub iface : InterfaceIx
+  pub ty    : InterfaceTypeId
+  deriving Copy, Eq
+
+--- Local or cross-module type/class constructor identity.
+pub data TypeConRef
+  = LocalCon { name : SymId }
+  | ForeignType { iface : InterfaceIx, ty : InterfaceTypeId }
+  deriving Copy, Eq
+
+-- =============================================================================
+-- Core Type, Kind, Row, Constraint, Evidence & Synonym Representations
+-- =============================================================================
+
+--- Quantifier binder visibility (`forall a.` vs VTA `forall @a.`).
+pub data BinderVisibility
+  = Invisible
+  | Visible
+  deriving Copy, Eq
+
+--- Distinguishes normal type wildcards (`_`) from VTA wildcards (`@_`).
+pub data WildcardKind
+  = TypeWildcard
+  | VtaWildcard
+  deriving Copy, Eq
+
+pub data MetaState
+  = Unbound
+  | Link { target : LocalTypeId }
+  deriving Copy, Eq
+
+--- Flexible unification metavariable with explicit kind, scope level, union-find state & rank.
+pub record MetaEntry
+  pub id    : MetaId
+  pub kind  : LocalTypeId
+  pub level : u32
+  pub state : MetaState
+  pub rank  : u8
+  deriving Copy, Eq
+
+--- Rigid skolem lexical scope carrying its nesting level for escape checks.
+pub record ScopeEntry
+  pub id    : ScopeId
+  pub level : u32
+  deriving Copy, Eq
+
+--- Row tail: closed (`()`) or open (`| r`).
+pub data RowTail
+  = Closed
+  | Open { tail : LocalTypeId }
+  deriving Copy, Eq
+
+--- Single labeled field in a multiset row (supports arbitrary `PsStrId`, incl. lone surrogates).
+pub record RowField
+  pub label : PsStrId
+  pub ty    : LocalTypeId
+  deriving Copy, Eq
+
+--- Kinded multiset row stored in `CheckCtx.rows`.
+pub record RowEntry
+  pub kind       : LocalTypeId
+  pub fields     : SliceRange
+  pub tail       : RowTail
+  pub normalized : bool
+  deriving Copy, Eq
+
+--- Day-one PureScript `0.15.17` type & kind representation (PLAN.md §5.2).
+pub data TypeNode
+  = Meta { id : MetaId }
+  | Skolem { id : SkolemId, scope : ScopeId, name : SymId, kind : LocalTypeId }
+  | BoundVar { id : BinderId, name : SymId, kind : LocalTypeId, visibility : BinderVisibility }
+  | TypeApp { func : LocalTypeId, arg : LocalTypeId }
+  | KindApp { func : LocalTypeId, kind_arg : LocalTypeId }
+  | TypeCon { con : TypeConRef, kind : LocalTypeId }
+  | Forall { binder : BinderId, name : SymId, kind : LocalTypeId, visibility : BinderVisibility, body : LocalTypeId }
+  | Constrained { constraint : ConstraintId, body : LocalTypeId }
+  | Fun { dom : LocalTypeId, cod : LocalTypeId }
+  | Row { row_id : RowId }
+  | Record { row_id : RowId }
+  | TypeLevelString { str_id : PsStrId }
+  | TypeLevelInt { int_id : BigIntId }
+  | SynonymApp { syn_id : SynDefId, args : SliceRange }
+  | TypeWildcard { name : Option SymId, kind : WildcardKind }
+  | TypeHole { name : SymId, kind : LocalTypeId }
+  | KindType
+  | KindRow
+  | KindSymbol
+  | KindInt
+  | KindConstraint
+  | KindFun { dom : LocalTypeId, cod : LocalTypeId }
+  deriving Copy, Eq
+
+--- Typeclass constraint stored in `CheckCtx.constraints`.
+pub record ConstraintEntry
+  pub class_con : TypeConRef
+  pub kind_args : SliceRange
+  pub args      : SliceRange
+  pub evidence  : EvidenceId
+  pub span      : Option FullSpan
+  deriving Copy, Eq
+
+--- Dictionary evidence term stored in `CheckCtx.evidence`.
+pub data EvidenceTerm
+  = EvVar { id : u32, name : SymId }
+  | EvDict { class_con : TypeConRef, instance_name : SymId, args : SliceRange }
+  | EvApp { func : EvidenceId, arg : EvidenceId }
+  | EvSuperclass { dict : EvidenceId, superclass_con : TypeConRef, index : u32 }
+  | EvHole { constraint : ConstraintId, resolved : Option EvidenceId }
+  deriving Copy, Eq
+
+--- Single parameter of a type synonym definition.
+pub record SynParam
+  pub binder : BinderId
+  pub name   : SymId
+  pub kind   : LocalTypeId
+  deriving Copy, Eq
+
+--- Type synonym definition tracking arity (`params.len`), binders, and RHS body.
+pub record SynDef
+  pub id     : SynDefId
+  pub name   : SymId
+  pub params : SliceRange
+  pub body   : LocalTypeId
+  pub span   : Option FullSpan
+  deriving Copy, Eq
+
+-- =============================================================================
+-- Structured Type Errors (Never Panic / Trap in Workers)
+-- =============================================================================
+
+pub data TypeError
+  = TypesDoNotUnify { lhs : LocalTypeId, rhs : LocalTypeId }
+  | KindsDoNotUnify { lhs : LocalTypeId, rhs : LocalTypeId }
+  | KindVsTypeApp { lhs : LocalTypeId, rhs : LocalTypeId }
+  | SkolemMismatch { lhs : SkolemId, rhs : SkolemId }
+  | InfiniteType { meta : MetaId, ty : LocalTypeId }
+  | InfiniteKind { meta : MetaId, ty : LocalTypeId }
+  | EscapedSkolem { skolem : SkolemId, scope : ScopeId, in_kind : bool }
+  | PartiallyAppliedSynonym { syn_id : SynDefId, expected : u32, found : u32 }
+  | CycleInTypeSynonym { syn_id : SynDefId }
+  | RowLabelMissing { label : PsStrId }
+  | RowLacksViolation { label : PsStrId }
+  | SubsumptionDictInsertionForbidden { ty : LocalTypeId }
+  | VisibilityMismatch { lhs : BinderVisibility, rhs : BinderVisibility }
+  | DepthLimitExceeded { limit : u32 }
+  | WorkLimitExceeded { limit : u64 }
+  | Internal { err : InternalError }
+  deriving Eq
+
+--- Convert an `InternalError` from `bpurs_base` into `TypeError.Internal`.
+@inline
+pub def lift_internal_err(move err : InternalError) -> TypeError =
+  TypeError.Internal { err = move err }
+
+--- Checked `u64 -> u32` narrowing lifting overflow into `TypeError.Internal`.
+@inline
+pub def tc_checked_u32(value : u64, context : str) -> u32
+  fails TypeError =
+  case try checked_u32(value, context) of
+    .Ok(v)  -> v
+    .Err(e) -> fail TypeError.Internal { err = move e }
+
+--- Map a `TypeError` to its PureScript `0.15.17` `DiagCode`.
+pub def type_error_diag_code(err : TypeError) -> DiagCode =
+  case err of
+    .TypesDoNotUnify { .. } -> .TypesDoNotUnify
+    .KindsDoNotUnify { .. } -> .KindsDoNotUnify
+    .KindVsTypeApp { .. } -> .KindsDoNotUnify
+    .SkolemMismatch { .. } -> .TypesDoNotUnify
+    .InfiniteType { .. } -> .InfiniteType
+    .InfiniteKind { .. } -> .InfiniteKind
+    .EscapedSkolem { .. } -> .EscapedSkolem
+    .PartiallyAppliedSynonym { .. } -> .PartiallyAppliedSynonym
+    .CycleInTypeSynonym { .. } -> .CycleInTypeSynonym
+    .RowLabelMissing { .. } -> .TypesDoNotUnify
+    .RowLacksViolation { .. } -> .NoInstanceFound
+    .SubsumptionDictInsertionForbidden { .. } -> .TypesDoNotUnify
+    .VisibilityMismatch { .. } -> .TypesDoNotUnify
+    .DepthLimitExceeded { .. } -> .SolverBudgetExceeded
+    .WorkLimitExceeded { .. } -> .SolverBudgetExceeded
+    .Internal { .. } -> .InternalCompilerError
+
+--- Render a concise human-readable message for a `TypeError`.
+pub def type_error_message(err : TypeError) -> str =
+  case err of
+    .TypesDoNotUnify { lhs, rhs } ->
+      "Could not match type #${lhs.raw} with type #${rhs.raw}\n"
+    .KindsDoNotUnify { lhs, rhs } ->
+      "Could not match kind #${lhs.raw} with kind #${rhs.raw}\n"
+    .KindVsTypeApp { lhs, rhs } ->
+      "Could not match type application #${lhs.raw} with kind application #${rhs.raw}\n"
+    .SkolemMismatch { lhs, rhs } ->
+      "Could not match rigid type variable skolem#${lhs.raw} with skolem#${rhs.raw}\n"
+    .InfiniteType { meta, ty } ->
+      "An infinite type was inferred unifying ?${meta.raw} with #${ty.raw}\n"
+    .InfiniteKind { meta, ty } ->
+      "An infinite kind was inferred unifying ?${meta.raw} with #${ty.raw}\n"
+    .EscapedSkolem { skolem, scope = sc, in_kind } ->
+      if in_kind then
+        "Type variable skolem#${skolem.raw} (scope #${sc.raw}) has escaped its scope inside a kind\n"
+      else
+        "Type variable skolem#${skolem.raw} (scope #${sc.raw}) has escaped its scope\n"
+    .PartiallyAppliedSynonym { syn_id, expected, found } ->
+      "Type synonym #${syn_id.raw} is partially applied (expected ${expected} argument(s), found ${found})\n"
+    .CycleInTypeSynonym { syn_id } ->
+      "Cycle in type synonym #${syn_id.raw}\n"
+    .RowLabelMissing { label } ->
+      "Row does not contain required label #${label.raw}\n"
+    .RowLacksViolation { label } ->
+      "Row already contains label #${label.raw} violating Prim.Row.Lacks\n"
+    .SubsumptionDictInsertionForbidden { ty } ->
+      "Cannot insert typeclass dictionary under function component or record field for type #${ty.raw}\n"
+    .VisibilityMismatch { .. } ->
+      "Type quantifier visibility mismatch (visible @a vs invisible a)\n"
+    .DepthLimitExceeded { limit } ->
+      "Typechecker recursion depth budget (${limit}) exceeded\n"
+    .WorkLimitExceeded { limit } ->
+      "Typechecker worklist step budget (${limit}) exceeded\n"
+    .Internal { err = ie } ->
+      "Internal compiler error in ${ie.component}: ${ie.message}\n"
+
+-- =============================================================================
+-- Undo Trail & O(1) Transactional Snapshot
+-- =============================================================================
+
+pub data TrailEntry
+  = RestoreMeta { id : MetaId, prev_state : MetaState, prev_level : u32, prev_rank : u8 }
+  | RestoreEvidence { id : EvidenceId, prev_term : EvidenceTerm }
+  | RestoreRow { id : RowId, prev_entry : RowEntry }
+  deriving Copy, Eq
+
+--- Compact O(1) snapshot capturing EVERY arena, pool, scratch, diagnostic, and counter mark.
+pub record CheckSnapshot
+  pub types_len : u32
+  pub metas_len : u32
+  pub scopes_len : u32
+  pub rows_len : u32
+  pub row_fields_pool_len : u32
+  pub row_fields_scratch_len : u32
+  pub constraints_len : u32
+  pub evidence_len : u32
+  pub synonyms_len : u32
+  pub syn_params_pool_len : u32
+  pub syn_params_scratch_len : u32
+  pub type_ints_len : u32
+  pub type_slices_pool_len : u32
+  pub type_slices_scratch_len : u32
+  pub ev_slices_pool_len : u32
+  pub ev_slices_scratch_len : u32
+  pub trail_len : u32
+  pub diags_errors_len : u32
+  pub diags_warnings_len : u32
+  pub diags_dropped_errors : u32
+  pub diags_dropped_warnings : u32
+  pub diags_errors_truncated : bool
+  pub diags_warnings_truncated : bool
+  pub next_skolem : u32
+  pub next_binder : u32
+  pub current_level : u32
+  deriving Eq
+
+-- =============================================================================
+-- Disjoint `CheckCtx` Arenas
+-- =============================================================================
+
+pub const DEFAULT_DEPTH_LIMIT : u32 = 256u32
+pub const DEFAULT_WORK_LIMIT : u64 = 200000u64
+
+--- Per-module typechecking context with strictly disjoint arenas (PLAN.md §2.2 rule 5 & §5.2).
+pub record CheckCtx
+  pub syms : SymInterner
+  pub ps_strings : PsStrInterner
+  pub types : Vec TypeNode
+  pub metas : Vec MetaEntry
+  pub scopes : Vec ScopeEntry
+  pub rows : Vec RowEntry
+  pub row_fields : SliceScratch RowField
+  pub constraints : Vec ConstraintEntry
+  pub evidence : Vec EvidenceTerm
+  pub synonyms : Vec SynDef
+  pub syn_params : SliceScratch SynParam
+  pub type_ints : Vec BigInt
+  pub type_slices : SliceScratch LocalTypeId
+  pub ev_slices : SliceScratch EvidenceId
+  pub trail : Vec TrailEntry
+  pub diags : DiagBag
+  pub kind_type : LocalTypeId
+  pub kind_row : LocalTypeId
+  pub kind_symbol : LocalTypeId
+  pub kind_int : LocalTypeId
+  pub kind_constraint : LocalTypeId
+  pub depth_limit : u32
+  pub work_limit : u64
+  pub next_skolem : u32
+  pub next_binder : u32
+  pub current_level : u32
+
+--- Construct a new `CheckCtx` with pre-populated singleton built-in kind nodes
+--- (`KindType` = 0, `KindRow` = 1, `KindSymbol` = 2, `KindInt` = 3, `KindConstraint` = 4)
+--- and root lexical scope `ScopeId(0)` at level `0`.
+pub def CheckCtx.new() -> CheckCtx =
+  CheckCtx.with_capacity(256u64)
+
+pub def CheckCtx.with_capacity(type_cap : u64) -> CheckCtx =
+  let types : Vec TypeNode = Vec.with_capacity @TypeNode(if type_cap < 32u64 then 32u64 else type_cap)
+  types.push(TypeNode.KindType)
+  types.push(TypeNode.KindRow)
+  types.push(TypeNode.KindSymbol)
+  types.push(TypeNode.KindInt)
+  types.push(TypeNode.KindConstraint)
+  let scopes : Vec ScopeEntry = Vec.with_capacity @ScopeEntry(32u64)
+  scopes.push(ScopeEntry { id = ScopeId(0u32), level = 0u32 })
+  CheckCtx {
+    syms = SymInterner.new(),
+    ps_strings = PsStrInterner.new(),
+    types = move types,
+    metas = Vec.with_capacity @MetaEntry(128u64),
+    scopes = move scopes,
+    rows = Vec.with_capacity @RowEntry(64u64),
+    row_fields = SliceScratch.with_capacity @RowField(64u64, 256u64),
+    constraints = Vec.with_capacity @ConstraintEntry(64u64),
+    evidence = Vec.with_capacity @EvidenceTerm(64u64),
+    synonyms = Vec.with_capacity @SynDef(32u64),
+    syn_params = SliceScratch.with_capacity @SynParam(32u64, 64u64),
+    type_ints = Vec.with_capacity @BigInt(32u64),
+    type_slices = SliceScratch.with_capacity @LocalTypeId(64u64, 256u64),
+    ev_slices = SliceScratch.with_capacity @EvidenceId(32u64, 64u64),
+    trail = Vec.with_capacity @TrailEntry(256u64),
+    diags = DiagBag.new(),
+    kind_type = LocalTypeId(0u32),
+    kind_row = LocalTypeId(1u32),
+    kind_symbol = LocalTypeId(2u32),
+    kind_int = LocalTypeId(3u32),
+    kind_constraint = LocalTypeId(4u32),
+    depth_limit = DEFAULT_DEPTH_LIMIT,
+    work_limit = DEFAULT_WORK_LIMIT,
+    next_skolem = 1u32,
+    next_binder = 1u32,
+    current_level = 0u32
+  }
+
+-- =============================================================================
+-- Interner & Arena Allocation Helpers
+-- =============================================================================
+
+pub def CheckCtx.intern_sym(mut self : CheckCtx, name : view str) -> SymId
+  fails TypeError =
+  case try self.syms.intern(name) of
+    .Ok(id) -> id
+    .Err(e) -> fail TypeError.Internal { err = move e }
+
+pub def CheckCtx.intern_label_utf8(mut self : CheckCtx, label : view str) -> PsStrId
+  fails TypeError =
+  case try self.ps_strings.intern_utf8(label) of
+    .Ok(id) -> id
+    .Err(e) -> fail TypeError.Internal { err = move e }
+
+pub def CheckCtx.intern_label_utf16(mut self : CheckCtx, units : [u16]) -> PsStrId
+  fails TypeError =
+  case try self.ps_strings.intern_utf16(units) of
+    .Ok(id) -> id
+    .Err(e) -> fail TypeError.Internal { err = move e }
+
+pub def CheckCtx.alloc_type(mut self : CheckCtx, node : TypeNode) -> LocalTypeId
+  fails TypeError =
+  let id = tc_checked_u32(self.types.len(), "CheckCtx.alloc_type")?
+  self.types.push(node)
+  LocalTypeId(id)
+
+pub def CheckCtx.alloc_kind_fun(mut self : CheckCtx, dom, cod : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.KindFun { dom, cod })?
+
+--- Build the kind `Row elem_kind` (as `TypeApp(KindRow, elem_kind)`).
+pub def CheckCtx.alloc_row_kind(mut self : CheckCtx, elem_kind : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.TypeApp { func = self.kind_row, arg = elem_kind })?
+
+pub def CheckCtx.alloc_local_con(mut self : CheckCtx, name : SymId, kind : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.TypeCon { con = TypeConRef.LocalCon { name }, kind })?
+
+pub def CheckCtx.alloc_foreign_con(mut self : CheckCtx, iface : InterfaceIx, ty : InterfaceTypeId, kind : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.TypeCon { con = TypeConRef.ForeignType { iface, ty }, kind })?
+
+pub def CheckCtx.alloc_type_app(mut self : CheckCtx, func, arg : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.TypeApp { func, arg })?
+
+pub def CheckCtx.alloc_kind_app(mut self : CheckCtx, func, kind_arg : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.KindApp { func, kind_arg })?
+
+pub def CheckCtx.alloc_fun(mut self : CheckCtx, dom, cod : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.Fun { dom, cod })?
+
+pub def CheckCtx.alloc_type_string(mut self : CheckCtx, str_id : PsStrId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.TypeLevelString { str_id })?
+
+pub def CheckCtx.alloc_type_int(mut self : CheckCtx, move val : BigInt) -> LocalTypeId
+  fails TypeError =
+  let int_id = BigIntId(tc_checked_u32(self.type_ints.len(), "CheckCtx.alloc_type_int")?)
+  self.type_ints.push(move val)
+  self.alloc_type(TypeNode.TypeLevelInt { int_id })?
+
+pub def CheckCtx.alloc_type_int_i64(mut self : CheckCtx, val : i64) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type_int(BigInt.from_i64(val))?
+
+pub def CheckCtx.alloc_wildcard(mut self : CheckCtx, name : Option SymId, kind : WildcardKind) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.TypeWildcard { name, kind })?
+
+pub def CheckCtx.alloc_hole(mut self : CheckCtx, name : SymId, kind : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.TypeHole { name, kind })?
+
+--- Allocate a fresh flexible unification metavariable at `level` (default: `self.current_level`).
+pub def CheckCtx.fresh_meta_at(mut self : CheckCtx, kind : LocalTypeId, level : u32) -> (MetaId, LocalTypeId)
+  fails TypeError =
+  let mid = MetaId(tc_checked_u32(self.metas.len(), "CheckCtx.fresh_meta_at")?)
+  self.metas.push(MetaEntry { id = mid, kind, level, state = .Unbound, rank = 0u8 })
+  let tid = self.alloc_type(TypeNode.Meta { id = mid })?
+  (mid, tid)
+
+pub def CheckCtx.fresh_meta(mut self : CheckCtx, kind : LocalTypeId) -> (MetaId, LocalTypeId)
+  fails TypeError =
+  let lvl = self.current_level
+  self.fresh_meta_at(kind, lvl)?
+
+--- Enter a new rigid skolem scope at `self.current_level + 1`.
+pub def CheckCtx.push_scope(mut self : CheckCtx) -> ScopeId
+  fails TypeError =
+  let next_lvl = self.current_level + 1u32
+  self.current_level = next_lvl
+  let sid = ScopeId(tc_checked_u32(self.scopes.len(), "CheckCtx.push_scope")?)
+  self.scopes.push(ScopeEntry { id = sid, level = next_lvl })
+  sid
+
+--- Leave the current skolem scope (restoring `self.current_level`).
+pub def CheckCtx.pop_scope(mut self : CheckCtx) =
+  if self.current_level > 0u32 then
+    self.current_level -= 1u32
+
+--- Allocate a fresh rigid skolem in `sk_scope` (identity is `SkolemId`, NEVER `name`).
+pub def CheckCtx.fresh_skolem(
+  mut self : CheckCtx,
+  sk_scope : ScopeId,
+  name : SymId,
+  kind : LocalTypeId
+) -> (SkolemId, LocalTypeId)
+  fails TypeError =
+  let sid = SkolemId(self.next_skolem)
+  self.next_skolem += 1u32
+  let tid = self.alloc_type(TypeNode.Skolem { id = sid, scope = sk_scope, name, kind })?
+  (sid, tid)
+
+--- Allocate a fresh explicitly bound variable preserving `BinderId` & `BinderVisibility`.
+pub def CheckCtx.fresh_binder(
+  mut self : CheckCtx,
+  name : SymId,
+  kind : LocalTypeId,
+  visibility : BinderVisibility
+) -> (BinderId, LocalTypeId)
+  fails TypeError =
+  let bid = BinderId(self.next_binder)
+  self.next_binder += 1u32
+  let tid = self.alloc_type(TypeNode.BoundVar { id = bid, name, kind, visibility })?
+  (bid, tid)
+
+pub def CheckCtx.alloc_forall(
+  mut self : CheckCtx,
+  binder : BinderId,
+  name : SymId,
+  kind : LocalTypeId,
+  visibility : BinderVisibility,
+  body : LocalTypeId
+) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.Forall { binder, name, kind, visibility, body })?
+
+--- Commit a list of `LocalTypeId`s into `self.type_slices` returning its `SliceRange`.
+pub def CheckCtx.commit_type_slice(mut self : CheckCtx, items : [LocalTypeId]) -> SliceRange
+  fails TypeError =
+  let mark = case try self.type_slices.mark() of
+    .Ok(m)  -> m
+    .Err(e) -> fail TypeError.Internal { err = move e }
+  let i : u64 = 0
+  while i < items.len
+    self.type_slices.push(items[i])
+    i += 1
+  case try self.type_slices.commit(mark) of
+    .Ok(r)  -> r
+    .Err(e) -> fail TypeError.Internal { err = move e }
+
+--- Commit a list of `EvidenceId`s into `self.ev_slices` returning its `SliceRange`.
+pub def CheckCtx.commit_ev_slice(mut self : CheckCtx, items : [EvidenceId]) -> SliceRange
+  fails TypeError =
+  let mark = case try self.ev_slices.mark() of
+    .Ok(m)  -> m
+    .Err(e) -> fail TypeError.Internal { err = move e }
+  let i : u64 = 0
+  while i < items.len
+    self.ev_slices.push(items[i])
+    i += 1
+  case try self.ev_slices.commit(mark) of
+    .Ok(r)  -> r
+    .Err(e) -> fail TypeError.Internal { err = move e }
+
+--- Commit a list of `RowField`s into `self.row_fields` returning its `SliceRange`.
+pub def CheckCtx.commit_row_fields(mut self : CheckCtx, items : [RowField]) -> SliceRange
+  fails TypeError =
+  let mark = case try self.row_fields.mark() of
+    .Ok(m)  -> m
+    .Err(e) -> fail TypeError.Internal { err = move e }
+  let i : u64 = 0
+  while i < items.len
+    self.row_fields.push(items[i])
+    i += 1
+  case try self.row_fields.commit(mark) of
+    .Ok(r)  -> r
+    .Err(e) -> fail TypeError.Internal { err = move e }
+
+--- Allocate a row entry and its wrapping `TypeNode.Row` node.
+pub def CheckCtx.alloc_row(
+  mut self : CheckCtx,
+  kind : LocalTypeId,
+  fields : [RowField],
+  tail : RowTail,
+  normalized : bool = false
+) -> (RowId, LocalTypeId)
+  fails TypeError =
+  let range = self.commit_row_fields(fields)?
+  let rid = RowId(tc_checked_u32(self.rows.len(), "CheckCtx.alloc_row")?)
+  self.rows.push(RowEntry { kind, fields = range, tail, normalized })
+  let tid = self.alloc_type(TypeNode.Row { row_id = rid })?
+  (rid, tid)
+
+--- Allocate an empty closed row of kind `elem_kind` (`() :: Row elem_kind`).
+pub def CheckCtx.alloc_empty_row(mut self : CheckCtx, elem_kind : LocalTypeId) -> (RowId, LocalTypeId)
+  fails TypeError =
+  let rid = RowId(tc_checked_u32(self.rows.len(), "CheckCtx.alloc_empty_row")?)
+  self.rows.push(RowEntry {
+    kind = elem_kind,
+    fields = SliceRange.empty(),
+    tail = .Closed,
+    normalized = true
+  })
+  let tid = self.alloc_type(TypeNode.Row { row_id = rid })?
+  (rid, tid)
+
+--- Allocate a `Record` type wrapping an existing `RowId`.
+pub def CheckCtx.alloc_record(mut self : CheckCtx, row_id : RowId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.Record { row_id })?
+
+--- Allocate a `ConstraintEntry` paired with a fresh unresolved `EvHole` evidence term.
+pub def CheckCtx.alloc_constraint(
+  mut self : CheckCtx,
+  class_con : TypeConRef,
+  kind_args : [LocalTypeId],
+  args : [LocalTypeId],
+  span : Option FullSpan = .None
+) -> (ConstraintId, EvidenceId)
+  fails TypeError =
+  let kr = self.commit_type_slice(kind_args)?
+  let ar = self.commit_type_slice(args)?
+  let cid = ConstraintId(tc_checked_u32(self.constraints.len(), "CheckCtx.alloc_constraint cid")?)
+  let eid = EvidenceId(tc_checked_u32(self.evidence.len(), "CheckCtx.alloc_constraint eid")?)
+  self.evidence.push(EvidenceTerm.EvHole { constraint = cid, resolved = .None })
+  self.constraints.push(ConstraintEntry {
+    class_con,
+    kind_args = kr,
+    args = ar,
+    evidence = eid,
+    span
+  })
+  (cid, eid)
+
+pub def CheckCtx.alloc_constrained(mut self : CheckCtx, constraint : ConstraintId, body : LocalTypeId) -> LocalTypeId
+  fails TypeError =
+  self.alloc_type(TypeNode.Constrained { constraint, body })?
+
+pub def CheckCtx.alloc_evidence(mut self : CheckCtx, term : EvidenceTerm) -> EvidenceId
+  fails TypeError =
+  let eid = EvidenceId(tc_checked_u32(self.evidence.len(), "CheckCtx.alloc_evidence")?)
+  self.evidence.push(term)
+  eid
+
+--- Trailed mutation resolving an evidence hole (or updating an evidence entry).
+pub def CheckCtx.resolve_evidence(mut self : CheckCtx, hole_id : EvidenceId, target : EvidenceId) =
+  let idx = hole_id.raw.to_u64()
+  let prev = self.evidence[idx]
+  self.trail.push(TrailEntry.RestoreEvidence { id = hole_id, prev_term = prev })
+  case prev of
+    .EvHole { constraint, .. } ->
+      self.evidence[idx] = EvidenceTerm.EvHole { constraint, resolved = .Some(target) }
+    _ ->
+      self.evidence[idx] = self.evidence[target.raw.to_u64()]
+
+--- Register a type synonym definition in `CheckCtx.synonyms`.
+pub def CheckCtx.register_synonym(
+  mut self : CheckCtx,
+  name : SymId,
+  params : [SynParam],
+  body : LocalTypeId,
+  span : Option FullSpan = .None
+) -> SynDefId
+  fails TypeError =
+  let mark = case try self.syn_params.mark() of
+    .Ok(m)  -> m
+    .Err(e) -> fail TypeError.Internal { err = move e }
+  let i : u64 = 0
+  while i < params.len
+    self.syn_params.push(params[i])
+    i += 1
+  let pr = case try self.syn_params.commit(mark) of
+    .Ok(r)  -> r
+    .Err(e) -> fail TypeError.Internal { err = move e }
+  let sid = SynDefId(tc_checked_u32(self.synonyms.len(), "CheckCtx.register_synonym")?)
+  self.synonyms.push(SynDef { id = sid, name, params = pr, body, span })
+  sid
+
+--- Allocate a `SynonymApp` node tracking its applied arguments (saturated or under-saturated).
+pub def CheckCtx.alloc_synonym_app(mut self : CheckCtx, syn_id : SynDefId, args : [LocalTypeId]) -> LocalTypeId
+  fails TypeError =
+  let ar = self.commit_type_slice(args)?
+  self.alloc_type(TypeNode.SynonymApp { syn_id, args = ar })?
+
+--- Record a structured `TypeError` diagnostic in `CheckCtx.diags`.
+pub def CheckCtx.record_type_error(mut self : CheckCtx, err : TypeError, span : Option FullSpan = .None) =
+  let code = type_error_diag_code(err)
+  let msg = type_error_message(err)
+  self.diags.push(Diagnostic.error(code, span, msg))
+
+--- Validate whether a `LocalTypeId` is currently live (not invalidated by rollback).
+@inline
+pub def CheckCtx.is_valid_type_id(self : CheckCtx, tid : LocalTypeId) -> bool =
+  tid.raw.to_u64() < self.types.len()
+
+--- Validate whether a `MetaId` is currently live.
+@inline
+pub def CheckCtx.is_valid_meta_id(self : CheckCtx, mid : MetaId) -> bool =
+  mid.raw.to_u64() < self.metas.len()
+
+--- Validate whether a `RowId` is currently live.
+@inline
+pub def CheckCtx.is_valid_row_id(self : CheckCtx, rid : RowId) -> bool =
+  rid.raw.to_u64() < self.rows.len()
+
+--- Validate whether a `ConstraintId` is currently live.
+@inline
+pub def CheckCtx.is_valid_constraint_id(self : CheckCtx, cid : ConstraintId) -> bool =
+  cid.raw.to_u64() < self.constraints.len()
+
+--- Validate whether an `EvidenceId` is currently live.
+@inline
+pub def CheckCtx.is_valid_evidence_id(self : CheckCtx, eid : EvidenceId) -> bool =
+  eid.raw.to_u64() < self.evidence.len()
+
+-- =============================================================================
+-- Trailed Mutations & O(1) Snapshot / O(mutations) Rollback
+-- =============================================================================
+
+--- Trailed meta state/level/rank update so `rollback` restores every mutation exactly.
+pub def CheckCtx.set_meta_trailed(
+  mut self : CheckCtx,
+  id : MetaId,
+  new_state : MetaState,
+  new_level : u32,
+  new_rank : u8
+) =
+  let idx = id.raw.to_u64()
+  let cur = self.metas[idx]
+  self.trail.push(TrailEntry.RestoreMeta {
+    id,
+    prev_state = cur.state,
+    prev_level = cur.level,
+    prev_rank = cur.rank
+  })
+  self.metas[idx] = MetaEntry {
+    id = cur.id,
+    kind = cur.kind,
+    level = new_level,
+    state = new_state,
+    rank = new_rank
+  }
+
+--- Trailed row update (e.g. caching lazy normalization) so `rollback` restores exact state.
+pub def CheckCtx.set_row_trailed(mut self : CheckCtx, id : RowId, new_entry : RowEntry) =
+  let idx = id.raw.to_u64()
+  let prev = self.rows[idx]
+  self.trail.push(TrailEntry.RestoreRow { id, prev_entry = prev })
+  self.rows[idx] = new_entry
+
+--- Capture an O(1) snapshot of EVERY arena, pool, scratch, diagnostic bag, and counter.
+pub def CheckCtx.snapshot(self : CheckCtx) -> CheckSnapshot
+  fails TypeError =
+  CheckSnapshot {
+    types_len = tc_checked_u32(self.types.len(), "snapshot types")?,
+    metas_len = tc_checked_u32(self.metas.len(), "snapshot metas")?,
+    scopes_len = tc_checked_u32(self.scopes.len(), "snapshot scopes")?,
+    rows_len = tc_checked_u32(self.rows.len(), "snapshot rows")?,
+    row_fields_pool_len = tc_checked_u32(self.row_fields.pool_len(), "snapshot row_fields pool")?,
+    row_fields_scratch_len = tc_checked_u32(self.row_fields.scratch_len(), "snapshot row_fields scratch")?,
+    constraints_len = tc_checked_u32(self.constraints.len(), "snapshot constraints")?,
+    evidence_len = tc_checked_u32(self.evidence.len(), "snapshot evidence")?,
+    synonyms_len = tc_checked_u32(self.synonyms.len(), "snapshot synonyms")?,
+    syn_params_pool_len = tc_checked_u32(self.syn_params.pool_len(), "snapshot syn_params pool")?,
+    syn_params_scratch_len = tc_checked_u32(self.syn_params.scratch_len(), "snapshot syn_params scratch")?,
+    type_ints_len = tc_checked_u32(self.type_ints.len(), "snapshot type_ints")?,
+    type_slices_pool_len = tc_checked_u32(self.type_slices.pool_len(), "snapshot type_slices pool")?,
+    type_slices_scratch_len = tc_checked_u32(self.type_slices.scratch_len(), "snapshot type_slices scratch")?,
+    ev_slices_pool_len = tc_checked_u32(self.ev_slices.pool_len(), "snapshot ev_slices pool")?,
+    ev_slices_scratch_len = tc_checked_u32(self.ev_slices.scratch_len(), "snapshot ev_slices scratch")?,
+    trail_len = tc_checked_u32(self.trail.len(), "snapshot trail")?,
+    diags_errors_len = tc_checked_u32(self.diags.errors.len(), "snapshot diags errors")?,
+    diags_warnings_len = tc_checked_u32(self.diags.warnings.len(), "snapshot diags warnings")?,
+    diags_dropped_errors = self.diags.dropped_errors,
+    diags_dropped_warnings = self.diags.dropped_warnings,
+    diags_errors_truncated = self.diags.errors_truncated,
+    diags_warnings_truncated = self.diags.warnings_truncated,
+    next_skolem = self.next_skolem,
+    next_binder = self.next_binder,
+    current_level = self.current_level
+  }
+
+--- Rollback `self` to `snap` in O(mutations) time.
+--- Unwinds all trailed meta/evidence/row writes in reverse order and truncates EVERY arena,
+--- slice pool, scratch stack, diagnostic bag, and counter — zero speculative IDs escape!
+pub def CheckCtx.rollback(mut self : CheckCtx, snap : CheckSnapshot) =
+  let trail_mark = snap.trail_len.to_u64()
+  let metas_mark = snap.metas_len.to_u64()
+  let ev_mark = snap.evidence_len.to_u64()
+  let rows_mark = snap.rows_len.to_u64()
+  while self.trail.len() > trail_mark
+    let entry = self.trail[self.trail.len() - 1]
+    self.trail.truncate(self.trail.len() - 1)
+    case entry of
+      .RestoreMeta { id, prev_state, prev_level, prev_rank } ->
+        let idx = id.raw.to_u64()
+        if idx < metas_mark then
+          let cur = self.metas[idx]
+          self.metas[idx] = MetaEntry {
+            id = cur.id,
+            kind = cur.kind,
+            level = prev_level,
+            state = prev_state,
+            rank = prev_rank
+          }
+      .RestoreEvidence { id, prev_term } ->
+        let idx = id.raw.to_u64()
+        if idx < ev_mark then
+          self.evidence[idx] = prev_term
+      .RestoreRow { id, prev_entry } ->
+        let idx = id.raw.to_u64()
+        if idx < rows_mark then
+          self.rows[idx] = prev_entry
+  -- Truncate every arena and pool back to its exact snapshot high-water mark.
+  self.types.truncate(snap.types_len.to_u64())
+  self.metas.truncate(metas_mark)
+  self.scopes.truncate(snap.scopes_len.to_u64())
+  self.rows.truncate(rows_mark)
+  self.row_fields.rollback_pool(snap.row_fields_pool_len)
+  self.row_fields.abort(snap.row_fields_scratch_len)
+  self.constraints.truncate(snap.constraints_len.to_u64())
+  self.evidence.truncate(ev_mark)
+  self.synonyms.truncate(snap.synonyms_len.to_u64())
+  self.syn_params.rollback_pool(snap.syn_params_pool_len)
+  self.syn_params.abort(snap.syn_params_scratch_len)
+  self.type_ints.truncate(snap.type_ints_len.to_u64())
+  self.type_slices.rollback_pool(snap.type_slices_pool_len)
+  self.type_slices.abort(snap.type_slices_scratch_len)
+  self.ev_slices.rollback_pool(snap.ev_slices_pool_len)
+  self.ev_slices.abort(snap.ev_slices_scratch_len)
+  self.diags.errors.truncate(snap.diags_errors_len.to_u64())
+  self.diags.warnings.truncate(snap.diags_warnings_len.to_u64())
+  self.diags.dropped_errors = snap.diags_dropped_errors
+  self.diags.dropped_warnings = snap.diags_dropped_warnings
+  self.diags.errors_truncated = snap.diags_errors_truncated
+  self.diags.warnings_truncated = snap.diags_warnings_truncated
+  self.next_skolem = snap.next_skolem
+  self.next_binder = snap.next_binder
+  self.current_level = snap.current_level
+
+--- Follow union-find links on a `LocalTypeId` with trailed path compression so rollback stays exact.
+pub def CheckCtx.deref(mut self : CheckCtx, tid : LocalTypeId) -> LocalTypeId =
+  let cur = tid
+  let steps : u64 = 0
+  loop
+    if steps >= self.work_limit then break cur
+    steps += 1
+    let idx = cur.raw.to_u64()
+    if idx >= self.types.len() then break cur
+    let node = self.types[idx]
+    case node of
+      .Meta { id } ->
+        let entry = self.metas[id.raw.to_u64()]
+        case entry.state of
+          .Unbound -> break cur
+          .Link { target } ->
+            let next = target
+            let next_idx = next.raw.to_u64()
+            if next_idx < self.types.len() then
+              let next_node = self.types[next_idx]
+              if next_node is .Meta { id = next_mid } then
+                let next_entry = self.metas[next_mid.raw.to_u64()]
+                if next_entry.state is .Link { target = grand } then
+                  self.set_meta_trailed(id, .Link { target = grand }, entry.level, entry.rank)
+                  cur = grand
+                else
+                  cur = next
+              else
+                cur = next
+            else
+              cur = next
+      _ -> break cur
+
+--- Follow union-find links without mutating or trailing (read-only traversal).
+pub def CheckCtx.deref_readonly(self : CheckCtx, tid : LocalTypeId) -> LocalTypeId =
+  let cur = tid
+  let steps : u64 = 0
+  loop
+    if steps >= self.work_limit then break cur
+    steps += 1
+    let idx = cur.raw.to_u64()
+    if idx >= self.types.len() then break cur
+    case self.types[idx] of
+      .Meta { id } ->
+        case self.metas[id.raw.to_u64()].state of
+          .Unbound         -> break cur
+          .Link { target } -> cur = target
+      _ -> break cur
+
+--- Dereference a potentially resolved `EvHole` chain to its final `EvidenceId`.
+pub def CheckCtx.deref_evidence(self : CheckCtx, eid : EvidenceId) -> EvidenceId =
+  let cur = eid
+  let steps : u64 = 0
+  loop
+    if steps >= self.work_limit then break cur
+    steps += 1
+    let idx = cur.raw.to_u64()
+    if idx >= self.evidence.len() then break cur
+    case self.evidence[idx] of
+      .EvHole { resolved = .Some(next), .. } -> cur = next
+      _ -> break cur
