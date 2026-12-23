@@ -1,0 +1,721 @@
+--- Canonical 6-Fingerprint Model & Byte-Based BLAKE3 Hashing (PLAN.md §4.5).
+---
+--- All persistent digests hash canonical UTF-8 / little-endian byte representations —
+--- NEVER process-local interner IDs (`SymId`, `SourceId`, `PsStrId`).
+---
+--- The 6 PLAN.md §4.5 fingerprints:
+---   1. `Source`            — source bytes + frontend flags
+---   2. `SemanticInterface` — exported schemes, kinds, synonyms, constructors, roles,
+---                            classes, instances, chains, fixities, re-exports, and
+---                            non-quadratic transitive closure over sorted direct dep hashes
+---   3. `RuntimeAbi`        — exported JS names, ABI mode & ctor layout, worker arities,
+---                            dict layouts, calling conventions
+---   4. `OptFacts`          — per-binding unfolding/arity/effect/rep summaries & dep reads
+---   5. `Foreign`           — complete foreign JS bytes + presence + FFI mode (gated by JS target)
+---   6. `Artifacts`         — compiler/schema version, dev/release profile, ABI/fast-and-loose,
+---                            codegen targets, directives, sourcemap/comment/prefix flags
+module bpurs_cache
+
+import bind (Pack, Reader)
+import bpurs_base (blake3_bytes)
+import std (Malformed, Ordering)
+import std.bytes (Bytes)
+import std.hash (Blake3)
+
+-- =============================================================================
+-- Core Error Type (shared across fingerprint, psmi, and manifest modules)
+-- =============================================================================
+
+--- Typed error for all `.psmi`, fingerprint, and build-manifest operations.
+--- Never panics on truncated, corrupt, oversized, or version-mismatched cache files.
+pub data CacheError
+  = Truncated
+  | BadMagic
+  | SchemaVersionMismatch { found : u16, expected : u16 }
+  | CompilerVersionMismatch { found : u32, expected : u32 }
+  | HeaderCorrupt
+  | InvalidDirectory
+  | MissingSection { kind : u16 }
+  | SectionCorrupt { kind : u16 }
+  | DecodeFailed { kind : u16 }
+  | SizeOverflow
+  | ManifestCorrupt { reason : str }
+  | InvalidHex
+  | IoFailed { path : str, detail : str }
+  deriving Eq
+
+-- =============================================================================
+-- Digest32 (Canonical 256-bit BLAKE3 Digest with Pack & Hex Support)
+-- =============================================================================
+
+--- Canonical 32-byte BLAKE3 digest.
+pub record Digest32
+  pub bytes : [u8; 32]
+  deriving Copy, Eq
+
+pub def Digest32.zero() -> Digest32 =
+  Digest32 { bytes = [0u8; 32] }
+
+pub def Digest32.from_bytes(bytes : [u8; 32]) -> Digest32 =
+  Digest32 { bytes }
+
+pub def Digest32.hash_bytes(data : [u8]) -> Digest32 =
+  Digest32 { bytes = blake3_bytes(data) }
+
+pub def Digest32.hash_str(s : str) -> Digest32 =
+  Digest32 { bytes = blake3_bytes(s) }
+
+pub def Digest32.is_zero(self : Digest32) -> bool =
+  let i : u64 = 0
+  while i < 32u64
+    if self.bytes[i] != 0u8 then return false
+    i += 1u64
+  true
+
+pub def Digest32.cmp(self, other : Digest32) -> Ordering =
+  let i : u64 = 0
+  while i < 32u64
+    let a = self.bytes[i]
+    let b = other.bytes[i]
+    if a < b then return .Less
+    if a > b then return .Greater
+    i += 1u64
+  .Equal
+
+def hex_nibble(v : u8) -> u8 =
+  if v < 10u8 then 48u8 + v else 87u8 + v
+
+def parse_hex_nibble(ch : u8) -> u8
+  fails CacheError =
+  if ch >= 48u8 and ch <= 57u8 then ch - 48u8
+  else if ch >= 97u8 and ch <= 102u8 then ch - 87u8
+  else if ch >= 65u8 and ch <= 70u8 then ch - 55u8
+  else fail CacheError.InvalidHex
+
+--- Lowercase 64-character hex string representation.
+pub def Digest32.to_hex(self : Digest32) -> str =
+  let out = Bytes.with_capacity(64u64)
+  let i : u64 = 0
+  while i < 32u64
+    let b = self.bytes[i]
+    out.push_byte(hex_nibble((b >> 4u8) & 0x0Fu8))
+    out.push_byte(hex_nibble(b & 0x0Fu8))
+    i += 1u64
+  out.to_str() ?? ""
+
+--- Parse a 64-character hex string into a `Digest32`.
+pub def Digest32.from_hex(s : str) -> Digest32
+  fails CacheError =
+  if s.len() != 64u64 then fail CacheError.InvalidHex
+  let out : [u8; 32] = [0u8; 32]
+  let i : u64 = 0
+  while i < 32u64
+    let hi = parse_hex_nibble(s.byte(i * 2u64))?
+    let lo = parse_hex_nibble(s.byte(i * 2u64 + 1u64))?
+    out[i] = (hi << 4u8) | lo
+    i += 1u64
+  Digest32 { bytes = out }
+
+impl Pack for Digest32
+  def pack(x : Digest32, mut out : buf u8) =
+    std.buf.reserve(mut out, 32u64)
+    let i : u64 = 0
+    while i < 32u64
+      std.buf.push(mut out, x.bytes[i])
+      i += 1u64
+
+  def unpack(bytes : [u8], mut r : Reader) -> Digest32
+    fails Malformed =
+    bind.charge(mut r, 32u64)?
+    let out : [u8; 32] = [0u8; 32]
+    let i : u64 = 0
+    while i < 32u64
+      out[i] = bind.byte(bytes, mut r)?
+      i += 1u64
+    Digest32 { bytes = out }
+
+-- =============================================================================
+-- Domain-Separated Canonical BLAKE3 Stream Hasher
+-- =============================================================================
+
+--- Streaming canonical BLAKE3 hasher with explicit domain separation and
+--- length-prefixed framing so distinct fields can never collide.
+pub record CanonicalHasher
+  inner : Blake3
+
+pub def CanonicalHasher.new(domain : str) -> CanonicalHasher =
+  CanonicalHasher { inner = Blake3.derive_key(domain) }
+
+pub def CanonicalHasher.update_raw(mut self : CanonicalHasher, bytes : [u8]) =
+  self.inner.update(bytes)
+
+pub def CanonicalHasher.update_u8(mut self : CanonicalHasher, v : u8) =
+  let b : [u8; 1] = [v]
+  self.inner.update(b)
+
+pub def CanonicalHasher.update_bool(mut self : CanonicalHasher, v : bool) =
+  self.update_u8(if v then 1u8 else 0u8)
+
+pub def CanonicalHasher.update_u16(mut self : CanonicalHasher, v : u16) =
+  let b : [u8; 2] = [
+    (v & 0xFFu16).to_u8(),
+    ((v >> 8u16) & 0xFFu16).to_u8()
+  ]
+  self.inner.update(b)
+
+pub def CanonicalHasher.update_u32(mut self : CanonicalHasher, v : u32) =
+  let b : [u8; 4] = [
+    (v & 0xFFu32).to_u8(),
+    ((v >> 8u32) & 0xFFu32).to_u8(),
+    ((v >> 16u32) & 0xFFu32).to_u8(),
+    ((v >> 24u32) & 0xFFu32).to_u8()
+  ]
+  self.inner.update(b)
+
+pub def CanonicalHasher.update_u64(mut self : CanonicalHasher, v : u64) =
+  let b : [u8; 8] = [
+    (v & 0xFFu64).to_u8(),
+    ((v >> 8u64) & 0xFFu64).to_u8(),
+    ((v >> 16u64) & 0xFFu64).to_u8(),
+    ((v >> 24u64) & 0xFFu64).to_u8(),
+    ((v >> 32u64) & 0xFFu64).to_u8(),
+    ((v >> 40u64) & 0xFFu64).to_u8(),
+    ((v >> 48u64) & 0xFFu64).to_u8(),
+    ((v >> 56u64) & 0xFFu64).to_u8()
+  ]
+  self.inner.update(b)
+
+--- Hash a byte slice prefixed by its little-endian `u64` byte length.
+pub def CanonicalHasher.update_bytes(mut self : CanonicalHasher, bytes : [u8]) =
+  self.update_u64(bytes.len())
+  self.inner.update(bytes)
+
+--- Hash a UTF-8 string prefixed by its little-endian `u64` byte length.
+pub def CanonicalHasher.update_str(mut self : CanonicalHasher, s : str) =
+  self.update_u64(s.len())
+  self.inner.update(s)
+
+--- Hash a fixed 32-byte digest directly.
+pub def CanonicalHasher.update_digest(mut self : CanonicalHasher, d : Digest32) =
+  self.inner.update(d.bytes)
+
+pub def CanonicalHasher.update_opt_str(mut self : CanonicalHasher, s : Option str) =
+  case s of
+    .None -> self.update_u8(0u8)
+    .Some(v) ->
+      self.update_u8(1u8)
+      self.update_str(v)
+
+pub def CanonicalHasher.update_opt_digest(mut self : CanonicalHasher, d : Option Digest32) =
+  case d of
+    .None -> self.update_u8(0u8)
+    .Some(v) ->
+      self.update_u8(1u8)
+      self.update_digest(v)
+
+pub def CanonicalHasher.finish(self : CanonicalHasher) -> Digest32 =
+  Digest32 { bytes = self.inner.finish() }
+
+-- =============================================================================
+-- Build Profile, ABI Mode, FFI Mode, Codegen Targets & 6-Fingerprint Bundle
+-- =============================================================================
+
+pub data BuildProfile
+  = Dev
+  | Release
+  deriving Copy, Eq, Pack
+
+pub def BuildProfile.tag(self : BuildProfile) -> u8 =
+  case self of
+    .Dev     -> 0u8
+    .Release -> 1u8
+
+pub data AbiMode
+  = Canonical
+  | TaggedStr
+  | TaggedInt
+  deriving Copy, Eq, Pack
+
+pub def AbiMode.tag(self : AbiMode) -> u8 =
+  case self of
+    .Canonical -> 0u8
+    .TaggedStr -> 1u8
+    .TaggedInt -> 2u8
+
+pub data FfiMode
+  = EsmOnly
+  deriving Copy, Eq, Pack
+
+pub def FfiMode.tag(self : FfiMode) -> u8 =
+  case self of
+    .EsmOnly -> 1u8
+
+--- Requested or produced `--codegen` targets. Note: `sourcemaps` implies `js`.
+pub record CodegenTargets
+  pub js         : bool = true
+  pub sourcemaps : bool = false
+  pub corefn     : bool = false
+  pub docs       : bool = false
+  deriving Copy, Eq, Pack
+
+pub def CodegenTargets.js_only() -> CodegenTargets =
+  CodegenTargets { js = true, sourcemaps = false, corefn = false, docs = false }
+
+pub def CodegenTargets.spago_default() -> CodegenTargets =
+  CodegenTargets { js = true, sourcemaps = true, corefn = true, docs = true }
+
+pub def CodegenTargets.corefn_and_docs() -> CodegenTargets =
+  CodegenTargets { js = false, sourcemaps = false, corefn = true, docs = true }
+
+pub def CodegenTargets.needs_js(self : CodegenTargets) -> bool =
+  self.js or self.sourcemaps
+
+pub def CodegenTargets.normalized(self : CodegenTargets) -> CodegenTargets =
+  CodegenTargets {
+    js = self.js or self.sourcemaps,
+    sourcemaps = self.sourcemaps,
+    corefn = self.corefn,
+    docs = self.docs
+  }
+
+--- True iff `self` covers every target requested by `wanted`.
+pub def CodegenTargets.covers(self, wanted : CodegenTargets) -> bool =
+  let a = self.normalized()
+  let b = wanted.normalized()
+  (not b.js or a.js)
+    and (not b.sourcemaps or a.sourcemaps)
+    and (not b.corefn or a.corefn)
+    and (not b.docs or a.docs)
+
+--- The 6 canonical BLAKE3 fingerprints stored in every `.psmi` header and manifest entry.
+pub record Fingerprints6
+  pub source      : Digest32
+  pub semantic    : Digest32
+  pub runtime_abi : Digest32
+  pub opt_facts   : Digest32
+  pub foreign     : Digest32
+  pub artifacts   : Digest32
+  deriving Eq, Pack
+
+pub def Fingerprints6.zero() -> Fingerprints6 =
+  Fingerprints6 {
+    source = Digest32.zero(),
+    semantic = Digest32.zero(),
+    runtime_abi = Digest32.zero(),
+    opt_facts = Digest32.zero(),
+    foreign = Digest32.zero(),
+    artifacts = Digest32.zero()
+  }
+
+-- =============================================================================
+-- 1. Source Fingerprint
+-- =============================================================================
+
+pub record FrontendFlags
+  pub strict_exports    : bool = false
+  pub preserve_comments : bool = false
+  pub extra_flags       : Vec str = Vec.new()
+  deriving Eq
+
+--- Compute Fingerprint #1 (`Source`): canonical source bytes + frontend flags.
+pub def fingerprint_source(source_bytes : [u8], flags : FrontendFlags) -> Digest32 =
+  let h = CanonicalHasher.new("bpurs.fp.source.v1")
+  h.update_bytes(source_bytes)
+  h.update_bool(flags.strict_exports)
+  h.update_bool(flags.preserve_comments)
+  let sorted = flags.extra_flags.clone()
+  sorted.sort()
+  h.update_u64(sorted.len())
+  let i : u64 = 0
+  while i < sorted.len()
+    h.update_str(sorted[i])
+    i += 1u64
+  h.finish()
+
+-- =============================================================================
+-- 2. Semantic Interface Fingerprint + Non-Quadratic Transitive Closure Combinator
+-- =============================================================================
+
+--- Direct dependency module name paired with its finalized transitive `SemanticInterface` digest.
+pub record DepSemanticHash
+  pub module_name : str
+  pub semantic_fp : Digest32
+  deriving Eq, Pack
+
+--- Non-quadratic Merkle combinator for transitive semantic closure (PLAN.md §4.5).
+---
+--- Because each direct dependency's `semantic_fp` already commits to its own transitive
+--- closure, sorting and hashing only direct dependencies is O(k log k) in the direct
+--- in-degree — never O(N^2) eager copies — while remaining invariant to input order.
+pub def combine_transitive_semantic_fp(
+  local_semantic_fp : Digest32,
+  direct_deps : Vec DepSemanticHash
+) -> Digest32 =
+  let sorted = direct_deps.clone()
+  sorted.sort_by \(a, b : DepSemanticHash) : Ordering ->
+    case a.module_name.cmp(b.module_name) of
+      .Equal -> a.semantic_fp.cmp(b.semantic_fp)
+      ord    -> ord
+
+  let h = CanonicalHasher.new("bpurs.fp.semantic_transitive.v1")
+  h.update_digest(local_semantic_fp)
+  -- Deduplicate identical adjacent (module_name, semantic_fp) pairs canonically.
+  let unique_count : u64 = 0
+  let i : u64 = 0
+  while i < sorted.len()
+    if i == 0u64 or sorted[i] != sorted[i - 1u64] then
+      unique_count += 1u64
+    i += 1u64
+  h.update_u64(unique_count)
+  let j : u64 = 0
+  while j < sorted.len()
+    if j == 0u64 or sorted[j] != sorted[j - 1u64] then
+      h.update_str(sorted[j].module_name)
+      h.update_digest(sorted[j].semantic_fp)
+    j += 1u64
+  h.finish()
+
+--- Check whether a module's cached transitive `SemanticInterface` fingerprint still matches
+--- its local semantic fingerprint combined with the current direct dependency hashes.
+pub def transitive_semantic_matches(
+  cached_semantic_fp : Digest32,
+  local_semantic_fp : Digest32,
+  current_direct_deps : Vec DepSemanticHash
+) -> bool =
+  combine_transitive_semantic_fp(local_semantic_fp, current_direct_deps) == cached_semantic_fp
+
+--- Total lexicographic comparison of byte slices for canonical tie-breaking.
+def cmp_byte_vecs(a, b : Vec u8) -> Ordering =
+  let n = if a.len() < b.len() then a.len() else b.len()
+  let i : u64 = 0
+  while i < n
+    if a[i] < b[i] then return .Less
+    if a[i] > b[i] then return .Greater
+    i += 1u64
+  a.len().cmp(b.len())
+
+--- Canonical total ordering for `SemanticExport`.
+pub def cmp_semantic_export(a, b : SemanticExport) -> Ordering =
+  case a.name.cmp(b.name) of
+    .Equal ->
+      case a.kind_tag.cmp(b.kind_tag) of
+        .Equal ->
+          case a.arity.cmp(b.arity) of
+            .Equal ->
+              case a.visibility.cmp(b.visibility) of
+                .Equal ->
+                  case a.role_mask.cmp(b.role_mask) of
+                    .Equal -> cmp_byte_vecs(a.type_blob, b.type_blob)
+                    ord    -> ord
+                ord -> ord
+            ord -> ord
+        ord -> ord
+    ord -> ord
+
+--- Canonical total ordering for `SemanticReexport`.
+pub def cmp_semantic_reexport(a, b : SemanticReexport) -> Ordering =
+  case a.exported_name.cmp(b.exported_name) of
+    .Equal ->
+      case a.namespace_tag.cmp(b.namespace_tag) of
+        .Equal ->
+          case a.origin_module.cmp(b.origin_module) of
+            .Equal -> a.origin_name.cmp(b.origin_name)
+            ord    -> ord
+        ord -> ord
+    ord -> ord
+
+--- Canonical total ordering for `SemanticClass`.
+pub def cmp_semantic_class(a, b : SemanticClass) -> Ordering =
+  case a.name.cmp(b.name) of
+    .Equal -> a.signature_hash.cmp(b.signature_hash)
+    ord    -> ord
+
+--- Canonical total ordering for `SemanticInstance`.
+pub def cmp_semantic_instance(a, b : SemanticInstance) -> Ordering =
+  case a.class_mod.cmp(b.class_mod) of
+    .Equal ->
+      case a.class_name.cmp(b.class_name) of
+        .Equal ->
+          case a.chain_idx.cmp(b.chain_idx) of
+            .Equal ->
+              case a.name.cmp(b.name) of
+                .Equal -> a.head_hash.cmp(b.head_hash)
+                ord    -> ord
+            ord -> ord
+        ord -> ord
+    ord -> ord
+
+--- Canonical total ordering for `SemanticFixity`.
+pub def cmp_semantic_fixity(a, b : SemanticFixity) -> Ordering =
+  case a.is_type_op.cmp(b.is_type_op) of
+    .Equal ->
+      case a.op.cmp(b.op) of
+        .Equal ->
+          case a.target.cmp(b.target) of
+            .Equal ->
+              case a.prec.cmp(b.prec) of
+                .Equal -> a.assoc.cmp(b.assoc)
+                ord    -> ord
+            ord -> ord
+        ord -> ord
+    ord -> ord
+
+--- Canonical total ordering for `AbiExport`.
+pub def cmp_abi_export(a, b : AbiExport) -> Ordering =
+  case a.ps_name.cmp(b.ps_name) of
+    .Equal -> a.js_name.cmp(b.js_name)
+    ord    -> ord
+
+--- Canonical total ordering for `OptDepRead`.
+pub def cmp_opt_dep_read(a, b : OptDepRead) -> Ordering =
+  case a.dep_module.cmp(b.dep_module) of
+    .Equal -> a.dep_symbol.cmp(b.dep_symbol)
+    ord    -> ord
+
+--- Canonical local semantic fingerprint over exported schemes, kinds, synonyms,
+--- constructor visibility, roles, re-exports, classes, instances, chains, and fixities.
+pub def fingerprint_semantic_local(sec : SemanticSection) -> Digest32 =
+  let h = CanonicalHasher.new("bpurs.fp.semantic_local.v1")
+  h.update_str(sec.module_name)
+
+  let exports = sec.exports.clone()
+  exports.sort_by \(a, b : SemanticExport) : Ordering -> cmp_semantic_export(a, b)
+  h.update_u64(exports.len())
+  let ei : u64 = 0
+  while ei < exports.len()
+    let e = exports[ei]
+    h.update_str(e.name)
+    h.update_u8(e.kind_tag)
+    h.update_u8(e.arity)
+    h.update_u8(e.visibility)
+    h.update_u32(e.role_mask)
+    h.update_bytes(e.type_blob.view_of())
+    ei += 1u64
+
+  let reexports = sec.reexports.clone()
+  reexports.sort_by \(a, b : SemanticReexport) : Ordering -> cmp_semantic_reexport(a, b)
+  h.update_u64(reexports.len())
+  let ri : u64 = 0
+  while ri < reexports.len()
+    let r = reexports[ri]
+    h.update_str(r.exported_name)
+    h.update_str(r.origin_module)
+    h.update_str(r.origin_name)
+    h.update_u8(r.namespace_tag)
+    ri += 1u64
+
+  let classes = sec.classes.clone()
+  classes.sort_by \(a, b : SemanticClass) : Ordering -> cmp_semantic_class(a, b)
+  h.update_u64(classes.len())
+  let ci : u64 = 0
+  while ci < classes.len()
+    let c = classes[ci]
+    h.update_str(c.name)
+    h.update_u8(c.param_count)
+    h.update_u8(c.fundep_cnt)
+    h.update_u8(c.super_cnt)
+    h.update_digest(c.signature_hash)
+    ci += 1u64
+
+  let instances = sec.instances.clone()
+  instances.sort_by \(a, b : SemanticInstance) : Ordering -> cmp_semantic_instance(a, b)
+  h.update_u64(instances.len())
+  let ii : u64 = 0
+  while ii < instances.len()
+    let inst = instances[ii]
+    h.update_str(inst.name)
+    h.update_str(inst.class_mod)
+    h.update_str(inst.class_name)
+    h.update_u16(inst.chain_idx)
+    h.update_digest(inst.head_hash)
+    ii += 1u64
+
+  let fixities = sec.fixities.clone()
+  fixities.sort_by \(a, b : SemanticFixity) : Ordering -> cmp_semantic_fixity(a, b)
+  h.update_u64(fixities.len())
+  let fi : u64 = 0
+  while fi < fixities.len()
+    let fx = fixities[fi]
+    h.update_str(fx.op)
+    h.update_str(fx.target)
+    h.update_u8(fx.prec)
+    h.update_u8(fx.assoc)
+    h.update_bool(fx.is_type_op)
+    fi += 1u64
+
+  h.finish()
+
+--- Compute Fingerprint #2 (`SemanticInterface`), combining the local semantic section
+--- with the canonical non-quadratic transitive closure over `direct_deps`.
+pub def fingerprint_semantic(
+  sec : SemanticSection,
+  direct_deps : Vec DepSemanticHash
+) -> Digest32 =
+  let local_fp = fingerprint_semantic_local(sec)
+  combine_transitive_semantic_fp(local_fp, direct_deps)
+
+-- =============================================================================
+-- 3. Runtime ABI Fingerprint
+-- =============================================================================
+
+--- Compute Fingerprint #3 (`RuntimeAbi`): canonical hash of ABI mode, JS exports,
+--- constructor layouts, worker arities, and dictionary layouts.
+pub def fingerprint_runtime_abi(sec : RuntimeAbiSection) -> Digest32 =
+  let h = CanonicalHasher.new("bpurs.fp.runtime_abi.v1")
+  h.update_u8(sec.abi_mode.tag())
+
+  let exports = sec.js_exports.clone()
+  exports.sort_by \(a, b : AbiExport) : Ordering ->
+    case a.ps_name.cmp(b.ps_name) of
+      .Equal -> a.js_name.cmp(b.js_name)
+      ord    -> ord
+  h.update_u64(exports.len())
+  let i : u64 = 0
+  while i < exports.len()
+    let e = exports[i]
+    h.update_str(e.ps_name)
+    h.update_str(e.js_name)
+    h.update_u8(e.ctor_kind)
+    h.update_u8(e.worker_arity)
+    h.update_bool(e.is_newtype)
+    h.update_bool(e.is_nullary_single)
+    i += 1u64
+
+  let dicts = sec.dict_layouts.clone()
+  dicts.sort_by \(a, b : AbiDictLayout) : Ordering -> a.class_name.cmp(b.class_name)
+  h.update_u64(dicts.len())
+  let j : u64 = 0
+  while j < dicts.len()
+    let d = dicts[j]
+    h.update_str(d.class_name)
+    -- Member and superclass order in a JS dict layout is ABI-significant: preserve exact order.
+    h.update_u64(d.member_names.len())
+    let m : u64 = 0
+    while m < d.member_names.len()
+      h.update_str(d.member_names[m])
+      m += 1u64
+    h.update_u64(d.super_names.len())
+    let s : u64 = 0
+    while s < d.super_names.len()
+      h.update_str(d.super_names[s])
+      s += 1u64
+    j += 1u64
+
+  h.finish()
+
+-- =============================================================================
+-- 4. Optimization Facts Fingerprint
+-- =============================================================================
+
+--- Compute Fingerprint #4 (`OptFacts`): canonical hash of per-binding optimization
+--- facts and recorded positive/negative dependency reads.
+pub def fingerprint_opt_facts(sec : OptFactsSection) -> Digest32 =
+  let h = CanonicalHasher.new("bpurs.fp.opt_facts.v1")
+
+  let bindings = sec.bindings.clone()
+  bindings.sort_by \(a, b : OptBindingFact) : Ordering -> a.name.cmp(b.name)
+  h.update_u64(bindings.len())
+  let i : u64 = 0
+  while i < bindings.len()
+    let b = bindings[i]
+    h.update_str(b.name)
+    h.update_u8(b.arity)
+    h.update_u16(b.effect_flags)
+    h.update_u8(b.rep_tag)
+    h.update_u16(b.inline_cost)
+    h.update_digest(b.fact_hash)
+    h.update_bytes(b.unfolding_bytes.view_of())
+    i += 1u64
+
+  let reads = sec.dep_reads.clone()
+  reads.sort_by \(a, b : OptDepRead) : Ordering ->
+    case a.dep_module.cmp(b.dep_module) of
+      .Equal -> a.dep_symbol.cmp(b.dep_symbol)
+      ord    -> ord
+  h.update_u64(reads.len())
+  let j : u64 = 0
+  while j < reads.len()
+    let r = reads[j]
+    h.update_str(r.dep_module)
+    h.update_str(r.dep_symbol)
+    case r.outcome of
+      .Absent { reason } ->
+        h.update_u8(0u8)
+        h.update_u8(reason.tag())
+      .Present { fact_hash } ->
+        h.update_u8(1u8)
+        h.update_digest(fact_hash)
+    j += 1u64
+
+  h.finish()
+
+-- =============================================================================
+-- 5. Foreign Fingerprint (Gated by JS Target)
+-- =============================================================================
+
+pub record ForeignInput
+  pub js_target_active : bool
+  pub present          : bool
+  pub foreign_bytes    : Vec u8
+  pub ffi_mode         : FfiMode = .EsmOnly
+  deriving Eq
+
+--- Compute Fingerprint #5 (`Foreign`), strictly gated by whether the JS codegen target
+--- is active (PLAN.md §4.5 & §5.5).
+---
+--- When `js_target_active` is `false` (e.g. `--codegen corefn,docs`), foreign JS bytes
+--- and presence are intentionally excluded so FFI edits never invalidate non-JS builds.
+pub def fingerprint_foreign(input : ForeignInput) -> Digest32 =
+  let h = CanonicalHasher.new("bpurs.fp.foreign.v1")
+  if not input.js_target_active then
+    h.update_u8(0u8)
+    return h.finish()
+  h.update_u8(1u8)
+  h.update_u8(input.ffi_mode.tag())
+  if input.present then
+    h.update_u8(1u8)
+    h.update_bytes(input.foreign_bytes.view_of())
+  else
+    h.update_u8(0u8)
+  h.finish()
+
+-- =============================================================================
+-- 6. Artifacts Fingerprint
+-- =============================================================================
+
+pub record ArtifactConfig
+  pub compiler_version : str
+  pub schema_version   : u16
+  pub profile          : BuildProfile = .Dev
+  pub abi_mode         : AbiMode = .Canonical
+  pub fast_and_loose   : bool = false
+  pub targets          : CodegenTargets = CodegenTargets.js_only()
+  pub directives       : Vec str = Vec.new()
+  pub emit_comments    : bool = true
+  pub no_prefix        : bool = false
+  deriving Eq
+
+--- Compute Fingerprint #6 (`Artifacts`): compiler/schema version, dev/release profile,
+--- ABI/fast-and-loose flags, normalized codegen targets, directives, comments, and prefix.
+pub def fingerprint_artifacts(config : ArtifactConfig) -> Digest32 =
+  let h = CanonicalHasher.new("bpurs.fp.artifacts.v1")
+  let norm_targets = config.targets.normalized()
+  h.update_str(config.compiler_version)
+  h.update_u16(config.schema_version)
+  h.update_u8(config.profile.tag())
+  h.update_u8(config.abi_mode.tag())
+  h.update_bool(config.fast_and_loose)
+  h.update_bool(norm_targets.js)
+  h.update_bool(norm_targets.sourcemaps)
+  h.update_bool(norm_targets.corefn)
+  h.update_bool(norm_targets.docs)
+  let sorted_dirs = config.directives.clone()
+  sorted_dirs.sort()
+  h.update_u64(sorted_dirs.len())
+  let i : u64 = 0
+  while i < sorted_dirs.len()
+    h.update_str(sorted_dirs[i])
+    i += 1u64
+  h.update_bool(config.emit_comments)
+  h.update_bool(config.no_prefix)
+  h.finish()

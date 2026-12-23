@@ -1,0 +1,607 @@
+--- Atomic Partial-Success Build Manifest, Crash Repair, Negative-Dep Invalidation
+--- Evaluator, & Stock `cache-db.json` Takeover Safety (PLAN.md §4.1 & §4.5).
+---
+--- Key invariants:
+--- - ZERO build/generation IDs embedded inside emitted JS, `corefn.json`, or `docs.json`
+---   artifacts. Integrity is verified strictly by on-disk BLAKE3 content hashes recorded
+---   in the build manifest.
+--- - Atomic save (`Fs.write_atomic`: sibling temp file in same directory + rename) ensures
+---   mid-build crashes never corrupt the manifest.
+--- - Partial-success commit merges every succeeded module into the previous manifest even
+---   on failed or cancelled builds so fixing 1 type error recompiles only that module.
+--- - Taking over an output directory containing stock `purs`'s `cache-db.json` immediately
+---   removes `cache-db.json` before writing `bpurs` outputs so stock `purs` can never
+---   silently reuse `bpurs` JS or mix ABIs.
+module bpurs_cache
+
+import bind (Pack)
+import bpurs_base (checked_u32)
+import std (Ordering)
+import std.bytes (Bytes)
+import std.hash (crc32)
+import std.path (host_flavor, join_in)
+import std.sys (Fs)
+
+-- =============================================================================
+-- Constants & Manifest Container Format
+-- =============================================================================
+
+pub const MANIFEST_SCHEMA_VERSION : u16 = 1u16
+pub const MANIFEST_FILENAME : str = "bpurs-manifest.bin"
+pub const STOCK_CACHE_DB_FILENAME : str = "cache-db.json"
+pub const MANIFEST_HEADER_BYTES : u64 = 22u64
+
+def join_output_path(dir, rel : str) -> str =
+  if dir.is_empty() then rel.clone()
+  else join_in(host_flavor(), dir, rel)
+
+-- =============================================================================
+-- Artifact & Manifest Data Models
+-- =============================================================================
+
+--- All per-module emitted artifacts tracked by content hash in the build manifest.
+pub data ArtifactKind
+  = IndexJs
+  | IndexJsMap
+  | ForeignJs
+  | CoreFnJson
+  | DocsJson
+  | ModulePsmi
+  deriving Copy, Eq, Ord, Pack
+
+pub def ArtifactKind.default_filename(self : ArtifactKind) -> str =
+  case self of
+    .IndexJs    -> "index.js"
+    .IndexJsMap -> "index.js.map"
+    .ForeignJs  -> "foreign.js"
+    .CoreFnJson -> "corefn.json"
+    .DocsJson   -> "docs.json"
+    .ModulePsmi -> "module.psmi"
+
+--- Content hash and byte length of a single emitted artifact on disk.
+pub record ArtifactRecord
+  pub kind          : ArtifactKind
+  pub relative_path : str
+  pub content_hash  : Digest32
+  pub byte_len      : u64
+  deriving Eq, Pack
+
+pub def ArtifactRecord.from_bytes(kind : ArtifactKind, relative_path : str, data : [u8]) -> ArtifactRecord =
+  ArtifactRecord {
+    kind,
+    relative_path = relative_path.clone(),
+    content_hash = Digest32.hash_bytes(data),
+    byte_len = data.len()
+  }
+
+--- Cached metadata for a single compiled module.
+pub record ManifestModuleEntry
+  pub module_name : str
+  pub source_path : str
+  pub fingerprints : Fingerprints6
+  pub direct_deps : Vec str
+  pub produced_targets : CodegenTargets
+  pub produced_profile : BuildProfile = .Dev
+  pub produced_abi_mode : AbiMode = .Canonical
+  pub produced_fast_and_loose : bool = false
+  pub has_foreign : bool
+  pub artifacts : Vec ArtifactRecord
+  deriving Eq, Pack
+
+pub def ManifestModuleEntry.canonicalize(mut self : ManifestModuleEntry) =
+  self.produced_targets = self.produced_targets.normalized()
+  self.direct_deps.sort()
+  self.artifacts.sort_by \(a, b : ArtifactRecord) : Ordering ->
+    case a.kind.cmp(b.kind) of
+      .Equal -> a.relative_path.cmp(b.relative_path)
+      ord    -> ord
+
+pub def ManifestModuleEntry.find_artifact(self : ManifestModuleEntry, kind : ArtifactKind) -> Option ArtifactRecord =
+  let i : u64 = 0
+  while i < self.artifacts.len()
+    if self.artifacts[i].kind == kind then
+      return .Some(self.artifacts[i].clone())
+    i += 1u64
+  .None
+
+--- Root build manifest persisted atomically at `<output_dir>/bpurs-manifest.bin`.
+pub record BuildManifest
+  pub schema_version : u16
+  pub compiler_id    : u32
+  pub modules        : Vec ManifestModuleEntry
+  deriving Eq, Pack
+
+pub def BuildManifest.empty(compiler_id : u32 = default_compiler_id()) -> BuildManifest =
+  BuildManifest {
+    schema_version = MANIFEST_SCHEMA_VERSION,
+    compiler_id,
+    modules = Vec.new()
+  }
+
+pub def BuildManifest.canonicalize(mut self : BuildManifest) =
+  let i : u64 = 0
+  while i < self.modules.len()
+    let entry = self.modules[i].clone()
+    entry.canonicalize()
+    self.modules[i] = move entry
+    i += 1u64
+  self.modules.sort_by \(a, b : ManifestModuleEntry) : Ordering ->
+    a.module_name.cmp(b.module_name)
+
+pub def BuildManifest.find_module(self : BuildManifest, module_name : str) -> Option ManifestModuleEntry =
+  let i : u64 = 0
+  while i < self.modules.len()
+    if self.modules[i].module_name == module_name then
+      return .Some(self.modules[i].clone())
+    i += 1u64
+  .None
+
+--- Insert or replace a module entry, keeping the manifest canonically sorted.
+pub def BuildManifest.upsert_module(mut self : BuildManifest, move entry : ManifestModuleEntry) =
+  entry.canonicalize()
+  let i : u64 = 0
+  while i < self.modules.len()
+    if self.modules[i].module_name == entry.module_name then
+      self.modules[i] = move entry
+      return ()
+    i += 1u64
+  self.modules.push(move entry)
+  self.modules.sort_by \(a, b : ManifestModuleEntry) : Ordering ->
+    a.module_name.cmp(b.module_name)
+
+pub def BuildManifest.remove_module(mut self : BuildManifest, module_name : str) -> bool =
+  let out : Vec ManifestModuleEntry = Vec.with_capacity @ManifestModuleEntry(self.modules.len())
+  let removed = false
+  let i : u64 = 0
+  while i < self.modules.len()
+    if self.modules[i].module_name == module_name then
+      removed = true
+    else
+      out.push(self.modules[i].clone())
+    i += 1u64
+  self.modules = move out
+  removed
+
+-- =============================================================================
+-- Manifest Binary Codec (CRC32-verified `bind.Pack`)
+-- =============================================================================
+-- Header (22 bytes):
+--   [0..8]   magic "BPURSMAN"
+--   [8..10]  schema_version (u16 LE)
+--   [10..14] compiler_id (u32 LE)
+--   [14..18] payload_len (u32 LE)
+--   [18..22] payload_crc32 (u32 LE)
+
+pub def encode_manifest(manifest : BuildManifest) -> Bytes
+  fails CacheError =
+  let canon = manifest.clone()
+  canon.canonicalize()
+
+  let payload_buf : buf u8 = std.buf.new @u8()
+  Pack.pack(canon, mut payload_buf)
+  let payload_view = std.buf.view_of(payload_buf)
+  let payload_len =
+    case try checked_u32(payload_view.len(), "manifest.payload_len") of
+      .Ok(v)  -> v
+      .Err(_) -> fail CacheError.SizeOverflow
+  let payload_crc = crc32(payload_view)
+
+  let out = Bytes.with_capacity(MANIFEST_HEADER_BYTES + payload_view.len())
+  -- Magic "BPURSMAN"
+  out.push_bytes("BPURSMAN")
+  out.push_u16_le(canon.schema_version)
+  out.push_u32_le(canon.compiler_id)
+  out.push_u32_le(payload_len)
+  out.push_u32_le(payload_crc)
+  out.push_bytes(payload_view)
+  out
+
+pub def decode_manifest_for_compiler(bytes : [u8], expected_compiler_id : u32) -> BuildManifest
+  fails CacheError =
+  if bytes.len() < MANIFEST_HEADER_BYTES then fail CacheError.Truncated
+  if bytes[0] != 66u8
+    or bytes[1] != 80u8
+    or bytes[2] != 85u8
+    or bytes[3] != 82u8
+    or bytes[4] != 83u8
+    or bytes[5] != 77u8
+    or bytes[6] != 65u8
+    or bytes[7] != 78u8
+  then fail CacheError.BadMagic
+
+  let schema_ver = read_u16_le(bytes, 8u64)?
+  if schema_ver != MANIFEST_SCHEMA_VERSION then
+    fail CacheError.SchemaVersionMismatch { found = schema_ver, expected = MANIFEST_SCHEMA_VERSION }
+  let comp_id = read_u32_le(bytes, 10u64)?
+  if comp_id != expected_compiler_id then
+    fail CacheError.CompilerVersionMismatch { found = comp_id, expected = expected_compiler_id }
+  let payload_len = read_u32_le(bytes, 14u64)?
+  let expected_crc = read_u32_le(bytes, 18u64)?
+
+  if MANIFEST_HEADER_BYTES + payload_len.to_u64() != bytes.len() then
+    fail CacheError.Truncated
+
+  let payload = bytes[MANIFEST_HEADER_BYTES..bytes.len()]
+  if crc32(payload) != expected_crc then
+    fail CacheError.ManifestCorrupt { reason = "manifest payload CRC32 mismatch" }
+
+  let r =
+    case try bind.reader(payload) of
+      .Ok(rd) -> rd
+      .Err(_) -> fail CacheError.ManifestCorrupt { reason = "manifest payload exceeds bind.Pack limit" }
+  let m =
+    case try Pack.unpack @BuildManifest(payload, mut r) of
+      .Ok(v)  -> v
+      .Err(_) -> fail CacheError.ManifestCorrupt { reason = "manifest bind.Pack decode failed" }
+  let _ =
+    case try bind.finished(payload, r) of
+      .Ok(()) -> ()
+      .Err(_) -> fail CacheError.ManifestCorrupt { reason = "manifest trailing payload bytes" }
+  if m.schema_version != schema_ver or m.compiler_id != comp_id then
+    fail CacheError.ManifestCorrupt { reason = "manifest header/body metadata mismatch" }
+  m
+
+pub def decode_manifest(bytes : [u8]) -> BuildManifest
+  fails CacheError =
+  decode_manifest_for_compiler(bytes, default_compiler_id())?
+
+-- =============================================================================
+-- Stock `cache-db.json` Takeover Safety (PLAN.md §4.1 & §4.5)
+-- =============================================================================
+
+pub data StockCacheAction
+  = NotPresent
+  | Removed { path : str }
+  deriving Eq
+
+--- Return true iff stock `purs`'s `<output_dir>/cache-db.json` exists.
+pub def has_stock_cache_db(output_dir : str) -> bool
+  needs Fs
+  fails CacheError =
+  let p = join_output_path(output_dir, STOCK_CACHE_DB_FILENAME)
+  case try Fs.exists(p) of
+    .Ok(b)  -> b
+    .Err(e) -> fail CacheError.IoFailed { path = p, detail = e.kind.message() }
+
+--- Detect and remove `<output_dir>/cache-db.json` before writing `bpurs` outputs so
+--- stock `purs` can NEVER silently reuse `bpurs` JS or mix ABIs.
+pub def invalidate_stock_cache_db(output_dir : str) -> StockCacheAction
+  needs Fs
+  fails CacheError =
+  let p = join_output_path(output_dir, STOCK_CACHE_DB_FILENAME)
+  let exists =
+    case try Fs.exists(p) of
+      .Ok(b)  -> b
+      .Err(e) -> fail CacheError.IoFailed { path = p, detail = e.kind.message() }
+  if not exists then return .NotPresent
+  case try Fs.remove(p) of
+    .Ok(()) -> .Removed { path = p }
+    .Err(e) ->
+      case e.kind of
+        .NotFound -> .NotPresent
+        _         -> fail CacheError.IoFailed { path = p, detail = e.kind.message() }
+
+--- Prepare `<output_dir>` for a `bpurs` build: create directory if missing and
+--- invalidate any stock `cache-db.json` immediately before emitting outputs.
+pub def prepare_output_dir(output_dir : str) -> StockCacheAction
+  needs Fs
+  fails CacheError =
+  if not output_dir.is_empty() then
+    case try Fs.make_dir_all(output_dir) of
+      .Ok(()) -> ()
+      .Err(e) -> fail CacheError.IoFailed { path = output_dir.clone(), detail = e.kind.message() }
+  invalidate_stock_cache_db(output_dir)?
+
+-- =============================================================================
+-- Atomic Manifest Save, Load & Partial-Success Commit
+-- =============================================================================
+
+pub def manifest_path(output_dir : str) -> str =
+  join_output_path(output_dir, MANIFEST_FILENAME)
+
+--- Atomically persist `manifest` to `<output_dir>/bpurs-manifest.bin` via sibling temp file + rename.
+pub def save_manifest_atomic(output_dir : str, manifest : BuildManifest)
+  needs Fs
+  fails CacheError =
+  if not output_dir.is_empty() then
+    case try Fs.make_dir_all(output_dir) of
+      .Ok(()) -> ()
+      .Err(e) -> fail CacheError.IoFailed { path = output_dir.clone(), detail = e.kind.message() }
+  let encoded = encode_manifest(manifest)?
+  let dest = manifest_path(output_dir)
+  case try Fs.write_atomic(dest, encoded.view_of()) of
+    .Ok(()) -> ()
+    .Err(e) -> fail CacheError.IoFailed { path = dest, detail = e.kind.message() }
+
+--- Load manifest strictly (propagates corruption or version mismatch as `CacheError`).
+pub def load_manifest(output_dir : str, expected_compiler_id : u32 = default_compiler_id()) -> BuildManifest
+  needs Fs
+  fails CacheError =
+  let path = manifest_path(output_dir)
+  let buf = Bytes.new()
+  case try Fs.read_into(path, mut buf) of
+    .Ok(()) -> decode_manifest_for_compiler(buf.view_of(), expected_compiler_id)?
+    .Err(e) -> fail CacheError.IoFailed { path, detail = e.kind.message() }
+
+--- Load outcome when recovering gracefully from missing/corrupt/outdated manifests.
+pub data ManifestLoadOutcome
+  = Loaded { manifest : BuildManifest }
+  | FreshMissing { manifest : BuildManifest }
+  | RecoveredFromInvalid { manifest : BuildManifest, error : CacheError }
+  deriving Eq
+
+--- Load `<output_dir>/bpurs-manifest.bin`, falling back cleanly to an empty manifest
+--- if missing, corrupt, truncated, or written by an older schema/compiler version.
+pub def load_manifest_or_empty(
+  output_dir : str,
+  expected_compiler_id : u32 = default_compiler_id()
+) -> ManifestLoadOutcome
+  needs Fs =
+  let path = manifest_path(output_dir)
+  let exists =
+    case try Fs.exists(path) of
+      .Ok(b)  -> b
+      .Err(_) -> false
+  if not exists then
+    return .FreshMissing { manifest = BuildManifest.empty(expected_compiler_id) }
+  case try load_manifest(output_dir, expected_compiler_id) of
+    .Ok(m)    -> .Loaded { manifest = move m }
+    .Err(err) -> .RecoveredFromInvalid { manifest = BuildManifest.empty(expected_compiler_id), error = move err }
+
+--- Pure merge helper for partial-success commits (PLAN.md §4.5):
+--- merges all `succeeded` module entries into `previous` and drops any `removed_modules`.
+--- Unchanged or failed modules retain their previous entries (so failed builds preserve
+--- every succeeded module and recompiling after fixing 1 error rebuilds only that module).
+pub def merge_partial_manifest(
+  previous : BuildManifest,
+  succeeded : Vec ManifestModuleEntry,
+  removed_modules : Vec str
+) -> BuildManifest =
+  let merged = previous.clone()
+  let ri : u64 = 0
+  while ri < removed_modules.len()
+    let _ = merged.remove_module(removed_modules[ri])
+    ri += 1u64
+  let si : u64 = 0
+  while si < succeeded.len()
+    merged.upsert_module(succeeded[si].clone())
+    si += 1u64
+  merged.canonicalize()
+  merged
+
+--- Commit succeeded modules into `<output_dir>/bpurs-manifest.bin` atomically, after
+--- ensuring any stock `cache-db.json` is invalidated. Safe to call on BOTH full-success
+--- builds AND failed/cancelled builds!
+pub def commit_partial_manifest(
+  output_dir : str,
+  previous : BuildManifest,
+  succeeded : Vec ManifestModuleEntry,
+  removed_modules : Vec str
+) -> BuildManifest
+  needs Fs
+  fails CacheError =
+  let _ = prepare_output_dir(output_dir)?
+  let merged = merge_partial_manifest(previous, succeeded, removed_modules)
+  save_manifest_atomic(output_dir, merged)?
+  merged
+
+-- =============================================================================
+-- Disk Verification & Crash Repair (PLAN.md §4.5)
+-- =============================================================================
+
+pub data ArtifactRepairIssue
+  = MissingInManifest { kind : ArtifactKind }
+  | MissingOnDisk { kind : ArtifactKind, path : str }
+  | LengthMismatch { kind : ArtifactKind, path : str, expected : u64, actual : u64 }
+  | HashMismatch { kind : ArtifactKind, path : str, expected : Digest32, actual : Digest32 }
+  deriving Eq
+
+pub data DiskVerifyResult
+  = Valid
+  | NeedsRepair { issue : ArtifactRepairIssue }
+  deriving Eq
+
+--- Exact list of `ArtifactKind`s that must exist and match their recorded BLAKE3 hashes
+--- on disk for `targets` and `has_foreign`.
+pub def required_artifacts(targets : CodegenTargets, has_foreign : bool) -> Vec ArtifactKind =
+  let norm = targets.normalized()
+  let req : Vec ArtifactKind = Vec.with_capacity @ArtifactKind(6u64)
+  req.push(.ModulePsmi)
+  if norm.js then
+    req.push(.IndexJs)
+    if norm.sourcemaps then req.push(.IndexJsMap)
+    if has_foreign then req.push(.ForeignJs)
+  if norm.corefn then req.push(.CoreFnJson)
+  if norm.docs then req.push(.DocsJson)
+  req
+
+--- Verify on-disk existence, byte length, and BLAKE3 content hash of EVERY requested
+--- artifact before trusting a cached module. Mismatched or missing files return
+--- `NeedsRepair` so the driver cleanly regenerates them after mid-build crashes.
+pub def verify_module_artifacts_on_disk(
+  output_dir : str,
+  entry : ManifestModuleEntry,
+  requested_targets : CodegenTargets,
+  has_foreign : bool
+) -> DiskVerifyResult
+  needs Fs =
+  let req = required_artifacts(requested_targets, has_foreign)
+  let i : u64 = 0
+  while i < req.len()
+    let kind = req[i]
+    case entry.find_artifact(kind) of
+      .None ->
+        return .NeedsRepair { issue = .MissingInManifest { kind } }
+      .Some(rec) ->
+        let full_path = join_output_path(output_dir, rec.relative_path)
+        let buf = Bytes.new()
+        case try Fs.read_into(full_path, mut buf) of
+          .Err(_) ->
+            return .NeedsRepair { issue = .MissingOnDisk { kind, path = full_path } }
+          .Ok(()) ->
+            if buf.len() != rec.byte_len then
+              return .NeedsRepair {
+                issue = .LengthMismatch { kind, path = full_path, expected = rec.byte_len, actual = buf.len() }
+              }
+            let actual_hash = Digest32.hash_bytes(buf.view_of())
+            if actual_hash != rec.content_hash then
+              return .NeedsRepair {
+                issue = .HashMismatch { kind, path = full_path, expected = rec.content_hash, actual = actual_hash }
+              }
+    i += 1u64
+  .Valid
+
+-- =============================================================================
+-- Negative-Dependency & 6-Fingerprint Invalidation Evaluator
+-- =============================================================================
+
+--- Minimum required rebuild level for a module. Ordered from cheapest to fullest.
+pub data RebuildLevel
+  = Skip
+  | RegenArtifacts
+  | ReoptStageB
+  | RecheckStageA
+  deriving Copy, Eq, Ord
+
+--- Current state of a dependency symbol's optimization fact (`None` if absent/not inlineable,
+--- `Some(hash)` if present with `hash`).
+pub record CurrentOptFact
+  pub dep_module : str
+  pub dep_symbol : str
+  pub fact_hash  : Option Digest32
+  deriving Eq
+
+--- Summary of whether any dependency's Stage A (`Semantic`) or Stage B (`RuntimeAbi`)
+--- interface changed relative to the module's last successful build.
+pub record DepFingerprintChange
+  pub semantic_changed    : bool = false
+  pub runtime_abi_changed : bool = false
+  deriving Copy, Eq
+
+--- Why a module requires rebuilding (or why it can be skipped).
+pub data InvalidationReason
+  = UpToDate
+  | NoCacheEntry
+  | SourceChanged
+  | DepSemanticChanged
+  | DepRuntimeAbiChanged
+  | OptPositiveDepChanged { dep_module : str, dep_symbol : str }
+  | OptNegativeDepBecamePresent { dep_module : str, dep_symbol : str }
+  | JsTargetNewlyEnabled
+  | ProfileOrAbiChanged
+  | ForeignChanged
+  | TargetOrArtifactFlagsChanged
+  | DiskArtifactNeedsRepair { issue : ArtifactRepairIssue }
+  deriving Eq
+
+pub record InvalidationDecision
+  pub level  : RebuildLevel
+  pub reason : InvalidationReason
+  deriving Eq
+
+pub record EvalInput
+  pub cached_entry : Option ManifestModuleEntry
+  pub current_source_fp : Digest32
+  pub current_foreign_fp : Digest32
+  pub current_artifacts_fp : Digest32
+  pub current_profile : BuildProfile
+  pub current_abi_mode : AbiMode = .Canonical
+  pub current_fast_and_loose : bool = false
+  pub requested_targets : CodegenTargets
+  pub current_has_foreign : bool
+  pub dep_changes : DepFingerprintChange
+  pub recorded_opt_reads : Vec OptDepRead
+  pub current_opt_facts : Vec CurrentOptFact
+  pub disk_status : DiskVerifyResult
+
+def lookup_current_opt_fact(
+  facts : Vec CurrentOptFact,
+  dep_module, dep_symbol : str
+) -> Option Digest32 =
+  let i : u64 = 0
+  while i < facts.len()
+    if facts[i].dep_module == dep_module and facts[i].dep_symbol == dep_symbol then
+      return facts[i].fact_hash
+    i += 1u64
+  .None
+
+--- Check all recorded positive AND negative optimization reads against current dep facts.
+--- Returns `Some(reason)` on any `Present(h1) -> Present(h2)` (`h1 != h2`),
+--- `Present(_) -> Absent`, or `Absent(_) -> Present(_)` transition.
+pub def check_opt_dep_reads(
+  recorded : Vec OptDepRead,
+  current_facts : Vec CurrentOptFact
+) -> Option InvalidationReason =
+  let i : u64 = 0
+  while i < recorded.len()
+    let rec = recorded[i]
+    let now = lookup_current_opt_fact(current_facts, rec.dep_module, rec.dep_symbol)
+    case rec.outcome of
+      .Absent { reason = _ } ->
+        case now of
+          .Some(_) ->
+            return .Some(.OptNegativeDepBecamePresent {
+              dep_module = rec.dep_module.clone(),
+              dep_symbol = rec.dep_symbol.clone()
+            })
+          .None -> ()
+      .Present { fact_hash } ->
+        case now of
+          .None ->
+            return .Some(.OptPositiveDepChanged {
+              dep_module = rec.dep_module.clone(),
+              dep_symbol = rec.dep_symbol.clone()
+            })
+          .Some(cur_hash) ->
+            if cur_hash != fact_hash then
+              return .Some(.OptPositiveDepChanged {
+                dep_module = rec.dep_module.clone(),
+                dep_symbol = rec.dep_symbol.clone()
+              })
+    i += 1u64
+  .None
+
+--- Determine the exact minimum rebuild level (`Skip | RegenArtifacts | ReoptStageB | RecheckStageA`)
+--- given cached fingerprints, current inputs, dependency changes, target switches
+--- (`corefn,docs` <-> `js`), positive/negative opt-dep transitions (`Absent <-> Present`),
+--- and on-disk crash-repair verification.
+pub def evaluate_module_invalidation(input : EvalInput) -> InvalidationDecision =
+  let req_targets = input.requested_targets.normalized()
+  let entry =
+    case input.cached_entry of
+      .None    -> return InvalidationDecision { level = .RecheckStageA, reason = .NoCacheEntry }
+      .Some(e) -> e
+
+  -- 1. Stage A invalidations (highest rebuild level):
+  if entry.fingerprints.source != input.current_source_fp then
+    return InvalidationDecision { level = .RecheckStageA, reason = .SourceChanged }
+  if input.dep_changes.semantic_changed then
+    return InvalidationDecision { level = .RecheckStageA, reason = .DepSemanticChanged }
+
+  -- 2. Stage B invalidations (when JS codegen is active):
+  if req_targets.needs_js() then
+    if entry.produced_profile != input.current_profile
+      or entry.produced_abi_mode != input.current_abi_mode
+      or entry.produced_fast_and_loose != input.current_fast_and_loose
+    then
+      return InvalidationDecision { level = .ReoptStageB, reason = .ProfileOrAbiChanged }
+    if not entry.produced_targets.needs_js() then
+      return InvalidationDecision { level = .ReoptStageB, reason = .JsTargetNewlyEnabled }
+    if input.dep_changes.runtime_abi_changed then
+      return InvalidationDecision { level = .ReoptStageB, reason = .DepRuntimeAbiChanged }
+    if input.current_profile == .Release then
+      case check_opt_dep_reads(input.recorded_opt_reads, input.current_opt_facts) of
+        .Some(reason) -> return InvalidationDecision { level = .ReoptStageB, reason }
+        .None         -> ()
+
+  -- 3. Artifact regeneration invalidations (foreign FFI, target switch, flags, crash repair):
+  if req_targets.needs_js() and (entry.fingerprints.foreign != input.current_foreign_fp or entry.has_foreign != input.current_has_foreign) then
+    return InvalidationDecision { level = .RegenArtifacts, reason = .ForeignChanged }
+  if not entry.produced_targets.covers(req_targets) or entry.fingerprints.artifacts != input.current_artifacts_fp then
+    return InvalidationDecision { level = .RegenArtifacts, reason = .TargetOrArtifactFlagsChanged }
+  case input.disk_status of
+    .NeedsRepair { issue } ->
+      return InvalidationDecision { level = .RegenArtifacts, reason = .DiskArtifactNeedsRepair { issue = issue.clone() } }
+    .Valid -> ()
+
+  InvalidationDecision { level = .Skip, reason = .UpToDate }
