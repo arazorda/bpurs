@@ -21,7 +21,7 @@ import bpurs_core (
   CoreWorkerExport, DepOptFacts,
   EffectSummary, ReprKind, RegionId,
   PUBLIC_REGION, INVALID_CORE_EXPR, INVALID_CORE_VAR, INVALID_CORE_TEXT,
-  CE_VAR, CE_APP, CE_MATERIALIZE,
+  CE_VAR, CE_APP, CE_LET, CE_MATERIALIZE,
   CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY,
   can_uncurry_app, query_dep_opt_fact, ensure_core_module_import
 )
@@ -124,6 +124,15 @@ record PartialAppInfo
   is_cross_mod : bool
   args         : Vec CoreExprId
   inter_eff    : EffectSummary
+
+record UncurryLetFrame
+  orig_eid : CoreExprId
+  orig_body : CoreExprId
+  bind : CoreBind
+  nrhs : CoreExprId
+  recorded_partial : bool
+  span : Span
+  deriving Copy
 
 def lookup_partial_app(partials : Vec PartialAppInfo, vid : CoreVarId) -> Option u64 =
   let i = partials.len()
@@ -352,117 +361,138 @@ def rewrite_uncurry_expr(
         params.push(arena.var_lists[node.a.to_u64() + i])
         i += 1
       arena.expr_uncurried_lam(params.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
-    12u8 -> -- CE_LET: track single-use partial applications across ANF lets with effect gating!
-      let b = arena.binds[node.a.to_u64()]
-      let nrhs = rewrite_uncurry_expr(mut arena, mut m, b.expr, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
-      let rnode = arena.exprs[nrhs.raw.to_u64()]
-
-      -- Any intervening `Let` binding's effect invalidates earlier partial apps if
-      -- `can_uncurry_app(p.inter_eff, rnode.effect, mode)` fails!
+    12u8 -> -- CE_LET: iteratively flatten consecutive ANF `Let` chains so deep `let` blocks
+      -- (e.g. 1,000+ bindings before a recursive tail call) never hit `MAX_OPT_RECURSION`!
       let saved_partials = partials.clone()
-      let pi : u64 = 0
-      let kept : Vec PartialAppInfo = Vec.with_capacity(partials.len())
-      while pi < partials.len()
-        if can_uncurry_app(partials[pi].inter_eff, rnode.effect, cfg.fast_and_loose) then
-          kept.push(partials[pi].clone())
-        else
-          stats.calls_rejected_effect += 1u32
-        pi += 1
-      partials = move kept
+      let frames : Vec UncurryLetFrame = Vec.new()
+      let cur = eid
+      while arena.exprs[cur.raw.to_u64()].tag == CE_LET and not fuel.exhausted
+        let cnode = arena.exprs[cur.raw.to_u64()]
+        let b = arena.binds[cnode.a.to_u64()]
+        let nrhs = rewrite_uncurry_expr(mut arena, mut m, b.expr, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let rnode = arena.exprs[nrhs.raw.to_u64()]
 
-      -- If `nrhs` is a single-use partial application of a known local or cross-module worker, record it!
-      let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() then use_stats.counts[b.var_id.raw.to_u64()] else 2u32
-      let ul = b.var_id.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[b.var_id.raw.to_u64()]
-      let recorded_partial = false
-      if uc == 1u32 and not ul and rnode.tag == CE_APP then
-        let fn_e = CoreExprId(rnode.a)
-        let arg_e = CoreExprId(rnode.b)
-        let fn_node = arena.exprs[fn_e.raw.to_u64()]
-        let arg_node = arena.exprs[arg_e.raw.to_u64()]
-        if fn_node.tag == CE_VAR and arena.is_atom(arg_e) then
-          let fvid = CoreVarId(fn_node.a)
-          -- Case 0: `let t0 = Data_Function_Uncurried.runFnN(fn_atom)` -> direct native `fn_atom(a0, ..., a_{N-1})`!
-          case match_run_fn_arity(arena, fvid) of
-            .Some(rf_arity) ->
-              let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
-              partials.push(PartialAppInfo {
-                var_id = b.var_id,
-                orig_fn = fvid,
-                worker_var = INVALID_CORE_VAR,
-                worker_expr = arg_e,
-                arity = rf_arity,
-                is_cross_mod = false,
-                args = Vec.with_capacity(rf_arity.to_u64()),
-                inter_eff = ieff
-              })
-              recorded_partial = true
-            .None -> ()
-          -- Case A: first partial arg `let t0 = f(a0)`
-          if not recorded_partial then
-            case lookup_or_resolve_worker(mut arena, mut m, mut workers, dep_facts, fvid, sp)? of
-              .Some(w) ->
-                if w.arity >= 2u16 then
-                  let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
-                  partials.push(PartialAppInfo {
-                    var_id = b.var_id,
-                    orig_fn = fvid,
-                    worker_var = w.worker_var,
-                    worker_expr = INVALID_CORE_EXPR,
-                    arity = w.arity,
-                    is_cross_mod = w.is_cross_mod,
-                    args = [arg_e],
-                    inter_eff = ieff
-                  })
-                  recorded_partial = true
-              .None ->
-                -- Case B: extending an earlier ANF partial app `let t1 = t0(a1)`
-                case lookup_partial_app(partials, fvid) of
-                  .Some(prev_idx) ->
-                    let prev = partials[prev_idx].clone()
-                    if prev.args.len() + 1 < prev.arity.to_u64() then
-                      if can_uncurry_app(prev.inter_eff, arg_node.effect, cfg.fast_and_loose) then
-                        let ext_args = prev.args.clone()
-                        ext_args.push(arg_e)
-                        let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
-                        partials.push(PartialAppInfo {
-                          var_id = b.var_id,
-                          orig_fn = prev.orig_fn,
-                          worker_var = prev.worker_var,
-                          worker_expr = prev.worker_expr,
-                          arity = prev.arity,
-                          is_cross_mod = prev.is_cross_mod,
-                          args = move ext_args,
-                          inter_eff = EffectSummary.seq(prev.inter_eff, ieff)
-                        })
-                        recorded_partial = true
-                      else
-                        stats.calls_rejected_effect += 1u32
-                  .None -> ()
+        -- Any intervening `Let` binding's effect invalidates earlier partial apps if
+        -- `can_uncurry_app(p.inter_eff, rnode.effect, mode)` fails!
+        if not partials.is_empty() then
+          let pi : u64 = 0
+          let kept : Vec PartialAppInfo = Vec.with_capacity(partials.len())
+          while pi < partials.len()
+            if can_uncurry_app(partials[pi].inter_eff, rnode.effect, cfg.fast_and_loose) then
+              kept.push(partials[pi].clone())
+            else
+              stats.calls_rejected_effect += 1u32
+            pi += 1
+          partials = move kept
 
-      let obody = CoreExprId(node.b)
-      let nbody = rewrite_uncurry_expr(mut arena, mut m, obody, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        -- If `nrhs` is a single-use partial application of a known local or cross-module worker, record it!
+        let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() then use_stats.counts[b.var_id.raw.to_u64()] else 2u32
+        let ul = b.var_id.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[b.var_id.raw.to_u64()]
+        let recorded_partial = false
+        if uc == 1u32 and not ul and rnode.tag == CE_APP then
+          let fn_e = CoreExprId(rnode.a)
+          let arg_e = CoreExprId(rnode.b)
+          let fn_node = arena.exprs[fn_e.raw.to_u64()]
+          let arg_node = arena.exprs[arg_e.raw.to_u64()]
+          if fn_node.tag == CE_VAR and arena.is_atom(arg_e) then
+            let fvid = CoreVarId(fn_node.a)
+            -- Case 0: `let t0 = Data_Function_Uncurried.runFnN(fn_atom)` -> direct native `fn_atom(a0, ..., a_{N-1})`!
+            case match_run_fn_arity(arena, fvid) of
+              .Some(rf_arity) ->
+                let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
+                partials.push(PartialAppInfo {
+                  var_id = b.var_id,
+                  orig_fn = fvid,
+                  worker_var = INVALID_CORE_VAR,
+                  worker_expr = arg_e,
+                  arity = rf_arity,
+                  is_cross_mod = false,
+                  args = Vec.with_capacity(rf_arity.to_u64()),
+                  inter_eff = ieff
+                })
+                recorded_partial = true
+              .None -> ()
+            -- Case A: first partial arg `let t0 = f(a0)`
+            if not recorded_partial then
+              case lookup_or_resolve_worker(mut arena, mut m, mut workers, dep_facts, fvid, cnode.span)? of
+                .Some(w) ->
+                  if w.arity >= 2u16 then
+                    let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
+                    partials.push(PartialAppInfo {
+                      var_id = b.var_id,
+                      orig_fn = fvid,
+                      worker_var = w.worker_var,
+                      worker_expr = INVALID_CORE_EXPR,
+                      arity = w.arity,
+                      is_cross_mod = w.is_cross_mod,
+                      args = [arg_e],
+                      inter_eff = ieff
+                    })
+                    recorded_partial = true
+                .None ->
+                  -- Case B: extending an earlier ANF partial app `let t1 = t0(a1)`
+                  case lookup_partial_app(partials, fvid) of
+                    .Some(prev_idx) ->
+                      let prev = partials[prev_idx].clone()
+                      if prev.args.len() + 1 < prev.arity.to_u64() then
+                        if can_uncurry_app(prev.inter_eff, arg_node.effect, cfg.fast_and_loose) then
+                          let ext_args = prev.args.clone()
+                          ext_args.push(arg_e)
+                          let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
+                          partials.push(PartialAppInfo {
+                            var_id = b.var_id,
+                            orig_fn = prev.orig_fn,
+                            worker_var = prev.worker_var,
+                            worker_expr = prev.worker_expr,
+                            arity = prev.arity,
+                            is_cross_mod = prev.is_cross_mod,
+                            args = move ext_args,
+                            inter_eff = EffectSummary.seq(prev.inter_eff, ieff)
+                          })
+                          recorded_partial = true
+                        else
+                          stats.calls_rejected_effect += 1u32
+                    .None -> ()
+
+        let obody = CoreExprId(cnode.b)
+        frames.push(UncurryLetFrame {
+          orig_eid = cur,
+          orig_body = obody,
+          bind = b,
+          nrhs,
+          recorded_partial,
+          span = cnode.span
+        })
+        cur = obody
+
+      let nbody = rewrite_uncurry_expr(mut arena, mut m, cur, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       partials = move saved_partials
 
-      -- If `recorded_partial` was consumed inside `nbody` (0 remaining uses of `b.var_id`),
-      -- and the partial app was pure, drop the now-dead intermediate `let t = f(a)` immediately!
-      if recorded_partial and nbody != obody then
-        if not expr_references_var(arena, nbody, b.var_id) then
-          return nbody
-
-      if nrhs == b.expr and nbody == obody then return eid
-      arena.expr_let(CoreBind {
-        var_id = b.var_id,
-        expr = nrhs,
-        effect = rnode.effect,
-        repr = rnode.repr,
-        region = rnode.region,
-        directive = b.directive,
-        is_dict = b.is_dict,
-        is_ctor = b.is_ctor,
-        is_exported = b.is_exported,
-        is_lazy = b.is_lazy,
-        span = b.span
-      }, nbody, sp)?
+      -- Fold frames back bottom-up, dropping consumed single-use partial-app `let`s.
+      let fi = frames.len()
+      while fi > 0
+        fi -= 1
+        let f = frames[fi]
+        if f.recorded_partial and nbody != f.orig_body and not expr_references_var(arena, nbody, f.bind.var_id) then
+          ()
+        else if f.nrhs == f.bind.expr and nbody == f.orig_body then
+          nbody = f.orig_eid
+        else
+          let rnode = arena.exprs[f.nrhs.raw.to_u64()]
+          nbody = arena.expr_let(CoreBind {
+            var_id = f.bind.var_id,
+            expr = f.nrhs,
+            effect = rnode.effect,
+            repr = rnode.repr,
+            region = rnode.region,
+            directive = f.bind.directive,
+            is_dict = f.bind.is_dict,
+            is_ctor = f.bind.is_ctor,
+            is_exported = f.bind.is_exported,
+            is_lazy = f.bind.is_lazy,
+            span = f.bind.span
+          }, nbody, f.span)?
+      nbody
     13u8 -> -- CE_LET_REC
       let bs = node.a.to_u64()
       let blen = node.b.to_u64()
