@@ -13,7 +13,7 @@ All exact binary paths, byte sizes, SHA-256 digests, git commits, and probe defi
 | `node` | `v26.15.1` | `147,683,328` | `7bc30ef77e903a8c...` |
 | `bun` | `1.4.5` | `88,661,024` | `e2984124f1514e1e...` |
 | `blood` | `0.0.20` (`#9858feae`, store vintage `#c0ae8ad1`) | `41,401,984` | `40abda3d5caecf11...` |
-| `blood-ml` | commit `bf364719fef4f38f994c65dc0b9e145ae4cabd98` | `1,861,813` | `8d6d9d69d01820b4...` |
+| `blood-ml` | `0.0.10` (commit `d5521cafa645817085f30d6de099f28b607477bd`) | `1,928,485` | `e3761b001431aaa6...` |
 | `purs-backend-es` | `1.4.3` (commit `5e7643253ebc9db16f3c9ab702fa756bd3e41b80`) | npm tarball | `b5361f30a9309422...` |
 | PureScript package set | `87.8.0` (`purescript/registry` @ `74a213fa902c...`) | JSON snapshot | `1d31ccbcb4813c59...` |
 | Corpus lockfile | `tests/oracles/corpus/spago.lock` (360 modules, 47,834 LOC) | `41 KiB` | `b2ea59a57c45b68b...` |
