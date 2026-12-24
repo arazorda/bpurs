@@ -427,6 +427,42 @@ priv fn lookup_inline_cand(cands: Vec<InlineCandidate>, vid: bpurs_core.CoreVarI
     .None
 }
 
+/// Whether evaluating `eid` allocates a new array, record or non-nullary constructor.
+/// Repeating such a constant at each use costs an allocation and loses its identity.
+pub fn builds_shared_value(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId) -> bool {
+    let cur = eid
+    loop {
+        let node = arena.exprs[cur.raw.to_u64()]
+        match node.tag {
+            12u8 => { cur = bpurs_core.CoreExprId { raw: node.b } }
+            13u8 => { cur = bpurs_core.CoreExprId { raw: node.c } }
+            17u8 => {
+                let desc = arena.ctor_descs[node.a.to_u64()]
+                return desc.args.len > 0u32 && !desc.is_newtype
+            }
+            18u8 | 19u8 | 21u8 | 22u8 => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Expose a small top-level record/constructor constant to projection and `case` folding
+/// at one site, without copying the constant itself there. Returns the env mark to restore.
+priv fn push_known_top(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, top_cands: Vec<InlineCandidate>, cfg: OptConfig, mut env: Vec<VarExprMap>) {
+    let node = arena.exprs[eid.raw.to_u64()]
+    if node.tag != bpurs_core.CE_VAR { return }
+    if (lookup_var_expr(env, bpurs_core.CoreVarId { raw: node.a }) is .Some(_)) { return }
+    match (lookup_inline_cand(top_cands, bpurs_core.CoreVarId { raw: node.a })) {
+        .Some(cand) => {
+            let tag = arena.exprs[cand.expr.raw.to_u64()].tag
+            if (tag == bpurs_core.CE_RECORD_LIT || tag == bpurs_core.CE_CTOR_APP) && cand.cost <= cfg.max_inline_cost && bpurs_core.can_dce(cand.effect, cfg.fast_and_loose) {
+                env.push(VarExprMap { var_id: bpurs_core.CoreVarId { raw: node.a }, expr: cand.expr })
+            }
+        }
+        .None => (),
+    }
+}
+
 /// Check whether `var_id` is used immediately and only once as the direct scrutinee/arg
 /// with zero intervening computations (for `can_inline_adjacent_once`).
 priv fn is_immediately_adjacent_use(arena: bpurs_core.CoreArena, var_id: bpurs_core.CoreVarId, body: bpurs_core.CoreExprId) -> bool {
@@ -509,6 +545,47 @@ priv fn is_anf_immediate_app(arena: bpurs_core.CoreArena, vid: bpurs_core.CoreVa
     false
 }
 
+/// Follow `eid` through the known-value env to the entry binding its final lambda.
+priv fn find_env_lam(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, env: Vec<VarExprMap>) -> Option<u64> {
+    let cur = eid
+    let steps: u8 = 0u8
+    while steps < 8u8 {
+        let node = arena.exprs[cur.raw.to_u64()]
+        if node.tag != bpurs_core.CE_VAR { return .None }
+        let i = env.len()
+        let found: Option<u64> = .None
+        while i > 0 {
+            i -= 1
+            if (env[i].var_id == bpurs_core.CoreVarId { raw: node.a }) {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .None => return .None,
+            .Some(at) => {
+                let tag = arena.exprs[env[at].expr.raw.to_u64()].tag
+                if tag == bpurs_core.CE_LAM || tag == bpurs_core.CE_UNCURRIED_LAM { return .Some(at) }
+                cur = env[at].expr
+            }
+        }
+        steps += 1u8
+    };
+    .None
+}
+
+/// Copying a let-bound lambda to its only call site is growth-neutral because the
+/// binding is dropped afterwards. Every other copy must be small and is charged to the
+/// module growth budget, which bounds multi-branch continuation code.
+priv fn may_copy_local_lam(arena: bpurs_core.CoreArena, head: bpurs_core.CoreExprId, lam: bpurs_core.CoreExprId, env: Vec<VarExprMap>, cfg: OptConfig, mut fuel: OptFuel) -> bool {
+    match find_env_lam(arena, head, env) {
+        .None => (),
+        .Some(at) => if !env[at].shared { return true },
+    }
+    let cost = bpurs_core.compute_expr_cost(arena, lam, cfg.max_inline_cost + 1u16)
+    cost <= cfg.max_inline_cost && fuel.can_grow(cost.to_u32())
+}
+
 priv fn expr_mentions_any_rec_var(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, rec_vars: Vec<bpurs_core.CoreVarId>) -> bool {
     let i: u64 = 0
     while i < rec_vars.len() {
@@ -541,8 +618,9 @@ priv fn peval_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule
                     let rnode = arena.exprs[cand.expr.raw.to_u64()]
                     if rnode.tag != bpurs_core.CE_LAM && rnode.tag != bpurs_core.CE_UNCURRIED_LAM && bpurs_core.reprs_agree(node.repr, rnode.repr) {
                         let uc = if vid.raw.to_u64() < use_stats.counts.len() { use_stats.counts[vid.raw.to_u64()] } else { 2u32 }
-                        let ul = in_lam || vid.raw.to_u64() < use_stats.under_lambda.len() && use_stats.under_lambda[vid.raw.to_u64()]
-                        if bpurs_core.should_inline_with_directive(cand.effect, cand.directive, uc, ul, 0u16, cand.cost, cfg.max_inline_cost, cfg.fast_and_loose) {
+                        let ul = in_lam || arena.vars[vid.raw.to_u64()].is_exported || vid.raw.to_u64() < use_stats.under_lambda.len() && use_stats.under_lambda[vid.raw.to_u64()]
+                        let copies_identity = (uc != 1u32 || ul) && cand.directive == .Default && builds_shared_value(arena, cand.expr)
+                        if !copies_identity && bpurs_core.should_inline_with_directive(cand.effect, cand.directive, uc, ul, 0u16, cand.cost, cfg.max_inline_cost, cfg.fast_and_loose) {
                             if cand.cost < 256u16 && fuel.can_grow(cand.cost.to_u32()) && fuel.consume() {
                                 stats.inlines += 1u32
                                 changed = true
@@ -799,7 +877,7 @@ priv fn peval_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule
                 let orig_pv = bpurs_core.CoreVarId { raw: fnode.a }
                 let orig_body = bpurs_core.CoreExprId { raw: fnode.b }
                 let anode0 = arena.exprs[narg.raw.to_u64()]
-                if bpurs_core.reprs_agree(arena.vars[orig_pv.raw.to_u64()].repr, anode0.repr) && bpurs_core.reprs_agree(arena.exprs[orig_body.raw.to_u64()].repr, node.repr) && (fn_resolved == nfn || can_clone_expr(arena, fn_resolved)) && fuel.consume() {
+                if bpurs_core.reprs_agree(arena.vars[orig_pv.raw.to_u64()].repr, anode0.repr) && bpurs_core.reprs_agree(arena.exprs[orig_body.raw.to_u64()].repr, node.repr) && (fn_resolved == nfn || can_clone_expr(arena, fn_resolved) && may_copy_local_lam(arena, nfn, fn_resolved, env, cfg, mut fuel)) && fuel.consume() {
                     let cloned_lam = if fn_resolved == nfn { nfn } else { clone_expr_alpha(mut arena, fn_resolved, Vec.new(), Vec.new())? }
                     let cl = arena.exprs[cloned_lam.raw.to_u64()]
                     let param_v = bpurs_core.CoreVarId { raw: cl.a }
@@ -903,7 +981,7 @@ priv fn peval_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule
                     }
                     ck += 1
                 }
-                if all_ok && (fn_resolved == nfn || can_clone_expr(arena, fn_resolved)) && fuel.consume() {
+                if all_ok && (fn_resolved == nfn || can_clone_expr(arena, fn_resolved) && may_copy_local_lam(arena, nfn, fn_resolved, env, cfg, mut fuel)) && fuel.consume() {
                     let cloned_ul = if fn_resolved == nfn { nfn } else { clone_expr_alpha(mut arena, fn_resolved, Vec.new(), Vec.new())? }
                     let cu = arena.exprs[cloned_ul.raw.to_u64()]
                     let cur = bpurs_core.CoreExprId { raw: cu.c }
@@ -945,6 +1023,10 @@ priv fn peval_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule
         12u8 => {
             let b = arena.binds[node.a.to_u64()]
             let obody = bpurs_core.CoreExprId { raw: node.b }
+            if b.var_id.raw.to_u64() < use_stats.counts.len() && use_stats.counts[b.var_id.raw.to_u64()] == 0u32 && !b.is_exported && bpurs_core.can_dce(arena.exprs[b.expr.raw.to_u64()].effect, cfg.fast_and_loose) {
+                changed = true
+                return peval_expr(mut arena, mut m, obody, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+            }
             let skip_partial_beta = false
             if cfg.fast_and_loose == .StrictCompat && !rec_vars.is_empty() {
                 let bn = arena.exprs[b.expr.raw.to_u64()]
@@ -962,6 +1044,7 @@ priv fn peval_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule
             let rnode = arena.exprs[nrhs.raw.to_u64()]
             arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
             let mark = env.len()
+            let env_exposed = false
             let bind_known = rnode.tag <= bpurs_core.CE_VAR || rnode.tag == bpurs_core.CE_CTOR_APP || rnode.tag == bpurs_core.CE_RECORD_LIT || rnode.tag == bpurs_core.CE_RECORD_UPDATE_CLOSED || rnode.tag == bpurs_core.CE_LAM || rnode.tag == bpurs_core.CE_UNCURRIED_LAM || rnode.tag == bpurs_core.CE_DICT_PROJ || rnode.tag == bpurs_core.CE_RECORD_PROJ
             if bind_known && bpurs_core.can_dce(rnode.effect, cfg.fast_and_loose) {
                 let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() { use_stats.counts[b.var_id.raw.to_u64()] } else { 2u32 }
@@ -969,13 +1052,25 @@ priv fn peval_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule
                 let cost = bpurs_core.compute_expr_cost(arena, nrhs, cfg.max_inline_cost + 1u16)
                 let single_use_lam = (rnode.tag == bpurs_core.CE_LAM || rnode.tag == bpurs_core.CE_UNCURRIED_LAM) && uc == 1u32 && !ul && b.directive != .Never && bpurs_core.can_inline(rnode.effect, uc, ul, cfg.fast_and_loose)
                 if rnode.tag <= bpurs_core.CE_VAR || single_use_lam || bpurs_core.should_inline_with_directive(rnode.effect, b.directive, uc, ul, 0u16, cost, cfg.max_inline_cost, cfg.fast_and_loose) {
-                    env.push(VarExprMap { var_id: b.var_id, expr: nrhs })
+                    if rnode.tag == bpurs_core.CE_VAR {
+                        match find_env_lam(arena, nrhs, env) {
+                            .Some(at) => if !env[at].shared && expr_references_var_twice(arena, obody, b.var_id) { env[at].shared = true },
+                            .None => (),
+                        }
+                    }
+                    env.push(VarExprMap { var_id: b.var_id, expr: nrhs, shared: !single_use_lam })
+                    env_exposed = true
                 }
             }
             let nbody = peval_expr(mut arena, mut m, obody, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
             env.truncate(mark)
-            let nbody_tag = arena.exprs[nbody.raw.to_u64()].tag
-            if (nbody_tag == bpurs_core.CE_LAM || nbody_tag == bpurs_core.CE_UNCURRIED_LAM || nbody_tag == bpurs_core.CE_DICT_PROJ || nbody_tag == bpurs_core.CE_RECORD_PROJ) && rnode.tag <= bpurs_core.CE_VAR && bpurs_core.can_dce(rnode.effect, cfg.fast_and_loose) {
+            if (rnode.tag == bpurs_core.CE_LAM || rnode.tag == bpurs_core.CE_UNCURRIED_LAM) && nbody != obody && env_exposed && !b.is_exported {
+                if !expr_references_var(arena, nbody, b.var_id) {
+                    changed = true
+                    return nbody
+                }
+            }
+            if env_exposed && rnode.tag <= bpurs_core.CE_VAR && !b.is_exported && bpurs_core.can_dce(rnode.effect, cfg.fast_and_loose) {
                 if !expr_references_var(arena, nbody, b.var_id) {
                     changed = true
                     return nbody
@@ -1065,7 +1160,11 @@ priv fn peval_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule
                 d
             } else { bpurs_core.INVALID_CORE_EXPR }
             if !fuel.exhausted {
-                match try_fold_case(mut arena, nscrut, new_alts, ndef, env, cfg.fast_and_loose, mut stats)? {
+                let mark = env.len()
+                push_known_top(arena, nscrut, top_cands, cfg, mut env)
+                let folded_case = try_fold_case(mut arena, nscrut, new_alts, ndef, env, cfg.fast_and_loose, mut stats)?
+                env.truncate(mark)
+                match folded_case {
                     .Some(reduced) => {
                         if fuel.consume() {
                             changed = true
@@ -1127,7 +1226,11 @@ priv fn peval_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule
             let nt = peval_expr(mut arena, mut m, ot, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
             let is_ps = (node.flags & bpurs_core.CEFLAG_PS_KEY) != 0u8
             if !fuel.exhausted {
-                match try_fold_record_proj(mut arena, nt, is_ps, node.b, env, cfg.fast_and_loose)? {
+                let mark = env.len()
+                push_known_top(arena, nt, top_cands, cfg, mut env)
+                let folded_proj = try_fold_record_proj(mut arena, nt, is_ps, node.b, env, cfg.fast_and_loose)?
+                env.truncate(mark)
+                match folded_proj {
                     .Some(folded) => {
                         if fuel.consume() {
                             stats.record_folds += 1u32

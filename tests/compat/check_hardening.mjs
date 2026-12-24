@@ -55,7 +55,7 @@ function libraries(tmp) {
     run(tmp, "spago", ["fetch"]);
     dir = path.join(tmp, ".spago/p");
   }
-  const deps = new Set(["arrays", "lists", "effect"]);
+  const deps = new Set(["arrays", "lists", "effect", "refs"]);
   for (const name of deps) for (const dep of packages[name].dependencies) deps.add(dep);
   return [...deps].map(name => path.join(dir, name + "-" + packages[name].version, "src/**/*.purs"));
 }
@@ -158,6 +158,91 @@ result =
       Just (B (Right s) xs) -> s <> show xs
       _ -> "wrong"
   }
+`,
+  Shared: String.raw`
+import Effect (Effect)
+import Effect.Ref as Ref
+import Effect.Unsafe (unsafePerformEffect)
+
+-- A top-level constant is evaluated once, however often it is used.
+counter :: Ref.Ref Int
+counter = unsafePerformEffect (Ref.new 0)
+next :: Effect Int
+next = Ref.modify (_ + 1) counter
+hits :: Ref.Ref Int
+hits = unsafePerformEffect (Ref.new 0)
+costly :: Array Int
+costly = unsafePerformEffect do
+  Ref.modify_ (_ + 1) hits
+  pure [1, 2, 3]
+look :: Int -> Array Int
+look n = if n > 0 then costly else []
+result = unsafePerformEffect do
+  _ <- next
+  _ <- next
+  n <- next
+  let used = map look [1, 2, 3, 0]
+  h <- Ref.read hits
+  pure { n, h, used }
+`,
+  DerivedBinary: String.raw`
+import Data.Bifoldable (class Bifoldable, bifoldMap, bifoldl, bifoldr)
+import Data.Bifunctor (class Bifunctor, bimap)
+import Data.Bitraversable (class Bitraversable, bisequence, bitraverse)
+import Data.Either (Either(..))
+import Data.Eq (class Eq1, eq1)
+import Data.Foldable (class Foldable)
+import Data.Maybe (Maybe(..))
+import Data.Ord (class Ord1, compare1)
+import Data.Traversable (class Traversable)
+import Data.Tuple (Tuple(..), fst, snd)
+
+data R a b = R a (Array b) { z :: b, a :: Maybe a } (Tuple b a) | N | S (R b a) | E (Either a (Array (Tuple a b))) Int
+derive instance Bifunctor R
+derive instance Bifoldable R
+derive instance Bitraversable R
+derive instance (Eq a, Eq b) => Eq (R a b)
+derive instance (Ord a, Ord b) => Ord (R a b)
+derive instance Eq a => Eq1 (R a)
+derive instance Ord a => Ord1 (R a)
+data G f p a b = G (f a) (p a b) (f (p b a))
+derive instance (Functor f, Bifunctor p) => Bifunctor (G f p)
+derive instance (Foldable f, Bifoldable p) => Bifoldable (G f p)
+derive instance (Traversable f, Bitraversable p) => Bitraversable (G f p)
+newtype Co f g a = Co (f (g a))
+derive instance (Eq1 f, Eq (g a)) => Eq (Co f g a)
+data Nest a = Nil | More a (Nest (Array a))
+derive instance Eq a => Eq (Nest a)
+
+r = R 1 [ "a", "b" ] { z: "c", a: Just 7 } (Tuple "d" 2) :: R Int String
+s = S (R "q" [ 4, 5 ] { z: 6, a: Nothing } (Tuple 8 "w")) :: R Int String
+g = G [ 1, 2 ] (Tuple 3 "a") [ Tuple "b" 4 ] :: G Array Tuple Int String
+items :: forall p. Bifoldable p => p Int String -> Array String
+items = bifoldMap (\x -> [ show x ]) (\y -> [ y ])
+nested :: forall p. Bifoldable p => p Int String -> Array String
+nested v = [ bifoldl (\acc x -> "(" <> acc <> show x <> ")") (\acc y -> "[" <> acc <> y <> "]") "0" v
+  , bifoldr (\x acc -> "(" <> show x <> acc <> ")") (\y acc -> "[" <> y <> acc <> "]") "0" v ]
+visit :: forall p. Bitraversable p => p Int String -> Tuple (Array String) (p Int String)
+visit = bitraverse (\x -> Tuple [ show x ] (x * 2)) (\y -> Tuple [ y ] (y <> "!"))
+result =
+  { items: [ items r, items s, items g, items (E (Right [ Tuple 1 "o" ]) 2), items (N :: R Int String) ]
+  , nested: [ nested r, nested s, nested g ]
+  , visit: [ fst (visit r), items (snd (visit s)), items (snd (visit g)) ]
+  , bimap: [ items (bimap (_ + 1) (_ <> "?") s), items (bimap (_ + 1) (_ <> "?") g) ]
+  , sequence: map items (bisequence (R [ 1, 2 ] [ [ "a" ] ] { z: [ "b" ], a: Nothing } (Tuple [ "c", "d" ] [ 5 ])))
+  , higher: [ eq1 r r, eq1 r s, compare1 r s == LT, compare1 s r == GT, Co [ Just 1 ] == Co [ Nothing ] ]
+  , nest: [ More 1 (More [ 2 ] Nil) == More 1 (More [ 2 ] Nil), More 1 (More [ 2 ] Nil) == More 1 (More [ 3 ] Nil) ]
+  }
+`,
+  // Inlining nested continuations must not double the code at every level.
+  Continuations: `
+one :: Int -> (Int -> Int) -> Int
+one n k = k (n + 1)
+two :: Int -> (Int -> Int) -> Int
+two n k = if n > 3 then k (n + 1) else k (n + 2)
+line = ${Array.from({ length: 40 }, (_, i) => `one ${i} \\x${i} -> `).join("")}x0 + x39
+fork n = ${Array.from({ length: 16 }, (_, i) => `two (n + ${i}) \\x${i} -> `).join("")}x0 + x15
+result = [ line, fork 0, fork 9 ]
 `,
   LongCode: `
 import Effect (Effect)
@@ -264,6 +349,8 @@ function differential(tmp, deps) {
           `${mode} / ${runtime} / ${name}: ${JSON.stringify(actual[name])} vs ${JSON.stringify(reference[name])}`);
       }
     }
+    const size = fs.statSync(path.join(tmp, out, "Continuations/index.js")).size;
+    assert(size < 100_000, `${mode}: Continuations emitted ${size} bytes`);
     console.log(`  PASS ${mode} on Node and Bun (${names.length} programs)`);
     return reference;
   }
@@ -274,6 +361,7 @@ function differential(tmp, deps) {
   assert.deepEqual(ref.Variance, {
     a: 22, k: 8, aFold: 5, aTrav: 70, bFold: [4, 6, 8], bText: "234", bTrav: 12, bSeq: "untouched[(Just 5)]",
   });
+  assert.deepEqual(ref.Shared, { n: 3, h: 1, used: [[1, 2, 3], [1, 2, 3], [1, 2, 3], []] });
   assert.deepEqual(ref.LongCode, [400, 400, 1, 200, 0]);
   assert.equal(ref.LargeList, 100000);
   let id = 0;
@@ -287,6 +375,8 @@ function diagnostics(tmp, deps) {
   const sources = {
     Mismatch: 'x :: Int\nx = "hello"',
     Missing: 'class Printable a where\n  render :: a -> String\nx = render 1',
+    BadArray: 'import Prelude\nimport Data.Eq (class Eq1)\ndata P f = P (Array (f Int))\nderive instance Eq1 f => Eq (P f)',
+    BadEq1: 'import Prelude\nimport Data.Eq (class Eq1)\ndata P a = P a\nderive instance Eq1 P',
     BadDerive: 'import Prelude\ndata P f = P (f Int)\nderive instance Eq (f Int) => Eq (P f)',
   };
   for (const [name, body] of Object.entries(sources)) {
@@ -308,9 +398,10 @@ function diagnostics(tmp, deps) {
     for (const word of words) assert(error.message.includes(word), error.message);
   }
   for (const [bin, out] of [["purs", "strict-stock"], [compiler, "strict-bpurs"]]) {
-    const failed = reject(bin, out, "BadDerive.purs", ...deps);
-    assert(failed.some(e => e.moduleName === "BadDerive" && e.errorCode === "NoInstanceFound"),
-      `${bin}: unexpected derive diagnostics ${JSON.stringify(failed)}`);
+    const bad = ["BadDerive", "BadArray", "BadEq1"];
+    const failed = reject(bin, out, ...bad.map(name => name + ".purs"), ...deps);
+    for (const name of bad) assert(failed.some(e => e.moduleName === name && e.errorCode === "NoInstanceFound"),
+      `${bin}: unexpected ${name} diagnostics ${JSON.stringify(failed)}`);
   }
   console.log("PASS P1-7/8/9 readable errors, strict deriving and independent sibling failures");
 }
