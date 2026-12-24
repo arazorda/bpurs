@@ -62,7 +62,9 @@ import bpurs_base (
   checked_u32
 )
 
-pub const DEFAULT_MAX_PARSE_DEPTH : u32 = 320u32
+pub const DEFAULT_MAX_PARSE_DEPTH : u32 = 2000u32
+-- Only grammar productions still using the native stack count against this cap.
+const MAX_RECURSIVE_FRAMES : u32 = 320u32
 const MAX_CHAIN_LINKS : u32 = 1000u32
 
 pub record ParseConfig
@@ -141,16 +143,21 @@ def Parser.err(self : Parser, span : Span, msg : str, mut diags : DiagBag) =
 --- Explicit pre-recursion nesting-depth guard (PLAN.md §2.2 rule 3 & §4.6).
 def Parser.enter_depth(mut self : Parser, span : Span, mut diags : DiagBag) -> bool =
   if self.budget_exceeded then return false
-  if self.depth >= self.max_depth then
+  if self.depth >= MAX_RECURSIVE_FRAMES then
+    return self.depth_error(span, MAX_RECURSIVE_FRAMES, mut diags)
+  if self.depth >= self.max_depth then return self.depth_error(span, self.max_depth, mut diags)
+  self.depth += 1u32
+  true
+
+def Parser.depth_error(mut self : Parser, span : Span, limit : u32, mut diags : DiagBag) -> bool =
+  if not self.budget_exceeded then
     self.budget_exceeded = true
     diags.push(Diagnostic.error(
       .ParserBudgetExceeded,
       .Some(FullSpan.new(self.source_id, span)),
-      "Maximum parser nesting depth (${self.max_depth}) exceeded"
+      "Maximum parser nesting depth (${limit}) exceeded"
     ))
-    return false
-  self.depth += 1u32
-  true
+  false
 
 --- Like `enter_depth`, for loops that nest to the left (`f a b c`, `a : b : c`):
 --- later passes still recurse once for each link.
@@ -160,13 +167,46 @@ def Parser.fits_chain(mut self : Parser, links : u32, span : Span, mut diags : D
   diags.push(Diagnostic.error(
     .ParserBudgetExceeded,
     .Some(FullSpan.new(self.source_id, span)),
-    "More than ${MAX_CHAIN_LINKS} arguments or operators in one application, type or pattern"
+    "More than ${MAX_CHAIN_LINKS} arguments or operators in one application or pattern"
   ))
   false
 
 @inline
 def Parser.leave_depth(mut self : Parser) =
   if self.depth > 0u32 then self.depth -= 1u32
+
+--- Skip only redundant pairs with consecutive closing tokens. Leave the
+--- innermost pair to the grammar (operator names, sections, etc.).
+def Parser.paren_run(mut self : Parser, mut diags : DiagBag) -> u64 =
+  let count = 1u64
+  while self.peek_at(count).kind == .TokLeftParen
+    count += 1
+    if count > self.max_depth.to_u64() then
+      let _ = self.depth_error(self.peek_at(count - 1).span, self.max_depth, mut diags)
+      return 0
+  if count == 1 then return 1
+  -- Count the final consecutive closes of the original openings only.
+  -- In `(((x) y))` the outer two form a run, while the third encloses x.
+  let depth = count
+  let unmatched = count
+  let pairs = 0u64
+  let i = count
+  while depth > 0
+    let tok = self.peek_at(i)
+    if tok.kind == .TokEof then return 1
+    if tok.kind == .TokRightParen and depth == unmatched then
+      unmatched -= 1
+      pairs += 1
+    else
+      pairs = 0
+    if tok.kind == .TokLeftParen then
+      depth += 1
+      if depth > self.max_depth.to_u64() then
+        let _ = self.depth_error(tok.span, self.max_depth, mut diags)
+        return 0
+    else if tok.kind == .TokRightParen then depth -= 1
+    i += 1
+  pairs
 
 --- Capture an O(1) transactional checkpoint covering cursor, diagnostics, and all CST pools.
 def Parser.checkpoint(self : Parser, diags : DiagBag) -> ParserCheckpoint
@@ -226,8 +266,8 @@ def Parser.read_module_name(
       return .None
     return .Some((t.sym_id(), t.span))
   let qt = self.quals[t.payload.to_u64()]
-  let q_str = (syms.resolve(qt.qualifier) ?? "").to_owned()
-  let n_str = (syms.resolve(qt.name) ?? "").to_owned()
+  let q_str : view str = syms.resolve(qt.qualifier) ?? ""
+  let n_str : view str = syms.resolve(qt.name) ?? ""
   if not is_valid_module_name_str(q_str) or not is_valid_module_name_str(n_str) then
     self.err(t.span, "Invalid module name (module names cannot contain '_' or \"'\")", mut diags)
     return .None
@@ -235,146 +275,92 @@ def Parser.read_module_name(
   let full_sym = syms.intern(full)?
   .Some((full_sym, t.span))
 
---- Check if a CST type contains any wildcard (`_`) or type hole (`?foo`).
---- Returns `.Some((span, is_hole))` for the first occurrence.
-def Parser.find_type_wildcard_or_hole(self : Parser, tid : CstTypeId) -> Option (Span, bool) =
-  let node = self.arena.types[tid.raw.to_u64()]
-  case node.kind of
-    .TyWildcard      -> .Some((node.span, false))
-    .TyHole(_)       -> .Some((node.span, true))
-    .TyParens(inner) -> self.find_type_wildcard_or_hole(inner)
-    .TyApp { head, arg } ->
-      case self.find_type_wildcard_or_hole(head) of
-        .Some(res) -> .Some(res)
-        .None      -> self.find_type_wildcard_or_hole(arg)
-    .TyArrow { dom, cod } ->
-      case self.find_type_wildcard_or_hole(dom) of
-        .Some(res) -> .Some(res)
-        .None      -> self.find_type_wildcard_or_hole(cod)
-    .TyConstrained { constraint, body } ->
-      case self.find_type_wildcard_or_hole(constraint) of
-        .Some(res) -> .Some(res)
-        .None      -> self.find_type_wildcard_or_hole(body)
-    .TyForall { vars, body } ->
-      let vids = self.arena.ids.slice_view(vars)
-      let i : u64 = 0
-      while i < vids.len
-        let tv = self.arena.type_vars[vids[i].to_u64()]
-        case tv.kind of
-          .Some(k) ->
-            case self.find_type_wildcard_or_hole(k) of
-              .Some(res) -> return .Some(res)
-              .None      -> ()
-          .None -> ()
-        i += 1
-      self.find_type_wildcard_or_hole(body)
-    .TyKinded { ty, kind } ->
-      case self.find_type_wildcard_or_hole(ty) of
-        .Some(res) -> .Some(res)
-        .None      -> self.find_type_wildcard_or_hole(kind)
-    .TyOp { lhs, op = _, rhs } ->
-      case self.find_type_wildcard_or_hole(lhs) of
-        .Some(res) -> .Some(res)
-        .None      -> self.find_type_wildcard_or_hole(rhs)
-    .TyRow { fields, tail } | .TyRecord { fields, tail } ->
-      let fids = self.arena.ids.slice_view(fields)
-      let i : u64 = 0
-      while i < fids.len
-        let rf = self.arena.row_fields[fids[i].to_u64()]
-        case self.find_type_wildcard_or_hole(rf.ty) of
-          .Some(res) -> return .Some(res)
-          .None      -> ()
-        i += 1
-      case tail of
-        .Some(t) -> self.find_type_wildcard_or_hole(t)
-        .None    -> .None
-    _ -> .None
+--- Visit children in source order even on deep type spines. Use the same
+--- traversal for all three context-specific syntactic restrictions.
+data TypeRestriction = NoWildcard | NoForall | NoConstraint deriving Copy, Eq
+
+def Parser.forbidden_type(self : Parser, tid : CstTypeId, rule : TypeRestriction) -> Option CstTypeId =
+  let pending : Vec CstTypeId = Vec.new()
+  let cur = tid
+  loop
+    case self.arena.types[cur.raw.to_u64()].kind of
+      .TyWildcard | .TyHole(_) ->
+        if rule == .NoWildcard then return .Some(cur)
+      .TyParens(inner) ->
+        cur = inner
+        continue
+      .TyApp { head = left, arg = right } | .TyArrow { dom = left, cod = right }
+        | .TyKinded { ty = left, kind = right } | .TyOp { lhs = left, rhs = right, .. } ->
+        pending.push(right)
+        cur = left
+        continue
+      .TyConstrained { constraint, body } ->
+        if rule == .NoConstraint then return .Some(cur)
+        pending.push(body)
+        cur = constraint
+        continue
+      .TyForall { vars, body } ->
+        if rule == .NoForall then return .Some(cur)
+        pending.push(body)
+        let ids = self.arena.ids.slice_view(vars)
+        let i = ids.len
+        while i > 0
+          i -= 1
+          if self.arena.type_vars[ids[i].to_u64()].kind is .Some(k) then pending.push(k)
+      .TyRow { fields, tail } | .TyRecord { fields, tail } ->
+        if tail is .Some(t) then pending.push(t)
+        let ids = self.arena.ids.slice_view(fields)
+        let i = ids.len
+        while i > 0
+          i -= 1
+          pending.push(self.arena.row_fields[ids[i].to_u64()].ty)
+      _ -> ()
+    case pending.try_pop() of
+      .Some(id) -> cur = id
+      .None     -> return .None
 
 def Parser.check_no_wildcards(self : Parser, tid : CstTypeId, mut diags : DiagBag) =
-  case self.find_type_wildcard_or_hole(tid) of
-    .Some((sp, is_hole)) ->
-      let msg = if is_hole then "Type holes are not allowed in this position"
-      else "Type wildcards are not allowed in this position"
-      self.err(sp, msg, mut diags)
-    .None -> ()
-
---- Check if a CST type contains any `forall` quantifier.
-def Parser.find_type_forall(self : Parser, tid : CstTypeId) -> Option Span =
-  let node = self.arena.types[tid.raw.to_u64()]
-  case node.kind of
-    .TyForall { vars = _, body = _ } -> .Some(node.span)
-    .TyParens(inner) -> self.find_type_forall(inner)
-    .TyApp { head, arg } ->
-      case self.find_type_forall(head) of
-        .Some(sp) -> .Some(sp)
-        .None     -> self.find_type_forall(arg)
-    .TyArrow { dom, cod } ->
-      case self.find_type_forall(dom) of
-        .Some(sp) -> .Some(sp)
-        .None     -> self.find_type_forall(cod)
-    .TyConstrained { constraint, body } ->
-      case self.find_type_forall(constraint) of
-        .Some(sp) -> .Some(sp)
-        .None     -> self.find_type_forall(body)
-    .TyKinded { ty, kind } ->
-      case self.find_type_forall(ty) of
-        .Some(sp) -> .Some(sp)
-        .None     -> self.find_type_forall(kind)
-    .TyOp { lhs, op = _, rhs } ->
-      case self.find_type_forall(lhs) of
-        .Some(sp) -> .Some(sp)
-        .None     -> self.find_type_forall(rhs)
-    .TyRow { fields, tail } | .TyRecord { fields, tail } ->
-      let fids = self.arena.ids.slice_view(fields)
-      let i : u64 = 0
-      while i < fids.len
-        let rf = self.arena.row_fields[fids[i].to_u64()]
-        case self.find_type_forall(rf.ty) of
-          .Some(sp) -> return .Some(sp)
-          .None     -> ()
-        i += 1
-      case tail of
-        .Some(t) -> self.find_type_forall(t)
-        .None    -> .None
-    _ -> .None
+  if self.forbidden_type(tid, .NoWildcard) is .Some(id) then
+    let node = self.arena.types[id.raw.to_u64()]
+    let msg = if node.kind is .TyHole(_) then "Type holes are not allowed in this position"
+    else "Type wildcards are not allowed in this position"
+    self.err(node.span, msg, mut diags)
 
 def Parser.check_no_foralls(self : Parser, tid : CstTypeId, mut diags : DiagBag) =
-  case self.find_type_forall(tid) of
-    .Some(sp) -> self.err(sp, "Unexpected 'forall' in constraint", mut diags)
-    .None     -> ()
+  if self.forbidden_type(tid, .NoForall) is .Some(id) then
+    self.err(self.arena.types[id.raw.to_u64()].span, "Unexpected 'forall' in constraint", mut diags)
 
---- Check if a CST type contains any `=>` constraint (forbidden in `foreign import` value declarations).
-def Parser.type_has_constraint(self : Parser, tid : CstTypeId) -> bool =
-  let node = self.arena.types[tid.raw.to_u64()]
-  case node.kind of
-    .TyConstrained { constraint = _, body = _ } -> true
-    .TyParens(inner) -> self.type_has_constraint(inner)
-    .TyApp { head, arg } -> self.type_has_constraint(head) or self.type_has_constraint(arg)
-    .TyArrow { dom, cod } -> self.type_has_constraint(dom) or self.type_has_constraint(cod)
-    .TyForall { vars, body } ->
-      let vids = self.arena.ids.slice_view(vars)
-      let i : u64 = 0
-      while i < vids.len
-        let tv = self.arena.type_vars[vids[i].to_u64()]
-        case tv.kind of
-          .Some(k) ->
-            if self.type_has_constraint(k) then return true
-          .None -> ()
-        i += 1
-      self.type_has_constraint(body)
-    .TyKinded { ty, kind }     -> self.type_has_constraint(ty) or self.type_has_constraint(kind)
-    .TyOp { lhs, op = _, rhs } -> self.type_has_constraint(lhs) or self.type_has_constraint(rhs)
-    .TyRow { fields, tail } | .TyRecord { fields, tail } ->
-      let fids = self.arena.ids.slice_view(fields)
-      let i : u64 = 0
-      while i < fids.len
-        let rf = self.arena.row_fields[fids[i].to_u64()]
-        if self.type_has_constraint(rf.ty) then return true
-        i += 1
-      case tail of
-        .Some(t) -> self.type_has_constraint(t)
-        .None    -> false
-    _ -> false
+--- Left spines have no pending parser frames. Check the actual type tree
+--- bottom-up too, so combining applications and arrows cannot evade the limit.
+def Parser.check_type_depth(mut self : Parser, mut diags : DiagBag) =
+  if self.arena.types.len() <= self.max_depth.to_u64() then return
+  let depths : Vec u32 = Vec.with_capacity(self.arena.types.len())
+  for node in self.arena.types
+    let depth = 0u32
+    case node.kind of
+      .TyParens(inner) -> depth = depths[inner.raw.to_u64()]
+      .TyApp { head = left, arg = right } | .TyArrow { dom = left, cod = right }
+        | .TyKinded { ty = left, kind = right } | .TyOp { lhs = left, rhs = right, .. }
+        | .TyConstrained { constraint = left, body = right } ->
+        let l = depths[left.raw.to_u64()]
+        let r = depths[right.raw.to_u64()]
+        depth = 1u32 + (if l > r then l else r)
+      .TyForall { vars, body } ->
+        depth = depths[body.raw.to_u64()] + 1u32
+        for v in self.arena.ids.slice_view(vars)
+          if self.arena.type_vars[v.to_u64()].kind is .Some(k) then
+            let d = depths[k.raw.to_u64()] + 1u32
+            if d > depth then depth = d
+      .TyRow { fields, tail } | .TyRecord { fields, tail } ->
+        if tail is .Some(t) then depth = depths[t.raw.to_u64()] + 1u32
+        for f in self.arena.ids.slice_view(fields)
+          let d = depths[self.arena.row_fields[f.to_u64()].ty.raw.to_u64()] + 1u32
+          if d > depth then depth = d
+      _ -> ()
+    if depth > self.max_depth then
+      let _ = self.depth_error(node.span, self.max_depth, mut diags)
+      return
+    depths.push(depth)
 
 --- Validate a constraint AST (`CST/Parser.y:constraint` / `CST/Utils.hs:toConstraint`):
 --- Head must be a class constructor (`TyCon` applied via `TyApp`), arguments cannot contain `forall`,
@@ -842,8 +828,9 @@ def Parser.parse_type_atom(mut self : Parser, mut diags : DiagBag) -> Option Cst
           })?)
         .None ->
           self.rollback(cp, mut diags)
-    -- General parenthesized type `(T)`
-    let inner = case self.parse_type(mut diags)? of
+    -- Constructor fields and visible type arguments enter through the
+    -- atom parser, which has already consumed the first opening token.
+    let inner = case self.parse_type_until(.None, 1u64, mut diags)? of
       .Some(ty) -> ty
       .None     -> return .None
     let rp = case self.expect(.TokRightParen, mut diags) of
@@ -855,158 +842,156 @@ def Parser.parse_type_atom(mut self : Parser, mut diags : DiagBag) -> Option Cst
     })?)
   .None
 
---- Parse type application `F a b`.
-def Parser.parse_type_app(mut self : Parser, mut diags : DiagBag) -> Option CstTypeId
-  fails InternalError =
-  let head = case self.parse_type_atom(mut diags)? of
-    .Some(t) -> t
-    .None    -> return .None
-  let links = 0u32
-  loop
-    let next = self.peek()
-    -- Type application argument cannot start with binary type operator `-` (e.g. `Proxy -1` is infix `-`).
-    if self.is_minus(next) then break
-    let cp = self.checkpoint(diags)?
-    case self.parse_type_atom(mut diags)? of
-      .Some(arg) ->
-        let span = Span.merge(self.arena.types[head.raw.to_u64()].span, self.arena.types[arg.raw.to_u64()].span)
-        links += 1
-        if not self.fits_chain(links, span, mut diags) then return .None
-        head = self.arena.alloc_type(CstType { kind = .TyApp { head, arg }, span })?
-      .None ->
-        self.rollback(cp, mut diags)
-        if self.budget_exceeded then return .None
-        break
-  .Some(head)
+-- Applications reduce as soon as an atom is available. Infix operators
+-- reduce before the next operator, arrows and annotations reduce on return.
+-- A group saves the application to resume and the start of a possible
+-- constraint tuple. This avoids speculatively reparsing every nested group.
+data TypeFrame
+  = Group { opening : Span, head : Option CstTypeId, mark : u64 }
+  | InfixType { lhs : CstTypeId, op : CstName }
+  | Arrow CstTypeId
+  | Constraint { lhs : CstTypeId, start : Span }
+  | Annotation CstTypeId
+  | Quantified { start : Span, vars : SliceRange }
+  deriving Copy
 
---- Parse type operator chain `A /\ B \/ C` (left-associated in CST; `bpurs_resolve` applies fixities).
---- When `allow_le` is false (e.g. unparenthesized class superclass head before `<=`), stops before `TokLeftFatArrow`.
-def Parser.parse_type_op_opts(mut self : Parser, allow_le : bool, mut diags : DiagBag) -> Option CstTypeId
+def Parser.apply_type(mut self : Parser, prefix : Option CstTypeId, arg : CstTypeId) -> CstTypeId
   fails InternalError =
-  let lhs = case self.parse_type_app(mut diags)? of
-    .Some(t) -> t
-    .None    -> return .None
-  let links = 0u32
-  loop
-    let t = self.peek()
-    if is_usable_op_kind(t.kind) and (allow_le or t.kind != .TokLeftFatArrow) then
-      let op_tok = self.advance()
-      let op_name = self.tok_to_cst_name(op_tok)
-      let rhs = case self.parse_type_app(mut diags)? of
-        .Some(r) -> r
-        .None ->
-          self.err(self.peek().span, "Expected type after type operator", mut diags)
-          return .None
-      let span = Span.merge(self.arena.types[lhs.raw.to_u64()].span, self.arena.types[rhs.raw.to_u64()].span)
-      links += 1
-      if not self.fits_chain(links, span, mut diags) then return .None
-      lhs = self.arena.alloc_type(CstType { kind = .TyOp { lhs, op = op_name, rhs }, span })?
-    else break
-  .Some(lhs)
+  case prefix of
+    .None -> arg
+    .Some(head) ->
+      let span = Span.merge(self.arena.types[head.raw.to_u64()].span, self.arena.types[arg.raw.to_u64()].span)
+      self.arena.alloc_type(CstType { kind = .TyApp { head, arg }, span })?
 
-def Parser.parse_type_op(mut self : Parser, mut diags : DiagBag) -> Option CstTypeId
-  fails InternalError =
-  self.parse_type_op_opts(true, mut diags)?
+--- Rows and parenthesized operator names are self-contained atoms.
+def Parser.type_group(self : Parser) -> bool =
+  let t = self.peek_at(1)
+  let next = self.peek_at(2).kind
+  if t.kind == .TokRightParen or t.kind == .TokPipe then return false
+  if next == .TokRightParen and (t.kind == .TokRightArrow or is_usable_op_kind(t.kind)) then return false
+  if next == .TokDoubleColon and (t.kind == .TokLowerName or t.kind == .TokForall or t.kind == .TokString) then return false
+  true
 
---- Parse full PureScript `0.15.17` type: `forall ... . T`, `(C1, C2) => T`, `C => T`, `A -> B`, `T :: K`.
 def Parser.parse_type(mut self : Parser, mut diags : DiagBag) -> Option CstTypeId
   fails InternalError =
-  let start_tok = self.peek()
-  if not self.enter_depth(start_tok.span, mut diags) then return .None
-  defer self.leave_depth()
-  let base = case self.parse_type_no_kind(mut diags)? of
-    .Some(ty) -> ty
-    .None     -> return .None
-  -- Optional kind annotation `T :: K`
-  if self.peek().kind == .TokDoubleColon then
-    let _ = self.advance()
-    let kind_ty = case self.parse_type(mut diags)? of
-      .Some(k) -> k
-      .None    -> return .None
-    let span = Span.merge(self.arena.types[base.raw.to_u64()].span, self.arena.types[kind_ty.raw.to_u64()].span)
-    return .Some(self.arena.alloc_type(CstType { kind = .TyKinded { ty = base, kind = kind_ty }, span })?)
-  .Some(base)
+  self.parse_type_until(.None, 0u64, mut diags)?
 
-def Parser.parse_type_no_kind(mut self : Parser, mut diags : DiagBag) -> Option CstTypeId
+--- Outside groups a superclass/instance head stops before its constraint arrow.
+def Parser.parse_type_until(
+  mut self : Parser,
+  stop : Option TokenKind,
+  outer_groups : u64,
+  mut diags : DiagBag
+) -> Option CstTypeId
   fails InternalError =
-  let t = self.peek()
-  -- `forall a @b (c :: K). body`
-  if t.kind == .TokForall then
-    let fa = self.advance()
-    let mark = self.arena.ids.mark()?
-    loop
-      case self.parse_type_var_binder(true, mut diags)? of
-        .Some(vid) -> self.arena.ids.push(vid.raw)
-        .None      -> break
-    if self.expect(.TokDot, mut diags) is .None then
-      self.arena.ids.abort(mark)
+  if not self.enter_depth(self.peek().span, mut diags) then return .None
+  defer self.leave_depth()
+  let frames : Vec TypeFrame = Vec.new()
+  let tuple : Vec CstTypeId = Vec.new()
+  let current : Option CstTypeId = .None
+  let groups = 0u64
+  loop
+    let t = self.peek()
+    if groups + outer_groups > self.max_depth.to_u64() or frames.len() - groups > self.max_depth.to_u64() then
+      let _ = self.depth_error(t.span, self.max_depth, mut diags)
       return .None
-    let vars = self.arena.ids.commit(mark)?
-    if vars.len == 0u32 then
-      self.err(fa.span, "Expected at least one type variable after 'forall'", mut diags)
-      return .None
-    let body = case self.parse_type(mut diags)? of
-      .Some(b) -> b
-      .None    -> return .None
-    let span = Span.merge(fa.span, self.arena.types[body.raw.to_u64()].span)
-    return .Some(self.arena.alloc_type(CstType { kind = .TyForall { vars, body }, span })?)
-  -- Speculative multi-constraint tuple `(C1, C2) => body`
-  if t.kind == .TokLeftParen then
-    let cp = self.checkpoint(diags)?
-    let lp = self.advance()
-    let constraints : Vec CstTypeId = Vec.new()
-    let ok_tuple = true
-    if self.peek().kind == .TokRightParen then
+    let full = groups > 0 or stop is .None
+    if t.kind == .TokForall and current is .None and full then
+      if not frames.is_empty() and frames[frames.len() - 1] is .InfixType { .. } then return .None
       let _ = self.advance()
-    else
+      let mark = self.arena.ids.mark()?
       loop
-        case self.parse_type(mut diags)? of
-          .Some(c) -> constraints.push(c)
-          .None ->
-            ok_tuple = false
-            break
-        if self.peek().kind == .TokComma then
-          let _ = self.advance()
-        else break
-      if ok_tuple and self.peek().kind == .TokRightParen then
-        let _ = self.advance()
-      else
-        ok_tuple = false
-    if ok_tuple and self.peek().kind == .TokRightFatArrow then
+        case self.parse_type_var_binder(true, mut diags)? of
+          .Some(vid) -> self.arena.ids.push(vid.raw)
+          .None      -> break
+      if self.expect(.TokDot, mut diags) is .None then
+        self.arena.ids.abort(mark)
+        return .None
+      let vars = self.arena.ids.commit(mark)?
+      if vars.len == 0u32 then
+        self.err(t.span, "Expected at least one type variable after 'forall'", mut diags)
+        return .None
+      frames.push(.Quantified { start = t.span, vars })
+      continue
+    if t.kind == .TokLeftParen and self.type_group() then
       let _ = self.advance()
-      let body = case self.parse_type(mut diags)? of
-        .Some(b) -> b
-        .None    -> return .None
-      let res = body
-      let ci = constraints.len()
-      while ci > 0
-        ci -= 1
-        let c = constraints[ci]
-        self.validate_constraint_type(c, true, mut diags)
-        let span = Span.merge(lp.span, self.arena.types[res.raw.to_u64()].span)
-        res = self.arena.alloc_type(CstType { kind = .TyConstrained { constraint = c, body = res }, span })?
-      return .Some(res)
-    self.rollback(cp, mut diags)
-  -- Type operator / application head followed by optional `->` or `=>`
-  let lhs = case self.parse_type_op(mut diags)? of
-    .Some(ty) -> ty
-    .None     -> return .None
-  if self.peek().kind == .TokRightArrow then
-    let _ = self.advance()
-    let cod = case self.parse_type(mut diags)? of
-      .Some(c) -> c
-      .None    -> return .None
-    let span = Span.merge(self.arena.types[lhs.raw.to_u64()].span, self.arena.types[cod.raw.to_u64()].span)
-    return .Some(self.arena.alloc_type(CstType { kind = .TyArrow { dom = lhs, cod }, span })?)
-  if self.peek().kind == .TokRightFatArrow then
-    let _ = self.advance()
-    self.validate_constraint_type(lhs, true, mut diags)
-    let body = case self.parse_type(mut diags)? of
-      .Some(b) -> b
-      .None    -> return .None
-    let span = Span.merge(self.arena.types[lhs.raw.to_u64()].span, self.arena.types[body.raw.to_u64()].span)
-    return .Some(self.arena.alloc_type(CstType { kind = .TyConstrained { constraint = lhs, body }, span })?)
-  .Some(lhs)
+      frames.push(.Group { opening = t.span, head = current, mark = tuple.len() })
+      groups += 1
+      current = .None
+      continue
+    -- Minus after an atom starts an infix operator, even in `Proxy -1`.
+    if current is .None or not self.is_minus(t) then
+      let before = self.pos
+      case self.parse_type_atom(mut diags)? of
+        .Some(arg) ->
+          current = .Some(self.apply_type(current, arg)?)
+          continue
+        .None ->
+          if self.pos != before or self.budget_exceeded then return .None
+    let lhs = case current of
+      .Some(id) -> id
+      .None     -> return .None
+    if not frames.is_empty() and frames[frames.len() - 1] is .InfixType { lhs = left, op } then
+      let span = Span.merge(self.arena.types[left.raw.to_u64()].span, self.arena.types[lhs.raw.to_u64()].span)
+      lhs = self.arena.alloc_type(CstType { kind = .TyOp { lhs = left, op, rhs = lhs }, span })?
+      frames.truncate(frames.len() - 1)
+    if is_usable_op_kind(t.kind) and (full or stop != .Some(t.kind)) then
+      let _ = self.advance()
+      frames.push(.InfixType { lhs, op = self.tok_to_cst_name(t) })
+      current = .None
+      continue
+    if full and (t.kind == .TokRightArrow or t.kind == .TokRightFatArrow or t.kind == .TokDoubleColon) then
+      let _ = self.advance()
+      if t.kind == .TokRightArrow then frames.push(.Arrow(lhs))
+      else if t.kind == .TokDoubleColon then frames.push(.Annotation(lhs))
+      else
+        self.validate_constraint_type(lhs, true, mut diags)
+        frames.push(.Constraint { lhs, start = self.arena.types[lhs.raw.to_u64()].span })
+      current = .None
+      continue
+    loop
+      let frame = case frames.try_pop() of
+        .Some(f) -> f
+        .None    -> return .Some(lhs)
+      let end_span = self.arena.types[lhs.raw.to_u64()].span
+      case frame of
+        .Group { opening, head, mark } ->
+          if t.kind == .TokComma and head is .None then
+            tuple.push(lhs)
+            let _ = self.advance()
+            frames.push(frame)
+            current = .None
+            break
+          let close = case self.expect(.TokRightParen, mut diags) of
+            .Some(r) -> r
+            .None    -> return .None
+          groups -= 1
+          if tuple.len() > mark then
+            if self.expect(.TokRightFatArrow, mut diags) is .None then return .None
+            tuple.push(lhs)
+            for i in mark..tuple.len()
+              self.validate_constraint_type(tuple[i], true, mut diags)
+              frames.push(.Constraint { lhs = tuple[i], start = opening })
+            tuple.truncate(mark)
+            current = .None
+          else
+            let span = Span.merge(opening, close.span)
+            let arg = self.arena.alloc_type(CstType { kind = .TyParens(lhs), span })?
+            current = .Some(self.apply_type(head, arg)?)
+          break
+        .Arrow(dom) ->
+          let span = Span.merge(self.arena.types[dom.raw.to_u64()].span, end_span)
+          lhs = self.arena.alloc_type(CstType { kind = .TyArrow { dom, cod = lhs }, span })?
+        .Annotation(ty) ->
+          let span = Span.merge(self.arena.types[ty.raw.to_u64()].span, end_span)
+          lhs = self.arena.alloc_type(CstType { kind = .TyKinded { ty, kind = lhs }, span })?
+        .Constraint { lhs = constraint, start } ->
+          let span = Span.merge(start, end_span)
+          lhs = self.arena.alloc_type(CstType { kind = .TyConstrained { constraint, body = lhs }, span })?
+        .Quantified { start, vars } ->
+          let span = Span.merge(start, end_span)
+          lhs = self.arena.alloc_type(CstType { kind = .TyForall { vars, body = lhs }, span })?
+        .InfixType { .. } -> return .None
 
 -- =============================================================================
 -- Binders / Patterns (Full 0.15.17 Grammar incl. as-patterns, ops, records)
@@ -1032,23 +1017,6 @@ def Parser.parse_binder_atom(mut self : Parser, mut diags : DiagBag) -> Option C
   if t.kind == .TokNumber then
     let _ = self.advance()
     return .Some(self.arena.alloc_binder(CstBinder { kind = .BindNumber { neg = false, float_idx = t.payload }, span = t.span })?)
-  -- Negative numeric literal binder (`-2147483648`, `-1.5`)
-  if self.is_minus(t) then
-    let next = self.peek_at(1)
-    if next.kind == .TokInt then
-      let m = self.advance()
-      let it = self.advance()
-      return .Some(self.arena.alloc_binder(CstBinder {
-        kind = .BindInt { neg = true, int_idx = it.payload },
-        span = Span.merge(m.span, it.span)
-      })?)
-    if next.kind == .TokNumber then
-      let m = self.advance()
-      let ft = self.advance()
-      return .Some(self.arena.alloc_binder(CstBinder {
-        kind = .BindNumber { neg = true, float_idx = ft.payload },
-        span = Span.merge(m.span, ft.span)
-      })?)
   -- `true` / `false`
   if self.is_kw(KW_TRUE) then
     let _ = self.advance()
@@ -1142,19 +1110,45 @@ def Parser.parse_binder_atom(mut self : Parser, mut diags : DiagBag) -> Option C
     return .Some(self.arena.alloc_binder(CstBinder { kind = .BindRecord(items), span = Span.merge(lb.span, rb.span) })?)
   -- Parenthesized pattern `(p)`
   if t.kind == .TokLeftParen then
-    let lp = self.advance()
+    let count = self.paren_run(mut diags)
+    if count == 0 then return .None
+    let start = self.pos
+    self.pos += count
     let inner = case self.parse_binder(mut diags)? of
       .Some(b) -> b
       .None    -> return .None
-    let rp = case self.expect(.TokRightParen, mut diags) of
-      .Some(r) -> r
-      .None    -> return .None
-    return .Some(self.arena.alloc_binder(CstBinder { kind = .BindParens(inner), span = Span.merge(lp.span, rp.span) })?)
+    let remaining = count
+    while remaining > 0
+      remaining -= 1
+      let close = case self.expect(.TokRightParen, mut diags) of
+        .Some(r) -> r
+        .None    -> return .None
+      let span = Span.merge(self.tokens[start + remaining].span, close.span)
+      inner = self.arena.alloc_binder(CstBinder { kind = .BindParens(inner), span })?
+    return .Some(inner)
   .None
 
 def Parser.parse_binder_app(mut self : Parser, mut diags : DiagBag) -> Option CstBinderId
   fails InternalError =
   let t = self.peek()
+  -- A signed literal can start a full pattern, but is not a binder atom.
+  -- In `Just -5` the minus is infix. Only `Just (-5)` passes a negative argument.
+  if self.is_minus(t) then
+    let next = self.peek_at(1)
+    if next.kind == .TokInt then
+      let m = self.advance()
+      let it = self.advance()
+      return .Some(self.arena.alloc_binder(CstBinder {
+        kind = .BindInt { neg = true, int_idx = it.payload },
+        span = Span.merge(m.span, it.span)
+      })?)
+    if next.kind == .TokNumber then
+      let m = self.advance()
+      let ft = self.advance()
+      return .Some(self.arena.alloc_binder(CstBinder {
+        kind = .BindNumber { neg = true, float_idx = ft.payload },
+        span = Span.merge(m.span, ft.span)
+      })?)
   if t.kind == .TokUpperName then
     let _ = self.advance()
     let nm = self.tok_to_cst_name(t)
@@ -1859,21 +1853,35 @@ def Parser.parse_expr_atom(mut self : Parser, mut diags : DiagBag) -> Option Cst
     return self.parse_record_expr(mut diags)?
   -- Parenthesized expression `(e)` OR operator-as-value `(+)` / `(:)` / `(<=)` / `(..)`
   if t.kind == .TokLeftParen then
-    let lp = self.advance()
+    let count = self.paren_run(mut diags)
+    if count == 0 then return .None
+    let start = self.pos
+    self.pos += count
+    let lp = self.tokens[self.pos - 1]
     let p0 = self.peek()
     let p1 = self.peek_at(1)
-    if is_usable_op_kind(p0.kind) and not p0.is_qualified() and p1.kind == .TokRightParen then
+    let inner = if is_usable_op_kind(p0.kind) and not p0.is_qualified() and p1.kind == .TokRightParen then
       let _ = self.advance()
       let rp = self.advance()
       let nm = CstName { qualifier = INVALID_SYM_ID, name = p0.sym_id(), span = Span.merge(lp.span, rp.span) }
-      return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprOpName(nm), span = nm.span })?)
-    let inner = case self.parse_expr(mut diags)? of
-      .Some(e) -> e
-      .None    -> return .None
-    let rp = case self.expect(.TokRightParen, mut diags) of
-      .Some(r) -> r
-      .None    -> return .None
-    return .Some(self.arena.alloc_expr(CstExpr { kind = .ExprParens(inner), span = Span.merge(lp.span, rp.span) })?)
+      self.arena.alloc_expr(CstExpr { kind = .ExprOpName(nm), span = nm.span })?
+    else
+      let e = case self.parse_expr(mut diags)? of
+        .Some(id) -> id
+        .None     -> return .None
+      let rp = case self.expect(.TokRightParen, mut diags) of
+        .Some(r) -> r
+        .None    -> return .None
+      self.arena.alloc_expr(CstExpr { kind = .ExprParens(e), span = Span.merge(lp.span, rp.span) })?
+    let remaining = count - 1
+    while remaining > 0
+      remaining -= 1
+      let close = case self.expect(.TokRightParen, mut diags) of
+        .Some(r) -> r
+        .None    -> return .None
+      let span = Span.merge(self.tokens[start + remaining].span, close.span)
+      inner = self.arena.alloc_expr(CstExpr { kind = .ExprParens(inner), span })?
+    return .Some(inner)
   .None
 
 --- Parse postfix record access (`e.a.b`, `_.foo.bar`) and transactional nested record updates (`e { a { b = 1 } }`).
@@ -2295,7 +2303,7 @@ def Parser.try_parse_constraints(
     else
       ok = false
   else
-    case self.parse_type_op_opts(arrow_kind != .TokLeftFatArrow, mut diags)? of
+    case self.parse_type_until(.Some(arrow_kind), 0u64, mut diags)? of
       .Some(c) -> self.arena.ids.push(c.raw)
       .None    -> ok = false
   if ok and self.peek().kind == arrow_kind then
@@ -2579,7 +2587,7 @@ def Parser.parse_decl_foreign(mut self : Parser, mut diags : DiagBag) -> Option 
     .Some(t) -> t
     .None    -> return .None
   let decl_span = Span.merge(kw.span, self.arena.types[ty.raw.to_u64()].span)
-  if self.type_has_constraint(ty) then
+  if self.forbidden_type(ty, .NoConstraint) is .Some(_) then
     self.err(decl_span, "Constraints are not allowed in foreign import declarations", mut diags)
   .Some(self.arena.alloc_decl(CstDecl {
     kind = .DeclForeignValue { name = vt.sym_id(), ty },
@@ -2825,7 +2833,12 @@ def validate_expr_sections(
           .Some(FullSpan.new(source_id, node.span)),
           "  Unexpected anonymous argument '_'.\n"
         ))
-    .ExprParens(inner) ->
+    .ExprParens(first) ->
+      let inner = first
+      let paren_span = node.span
+      while cst.exprs[inner.raw.to_u64()].kind is .ExprParens(next)
+        paren_span = cst.exprs[inner.raw.to_u64()].span
+        inner = next
       let ik = cst.exprs[inner.raw.to_u64()].kind
       let is_op = case ik of
         .ExprOp { .. } -> true
@@ -2836,7 +2849,7 @@ def validate_expr_sections(
         if sec_count > 1u32 then
           diags.push(Diagnostic.error(
             .Custom("IncorrectAnonymousArgument"),
-            .Some(FullSpan.new(source_id, node.span)),
+            .Some(FullSpan.new(source_id, paren_span)),
             "  Unexpected anonymous argument '_'.\n"
           ))
         else
@@ -3057,6 +3070,7 @@ pub def parse_cst_with_config(
     let _ = p.advance()
   if not p.budget_exceeded and p.peek().kind != .TokEof then
     p.err(p.peek().span, "Unexpected token ${token_kind_desc(p.peek().kind)} after module body", mut diags)
+  if not diags.has_errors() then p.check_type_depth(mut diags)
   if not diags.has_errors() then
     validate_module_sections(p.arena, decls, source_id, mut diags)
   let cst_mod = CstModule {
