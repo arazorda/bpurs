@@ -226,6 +226,19 @@ pub def try_solve_prim_constraint(
   mut diags : DiagBag
 ) -> PrimSolveResult
   fails TypeError =
+  let empty_givens : Vec GivenConstraint = Vec.new()
+  try_solve_prim_constraint_with_givens(mut ctx, kenv, deps, empty_givens, cid, span, mut diags)?
+
+pub def try_solve_prim_constraint_with_givens(
+  mut ctx : CheckCtx,
+  kenv : KindEnv,
+  deps : Vec (Shared ModuleInterface),
+  givens : Vec GivenConstraint,
+  cid : ConstraintId,
+  span : Span,
+  mut diags : DiagBag
+) -> PrimSolveResult
+  fails TypeError =
   let c = ctx.constraints[cid.raw.to_u64()]
   let class_con = c.class_con
   let qual_opt = resolve_class_qual_name(ctx, kenv, class_con)
@@ -240,11 +253,10 @@ pub def try_solve_prim_constraint(
     ai += 1u32
 
   -- 1. `Prim.Partial` — ONLY solved by lexical givens (never globally)!
+  -- Returning `.PrimNotApplicable` allows unannotated bindings to generalize `Partial =>`,
+  -- while explicitly-typed bindings lacking `Partial =>` report `NoInstanceFound`!
   if mod_name == "Prim" and cls_name == "Partial" then
-    return .PrimFailed {
-      code = .NoInstanceFound,
-      msg = "  A case expression could not be determined to cover all inputs (missing Prim.Partial constraint).\n"
-    }
+    return .PrimNotApplicable
 
   -- 2. `Prim.TypeError.Fail` & `Prim.TypeError.Warn`
   if mod_name == "Prim.TypeError" then
@@ -269,7 +281,7 @@ pub def try_solve_prim_constraint(
 
   -- 3. `Prim.Row` (`Cons`, `Lacks`, `Union`, `Nub`)
   if mod_name == "Prim.Row" then
-    return solve_prim_row(mut ctx, class_con, cls_name, args.view_of())?
+    return solve_prim_row(mut ctx, kenv, givens, class_con, cls_name, args.view_of())?
 
   -- 4. `Prim.RowList.RowToList`
   if mod_name == "Prim.RowList" and cls_name == "RowToList" and args.len() == 2u64 then
@@ -281,7 +293,7 @@ pub def try_solve_prim_constraint(
 
   -- 6. `Prim.Int` (`Add`, `Mul`, `Compare`, `ToString`)
   if mod_name == "Prim.Int" then
-    return solve_prim_int(mut ctx, class_con, cls_name, args.view_of())?
+    return solve_prim_int(mut ctx, kenv, givens, class_con, cls_name, args.view_of())?
 
   -- 7. `Data.Symbol.IsSymbol`
   if mod_name == "Data.Symbol" and cls_name == "IsSymbol" and args.len() == 1u64 then
@@ -302,8 +314,39 @@ pub def try_solve_prim_constraint(
 -- `Prim.Row`: `Cons`, `Lacks`, `Union`, `Nub`
 -- =============================================================================
 
+def try_match_given_row_constraint(
+  mut ctx : CheckCtx,
+  kenv : KindEnv,
+  givens : Vec GivenConstraint,
+  target_cls : view str,
+  want_args : [LocalTypeId]
+) -> Option EvidenceId
+  fails TypeError =
+  let gi : u64 = 0u64
+  while gi < givens.len()
+    let g = givens[gi]
+    if g.args.len() == want_args.len then
+      case resolve_class_qual_name(ctx, kenv, g.class_con) of
+        .Some((gm, gc)) ->
+          if gm == "Prim.Row" and gc == target_cls then
+            let snap = ctx.snapshot()?
+            let all_eq = true
+            let ai : u64 = 0u64
+            while ai < want_args.len
+              if check_types_apart_or_eq(mut ctx, g.args[ai], want_args[ai], 0u32)? != .MatchOk then
+                all_eq = false
+                break
+              ai += 1u64
+            ctx.rollback(snap)
+            if all_eq then return .Some(g.ev_id)
+        .None -> ()
+    gi += 1u64
+  .None
+
 def solve_prim_row(
   mut ctx : CheckCtx,
+  kenv : KindEnv,
+  givens : Vec GivenConstraint,
   class_con : TypeConRef,
   cls_name : view str,
   args : [LocalTypeId]
@@ -322,6 +365,13 @@ def solve_prim_row(
           .Conflict { err } -> return .PrimTypeErr { err = move err }
 
   if cls_name == "Lacks" and args.len == 2u64 then
+    -- Empty closed row `()` lacks ANY symbol (even an abstract skolem `sym`)!
+    case normalize_row_type(mut ctx, args[1], 0u32)? of
+      .Some(rn) ->
+        if rn.fields.is_empty() and rn.tail is .Closed then
+          let ev = make_prim_ev(mut ctx, class_con, "Prim.Row.Lacks")?
+          return .PrimSolved { ev }
+      .None -> ()
     case try_extract_type_string(mut ctx, args[0])? of
       .None -> return .PrimDeferred
       .Some(label) ->
@@ -329,10 +379,85 @@ def solve_prim_row(
           .Solved ->
             let ev = make_prim_ev(mut ctx, class_con, "Prim.Row.Lacks")?
             return .PrimSolved { ev }
-          .Deferred         -> return .PrimDeferred
+          .Deferred ->
+            -- Strip known non-matching fields and check if `givens` discharges `Lacks label tail`!
+            case normalize_row_type(mut ctx, args[1], 0u32)? of
+              .Some(rn) ->
+                case rn.tail of
+                  .Open { tail } ->
+                    let w_args : [LocalTypeId; 2] = [args[0], tail]
+                    case try_match_given_row_constraint(mut ctx, kenv, givens, "Lacks", w_args)? of
+                      .Some(ev) -> return .PrimSolved { ev }
+                      .None     -> ()
+                  .Closed -> ()
+              .None -> ()
+            return .PrimDeferred
           .Conflict { err } -> return .PrimTypeErr { err = move err }
 
   if cls_name == "Union" and args.len == 3u64 then
+    -- Prefix-stripping reduction to lexical `givens` BEFORE concrete `row_union`:
+    -- e.g. `Union (x :: Int | r1) r2 (x :: Int | r3)` reduces to given `Union r1 r2 r3`!
+    let l_opt = normalize_row_type(mut ctx, args[0], 0u32)?
+    let u_opt = normalize_row_type(mut ctx, args[2], 0u32)?
+    case (l_opt, u_opt) of
+      (.Some(ln), .Some(un)) ->
+        if not ln.fields.is_empty() and not un.fields.is_empty() then
+          let snap = ctx.snapshot()?
+          let l_rem : Vec RowField = Vec.new()
+          let u_rem : Vec RowField = Vec.new()
+          let li : u64 = 0u64
+          let ui : u64 = 0u64
+          let stripped_any = false
+          let ok_strip = true
+          while li < ln.fields.len() and ui < un.fields.len()
+            case ctx.ps_strings.cmp_utf16(ln.fields[li].label, un.fields[ui].label) of
+              .Equal ->
+                case try unify_types(mut ctx, ln.fields[li].ty, un.fields[ui].ty) of
+                  .Ok(()) ->
+                    stripped_any = true
+                    li += 1u64
+                    ui += 1u64
+                  .Err(_) ->
+                    ok_strip = false
+                    break
+              .Less ->
+                l_rem.push(ln.fields[li])
+                li += 1u64
+              .Greater ->
+                u_rem.push(un.fields[ui])
+                ui += 1u64
+          while li < ln.fields.len()
+            l_rem.push(ln.fields[li])
+            li += 1u64
+          while ui < un.fields.len()
+            u_rem.push(un.fields[ui])
+            ui += 1u64
+          if ok_strip and stripped_any then
+            let l_red : LocalTypeId = if l_rem.is_empty() then
+              case ln.tail of
+                .Open { tail } -> tail
+                .Closed ->
+                  let (_, er) = ctx.alloc_empty_row(ln.kind)?
+                  er
+            else
+              let (_, rr) = ctx.alloc_row(ln.kind, l_rem.view_of(), ln.tail, true)?
+              rr
+            let u_red : LocalTypeId = if u_rem.is_empty() then
+              case un.tail of
+                .Open { tail } -> tail
+                .Closed ->
+                  let (_, er) = ctx.alloc_empty_row(un.kind)?
+                  er
+            else
+              let (_, rr) = ctx.alloc_row(un.kind, u_rem.view_of(), un.tail, true)?
+              rr
+            let w_args : [LocalTypeId; 3] = [l_red, args[1], u_red]
+            case try_match_given_row_constraint(mut ctx, kenv, givens, "Union", w_args)? of
+              .Some(ev) -> return .PrimSolved { ev }
+              .None     -> ()
+          ctx.rollback(snap)
+      _ -> ()
+
     -- Empty-right identity shortcut (`Union left () union` -> `left ~ union`)
     case normalize_row_type(mut ctx, args[1], 0u32)? of
       .Some(r_norm) ->
@@ -611,8 +736,169 @@ def solve_prim_symbol(
 -- `Prim.Int`: `Add` (Fwd/Rev), `Mul`, `Compare`, `ToString` (using `BigInt`)
 -- =============================================================================
 
+def extract_prim_ordering_val(mut ctx : CheckCtx, ty : LocalTypeId) -> Option Ordering
+  fails TypeError =
+  let t = expand_synonym_head(mut ctx, ty, 0u32)?
+  case ctx.types[t.raw.to_u64()] of
+    .TypeCon { con = .LocalCon { name }, .. } ->
+      case ctx.syms.resolve(name) of
+        .Some("Prim.Ordering.LT") -> .Some(.Less)
+        .Some("Prim.Ordering.EQ") -> .Some(.Equal)
+        .Some("Prim.Ordering.GT") -> .Some(.Greater)
+        _ -> .None
+    _ -> .None
+
+def int_terms_equal(mut ctx : CheckCtx, a, b : LocalTypeId) -> bool
+  fails TypeError =
+  let da = expand_synonym_head(mut ctx, a, 0u32)?
+  let db = expand_synonym_head(mut ctx, b, 0u32)?
+  if da == db then return true
+  case (ctx.types[da.raw.to_u64()], ctx.types[db.raw.to_u64()]) of
+    (.TypeLevelInt { int_id = ia }, .TypeLevelInt { int_id = ib }) ->
+      BigInt.eq(ctx.type_ints[ia.raw.to_u64()].clone(), ctx.type_ints[ib.raw.to_u64()].clone())
+    (.Skolem { id = sa, .. }, .Skolem { id = sb, .. }) -> sa == sb
+    (.Meta { id = ma }, .Meta { id = mb }) -> ma == mb
+    (.BoundVar { id = ba, .. }, .BoundVar { id = bb, .. }) -> ba == bb
+    _ -> false
+
+def find_or_add_int_node(mut ctx : CheckCtx, mut nodes : Vec LocalTypeId, ty : LocalTypeId) -> u64
+  fails TypeError =
+  let d = expand_synonym_head(mut ctx, ty, 0u32)?
+  let i : u64 = 0u64
+  while i < nodes.len()
+    if int_terms_equal(mut ctx, nodes[i], d)? then return i
+    i += 1u64
+  let idx = nodes.len()
+  nodes.push(d)
+  idx
+
+--- Reachability in the `Prim.Int.Compare` order graph: returns `(.Some(true))` if `src < dst`
+--- (strict path exists), `(.Some(false))` if `src == dst` (only `==` edges), or `.None`.
+def int_order_reach(
+  n : u64,
+  edges : Vec (Vec (u64, bool)),
+  src : u64,
+  dst : u64
+) -> Option bool =
+  if src == dst then return .Some(false)
+  -- State per node: 0 = unvisited, 1 = reached via `==` only, 2 = reached via at least one `<`.
+  let best : Vec u8 = Vec.with_capacity @u8(n)
+  let init_i : u64 = 0u64
+  while init_i < n
+    best.push(0u8)
+    init_i += 1u64
+  let q_node : Vec u64 = [src]
+  let q_strict : Vec bool = [false]
+  best[src] = 1u8
+  let head : u64 = 0u64
+  while head < q_node.len()
+    let u = q_node[head]
+    let st = q_strict[head]
+    head += 1u64
+    let ei : u64 = 0u64
+    while ei < edges[u].len()
+      let (v, edge_strict) = edges[u][ei]
+      let next_strict = st or edge_strict
+      let next_state : u8 = if next_strict then 2u8 else 1u8
+      if next_state > best[v] then
+        best[v] = next_state
+        q_node.push(v)
+        q_strict.push(next_strict)
+      ei += 1u64
+  if best[dst] == 2u8 then .Some(true)
+  else if best[dst] == 1u8 then .Some(false)
+  else .None
+
+def deduce_int_compare_from_givens(
+  mut ctx : CheckCtx,
+  kenv : KindEnv,
+  givens : Vec GivenConstraint,
+  lhs : LocalTypeId,
+  rhs : LocalTypeId
+) -> Option Ordering
+  fails TypeError =
+  -- Fast reflexivity check (e.g. `Compare n n EQ`)!
+  if int_terms_equal(mut ctx, lhs, rhs)? then
+    return .Some(.Equal)
+
+  let nodes : Vec LocalTypeId = Vec.new()
+  let src = find_or_add_int_node(mut ctx, mut nodes, lhs)?
+  let dst = find_or_add_int_node(mut ctx, mut nodes, rhs)?
+  let raw_edges : Vec (u64, u64, bool) = Vec.new()
+
+  -- Collect all `Prim.Int.Compare` facts from lexical `givens`.
+  let gi : u64 = 0u64
+  while gi < givens.len()
+    let g = givens[gi]
+    if g.args.len() == 3u64 then
+      case resolve_class_qual_name(ctx, kenv, g.class_con) of
+        .Some((gm, gc)) ->
+          if gm == "Prim.Int" and gc == "Compare" then
+            case extract_prim_ordering_val(mut ctx, g.args[2])? of
+              .Some(.Less) ->
+                let u = find_or_add_int_node(mut ctx, mut nodes, g.args[0])?
+                let v = find_or_add_int_node(mut ctx, mut nodes, g.args[1])?
+                raw_edges.push((u, v, true))
+              .Some(.Greater) ->
+                let u = find_or_add_int_node(mut ctx, mut nodes, g.args[1])?
+                let v = find_or_add_int_node(mut ctx, mut nodes, g.args[0])?
+                raw_edges.push((u, v, true))
+              .Some(.Equal) ->
+                let u = find_or_add_int_node(mut ctx, mut nodes, g.args[0])?
+                let v = find_or_add_int_node(mut ctx, mut nodes, g.args[1])?
+                raw_edges.push((u, v, false))
+                raw_edges.push((v, u, false))
+              .None -> ()
+        .None -> ()
+    gi += 1u64
+
+  -- Add concrete `BigInt` ordering edges between all literal nodes (enables `a < 10`, `10 < 20` => `a < 20`!).
+  let n = nodes.len()
+  let ni : u64 = 0u64
+  while ni < n
+    case try_extract_type_int(mut ctx, nodes[ni])? of
+      .Some(vi) ->
+        let nj = ni + 1u64
+        while nj < n
+          case try_extract_type_int(mut ctx, nodes[nj])? of
+            .Some(vj) ->
+              case BigInt.cmp(vi, vj) of
+                .Less    -> raw_edges.push((ni, nj, true))
+                .Greater -> raw_edges.push((nj, ni, true))
+                .Equal ->
+                  raw_edges.push((ni, nj, false))
+                  raw_edges.push((nj, ni, false))
+            .None -> ()
+          nj += 1u64
+      .None -> ()
+    ni += 1u64
+
+  if raw_edges.is_empty() then return .None
+
+  let adj : Vec (Vec (u64, bool)) = Vec.with_capacity @(Vec (u64, bool))(n)
+  let init_a : u64 = 0u64
+  while init_a < n
+    adj.push(Vec.new())
+    init_a += 1u64
+  let ei : u64 = 0u64
+  while ei < raw_edges.len()
+    let (u, v, strict) = raw_edges[ei]
+    adj[u].push((v, strict))
+    ei += 1u64
+
+  case int_order_reach(n, adj, src, dst) of
+    .Some(true)  -> return .Some(.Less)
+    .Some(false) -> return .Some(.Equal)
+    .None        -> ()
+  case int_order_reach(n, adj, dst, src) of
+    .Some(true)  -> return .Some(.Greater)
+    .Some(false) -> return .Some(.Equal)
+    .None        -> .None
+
 def solve_prim_int(
   mut ctx : CheckCtx,
+  kenv : KindEnv,
+  givens : Vec GivenConstraint,
   class_con : TypeConRef,
   cls_name : view str,
   args : [LocalTypeId]
@@ -676,7 +962,17 @@ def solve_prim_int(
             let ev = make_prim_ev(mut ctx, class_con, "Prim.Int.Compare")?
             return .PrimSolved { ev }
           .Some(e) -> return .PrimTypeErr { err = move e }
-      _ -> return .PrimDeferred
+      _ ->
+        -- Reflexive / symmetric / transitive order-graph deduction over lexical `givens` + literals!
+        case deduce_int_compare_from_givens(mut ctx, kenv, givens, args[0], args[1])? of
+          .Some(ord) ->
+            let ord_ty = alloc_prim_ordering_ty(mut ctx, ord)?
+            case unify_prim_output(mut ctx, ord_ty, args[2])? of
+              .None ->
+                let ev = make_prim_ev(mut ctx, class_con, "Prim.Int.Compare")?
+                return .PrimSolved { ev }
+              .Some(e) -> return .PrimTypeErr { err = move e }
+          .None -> return .PrimDeferred
 
   if cls_name == "ToString" and args.len == 2u64 then
     case try_extract_type_int(mut ctx, args[0])? of

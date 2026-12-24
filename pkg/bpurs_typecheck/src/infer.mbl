@@ -133,6 +133,8 @@ pub record InferEnv
   pub solver_exclude_inst : Option u64
   pub next_ev_var : u32
   pub enclosing_expr_span : Option Span
+  pub suppress_wildcard_warnings : bool = false
+  pub suppress_shadow_warning : bool = false
 
 pub def InferEnv.new(expr_count : u64) -> InferEnv =
   let et : Vec (Option LocalTypeId) = Vec.with_capacity @(Option LocalTypeId)(expr_count)
@@ -156,7 +158,9 @@ pub def InferEnv.new(expr_count : u64) -> InferEnv =
     solver_budget = SolverBudget.default(),
     solver_exclude_inst = .None,
     next_ev_var = 1u32,
-    enclosing_expr_span = .None
+    enclosing_expr_span = .None,
+    suppress_wildcard_warnings = false,
+    suppress_shadow_warning = false
   }
 
 def emit_infer_type_err(kenv : KindEnv, env : InferEnv, err : TypeError, sp : Span, mut diags : DiagBag) =
@@ -221,7 +225,7 @@ def bind_local_var(
   kenv : KindEnv,
   mut diags : DiagBag
 ) =
-  if check_shadow and not name_starts_with_underscore(name) and has_enclosing_local(env, name) then
+  if check_shadow and not env.suppress_shadow_warning and not name_starts_with_underscore(name) and has_enclosing_local(env, name) then
     emit_tc_warning(
       kenv,
       .ShadowedName,
@@ -747,6 +751,13 @@ pub def check_binder(
             "  Constructor ${cname} expects ${arity} argument(s), got ${arg_ids.len}.\n",
             mut diags
           )
+          -- Still bind sub-binder variables to fresh metas so the branch body doesn't cascade `UnknownName`!
+          let bi_err : u64 = 0u64
+          while bi_err < arg_ids.len
+            let (_, dm) = ctx.fresh_meta(ctx.kind_type)?
+            check_binder(resolved, syms, strs, deps, AstBinderId(arg_ids[bi_err]), dm, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+            bi_err += 1u64
+          return
         let inst = instantiate_all_foralls(mut ctx, c_scheme)?
         -- Peel `arity` argument types from `t1 -> t2 -> ... -> Ret`.
         let arg_tys : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(arg_ids.len)
@@ -817,11 +828,13 @@ pub def check_binder(
     return
 
   if node.tag == RES_BINDER_TYPED then
-    let opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
+    let opts = LowerOptions { in_kind_pos = false, warn_wildcards = not env.suppress_wildcard_warnings, auto_bind_vars = false }
     let (ann_ty, _) = lower_type(arena, syms, strs, deps, TypeId(node.b), .Some(ctx.kind_type), opts, mut env.ty_scopes, mut kenv, mut ctx, mut diags)?
     case try unify_types(mut ctx, ann_ty, expected_ty) of
       .Ok(()) -> ()
-      .Err(e) -> emit_type_err(kenv, e, sp, mut diags)
+      .Err(e) ->
+        emit_type_err(kenv, e, sp, mut diags)
+        return
     check_binder(resolved, syms, strs, deps, AstBinderId(node.a), ann_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
     return
 
@@ -884,6 +897,8 @@ pub def check_expr(
   if depth >= ctx.depth_limit then fail TypeError.DepthLimitExceeded { limit = ctx.depth_limit }
   let arena = resolved.arena
   let sp = arena.expr_span(eid)
+  let raw_deref = ctx.deref(expected_ty)
+  let exp_from_syn = not (ctx.types[raw_deref.raw.to_u64()] is .Forall { .. })
   let exp_res = case try expand_synonym_head(mut ctx, expected_ty, 0u32) of
     .Ok(t) -> t
     .Err(e) ->
@@ -895,27 +910,59 @@ pub def check_expr(
   case exp_node of
     .Forall { binder, name, kind, visibility, body } ->
       let sk_scope = ctx.push_scope()?
-      let (_, sk_ty) = ctx.fresh_skolem(sk_scope, name, kind)?
+      let (sk_id, sk_ty) = ctx.fresh_skolem(sk_scope, name, kind)?
       let body_sk = subst_binder(mut ctx, body, binder, sk_ty, 0u32)?
-      -- Also bring the skolemized type variable into `env.ty_scopes` for scoped type vars!
+      -- Wildcard metas `_` written INSIDE `forall a. ... _ ...` are lexically in scope of `a`,
+      -- so raise their level to `sk_scope`'s level while checking `body_sk`, then abstract `sk_id`
+      -- back into `BoundVar(binder)` before running the skolem-escape check!
+      let scoped_wcs : Vec (MetaId, u32) = Vec.new()
+      let wci : u64 = 0u64
+      while wci < kenv.wildcards.len()
+        let wty = ctx.deref(kenv.wildcards[wci].ty)
+        case ctx.types[wty.raw.to_u64()] of
+          .Meta { id = wmid } ->
+            let we = ctx.metas[wmid.raw.to_u64()]
+            if we.state is .Unbound and we.level < ctx.current_level and meta_occurs_in_type(ctx, wmid, body, 0u32) then
+              scoped_wcs.push((wmid, we.level))
+              ctx.set_meta_trailed(wmid, we.state, ctx.current_level, we.rank)
+          _ -> ()
+        wci += 1u64
+      -- Bring the skolemized type variable into `env.ty_scopes` for scoped type vars ONLY if
+      -- the `Forall` was NOT introduced by expanding a type synonym (`#2542`, `ScopedKindVariableSynonym`)!
       let saved_tv_len = env.ty_scopes.len()
-      let tv_name_str : str = case ctx.syms.resolve(name) of
-        .Some(v) -> v.to_owned()
-        .None    -> ""
-      case syms.lookup(tv_name_str) of
-        .Some(rsym) ->
-          env.ty_scopes.push(TyVarBinding {
-            res_sym = rsym,
-            binder,
-            bv_ty = sk_ty,
-            kind,
-            visibility,
-            ctx_sym = name
-          })
-        .None -> ()
+      if not exp_from_syn then
+        let tv_name_str : str = case ctx.syms.resolve(name) of
+          .Some(v) -> v.to_owned()
+          .None    -> ""
+        case syms.lookup(tv_name_str) of
+          .Some(rsym) ->
+            env.ty_scopes.push(TyVarBinding {
+              res_sym = rsym,
+              binder,
+              bv_ty = sk_ty,
+              kind,
+              visibility,
+              ctx_sym = name
+            })
+          .None -> ()
       let chk_res = try check_expr(resolved, syms, strs, deps, eid, body_sk, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)
       env.ty_scopes.truncate(saved_tv_len)
       ctx.pop_scope()
+      -- Abstract `sk_id -> BoundVar(binder)` inside any wildcard that was lexically inside this `Forall`!
+      if not scoped_wcs.is_empty() then
+        let bv_back = ctx.alloc_type(TypeNode.BoundVar { id = binder, name, kind, visibility })?
+        let swi : u64 = 0u64
+        while swi < scoped_wcs.len()
+          let (wmid, orig_lvl) = scoped_wcs[swi]
+          let we = ctx.metas[wmid.raw.to_u64()]
+          case we.state of
+            .Unbound ->
+              ctx.set_meta_trailed(wmid, .Unbound, orig_lvl, we.rank)
+            .Link { target } ->
+              let abstracted = replace_skolem_with_type(mut ctx, target, sk_id, bv_back, 0u32)?
+              if abstracted != target then
+                ctx.set_meta_trailed(wmid, .Link { target = abstracted }, orig_lvl, we.rank)
+          swi += 1u64
       case chk_res of
         .Err(e) -> fail e
         .Ok(()) -> ()
@@ -984,6 +1031,26 @@ pub def check_expr(
     record_expr_ty(mut env, eid, exp_res)
     return
 
+  -- 4a. Bidirectional `RES_EXPR_ARRAY` against `Array elem_ty` (allows higher-rank /
+  --     constrained array elements like `[fooMember] :: Array (Foo Int Boolean c => Int -> Boolean)`!)
+  if node.tag == RES_EXPR_ARRAY then
+    case exp_node of
+      .TypeApp { func, arg = exp_elem } ->
+        let func_exp = expand_synonym_head(mut ctx, func, 0u32)?
+        let is_arr = case ctx.types[func_exp.raw.to_u64()] of
+          .TypeCon { con, .. } -> con == kenv.prim.con_array
+          _ -> false
+        if is_arr then
+          let ar = SliceRange { start = node.a, len = node.b }
+          let eids = arena.slice_u32(ar)
+          let ai : u64 = 0u64
+          while ai < eids.len
+            check_expr(resolved, syms, strs, deps, ExprId(eids[ai]), exp_elem, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+            ai += 1u64
+          record_expr_ty(mut env, eid, exp_res)
+          return
+      _ -> ()
+
   -- 4b. Bidirectional `RES_EXPR_RECORD` against `Record { row_id }` (allows higher-rank /
   --     constrained record fields like `{ f: c } :: { f :: forall a. C a => a -> a }`!)
   if node.tag == RES_EXPR_RECORD then
@@ -1048,6 +1115,12 @@ pub def check_expr(
         fn_ty
     case ctx.types[fn_res.raw.to_u64()] of
       .Fun { dom, cod } ->
+        let arg_tag = arena.expr(arg_eid).tag
+        let dom_d = ctx.deref(dom)
+        let check_arg_first = (arg_tag != RES_EXPR_LAMBDA and arg_tag != RES_EXPR_RECORD and arg_tag != RES_EXPR_CASE and arg_tag != RES_EXPR_ARRAY)
+          and (ctx.types[dom_d.raw.to_u64()] is .Fun { .. } or ctx.types[dom_d.raw.to_u64()] is .Meta { .. })
+        if check_arg_first then
+          check_expr(resolved, syms, strs, deps, arg_eid, dom, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
         case try subsumes(mut ctx, cod, exp_res) of
           .Ok(sub_res) ->
             let ci : u64 = 0u64
@@ -1064,7 +1137,8 @@ pub def check_expr(
               env.expr_evidence.push((eid, weid))
               ci += 1u64
           .Err(e) -> emit_infer_type_err(kenv, env, e, sp, mut diags)
-        check_expr(resolved, syms, strs, deps, arg_eid, dom, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+        if not check_arg_first then
+          check_expr(resolved, syms, strs, deps, arg_eid, dom, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
         record_expr_ty(mut env, eid, exp_res)
         return
       _ ->
@@ -1489,11 +1563,30 @@ def infer_expr_core(
   -- Literals
   if node.tag == RES_EXPR_INT then
     -- Exact PureScript 0.15.17 expression Int32 range check:
-    -- `-2147483648` in expression position is `negate 2147483648`, so the positive literal
-    -- magnitude itself must fit in signed 32-bit `Int` (`<= 2147483647`), otherwise emit
-    -- `IntOutOfRange` at the numeric literal span (excluding any leading `-`).
+    -- `-2147483648` is valid when `negate` is NOT locally shadowed (folded to Data.Ring.negate),
+    -- and fails with `IntOutOfRange` on `2147483648` when `negate` is locally shadowed!
     let raw_v = arena.ints[node.b.to_u64()].clone()
-    if raw_v.to_i32_checked() is .None then
+    let negate_shadowed = false
+    if node.a != 0u32 then
+      let si : u64 = 0u64
+      while si < env.local_scopes.len()
+        let lj : u64 = 0u64
+        while lj < env.local_scopes[si].len()
+          if env.local_scopes[si][lj].name == "negate" then
+            negate_shadowed = true
+            break
+          lj += 1u64
+        if negate_shadowed then break
+        si += 1u64
+      if not negate_shadowed then
+        let mvi : u64 = 0u64
+        while mvi < env.module_values.len()
+          if env.module_values[mvi].name == "negate" then
+            negate_shadowed = true
+            break
+          mvi += 1u64
+    let check_v = if node.a != 0u32 and not negate_shadowed then raw_v.negate() else move raw_v
+    if check_v.to_i32_checked() is .None then
       let err_sp = if node.a != 0u32 and sp.start + 1u32 <= sp.end then
         Span.new(sp.start + 1u32, sp.end)
       else
@@ -1590,7 +1683,8 @@ def infer_expr_core(
           let (_, m) = ctx.fresh_meta(kind)?
           m
         else
-          let opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
+          -- Wildcards anywhere inside a VTA `@(...)` MUST NOT emit `WildcardInferredType` (`#4487`)!
+          let opts = LowerOptions { in_kind_pos = false, warn_wildcards = false, auto_bind_vars = false }
           let (lt, _) = lower_type(arena, syms, strs, deps, arg_tid, .Some(kind), opts, mut env.ty_scopes, mut kenv, mut ctx, mut diags)?
           lt
         let applied = subst_binder(mut ctx, body, binder, ty_arg, 0u32)?
@@ -1599,7 +1693,13 @@ def infer_expr_core(
         else
           return applied
       _ ->
-        emit_type_err(kenv, TypeError.VisibilityMismatch { lhs = .Invisible, rhs = .Visible }, arg_sp, mut diags)
+        emit_tc_error(
+          kenv,
+          .Custom("CannotApplyExpressionOfTypeOnType"),
+          arg_sp,
+          "  Cannot apply expression of type to a visible type argument.\n",
+          mut diags
+        )
         return head_res
 
   if node.tag == RES_EXPR_APP then
@@ -1714,7 +1814,7 @@ def infer_expr_core(
     return out_rec
 
   if node.tag == RES_EXPR_TYPED then
-    let opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
+    let opts = LowerOptions { in_kind_pos = false, warn_wildcards = not env.suppress_wildcard_warnings, auto_bind_vars = false }
     let (ann_ty, _) = lower_type(arena, syms, strs, deps, TypeId(node.b), .Some(ctx.kind_type), opts, mut env.ty_scopes, mut kenv, mut ctx, mut diags)?
     check_expr(resolved, syms, strs, deps, ExprId(node.a), ann_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
     return ann_ty
@@ -1760,6 +1860,8 @@ def check_lambda_binders(
   if idx >= bids.len then
     check_expr(resolved, syms, strs, deps, body_eid, cur_ty_raw, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
     return
+  let raw_deref = ctx.deref(cur_ty_raw)
+  let cur_from_syn = not (ctx.types[raw_deref.raw.to_u64()] is .Forall { .. })
   let cur_ty = case try expand_synonym_head(mut ctx, cur_ty_raw, 0u32) of
     .Ok(t) -> t
     .Err(e) ->
@@ -1771,20 +1873,21 @@ def check_lambda_binders(
       let (_, sk_ty) = ctx.fresh_skolem(sk_scope, name, kind)?
       let body_sk = subst_binder(mut ctx, body, binder, sk_ty, 0u32)?
       let saved_tv_len = env.ty_scopes.len()
-      let tv_name_str : str = case ctx.syms.resolve(name) of
-        .Some(v) -> v.to_owned()
-        .None    -> ""
-      case syms.lookup(tv_name_str) of
-        .Some(rsym) ->
-          env.ty_scopes.push(TyVarBinding {
-            res_sym = rsym,
-            binder,
-            bv_ty = sk_ty,
-            kind,
-            visibility,
-            ctx_sym = name
-          })
-        .None -> ()
+      if not cur_from_syn then
+        let tv_name_str : str = case ctx.syms.resolve(name) of
+          .Some(v) -> v.to_owned()
+          .None    -> ""
+        case syms.lookup(tv_name_str) of
+          .Some(rsym) ->
+            env.ty_scopes.push(TyVarBinding {
+              res_sym = rsym,
+              binder,
+              bv_ty = sk_ty,
+              kind,
+              visibility,
+              ctx_sym = name
+            })
+          .None -> ()
       let chk_res = try check_lambda_binders(resolved, syms, strs, deps, lam_eid, bids, idx, body_eid, body_sk, sp, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)
       env.ty_scopes.truncate(saved_tv_len)
       ctx.pop_scope()
@@ -1937,6 +2040,22 @@ def check_guarded(
               check_expr(resolved, syms, strs, deps, ge, kenv.prim.t_boolean, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
             .AstGuardPattern { binder, expr } ->
               let ety = infer_expr(resolved, syms, strs, deps, expr, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+              -- If a pattern guard shadows a variable bound by an earlier guard in the SAME
+              -- branch scope, mark that shadowed earlier binding as used so only `ShadowedName`
+              -- (and not a duplicate `UnusedName`) is emitted (`ShadowedBinderPatternGuard`)!
+              if not env.local_scopes.is_empty() then
+                let gbsyms : Vec SymId = Vec.new()
+                collect_binder_bound_syms(arena, binder, mut gbsyms)
+                let top_ix = env.local_scopes.len() - 1u64
+                let sbi : u64 = 0u64
+                while sbi < gbsyms.len()
+                  let sname = res_sym_str(syms, gbsyms[sbi])
+                  let lbi : u64 = 0u64
+                  while lbi < env.local_scopes[top_ix].len()
+                    if env.local_scopes[top_ix][lbi].name == sname then
+                      env.local_scopes[top_ix][lbi].used = true
+                    lbi += 1u64
+                  sbi += 1u64
               check_binder(resolved, syms, strs, deps, binder, ety, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
           gi += 1u64
         check_expr(resolved, syms, strs, deps, gb.rhs, expected_ty, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
@@ -1968,7 +2087,7 @@ def check_let_bindings(
     let lb = arena.let_binds[bind_ids[i].to_u64()]
     case lb.kind of
       .ResLetValue { name, sig = .Some(sig_ast), .. } ->
-        let opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
+        let opts = LowerOptions { in_kind_pos = false, warn_wildcards = not env.suppress_wildcard_warnings, auto_bind_vars = false }
         let (sch, _) = lower_type(arena, syms, strs, deps, sig_ast, .Some(ctx.kind_type), opts, mut env.ty_scopes, mut kenv, mut ctx, mut diags)?
         let nstr = res_sym_str(syms, name)
         bind_local_var(mut env, name, move nstr, sch, lb.span, true, kenv, mut diags)
@@ -2017,19 +2136,30 @@ def check_let_bindings(
               env.enclosing_expr_span = .Some(arena.expr_span(expr))
               let ety = infer_expr(resolved, syms, strs, deps, expr, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
               env.enclosing_expr_span = prev_enc
+              let prev_shad = env.suppress_shadow_warning
+              env.suppress_shadow_warning = true
               check_binder(resolved, syms, strs, deps, binder, ety, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+              env.suppress_shadow_warning = prev_shad
               check_single_binder_exhaustiveness(resolved, syms, strs, deps, binder, ety, kenv, mut env, mut ctx)?
               collect_binder_bound_syms(arena, binder, mut pat_syms)
           bi += 1u64
 
         -- Solve constraints emitted inside this SCC.
+        let has_pattern_bind = not pat_syms.is_empty()
+        if not has_pattern_bind then
+          let pchk : u64 = 0u64
+          while pchk < indices.len()
+            if arena.let_binds[bind_ids[indices[pchk].to_u64()].to_u64()].kind is .ResLetPattern { .. } then
+              has_pattern_bind = true
+              break
+            pchk += 1u64
         let remaining = solve_wanted_full(kenv, deps, mut ctx, mut env, wanted_mark, mut diags)?
         let gen_constraints : Vec ConstraintId = Vec.new()
         let ri : u64 = 0u64
         while ri < remaining.len()
           let w = remaining[ri]
           let touches_gen = constraint_mentions_meta_above(mut ctx, w.cid, outer_level)?
-          if touches_gen then
+          if touches_gen and not has_pattern_bind then
             if is_recursive then
               -- In local `let`/`where` recursive groups (e.g. `go i x = case succ x of ...`
               -- inside a function with `Enum a`), keep constrained metas monomorphic at
@@ -2044,40 +2174,54 @@ def check_let_bindings(
               ctx.resolve_evidence(w.ev_id, ev_var)
               gen_constraints.push(w.cid)
           else
+            if has_pattern_bind and touches_gen then
+              promote_constraint_metas_to_level(mut ctx, w.cid, outer_level)?
             env.wanted.push(w)
           ri += 1u64
 
         ctx.pop_scope()
 
-        -- Generalize each value binding in this SCC (PolyKinds + type metas at `level > outer_level`)!
+        -- Generalize each value binding in this SCC together (PolyKinds + type metas at `level > outer_level`)!
+        let scc_with_cons : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(indices.len())
+        let ui0 : u64 = 0u64
+        while ui0 < indices.len()
+          let base_ty = ctx.deref(pre_metas[ui0])
+          let with_cons = base_ty
+          let ci = gen_constraints.len()
+          while ci > 0u64
+            ci -= 1u64
+            with_cons = ctx.alloc_constrained(gen_constraints[ci], with_cons)?
+          scc_with_cons.push(with_cons)
+          ui0 += 1u64
+        let gen_schemes = generalize_scc_polykind_metas(mut ctx, scc_with_cons, outer_level)?
         let ui : u64 = 0u64
         while ui < indices.len()
           let lb = arena.let_binds[bind_ids[indices[ui].to_u64()].to_u64()]
           case lb.kind of
             .ResLetValue { name, .. } ->
-              let base_ty = ctx.deref(pre_metas[ui])
-              let with_cons = base_ty
-              let ci = gen_constraints.len()
-              while ci > 0u64
-                ci -= 1u64
-                with_cons = ctx.alloc_constrained(gen_constraints[ci], with_cons)?
-              let gen_scheme = generalize_polykind_metas(mut ctx, with_cons, outer_level, true)?
-              update_local_scheme(mut env, name, gen_scheme)
+              update_local_scheme(mut env, name, gen_schemes[ui])
             .ResLetPattern { .. } -> ()
           ui += 1u64
 
       .ExplicitTyped { index } ->
         let lb = arena.let_binds[bind_ids[index.to_u64()].to_u64()]
         case lb.kind of
-          .ResLetValue { name, expr, .. } ->
+          .ResLetValue { name, sig, expr } ->
             let prev_enc = env.enclosing_expr_span
             env.enclosing_expr_span = .Some(arena.expr_span(expr))
+            let prev_wc = env.suppress_wildcard_warnings
+            case sig of
+              .Some(sig_ast) ->
+                if not ast_type_has_wildcard(arena, sig_ast, 0u32) then
+                  env.suppress_wildcard_warnings = true
+              .None -> ()
             let declared_opt = lookup_local_scheme_no_mark(env, name)
             case declared_opt of
               .Some(sch) ->
                 check_expr(resolved, syms, strs, deps, expr, sch, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
               .None ->
                 let _ = infer_expr(resolved, syms, strs, deps, expr, mut kenv, mut env, mut ctx, mut diags, depth + 1u32)?
+            env.suppress_wildcard_warnings = prev_wc
             env.enclosing_expr_span = prev_enc
           _ -> ()
     gi += 1u64
@@ -2092,6 +2236,125 @@ def lookup_local_scheme_no_mark(env : InferEnv, res_sym : SymId) -> Option Local
       if env.local_scopes[i][j].res_sym == res_sym then
         return .Some(env.local_scopes[i][j].scheme)
   .None
+
+def meta_occurs_in_type(ctx : CheckCtx, needle : MetaId, root : LocalTypeId, depth : u32) -> bool =
+  if depth >= 128u32 then return false
+  let cur = ctx.deref_readonly(root)
+  case ctx.types[cur.raw.to_u64()] of
+    .Meta { id } -> id == needle
+    .TypeApp { func, arg } ->
+      meta_occurs_in_type(ctx, needle, func, depth + 1u32) or meta_occurs_in_type(ctx, needle, arg, depth + 1u32)
+    .KindApp { func, kind_arg } ->
+      meta_occurs_in_type(ctx, needle, func, depth + 1u32) or meta_occurs_in_type(ctx, needle, kind_arg, depth + 1u32)
+    .Fun { dom, cod } ->
+      meta_occurs_in_type(ctx, needle, dom, depth + 1u32) or meta_occurs_in_type(ctx, needle, cod, depth + 1u32)
+    .Forall { kind, body, .. } ->
+      meta_occurs_in_type(ctx, needle, kind, depth + 1u32) or meta_occurs_in_type(ctx, needle, body, depth + 1u32)
+    .Constrained { constraint, body } ->
+      let c = ctx.constraints[constraint.raw.to_u64()]
+      let ai : u32 = 0u32
+      while ai < c.args.len
+        if meta_occurs_in_type(ctx, needle, ctx.type_slices.pool[c.args.start.to_u64() + ai.to_u64()], depth + 1u32) then
+          return true
+        ai += 1u32
+      meta_occurs_in_type(ctx, needle, body, depth + 1u32)
+    .Row { row_id } ->
+      let e = ctx.rows[row_id.raw.to_u64()]
+      let fi : u32 = 0u32
+      while fi < e.fields.len
+        if meta_occurs_in_type(ctx, needle, ctx.row_fields.pool[e.fields.start.to_u64() + fi.to_u64()].ty, depth + 1u32) then
+          return true
+        fi += 1u32
+      case e.tail of
+        .Closed        -> false
+        .Open { tail } -> meta_occurs_in_type(ctx, needle, tail, depth + 1u32)
+    .Record { row_id } ->
+      let e = ctx.rows[row_id.raw.to_u64()]
+      let fi : u32 = 0u32
+      while fi < e.fields.len
+        if meta_occurs_in_type(ctx, needle, ctx.row_fields.pool[e.fields.start.to_u64() + fi.to_u64()].ty, depth + 1u32) then
+          return true
+        fi += 1u32
+      case e.tail of
+        .Closed        -> false
+        .Open { tail } -> meta_occurs_in_type(ctx, needle, tail, depth + 1u32)
+    .SynonymApp { args, .. } ->
+      let i : u32 = 0u32
+      while i < args.len
+        if meta_occurs_in_type(ctx, needle, ctx.type_slices.pool[args.start.to_u64() + i.to_u64()], depth + 1u32) then
+          return true
+        i += 1u32
+      false
+    _ -> false
+
+def replace_skolem_with_type(
+  mut ctx : CheckCtx,
+  root : LocalTypeId,
+  needle : SkolemId,
+  repl : LocalTypeId,
+  depth : u32
+) -> LocalTypeId
+  fails TypeError =
+  if depth >= ctx.depth_limit then return root
+  let cur = ctx.deref(root)
+  case ctx.types[cur.raw.to_u64()] of
+    .Skolem { id, .. } ->
+      if id == needle then repl else cur
+    .TypeApp { func, arg } ->
+      let nf = replace_skolem_with_type(mut ctx, func, needle, repl, depth + 1u32)?
+      let na = replace_skolem_with_type(mut ctx, arg, needle, repl, depth + 1u32)?
+      if nf == func and na == arg then cur else ctx.alloc_type_app(nf, na)?
+    .Fun { dom, cod } ->
+      let nd = replace_skolem_with_type(mut ctx, dom, needle, repl, depth + 1u32)?
+      let nc = replace_skolem_with_type(mut ctx, cod, needle, repl, depth + 1u32)?
+      if nd == dom and nc == cod then cur else ctx.alloc_fun(nd, nc)?
+    .Forall { binder, name, kind, visibility, body } ->
+      let nk = replace_skolem_with_type(mut ctx, kind, needle, repl, depth + 1u32)?
+      let nb = replace_skolem_with_type(mut ctx, body, needle, repl, depth + 1u32)?
+      if nk == kind and nb == body then cur else ctx.alloc_forall(binder, name, nk, visibility, nb)?
+    .Row { row_id } ->
+      let e = ctx.rows[row_id.raw.to_u64()]
+      let changed = false
+      let nfields : Vec RowField = Vec.with_capacity @RowField(e.fields.len.to_u64())
+      let fi : u32 = 0u32
+      while fi < e.fields.len
+        let f = ctx.row_fields.pool[e.fields.start.to_u64() + fi.to_u64()]
+        let nty = replace_skolem_with_type(mut ctx, f.ty, needle, repl, depth + 1u32)?
+        if nty != f.ty then changed = true
+        nfields.push(RowField { label = f.label, ty = nty })
+        fi += 1u32
+      let ntail : RowTail = case e.tail of
+        .Closed -> .Closed
+        .Open { tail } ->
+          let nt = replace_skolem_with_type(mut ctx, tail, needle, repl, depth + 1u32)?
+          if nt != tail then changed = true
+          .Open { tail = nt }
+      if not changed then cur
+      else
+        let (_, rty) = ctx.alloc_row(e.kind, nfields.view_of(), ntail, e.normalized)?
+        rty
+    .Record { row_id } ->
+      let e = ctx.rows[row_id.raw.to_u64()]
+      let changed = false
+      let nfields : Vec RowField = Vec.with_capacity @RowField(e.fields.len.to_u64())
+      let fi : u32 = 0u32
+      while fi < e.fields.len
+        let f = ctx.row_fields.pool[e.fields.start.to_u64() + fi.to_u64()]
+        let nty = replace_skolem_with_type(mut ctx, f.ty, needle, repl, depth + 1u32)?
+        if nty != f.ty then changed = true
+        nfields.push(RowField { label = f.label, ty = nty })
+        fi += 1u32
+      let ntail : RowTail = case e.tail of
+        .Closed -> .Closed
+        .Open { tail } ->
+          let nt = replace_skolem_with_type(mut ctx, tail, needle, repl, depth + 1u32)?
+          if nt != tail then changed = true
+          .Open { tail = nt }
+      if not changed then cur
+      else
+        let (rid, _) = ctx.alloc_row(e.kind, nfields.view_of(), ntail, e.normalized)?
+        ctx.alloc_record(rid)?
+    _ -> cur
 
 -- =============================================================================
 -- Post-Inference Typed Hole Candidate Search & Wildcard Warnings
