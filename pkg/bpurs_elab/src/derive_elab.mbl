@@ -24,6 +24,7 @@ import bpurs_base (
 import bpurs_resolve (
   RES_TYPE_APP,
   RES_TYPE_ARROW,
+  RES_TYPE_CON,
   RES_TYPE_FORALL,
   RES_TYPE_KINDED,
   RES_TYPE_RECORD,
@@ -178,96 +179,622 @@ def make_ctor_binder(
   else .CtorSum
   arena.binder_ctor(mod_tid, t_tid, c_tid, tag, arity, shape, subs, span)?
 
-def res_type_mentions_sym(resolved : ResolvedModule, tid : TypeId, target : SymId, depth : u32) -> bool =
-  if depth > 64u32 then return false
-  let node = resolved.arena.ty(tid)
-  if node.tag == RES_TYPE_VAR then return SymId(node.a) == target
-  if node.tag == RES_TYPE_APP or node.tag == RES_TYPE_ARROW or node.tag == RES_TYPE_KINDED then
-    return res_type_mentions_sym(resolved, TypeId(node.a), target, depth + 1u32)
-      or res_type_mentions_sym(resolved, TypeId(node.b), target, depth + 1u32)
-  if node.tag == RES_TYPE_FORALL then
-    return res_type_mentions_sym(resolved, TypeId(node.b), target, depth + 1u32)
-  if node.tag == RES_TYPE_RECORD then
-    let ex = node.a.to_u64()
-    let fids = resolved.arena.slice_u32(SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] })
-    let i : u64 = 0
-    while i < fids.len
-      if res_type_mentions_sym(resolved, resolved.arena.row_fields[fids[i].to_u64()].ty, target, depth + 1u32) then
-        return true
-      i += 1
-  false
+-- ============================================================================
+-- Normalized Field Type Representation for Deriving (`Functor`, `Foldable`,
+-- `Traversable`, `Bifunctor`) with Type-Synonym Expansion, `forall` Shadowing,
+-- Alphabetical Record Labels, and Exact Pre-Order Evidence Alignment
+-- ============================================================================
 
---- Synthesize `map` field transformation for `derive instance Functor`.
-def synth_functor_field_map(
+data DeriveType
+  = DTyOther
+  | DTyParam { idx : u32 }
+  | DTyArrow { dom : u32, cod : u32 }
+  | DTyRecord { fields : Vec (str, u32) }
+  | DTyApp { head_name : str, is_self : bool, is_array : bool, arg : u32, ev_idx : i64 }
+
+record SynEnvEntry
+  sym        : SymId
+  ty         : TypeId
+  parent_len : u64
+  deriving Copy
+
+def find_local_type_syn(
   resolved : ResolvedModule,
-  checked : CheckedModule,
   syms : SymInterner,
-  mut strs : PsStrInterner,
-  deps : Vec (Shared ModuleInterface),
-  inst : CheckedInstanceDecl,
-  ftid : TypeId,
-  val_e : ElabExprId,
-  f_ref : ElabExprId,
-  param_sym : SymId,
-  self_type_name : view str,
-  mut ev_cursor : u64,
-  span : Span,
-  mut ctx : LowerFromCheckedCtx,
-  mut arena : ElabArena,
+  syn_name : view str
+) -> Option (Vec SymId, TypeId) =
+  let di : u64 = 0
+  while di < resolved.decls.len()
+    case resolved.decls[di] of
+      .ResDeclTypeSyn { name, vars, ty, .. } ->
+        if fc_sym_str(syms, name) == syn_name then
+          let vids = resolved.arena.slice_u32(vars)
+          let vs : Vec SymId = Vec.with_capacity(vids.len)
+          let vi : u64 = 0
+          while vi < vids.len
+            vs.push(resolved.arena.type_vars[vids[vi].to_u64()].name)
+            vi += 1
+          return .Some((move vs, ty))
+      _ -> ()
+    di += 1
+  .None
+
+def unwind_res_type_app_spine(resolved : ResolvedModule, tid : TypeId) -> (TypeId, Vec TypeId) =
+  let rev_args : Vec TypeId = Vec.new()
+  let cur = tid
+  let steps : u32 = 0u32
+  while steps < 64u32
+    let node = resolved.arena.ty(cur)
+    if node.tag == RES_TYPE_KINDED then
+      cur = TypeId(node.a)
+    else if node.tag == RES_TYPE_APP then
+      rev_args.push(TypeId(node.b))
+      cur = TypeId(node.a)
+    else
+      break
+    steps += 1u32
+  let args : Vec TypeId = Vec.with_capacity(rev_args.len())
+  let k = rev_args.len()
+  while k > 0
+    k -= 1
+    args.push(rev_args[k])
+  (cur, move args)
+
+def sort_record_derive_fields(mut fs : Vec (str, u32)) =
+  let i : u64 = 1
+  while i < fs.len()
+    let k_lbl = fs[i].0.clone()
+    let k_ty = fs[i].1
+    let j = i
+    while j > 0 and fs[j - 1].0 > k_lbl
+      fs[j] = (fs[j - 1].0.clone(), fs[j - 1].1)
+      j -= 1
+    fs[j] = (move k_lbl, k_ty)
+    i += 1
+
+def is_dt_other(nodes : Vec DeriveType, id : u32) -> bool =
+  nodes[id.to_u64()] is .DTyOther
+
+def lookup_syn_env(env : Vec SynEnvEntry, limit : u64, sym : SymId) -> Option (TypeId, u64) =
+  let i = limit
+  while i > 0
+    i -= 1
+    if env[i].sym == sym then return .Some((env[i].ty, env[i].parent_len))
+  .None
+
+def resolve_head_con_name(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  tid : TypeId,
+  env : Vec SynEnvEntry,
+  env_limit : u64,
   depth : u32
-) -> ElabExprId
-  fails InternalError =
-  if depth > 32u32 or not res_type_mentions_sym(resolved, ftid, param_sym, 0u32) then
-    return val_e
-  let node = resolved.arena.ty(ftid)
-  if node.tag == RES_TYPE_VAR and SymId(node.a) == param_sym then
-    return arena.expr_app(f_ref, val_e, .AppNormal, span)?
+) -> (str, bool) =
+  if depth > 32u32 then return ("", false)
+  let (head, _) = unwind_res_type_app_spine(resolved, tid)
+  let hnode = resolved.arena.ty(head)
+  if hnode.tag == RES_TYPE_CON then
+    let q = resolved.arena.names[hnode.a.to_u64()]
+    let ms = fc_sym_str(syms, q.module_sym)
+    let ns = fc_sym_str(syms, q.name_sym)
+    let is_arr = ns == "Array" and (ms == "Prim" or ms.is_empty())
+    return (move ns, is_arr)
+  if hnode.tag == RES_TYPE_VAR then
+    let s = SymId(hnode.a)
+    case lookup_syn_env(env, env_limit, s) of
+      .Some((mapped_ty, parent_lim)) ->
+        return resolve_head_con_name(resolved, syms, mapped_ty, env, parent_lim, depth + 1u32)
+      .None ->
+        return (fc_sym_str(syms, s), false)
+  ("", false)
+
+def lower_derive_type(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  tid : TypeId,
+  param_syms : [SymId],
+  self_type_name : view str,
+  mut env : Vec SynEnvEntry,
+  env_limit : u64,
+  mut shadowed : Vec SymId,
+  mut nodes : Vec DeriveType,
+  depth : u32
+) -> u32 =
+  if depth > 48u32 then
+    let id = nodes.len().to_u32()
+    nodes.push(.DTyOther)
+    return id
+  let node = resolved.arena.ty(tid)
+  if node.tag == RES_TYPE_KINDED then
+    return lower_derive_type(resolved, syms, strs, TypeId(node.a), param_syms, self_type_name, mut env, env_limit, mut shadowed, mut nodes, depth + 1u32)
+
+  if node.tag == RES_TYPE_VAR then
+    let s = SymId(node.a)
+    let si : u64 = 0
+    while si < shadowed.len()
+      if shadowed[si] == s then
+        let id = nodes.len().to_u32()
+        nodes.push(.DTyOther)
+        return id
+      si += 1
+    case lookup_syn_env(env, env_limit, s) of
+      .Some((mapped_ty, parent_lim)) ->
+        return lower_derive_type(resolved, syms, strs, mapped_ty, param_syms, self_type_name, mut env, parent_lim, mut shadowed, mut nodes, depth + 1u32)
+      .None ->
+        let pi : u64 = 0
+        while pi < param_syms.len
+          if param_syms[pi] == s then
+            let id = nodes.len().to_u32()
+            nodes.push(.DTyParam { idx = pi.to_u32() })
+            return id
+          pi += 1
+        let id = nodes.len().to_u32()
+        nodes.push(.DTyOther)
+        return id
+
+  if node.tag == RES_TYPE_FORALL then
+    let ex = node.a.to_u64()
+    let vr = SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] }
+    let vids = resolved.arena.slice_u32(vr)
+    let mark = shadowed.len()
+    let i : u64 = 0
+    while i < vids.len
+      shadowed.push(resolved.arena.type_vars[vids[i].to_u64()].name)
+      i += 1
+    let res = lower_derive_type(resolved, syms, strs, TypeId(node.b), param_syms, self_type_name, mut env, env_limit, mut shadowed, mut nodes, depth + 1u32)
+    shadowed.truncate(mark)
+    return res
+
   if node.tag == RES_TYPE_ARROW then
-    let arg_name = ctx_fresh_name(mut ctx, "a")
-    let arg_tid = arena.intern_text(arg_name)?
-    let arg_ref = arena.expr_local_var(arg_name, span)?
-    let applied = arena.expr_app(val_e, arg_ref, .AppNormal, span)?
-    let mapped = synth_functor_field_map(resolved, checked, syms, mut strs, deps, inst, TypeId(node.b), applied, f_ref, param_sym, self_type_name, mut ev_cursor, span, mut ctx, mut arena, depth + 1u32)?
-    return arena.expr_abs(arg_tid, mapped, false, span)?
+    let dom_id = lower_derive_type(resolved, syms, strs, TypeId(node.a), param_syms, self_type_name, mut env, env_limit, mut shadowed, mut nodes, depth + 1u32)
+    let cod_id = lower_derive_type(resolved, syms, strs, TypeId(node.b), param_syms, self_type_name, mut env, env_limit, mut shadowed, mut nodes, depth + 1u32)
+    let id = nodes.len().to_u32()
+    if is_dt_other(nodes, dom_id) and is_dt_other(nodes, cod_id) then
+      nodes.push(.DTyOther)
+    else
+      nodes.push(.DTyArrow { dom = dom_id, cod = cod_id })
+    return id
+
   if node.tag == RES_TYPE_RECORD then
     let ex = node.a.to_u64()
     let fids = resolved.arena.slice_u32(SliceRange { start = resolved.arena.extra[ex], len = resolved.arena.extra[ex + 1] })
-    let out_fields : Vec ElabFieldEntry = Vec.with_capacity(fids.len)
+    let fs : Vec (str, u32) = Vec.with_capacity(fids.len)
+    let any_active = false
     let i : u64 = 0
     while i < fids.len
       let rf = resolved.arena.row_fields[fids[i].to_u64()]
-      let lname = cst_label_to_utf8(syms, strs, rf.label)
-      let acc = arena.expr_accessor_utf8(val_e, lname, span)?
-      let mapped = synth_functor_field_map(resolved, checked, syms, mut strs, deps, inst, rf.ty, acc, f_ref, param_sym, self_type_name, mut ev_cursor, span, mut ctx, mut arena, depth + 1u32)?
-      out_fields.push(arena.field_utf8(lname, mapped)?)
+      let lbl = cst_label_to_utf8(syms, strs, rf.label)
+      let f_id = lower_derive_type(resolved, syms, strs, rf.ty, param_syms, self_type_name, mut env, env_limit, mut shadowed, mut nodes, depth + 1u32)
+      if not is_dt_other(nodes, f_id) then any_active = true
+      fs.push((move lbl, f_id))
       i += 1
-    return arena.expr_object(out_fields.view_of(), span)?
-  if node.tag == RES_TYPE_APP then
-    let inner_arg = TypeId(node.b)
-    -- Build mapping lambda `\x -> map_field(inner_arg, x)` (or `f` directly if `inner_arg == param_sym`).
-    let fn_arg : ElabExprId = if resolved.arena.ty(inner_arg).tag == RES_TYPE_VAR and SymId(resolved.arena.ty(inner_arg).a) == param_sym then
-      f_ref
+    let id = nodes.len().to_u32()
+    if not any_active then
+      nodes.push(.DTyOther)
     else
-      let xname = ctx_fresh_name(mut ctx, "x")
-      let xtid = arena.intern_text(xname)?
-      let xref = arena.expr_local_var(xname, span)?
-      let inner_mapped = synth_functor_field_map(resolved, checked, syms, mut strs, deps, inst, inner_arg, xref, f_ref, param_sym, self_type_name, mut ev_cursor, span, mut ctx, mut arena, depth + 1u32)?
-      arena.expr_abs(xtid, inner_mapped, false, span)?
-    -- Check if outer head is self-recursive (`self_type_name`) vs nested Functor `g`.
-    let head_name = peel_res_type_con_name(resolved, syms, TypeId(node.a))
-    let map_fn = make_mod_or_local_var(inst.class_module, "map", span, mut ctx, mut arena)?
-    let dict_e : ElabExprId = if head_name == self_type_name then
-      arena.expr_top_var(inst.inst_name, span)?
-    else if ev_cursor < inst.derive_evidence.len() then
-      let ev = lower_promoted_evidence(inst.derive_evidence[ev_cursor], span, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
-      ev_cursor += 1
-      ev
-    else
-      arena.expr_top_var(inst.inst_name, span)?
-    let m1 = arena.expr_app(map_fn, dict_e, .AppDict, span)?
-    let m2 = arena.expr_app(m1, fn_arg, .AppNormal, span)?
-    return arena.expr_app(m2, val_e, .AppNormal, span)?
-  val_e
+      sort_record_derive_fields(mut fs)
+      nodes.push(.DTyRecord { fields = move fs })
+    return id
+
+  if node.tag == RES_TYPE_CON or node.tag == RES_TYPE_APP then
+    let (head_tid, args) = unwind_res_type_app_spine(resolved, tid)
+    let hnode = resolved.arena.ty(head_tid)
+    -- Expand local type synonyms (`type RecordFields f a = { ... }`)!
+    if hnode.tag == RES_TYPE_CON then
+      let q = resolved.arena.names[hnode.a.to_u64()]
+      let cname = fc_sym_str(syms, q.name_sym)
+      case find_local_type_syn(resolved, syms, cname) of
+        .Some((syn_vars, syn_body)) ->
+          if args.len() == syn_vars.len() then
+            let mark = env.len()
+            let vi : u64 = 0
+            while vi < syn_vars.len()
+              env.push(SynEnvEntry { sym = syn_vars[vi], ty = args[vi], parent_len = env_limit })
+              vi += 1
+            let new_lim = env.len()
+            let res = lower_derive_type(resolved, syms, strs, syn_body, param_syms, self_type_name, mut env, new_lim, mut shadowed, mut nodes, depth + 1u32)
+            env.truncate(mark)
+            return res
+        .None -> ()
+    if node.tag == RES_TYPE_APP then
+      let arg_id = lower_derive_type(resolved, syms, strs, TypeId(node.b), param_syms, self_type_name, mut env, env_limit, mut shadowed, mut nodes, depth + 1u32)
+      if is_dt_other(nodes, arg_id) then
+        let id = nodes.len().to_u32()
+        nodes.push(.DTyOther)
+        return id
+      let (hname, is_arr) = resolve_head_con_name(resolved, syms, TypeId(node.a), env, env_limit, 0u32)
+      let is_self = hname == self_type_name
+      let id = nodes.len().to_u32()
+      nodes.push(.DTyApp { head_name = move hname, is_self, is_array = is_arr, arg = arg_id, ev_idx = -1i64 })
+      return id
+
+  let id = nodes.len().to_u32()
+  nodes.push(.DTyOther)
+  id
+
+--- Pre-order assignment of `inst.derive_evidence` indices on `DTyApp` nodes (matching
+--- `bpurs_typecheck`'s `check_unary_variance` traversal order 1-for-1!).
+def assign_derive_ev_preorder(mut nodes : Vec DeriveType, id : u32, mut ev_cursor : u64) =
+  let ix = id.to_u64()
+  case nodes[ix] of
+    .DTyOther | .DTyParam { .. } -> ()
+    .DTyArrow { dom, cod } ->
+      assign_derive_ev_preorder(mut nodes, dom, mut ev_cursor)
+      assign_derive_ev_preorder(mut nodes, cod, mut ev_cursor)
+    .DTyRecord { fields } ->
+      let fids : Vec u32 = Vec.with_capacity(fields.len())
+      let j : u64 = 0
+      while j < fields.len()
+        fids.push(fields[j].1)
+        j += 1
+      let i : u64 = 0
+      while i < fids.len()
+        assign_derive_ev_preorder(mut nodes, fids[i], mut ev_cursor)
+        i += 1
+    .DTyApp { head_name, is_self, is_array, arg, .. } ->
+      if not is_self and not is_array then
+        let assigned = ev_cursor.to_i64()
+        ev_cursor += 1
+        nodes[ix] = .DTyApp { head_name = head_name.clone(), is_self, is_array, arg, ev_idx = assigned }
+      assign_derive_ev_preorder(mut nodes, arg, mut ev_cursor)
+
+def make_self_inst_dict_expr(
+  inst : CheckedInstanceDecl,
+  span : Span,
+  mut arena : ElabArena
+) -> ElabExprId
+  fails InternalError =
+  let cur = arena.expr_top_var(inst.inst_name, span)?
+  let i : u64 = 0
+  while i < inst.derive_dict_params.len()
+    let p_ref = arena.expr_local_var(inst.derive_dict_params[i], span)?
+    cur = arena.expr_app(cur, p_ref, .AppDict, span)?
+    i += 1
+  cur
+
+def resolve_nested_derive_dict(
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  is_self : bool,
+  is_array : bool,
+  ev_idx : i64,
+  array_mod : view str,
+  array_inst : view str,
+  span : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena
+) -> ElabExprId
+  fails InternalError =
+  if is_self then
+    return make_self_inst_dict_expr(inst, span, mut arena)?
+  if is_array then
+    return make_mod_or_local_var(array_mod, array_inst, span, mut ctx, mut arena)?
+  if ev_idx >= 0i64 and ev_idx.to_u64() < inst.derive_evidence.len() then
+    return lower_promoted_evidence(inst.derive_evidence[ev_idx.to_u64()], span, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
+  make_self_inst_dict_expr(inst, span, mut arena)?
+
+--- Synthesize `map` (or `bimap`) field transformation from normalized `DeriveType`.
+def synth_functor_dt_map(
+  nodes : Vec DeriveType,
+  dt_id : u32,
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  val_e : ElabExprId,
+  fn_refs : [ElabExprId],
+  span : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena
+) -> ElabExprId
+  fails InternalError =
+  case nodes[dt_id.to_u64()] of
+    .DTyOther -> val_e
+    .DTyParam { idx } ->
+      let fi = idx.to_u64()
+      if fi < fn_refs.len then arena.expr_app(fn_refs[fi], val_e, .AppNormal, span)?
+      else val_e
+    .DTyArrow { cod, .. } ->
+      let arg_name = ctx_fresh_name(mut ctx, "a")
+      let arg_tid = arena.intern_text(arg_name)?
+      let arg_ref = arena.expr_local_var(arg_name, span)?
+      let applied = arena.expr_app(val_e, arg_ref, .AppNormal, span)?
+      let mapped = synth_functor_dt_map(nodes, cod, checked, mut strs, deps, inst, applied, fn_refs, span, mut ctx, mut arena)?
+      arena.expr_abs(arg_tid, mapped, false, span)?
+    .DTyRecord { fields } ->
+      let out_fields : Vec ElabFieldEntry = Vec.with_capacity(fields.len())
+      let i : u64 = 0
+      while i < fields.len()
+        let lname = fields[i].0
+        let f_dt = fields[i].1
+        let acc = arena.expr_accessor_utf8(val_e, lname, span)?
+        let mapped = synth_functor_dt_map(nodes, f_dt, checked, mut strs, deps, inst, acc, fn_refs, span, mut ctx, mut arena)?
+        out_fields.push(arena.field_utf8(lname, mapped)?)
+        i += 1
+      arena.expr_object(out_fields.view_of(), span)?
+    .DTyApp { is_self, is_array, arg, ev_idx, .. } ->
+      let fn_arg : ElabExprId = case nodes[arg.to_u64()] of
+        .DTyParam { idx } ->
+          let fi = idx.to_u64()
+          if fi < fn_refs.len then fn_refs[fi] else fn_refs[0]
+        _ ->
+          let xname = ctx_fresh_name(mut ctx, "x")
+          let xtid = arena.intern_text(xname)?
+          let xref = arena.expr_local_var(xname, span)?
+          let inner_m = synth_functor_dt_map(nodes, arg, checked, mut strs, deps, inst, xref, fn_refs, span, mut ctx, mut arena)?
+          arena.expr_abs(xtid, inner_m, false, span)?
+      let map_mod = if inst.class_name == "Functor" and not inst.class_module.is_empty() then inst.class_module.clone() else "Data.Functor"
+      let map_fn = make_mod_or_local_var(map_mod, "map", span, mut ctx, mut arena)?
+      let dict_e = resolve_nested_derive_dict(checked, mut strs, deps, inst, is_self, is_array, ev_idx, "Data.Functor", "functorArray", span, mut ctx, mut arena)?
+      let m1 = arena.expr_app(map_fn, dict_e, .AppDict, span)?
+      let m2 = arena.expr_app(m1, fn_arg, .AppNormal, span)?
+      arena.expr_app(m2, val_e, .AppNormal, span)?
+
+--- Synthesize `foldl` accumulator threading over one normalized `DeriveType` field!
+def synth_foldl_dt(
+  nodes : Vec DeriveType,
+  dt_id : u32,
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  f_ref : ElabExprId,
+  acc_e : ElabExprId,
+  val_e : ElabExprId,
+  span : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena
+) -> ElabExprId
+  fails InternalError =
+  case nodes[dt_id.to_u64()] of
+    .DTyOther | .DTyArrow { .. } -> acc_e
+    .DTyParam { .. } ->
+      let a1 = arena.expr_app(f_ref, acc_e, .AppNormal, span)?
+      arena.expr_app(a1, val_e, .AppNormal, span)?
+    .DTyRecord { fields } ->
+      let cur = acc_e
+      let i : u64 = 0
+      while i < fields.len()
+        if not is_dt_other(nodes, fields[i].1) then
+          let acc_field = arena.expr_accessor_utf8(val_e, fields[i].0, span)?
+          cur = synth_foldl_dt(nodes, fields[i].1, checked, mut strs, deps, inst, f_ref, cur, acc_field, span, mut ctx, mut arena)?
+        i += 1
+      cur
+    .DTyApp { is_self, is_array, arg, ev_idx, .. } ->
+      let fold_mod = if inst.class_module.is_empty() then "Data.Foldable" else inst.class_module.clone()
+      let foldl_fn = make_mod_or_local_var(fold_mod, "foldl", span, mut ctx, mut arena)?
+      let dict_e = resolve_nested_derive_dict(checked, mut strs, deps, inst, is_self, is_array, ev_idx, fold_mod, "foldableArray", span, mut ctx, mut arena)?
+      let step_fn : ElabExprId = case nodes[arg.to_u64()] of
+        .DTyParam { .. } -> f_ref
+        _ ->
+          let an = ctx_fresh_name(mut ctx, "acc")
+          let xn = ctx_fresh_name(mut ctx, "x")
+          let atid = arena.intern_text(an)?
+          let xtid = arena.intern_text(xn)?
+          let aref = arena.expr_local_var(an, span)?
+          let xref = arena.expr_local_var(xn, span)?
+          let body = synth_foldl_dt(nodes, arg, checked, mut strs, deps, inst, f_ref, aref, xref, span, mut ctx, mut arena)?
+          arena.expr_abs(atid, arena.expr_abs(xtid, body, false, span)?, false, span)?
+      let c1 = arena.expr_app(foldl_fn, dict_e, .AppDict, span)?
+      let c2 = arena.expr_app(c1, step_fn, .AppNormal, span)?
+      let c3 = arena.expr_app(c2, acc_e, .AppNormal, span)?
+      arena.expr_app(c3, val_e, .AppNormal, span)?
+
+--- Synthesize `foldr` accumulator threading (RIGHT-TO-LEFT!) over one normalized `DeriveType` field!
+def synth_foldr_dt(
+  nodes : Vec DeriveType,
+  dt_id : u32,
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  f_ref : ElabExprId,
+  acc_e : ElabExprId,
+  val_e : ElabExprId,
+  span : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena
+) -> ElabExprId
+  fails InternalError =
+  case nodes[dt_id.to_u64()] of
+    .DTyOther | .DTyArrow { .. } -> acc_e
+    .DTyParam { .. } ->
+      let a1 = arena.expr_app(f_ref, val_e, .AppNormal, span)?
+      arena.expr_app(a1, acc_e, .AppNormal, span)?
+    .DTyRecord { fields } ->
+      let cur = acc_e
+      let i = fields.len()
+      while i > 0
+        i -= 1
+        if not is_dt_other(nodes, fields[i].1) then
+          let acc_field = arena.expr_accessor_utf8(val_e, fields[i].0, span)?
+          cur = synth_foldr_dt(nodes, fields[i].1, checked, mut strs, deps, inst, f_ref, cur, acc_field, span, mut ctx, mut arena)?
+      cur
+    .DTyApp { is_self, is_array, arg, ev_idx, .. } ->
+      let fold_mod = if inst.class_module.is_empty() then "Data.Foldable" else inst.class_module.clone()
+      let foldr_fn = make_mod_or_local_var(fold_mod, "foldr", span, mut ctx, mut arena)?
+      let dict_e = resolve_nested_derive_dict(checked, mut strs, deps, inst, is_self, is_array, ev_idx, fold_mod, "foldableArray", span, mut ctx, mut arena)?
+      let step_fn : ElabExprId = case nodes[arg.to_u64()] of
+        .DTyParam { .. } -> f_ref
+        _ ->
+          let xn = ctx_fresh_name(mut ctx, "x")
+          let an = ctx_fresh_name(mut ctx, "acc")
+          let xtid = arena.intern_text(xn)?
+          let atid = arena.intern_text(an)?
+          let xref = arena.expr_local_var(xn, span)?
+          let aref = arena.expr_local_var(an, span)?
+          let body = synth_foldr_dt(nodes, arg, checked, mut strs, deps, inst, f_ref, aref, xref, span, mut ctx, mut arena)?
+          arena.expr_abs(xtid, arena.expr_abs(atid, body, false, span)?, false, span)?
+      let c1 = arena.expr_app(foldr_fn, dict_e, .AppDict, span)?
+      let c2 = arena.expr_app(c1, step_fn, .AppNormal, span)?
+      let c3 = arena.expr_app(c2, acc_e, .AppNormal, span)?
+      arena.expr_app(c3, val_e, .AppNormal, span)?
+
+--- Collect `foldMap` expressions (left-to-right!) for one normalized `DeriveType` field!
+def collect_foldmap_dt_parts(
+  nodes : Vec DeriveType,
+  dt_id : u32,
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  dm_ref : ElabExprId,
+  f_ref : ElabExprId,
+  val_e : ElabExprId,
+  span : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  mut parts : Vec ElabExprId
+) fails InternalError =
+  case nodes[dt_id.to_u64()] of
+    .DTyOther | .DTyArrow { .. } -> ()
+    .DTyParam { .. } ->
+      parts.push(arena.expr_app(f_ref, val_e, .AppNormal, span)?)
+    .DTyRecord { fields } ->
+      let i : u64 = 0
+      while i < fields.len()
+        if not is_dt_other(nodes, fields[i].1) then
+          let acc_field = arena.expr_accessor_utf8(val_e, fields[i].0, span)?
+          collect_foldmap_dt_parts(nodes, fields[i].1, checked, mut strs, deps, inst, dm_ref, f_ref, acc_field, span, mut ctx, mut arena, mut parts)?
+        i += 1
+    .DTyApp { is_self, is_array, arg, ev_idx, .. } ->
+      let fold_mod = if inst.class_module.is_empty() then "Data.Foldable" else inst.class_module.clone()
+      let fm_fn = make_mod_or_local_var(fold_mod, "foldMap", span, mut ctx, mut arena)?
+      let dict_e = resolve_nested_derive_dict(checked, mut strs, deps, inst, is_self, is_array, ev_idx, fold_mod, "foldableArray", span, mut ctx, mut arena)?
+      let step_fn : ElabExprId = case nodes[arg.to_u64()] of
+        .DTyParam { .. } -> f_ref
+        _ ->
+          let xn = ctx_fresh_name(mut ctx, "x")
+          let xtid = arena.intern_text(xn)?
+          let xref = arena.expr_local_var(xn, span)?
+          let inner_parts : Vec ElabExprId = Vec.new()
+          collect_foldmap_dt_parts(nodes, arg, checked, mut strs, deps, inst, dm_ref, f_ref, xref, span, mut ctx, mut arena, mut inner_parts)?
+          let combined = combine_foldmap_parts(inner_parts.view_of(), dm_ref, span, mut ctx, mut arena)?
+          arena.expr_abs(xtid, combined, false, span)?
+      let c1 = arena.expr_app(fm_fn, dict_e, .AppDict, span)?
+      let c2 = arena.expr_app(c1, dm_ref, .AppDict, span)?
+      let c3 = arena.expr_app(c2, step_fn, .AppNormal, span)?
+      parts.push(arena.expr_app(c3, val_e, .AppNormal, span)?)
+
+def combine_foldmap_parts(
+  parts : [ElabExprId],
+  dm_ref : ElabExprId,
+  span : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena
+) -> ElabExprId
+  fails InternalError =
+  if parts.len == 0 then
+    let mempty_fn = make_mod_or_local_var("Data.Monoid", "mempty", span, mut ctx, mut arena)?
+    return arena.expr_app(mempty_fn, dm_ref, .AppDict, span)?
+  if parts.len == 1 then return parts[0]
+  let append_fn = make_mod_or_local_var("Data.Semigroup", "append", span, mut ctx, mut arena)?
+  let sg_tid = arena.intern_text("Semigroup0")?
+  let sg_dict = arena.expr_dict_proj(dm_ref, sg_tid, true, span)?
+  let cur = parts[0]
+  let i : u64 = 1
+  while i < parts.len
+    let a1 = arena.expr_app(append_fn, sg_dict, .AppDict, span)?
+    let a2 = arena.expr_app(a1, cur, .AppNormal, span)?
+    cur = arena.expr_app(a2, parts[i], .AppNormal, span)?
+    i += 1
+  cur
+
+--- Synthesize `traverse` expression for one normalized `DeriveType` field!
+def synth_traverse_dt(
+  nodes : Vec DeriveType,
+  dt_id : u32,
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  da_ref : ElabExprId,
+  f_ref : ElabExprId,
+  val_e : ElabExprId,
+  span : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena
+) -> ElabExprId
+  fails InternalError =
+  case nodes[dt_id.to_u64()] of
+    .DTyOther | .DTyArrow { .. } ->
+      let pure_fn = make_mod_or_local_var("Control.Applicative", "pure", span, mut ctx, mut arena)?
+      let p1 = arena.expr_app(pure_fn, da_ref, .AppDict, span)?
+      arena.expr_app(p1, val_e, .AppNormal, span)?
+    .DTyParam { .. } ->
+      arena.expr_app(f_ref, val_e, .AppNormal, span)?
+    .DTyRecord { fields } ->
+      let active_indices : Vec u64 = Vec.new()
+      let i : u64 = 0
+      while i < fields.len()
+        if not is_dt_other(nodes, fields[i].1) then active_indices.push(i)
+        i += 1
+      if active_indices.is_empty() then
+        let pure_fn = make_mod_or_local_var("Control.Applicative", "pure", span, mut ctx, mut arena)?
+        let p1 = arena.expr_app(pure_fn, da_ref, .AppDict, span)?
+        return arena.expr_app(p1, val_e, .AppNormal, span)?
+      let bind_names : Vec str = Vec.with_capacity(active_indices.len())
+      let ai : u64 = 0
+      while ai < active_indices.len()
+        bind_names.push(ctx_fresh_name(mut ctx, "rf"))
+        ai += 1
+      let out_props : Vec ElabFieldEntry = Vec.with_capacity(fields.len())
+      let fi : u64 = 0
+      let acur : u64 = 0
+      while fi < fields.len()
+        if acur < active_indices.len() and active_indices[acur] == fi then
+          out_props.push(arena.field_utf8(fields[fi].0, arena.expr_local_var(bind_names[acur], span)?)?)
+          acur += 1
+        else
+          let acc_f = arena.expr_accessor_utf8(val_e, fields[fi].0, span)?
+          out_props.push(arena.field_utf8(fields[fi].0, acc_f)?)
+        fi += 1
+      let rec_fn = arena.expr_object(out_props.view_of(), span)?
+      let bk = bind_names.len()
+      while bk > 0
+        bk -= 1
+        rec_fn = arena.expr_abs(arena.intern_text(bind_names[bk])?, rec_fn, false, span)?
+      let apply_tid = arena.intern_text("Apply0")?
+      let func_tid = arena.intern_text("Functor0")?
+      let apply_dict = arena.expr_dict_proj(da_ref, apply_tid, true, span)?
+      let func_dict = arena.expr_dict_proj(apply_dict, func_tid, true, span)?
+      let map_fn = make_mod_or_local_var("Data.Functor", "map", span, mut ctx, mut arena)?
+      let apply_fn = make_mod_or_local_var("Control.Apply", "apply", span, mut ctx, mut arena)?
+      let first_idx = active_indices[0]
+      let first_acc = arena.expr_accessor_utf8(val_e, fields[first_idx].0, span)?
+      let first_tr = synth_traverse_dt(nodes, fields[first_idx].1, checked, mut strs, deps, inst, da_ref, f_ref, first_acc, span, mut ctx, mut arena)?
+      let m1 = arena.expr_app(map_fn, func_dict, .AppDict, span)?
+      let m2 = arena.expr_app(m1, rec_fn, .AppNormal, span)?
+      let cur = arena.expr_app(m2, first_tr, .AppNormal, span)?
+      let aj : u64 = 1
+      while aj < active_indices.len()
+        let idx_j = active_indices[aj]
+        let acc_j = arena.expr_accessor_utf8(val_e, fields[idx_j].0, span)?
+        let tr_j = synth_traverse_dt(nodes, fields[idx_j].1, checked, mut strs, deps, inst, da_ref, f_ref, acc_j, span, mut ctx, mut arena)?
+        let ap1 = arena.expr_app(apply_fn, apply_dict, .AppDict, span)?
+        let ap2 = arena.expr_app(ap1, cur, .AppNormal, span)?
+        cur = arena.expr_app(ap2, tr_j, .AppNormal, span)?
+        aj += 1
+      cur
+    .DTyApp { is_self, is_array, arg, ev_idx, .. } ->
+      let trav_mod = if inst.class_module.is_empty() then "Data.Traversable" else inst.class_module.clone()
+      let tr_fn = make_mod_or_local_var(trav_mod, "traverse", span, mut ctx, mut arena)?
+      let dict_e = resolve_nested_derive_dict(checked, mut strs, deps, inst, is_self, is_array, ev_idx, trav_mod, "traversableArray", span, mut ctx, mut arena)?
+      let step_fn : ElabExprId = case nodes[arg.to_u64()] of
+        .DTyParam { .. } -> f_ref
+        _ ->
+          let xn = ctx_fresh_name(mut ctx, "x")
+          let xtid = arena.intern_text(xn)?
+          let xref = arena.expr_local_var(xn, span)?
+          let body = synth_traverse_dt(nodes, arg, checked, mut strs, deps, inst, da_ref, f_ref, xref, span, mut ctx, mut arena)?
+          arena.expr_abs(xtid, body, false, span)?
+      let c1 = arena.expr_app(tr_fn, dict_e, .AppDict, span)?
+      let c2 = arena.expr_app(c1, da_ref, .AppDict, span)?
+      let c3 = arena.expr_app(c2, step_fn, .AppNormal, span)?
+      arena.expr_app(c3, val_e, .AppNormal, span)?
 
 --- Lower a derived typeclass instance declaration (`inst.is_derive == true`) into an `ElabExprId`!
 pub def lower_derived_instance(
@@ -539,13 +1066,29 @@ pub def lower_derived_instance(
 
   -- 5. `derive instance Functor`
   if inst.class_name == "Functor" and not td.param_syms.is_empty() then
-    let param_sym = td.param_syms[td.param_syms.len() - 1]
+    let param_syms : [SymId; 1] = [td.param_syms[td.param_syms.len() - 1]]
+    let dt_nodes : Vec DeriveType = Vec.new()
+    let ctor_dts : Vec (Vec u32) = Vec.with_capacity(td.ctors.len())
+    let ev_cursor : u64 = 0
+    let ci0 : u64 = 0
+    while ci0 < td.ctors.len()
+      let f_dts : Vec u32 = Vec.with_capacity(td.ctors[ci0].field_types.len())
+      let fi0 : u64 = 0
+      while fi0 < td.ctors[ci0].field_types.len()
+        let syn_env : Vec SynEnvEntry = Vec.new()
+        let sh : Vec SymId = Vec.new()
+        let dt_id = lower_derive_type(resolved, syms, strs, td.ctors[ci0].field_types[fi0], param_syms, td.type_name, mut syn_env, 0, mut sh, mut dt_nodes, 0u32)
+        assign_derive_ev_preorder(mut dt_nodes, dt_id, mut ev_cursor)
+        f_dts.push(dt_id)
+        fi0 += 1
+      ctor_dts.push(move f_dts)
+      ci0 += 1
+
     let f_tid = arena.intern_text("f")?
     let m_tid = arena.intern_text("m")?
     let f_ref = arena.expr_local_var("f", sp)?
     let m_ref = arena.expr_local_var("m", sp)?
     let alts : Vec ElabCaseAlt = Vec.with_capacity(td.ctors.len())
-    let ev_cursor : u64 = 0
     let ci : u64 = 0
     while ci < td.ctors.len()
       let c = td.ctors[ci]
@@ -562,8 +1105,8 @@ pub def lower_derived_instance(
       let fi2 : u64 = 0
       while fi2 < c.arity.to_u64()
         let vr = arena.expr_local_var(vnames[fi2], sp)?
-        let mv = if fi2 < c.field_types.len() then
-          synth_functor_field_map(resolved, checked, syms, mut strs, deps, inst, c.field_types[fi2], vr, f_ref, param_sym, td.type_name, mut ev_cursor, sp, mut ctx, mut arena, 0u32)?
+        let mv = if fi2 < ctor_dts[ci].len() then
+          synth_functor_dt_map(dt_nodes, ctor_dts[ci][fi2], checked, mut strs, deps, inst, vr, [f_ref], sp, mut ctx, mut arena)?
         else
           vr
         rhs_e = arena.expr_app(rhs_e, mv, .AppNormal, sp)?
@@ -574,6 +1117,279 @@ pub def lower_derived_instance(
     let map_fn = arena.expr_abs(f_tid, arena.expr_abs(m_tid, case_e, false, sp)?, false, sp)?
     let fields : [ElabFieldEntry; 1] = [arena.field_utf8("map", map_fn)?]
     return arena.expr_dict_ctor(cls_mod_tid, cls_name_tid, dparam_tids.view_of(), fields, sp)?
+
+  -- 5b. `derive instance Bifunctor`
+  if inst.class_name == "Bifunctor" and td.param_syms.len() >= 2 then
+    let np = td.param_syms.len()
+    let param_syms : [SymId; 2] = [td.param_syms[np - 2], td.param_syms[np - 1]]
+    let dt_nodes : Vec DeriveType = Vec.new()
+    let ctor_dts : Vec (Vec u32) = Vec.with_capacity(td.ctors.len())
+    let ev_cursor : u64 = 0
+    let ci0 : u64 = 0
+    while ci0 < td.ctors.len()
+      let f_dts : Vec u32 = Vec.with_capacity(td.ctors[ci0].field_types.len())
+      let fi0 : u64 = 0
+      while fi0 < td.ctors[ci0].field_types.len()
+        let syn_env : Vec SynEnvEntry = Vec.new()
+        let sh : Vec SymId = Vec.new()
+        let dt_id = lower_derive_type(resolved, syms, strs, td.ctors[ci0].field_types[fi0], param_syms, td.type_name, mut syn_env, 0, mut sh, mut dt_nodes, 0u32)
+        assign_derive_ev_preorder(mut dt_nodes, dt_id, mut ev_cursor)
+        f_dts.push(dt_id)
+        fi0 += 1
+      ctor_dts.push(move f_dts)
+      ci0 += 1
+
+    let f_tid = arena.intern_text("f")?
+    let g_tid = arena.intern_text("g")?
+    let m_tid = arena.intern_text("m")?
+    let f_ref = arena.expr_local_var("f", sp)?
+    let g_ref = arena.expr_local_var("g", sp)?
+    let m_ref = arena.expr_local_var("m", sp)?
+    let alts : Vec ElabCaseAlt = Vec.with_capacity(td.ctors.len())
+    let ci : u64 = 0
+    while ci < td.ctors.len()
+      let c = td.ctors[ci]
+      let subs : Vec ElabBinderId = Vec.with_capacity(c.arity.to_u64())
+      let vnames : Vec str = Vec.with_capacity(c.arity.to_u64())
+      let fi : u32 = 0u32
+      while fi < c.arity
+        let vn = "v${fi}"
+        subs.push(arena.binder_var(arena.intern_text(vn)?, sp)?)
+        vnames.push(move vn)
+        fi += 1u32
+      let cb = make_ctor_binder(ctx.current_mod, td.type_name, c.name, ci.to_u32(), c.arity, c.is_newtype, c.is_product, subs.view_of(), sp, mut ctx, mut arena)?
+      let rhs_e = make_ctor_expr(ctx.current_mod, c.name, c.arity, c.is_newtype, c.is_product, sp, mut ctx, mut arena)?
+      let fi2 : u64 = 0
+      while fi2 < c.arity.to_u64()
+        let vr = arena.expr_local_var(vnames[fi2], sp)?
+        let mv = if fi2 < ctor_dts[ci].len() then
+          synth_functor_dt_map(dt_nodes, ctor_dts[ci][fi2], checked, mut strs, deps, inst, vr, [f_ref, g_ref], sp, mut ctx, mut arena)?
+        else
+          vr
+        rhs_e = arena.expr_app(rhs_e, mv, .AppNormal, sp)?
+        fi2 += 1
+      alts.push(arena.alt_unguarded([cb], rhs_e, sp)?)
+      ci += 1
+    let case_e = arena.expr_case([m_ref], alts.view_of(), false, sp)?
+    let bimap_fn = arena.expr_abs(f_tid, arena.expr_abs(g_tid, arena.expr_abs(m_tid, case_e, false, sp)?, false, sp)?, false, sp)?
+    let fields : [ElabFieldEntry; 1] = [arena.field_utf8("bimap", bimap_fn)?]
+    return arena.expr_dict_ctor(cls_mod_tid, cls_name_tid, dparam_tids.view_of(), fields, sp)?
+
+  -- 5c. `derive instance Foldable` (`foldl`, `foldr`, `foldMap`)
+  if inst.class_name == "Foldable" and not td.param_syms.is_empty() then
+    let param_syms : [SymId; 1] = [td.param_syms[td.param_syms.len() - 1]]
+    let dt_nodes : Vec DeriveType = Vec.new()
+    let ctor_dts : Vec (Vec u32) = Vec.with_capacity(td.ctors.len())
+    let ev_cursor : u64 = 0
+    let ci0 : u64 = 0
+    while ci0 < td.ctors.len()
+      let f_dts : Vec u32 = Vec.with_capacity(td.ctors[ci0].field_types.len())
+      let fi0 : u64 = 0
+      while fi0 < td.ctors[ci0].field_types.len()
+        let syn_env : Vec SynEnvEntry = Vec.new()
+        let sh : Vec SymId = Vec.new()
+        let dt_id = lower_derive_type(resolved, syms, strs, td.ctors[ci0].field_types[fi0], param_syms, td.type_name, mut syn_env, 0, mut sh, mut dt_nodes, 0u32)
+        assign_derive_ev_preorder(mut dt_nodes, dt_id, mut ev_cursor)
+        f_dts.push(dt_id)
+        fi0 += 1
+      ctor_dts.push(move f_dts)
+      ci0 += 1
+
+    let f_tid = arena.intern_text("f")?
+    let z_tid = arena.intern_text("z")?
+    let m_tid = arena.intern_text("m")?
+    let dm_tid = arena.intern_text("dictMonoid")?
+    let f_ref = arena.expr_local_var("f", sp)?
+    let z_ref = arena.expr_local_var("z", sp)?
+    let m_ref = arena.expr_local_var("m", sp)?
+    let dm_ref = arena.expr_local_var("dictMonoid", sp)?
+
+    let foldl_alts : Vec ElabCaseAlt = Vec.with_capacity(td.ctors.len())
+    let foldr_alts : Vec ElabCaseAlt = Vec.with_capacity(td.ctors.len())
+    let foldmap_alts : Vec ElabCaseAlt = Vec.with_capacity(td.ctors.len())
+
+    let ci : u64 = 0
+    while ci < td.ctors.len()
+      let c = td.ctors[ci]
+      let subs_l : Vec ElabBinderId = Vec.with_capacity(c.arity.to_u64())
+      let subs_r : Vec ElabBinderId = Vec.with_capacity(c.arity.to_u64())
+      let subs_m : Vec ElabBinderId = Vec.with_capacity(c.arity.to_u64())
+      let vnames : Vec str = Vec.with_capacity(c.arity.to_u64())
+      let fi : u32 = 0u32
+      while fi < c.arity
+        let vn = "v${fi}"
+        let vt = arena.intern_text(vn)?
+        subs_l.push(arena.binder_var(vt, sp)?)
+        subs_r.push(arena.binder_var(vt, sp)?)
+        subs_m.push(arena.binder_var(vt, sp)?)
+        vnames.push(move vn)
+        fi += 1u32
+      let cb_l = make_ctor_binder(ctx.current_mod, td.type_name, c.name, ci.to_u32(), c.arity, c.is_newtype, c.is_product, subs_l.view_of(), sp, mut ctx, mut arena)?
+      let cb_r = make_ctor_binder(ctx.current_mod, td.type_name, c.name, ci.to_u32(), c.arity, c.is_newtype, c.is_product, subs_r.view_of(), sp, mut ctx, mut arena)?
+      let cb_m = make_ctor_binder(ctx.current_mod, td.type_name, c.name, ci.to_u32(), c.arity, c.is_newtype, c.is_product, subs_m.view_of(), sp, mut ctx, mut arena)?
+
+      -- `foldl`: left-to-right across constructor fields
+      let acc_l = z_ref
+      let fi_l : u64 = 0
+      while fi_l < c.arity.to_u64()
+        if fi_l < ctor_dts[ci].len() and not is_dt_other(dt_nodes, ctor_dts[ci][fi_l]) then
+          let vr = arena.expr_local_var(vnames[fi_l], sp)?
+          acc_l = synth_foldl_dt(dt_nodes, ctor_dts[ci][fi_l], checked, mut strs, deps, inst, f_ref, acc_l, vr, sp, mut ctx, mut arena)?
+        fi_l += 1
+      foldl_alts.push(arena.alt_unguarded([cb_l], acc_l, sp)?)
+
+      -- `foldr`: right-to-left across constructor fields
+      let acc_r = z_ref
+      let fi_r = c.arity.to_u64()
+      while fi_r > 0
+        fi_r -= 1
+        if fi_r < ctor_dts[ci].len() and not is_dt_other(dt_nodes, ctor_dts[ci][fi_r]) then
+          let vr = arena.expr_local_var(vnames[fi_r], sp)?
+          acc_r = synth_foldr_dt(dt_nodes, ctor_dts[ci][fi_r], checked, mut strs, deps, inst, f_ref, acc_r, vr, sp, mut ctx, mut arena)?
+      foldr_alts.push(arena.alt_unguarded([cb_r], acc_r, sp)?)
+
+      -- `foldMap`: left-to-right monoid append across constructor fields
+      let parts : Vec ElabExprId = Vec.new()
+      let fi_m : u64 = 0
+      while fi_m < c.arity.to_u64()
+        if fi_m < ctor_dts[ci].len() and not is_dt_other(dt_nodes, ctor_dts[ci][fi_m]) then
+          let vr = arena.expr_local_var(vnames[fi_m], sp)?
+          collect_foldmap_dt_parts(dt_nodes, ctor_dts[ci][fi_m], checked, mut strs, deps, inst, dm_ref, f_ref, vr, sp, mut ctx, mut arena, mut parts)?
+        fi_m += 1
+      let rhs_m = combine_foldmap_parts(parts.view_of(), dm_ref, sp, mut ctx, mut arena)?
+      foldmap_alts.push(arena.alt_unguarded([cb_m], rhs_m, sp)?)
+      ci += 1
+
+    let foldl_fn = arena.expr_abs(f_tid, arena.expr_abs(z_tid, arena.expr_abs(m_tid, arena.expr_case([m_ref], foldl_alts.view_of(), false, sp)?, false, sp)?, false, sp)?, false, sp)?
+    let foldr_fn = arena.expr_abs(f_tid, arena.expr_abs(z_tid, arena.expr_abs(m_tid, arena.expr_case([m_ref], foldr_alts.view_of(), false, sp)?, false, sp)?, false, sp)?, false, sp)?
+    let foldmap_fn = arena.expr_abs(dm_tid, arena.expr_abs(f_tid, arena.expr_abs(m_tid, arena.expr_case([m_ref], foldmap_alts.view_of(), false, sp)?, false, sp)?, false, sp)?, false, sp)?
+    let fields : [ElabFieldEntry; 3] = [
+      arena.field_utf8("foldr", foldr_fn)?,
+      arena.field_utf8("foldl", foldl_fn)?,
+      arena.field_utf8("foldMap", foldmap_fn)?
+    ]
+    return arena.expr_dict_ctor(cls_mod_tid, cls_name_tid, dparam_tids.view_of(), fields, sp)?
+
+  -- 5d. `derive instance Traversable` (`traverse`, `sequence`, + superclasses `Functor0`, `Foldable1`)
+  if inst.class_name == "Traversable" and not td.param_syms.is_empty() then
+    let param_syms : [SymId; 1] = [td.param_syms[td.param_syms.len() - 1]]
+    let dt_nodes : Vec DeriveType = Vec.new()
+    let ctor_dts : Vec (Vec u32) = Vec.with_capacity(td.ctors.len())
+    let ev_cursor : u64 = 0
+    let ci0 : u64 = 0
+    while ci0 < td.ctors.len()
+      let f_dts : Vec u32 = Vec.with_capacity(td.ctors[ci0].field_types.len())
+      let fi0 : u64 = 0
+      while fi0 < td.ctors[ci0].field_types.len()
+        let syn_env : Vec SynEnvEntry = Vec.new()
+        let sh : Vec SymId = Vec.new()
+        let dt_id = lower_derive_type(resolved, syms, strs, td.ctors[ci0].field_types[fi0], param_syms, td.type_name, mut syn_env, 0, mut sh, mut dt_nodes, 0u32)
+        assign_derive_ev_preorder(mut dt_nodes, dt_id, mut ev_cursor)
+        f_dts.push(dt_id)
+        fi0 += 1
+      ctor_dts.push(move f_dts)
+      ci0 += 1
+
+    let da_tid = arena.intern_text("dictApplicative")?
+    let f_tid = arena.intern_text("f")?
+    let m_tid = arena.intern_text("m")?
+    let da_ref = arena.expr_local_var("dictApplicative", sp)?
+    let f_ref = arena.expr_local_var("f", sp)?
+    let m_ref = arena.expr_local_var("m", sp)?
+    let apply_tid = arena.intern_text("Apply0")?
+    let func_tid = arena.intern_text("Functor0")?
+    let apply_dict = arena.expr_dict_proj(da_ref, apply_tid, true, sp)?
+    let func_dict = arena.expr_dict_proj(apply_dict, func_tid, true, sp)?
+    let pure_fn = make_mod_or_local_var("Control.Applicative", "pure", sp, mut ctx, mut arena)?
+    let map_fn = make_mod_or_local_var("Data.Functor", "map", sp, mut ctx, mut arena)?
+    let apply_fn = make_mod_or_local_var("Control.Apply", "apply", sp, mut ctx, mut arena)?
+
+    let alts : Vec ElabCaseAlt = Vec.with_capacity(td.ctors.len())
+    let ci : u64 = 0
+    while ci < td.ctors.len()
+      let c = td.ctors[ci]
+      let subs : Vec ElabBinderId = Vec.with_capacity(c.arity.to_u64())
+      let vnames : Vec str = Vec.with_capacity(c.arity.to_u64())
+      let active_fields : Vec u64 = Vec.new()
+      let fi : u32 = 0u32
+      while fi < c.arity
+        let vn = "v${fi}"
+        subs.push(arena.binder_var(arena.intern_text(vn)?, sp)?)
+        vnames.push(move vn)
+        if fi.to_u64() < ctor_dts[ci].len() and not is_dt_other(dt_nodes, ctor_dts[ci][fi.to_u64()]) then
+          active_fields.push(fi.to_u64())
+        fi += 1u32
+      let cb = make_ctor_binder(ctx.current_mod, td.type_name, c.name, ci.to_u32(), c.arity, c.is_newtype, c.is_product, subs.view_of(), sp, mut ctx, mut arena)?
+      let rhs_e : ElabExprId = if active_fields.is_empty() then
+        let ctor_val = make_ctor_expr(ctx.current_mod, c.name, c.arity, c.is_newtype, c.is_product, sp, mut ctx, mut arena)?
+        let fi2 : u64 = 0
+        while fi2 < c.arity.to_u64()
+          ctor_val = arena.expr_app(ctor_val, arena.expr_local_var(vnames[fi2], sp)?, .AppNormal, sp)?
+          fi2 += 1
+        let p1 = arena.expr_app(pure_fn, da_ref, .AppDict, sp)?
+        arena.expr_app(p1, ctor_val, .AppNormal, sp)?
+      else
+        let bnames : Vec str = Vec.with_capacity(active_fields.len())
+        let ai : u64 = 0
+        while ai < active_fields.len()
+          bnames.push(ctx_fresh_name(mut ctx, "tv"))
+          ai += 1
+        let ctor_app = make_ctor_expr(ctx.current_mod, c.name, c.arity, c.is_newtype, c.is_product, sp, mut ctx, mut arena)?
+        let fi2 : u64 = 0
+        let acur : u64 = 0
+        while fi2 < c.arity.to_u64()
+          if acur < active_fields.len() and active_fields[acur] == fi2 then
+            ctor_app = arena.expr_app(ctor_app, arena.expr_local_var(bnames[acur], sp)?, .AppNormal, sp)?
+            acur += 1
+          else
+            ctor_app = arena.expr_app(ctor_app, arena.expr_local_var(vnames[fi2], sp)?, .AppNormal, sp)?
+          fi2 += 1
+        let ctor_fn = ctor_app
+        let bk = bnames.len()
+        while bk > 0
+          bk -= 1
+          ctor_fn = arena.expr_abs(arena.intern_text(bnames[bk])?, ctor_fn, false, sp)?
+        let first_f = active_fields[0]
+        let first_tr = synth_traverse_dt(dt_nodes, ctor_dts[ci][first_f], checked, mut strs, deps, inst, da_ref, f_ref, arena.expr_local_var(vnames[first_f], sp)?, sp, mut ctx, mut arena)?
+        let m1 = arena.expr_app(map_fn, func_dict, .AppDict, sp)?
+        let m2 = arena.expr_app(m1, ctor_fn, .AppNormal, sp)?
+        let cur = arena.expr_app(m2, first_tr, .AppNormal, sp)?
+        let aj : u64 = 1
+        while aj < active_fields.len()
+          let fj = active_fields[aj]
+          let tr_j = synth_traverse_dt(dt_nodes, ctor_dts[ci][fj], checked, mut strs, deps, inst, da_ref, f_ref, arena.expr_local_var(vnames[fj], sp)?, sp, mut ctx, mut arena)?
+          let ap1 = arena.expr_app(apply_fn, apply_dict, .AppDict, sp)?
+          let ap2 = arena.expr_app(ap1, cur, .AppNormal, sp)?
+          cur = arena.expr_app(ap2, tr_j, .AppNormal, sp)?
+          aj += 1
+        cur
+      alts.push(arena.alt_unguarded([cb], rhs_e, sp)?)
+      ci += 1
+
+    let traverse_fn = arena.expr_abs(da_tid, arena.expr_abs(f_tid, arena.expr_abs(m_tid, arena.expr_case([m_ref], alts.view_of(), false, sp)?, false, sp)?, false, sp)?, false, sp)?
+    let seq_da_tid = arena.intern_text("dictApplicative")?
+    let seq_da_ref = arena.expr_local_var("dictApplicative", sp)?
+    let id_x_tid = arena.intern_text("x")?
+    let id_fn = arena.expr_abs(id_x_tid, arena.expr_local_var("x", sp)?, false, sp)?
+    let trav_mod = if inst.class_module.is_empty() then "Data.Traversable" else inst.class_module.clone()
+    let tr_var = make_mod_or_local_var(trav_mod, "traverse", sp, mut ctx, mut arena)?
+    let self_dict = make_self_inst_dict_expr(inst, sp, mut arena)?
+    let seq_body = arena.expr_app(arena.expr_app(arena.expr_app(tr_var, self_dict, .AppDict, sp)?, seq_da_ref, .AppDict, sp)?, id_fn, .AppNormal, sp)?
+    let sequence_fn = arena.expr_abs(seq_da_tid, seq_body, false, sp)?
+
+    let fields : Vec ElabFieldEntry = Vec.with_capacity(2 + inst.super_evidence.len())
+    fields.push(arena.field_utf8("traverse", traverse_fn)?)
+    fields.push(arena.field_utf8("sequence", sequence_fn)?)
+    let sc_names = ctx_find_class_super_names(ctx, inst.class_module, inst.class_name)
+    let unused_tid = arena.intern_text(r"$__unused")?
+    let si : u64 = 0
+    while si < inst.super_evidence.len()
+      let sup_e = lower_promoted_evidence(inst.super_evidence[si], sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
+      let thunk_e = arena.expr_abs(unused_tid, sup_e, false, sp)?
+      let sc_label = if si < sc_names.len() then "${sc_names[si]}${si}" else "Super${si}"
+      fields.push(arena.field_utf8(sc_label, thunk_e)?)
+      si += 1
+    return arena.expr_dict_ctor(cls_mod_tid, cls_name_tid, dparam_tids.view_of(), fields.view_of(), sp)?
 
   -- 6. `derive instance Generic` (`from` and `to` using `Data.Generic.Rep`)
   if inst.class_name == "Generic" then
