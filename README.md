@@ -5,16 +5,20 @@ A clean-room, ultra-fast, low-memory, single-binary **PureScript `0.15.17`** com
 - **PureScript compatibility** — All 825 official tests passed in dev. All 367 passing programs also compiled and ran in release and tier 2. The four Spago workspaces passed all 16 build configurations, and Node loaded all 1,030 Spago modules in each of the three compiler modes.
 - **Spago `1.0.6` drop-in**: implements PureScript `0.15.17` CLI & JSON diagnostic stream semantics (`--version`, `compile`, `graph`, `--codegen corefn,docs,js,sourcemaps`, `--json-errors`, `--strict`, `+RTS ... -RTS` compatibility, `pursArgs` forwarding).
 - **Native Tier-1 & Tier-2 cross-module JS optimizer**: eliminates the separate Node.js/V8 `purs-backend-es` pass with an in-compiler Typed Core IR (`bpurs_core`), per-pass structural IR verifier (`--verify-ir`), Canonical JS ABI preservation by default, and opt-in `--fast-and-loose --abi=tagged-int|tagged-str` and `--tier2` passes.
-- **Standalone native toolchain** — The smallest stripped build weighs **4.21 MiB** (`--opt z --lto full`). All four builds link only `/usr/lib/libSystem.B.dylib` on macOS and include `bundle`, `daemon`, `ide`, `docs`, `hierarchy` and `repl`.
+- **Standalone native toolchain** — The smallest stripped build weighs **4.35 MiB** (`--opt z --lto full`). All four builds link only `/usr/lib/libSystem.B.dylib` on macOS and include `bundle`, `daemon`, `ide`, `docs`, `hierarchy` and `repl`.
 - **Compiler-owned incremental cache**: sectioned `.psmi` interfaces with 6-fingerprint invalidation, cross-module Stage-B optimization early cutoff, partial-success manifest commits, stock `cache-db.json` takeover invalidation, and a persistent warm-cache build daemon.
 
 ---
 
-## Verification at `9c14e11`
+## Verification at `eb19249`
 
-Apple M4 Pro (14 cores, 24 GiB RAM), macOS 27.0.1 arm64, Node v26.15.1 (V8) and Bun 1.4.5 (JSC). The stripped `--opt 3` build of `9c14e11` is 6.21 MiB (6,511,136 B). The suites ran sequentially on a shared host. Background activity can affect timings. The toolchain uses Blood `0.0.22`, stock `purs 0.15.17`, Spago `1.0.6` and `purs-backend-es 1.4.3` (`5e764325`).
+Apple M4 Pro (14 cores, 24 GiB RAM), macOS 27.0.1 arm64, Node v26.15.1 (V8) and Bun 1.4.5 (JSC). The stripped `--opt 3` build of `eb19249` is 6.40 MiB (6,708,752 B). Built with Blood `0.0.22` (`609f4152`) and blood-ml `0.0.11` (`08c74f5c`).
 
-- **Core checks** — `./scripts/test_all.sh` passed **288/288** Blood tests, **15/15** differential oracles including the corpus graph, **67/67** frontend and ABI checks, **76/76** Phase 3 checks, **14/14** incremental checks on Node and **7/7** Phase 7 tooling tests. A separate Bun run passed **14/14** incremental checks. ASan and UBSan passed all 288 tests, and TSan passed the 111 tests of `bpurs_driver` and `bpurs_typecheck`.
+The environment check passed before the external blood-ml checkout advanced to `4f6648b` with the same binary digest. The comparison uses stock `purs 0.15.17`, Spago `1.0.6` and `purs-backend-es 1.4.3` (`5e764325`).
+
+The suites ran sequentially on a shared host. We checked load before each group, but unrelated jobs resumed during testing. Treat small timing differences with caution.
+
+- **Core checks** — `./scripts/test_all.sh` passed **318/318** Blood tests, **15/15** differential oracles including the corpus graph, **67/67** frontend and ABI checks, **76/76** Phase 3 checks, **14/14** incremental checks on Node and **7/7** Phase 7 tooling tests. A separate Bun run passed **14/14** incremental checks. ASan and UBSan passed all 318 tests, and TSan passed the 127 tests of `bpurs_driver` and `bpurs_typecheck`.
 - **Hardening** — `check_hardening.mjs` passed diagnostics, 20 differential programs across ten bpurs builds on Node and Bun, and long `do` blocks, `else if` and operator chains up to and past the nesting limit. With `--spago-self`, Node imported **1,030/1,030** modules in each of dev, release and tier 2 with zero skips or failures.
 - **Optimizer snapshots** — All four bpurs configurations passed **147/147** IR checks, **145/145** imports, **3/3** assertion suites, **2/2** expected traps and **131/131** exported-value comparisons on each engine.
 
@@ -24,68 +28,113 @@ Eight workers ran the suite with a cold build of 201 support modules included in
 
 | Compiler | Scope | Passed | Cold support | Total wall | Stock / total |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `bpurs --dev` | `all` | 825/825 | 38 ms | 7,491 ms | 3.86× |
-| `bpurs --release` | `passing` | 367/367 | 43 ms | 4,529 ms | — |
-| `bpurs --release --tier2` | `passing` | 367/367 | 47 ms | 4,567 ms | — |
+| `bpurs --dev` | `all` | 825/825 | 41 ms | 9,327 ms | 3.10× |
+| `bpurs --release` | `passing` | 367/367 | 41 ms | 4,904 ms | — |
+| `bpurs --release --tier2` | `passing` | 367/367 | 70 ms | 5,614 ms | — |
 | `purs 0.15.17` | `all` | 821/825 | 1,502 ms | 28,895 ms | 1.00× |
 
 ### [Spago 1.0.6 ecosystem](tests/ecosystem/REPORT.md)
 
-The four projects passed **16/16** builds, **24/24** Node and Bun runtime comparisons and **126/126** `spago test` assertions. Direct compiler columns show **wall ms / peak RSS MiB** for four-target builds. Release and tier 2 use `--verify-ir`. The Spago column shows `spago build` times. Totals sum wall times and use maximum RSS.
+Both compilers passed **126/126** assertions with identical stdout in `spago test`. The run took 383.23 ms with bpurs and 566.69 ms with stock purs.
+
+The four projects passed **16/16** builds and **24/24** Node and Bun runtime comparisons. Direct compiler columns show **wall ms / peak RSS MiB** for four-target builds. Release and tier 2 use `--verify-ir`. The Spago column shows `spago build` times. Totals sum wall times and use maximum RSS.
 
 | Project | Modules / LOC | Stock | Dev | Release | Tier 2 | Spago stock / bpurs (ms) | Dev speedup | Spago speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `codec-suite` | 265 / 30,106 | 2,576.86 / 328.66 | 80.50 / 45.69 | 87.70 / 56.52 | 93.62 / 59.55 | 2,854.91 / 284.30 | 32.01× | 10.04× |
-| `core-tests` | 355 / 45,776 | 5,867.42 / 681.77 | 130.24 / 67.48 | 163.91 / 93.75 | 163.06 / 90.42 | 6,183.85 / 328.58 | 45.05× | 18.82× |
-| `halogen-suite` | 590 / 55,238 | 4,041.71 / 449.89 | 188.53 / 64.69 | 193.99 / 84.19 | 207.54 / 85.63 | 4,334.23 / 392.50 | 21.44× | 11.04× |
-| `spago-self` | 1,030 / 135,547 | 14,897.85 / 1,437.34 | 364.42 / 146.41 | 426.88 / 179.95 | 456.90 / 176.66 | 15,727.39 / 648.04 | 40.88× | 24.27× |
-| **Total** | 2,240 / 266,667 | 27,383.84 / 1,437.34 | 763.69 / 146.41 | 872.48 / 179.95 | 921.12 / 176.66 | 29,100.38 / 1,653.42 | 35.86× | 17.60× |
+| `codec-suite` | 265 / 30,106 | 2,606.11 / 330.61 | 91.92 / 44.34 | 101.12 / 54.70 | 107.77 / 56.83 | 3,175.90 / 305.13 | 28.35× | 10.41× |
+| `core-tests` | 355 / 45,776 | 5,839.86 / 696.70 | 145.45 / 71.23 | 169.03 / 87.20 | 177.31 / 86.19 | 6,229.77 / 343.37 | 40.15× | 18.14× |
+| `halogen-suite` | 590 / 55,238 | 4,000.90 / 459.77 | 206.38 / 65.53 | 230.66 / 83.72 | 234.76 / 82.31 | 4,370.29 / 425.35 | 19.39× | 10.27× |
+| `spago-self` | 1,030 / 135,547 | 15,502.55 / 1,320.42 | 405.32 / 145.53 | 424.87 / 175.70 | 485.27 / 165.59 | 15,856.50 / 806.35 | 38.25× | 19.66× |
+| **Total** | 2,240 / 266,667 | 27,949.42 / 1,320.42 | 849.07 / 145.53 | 925.68 / 175.70 | 1,005.11 / 165.59 | 29,632.46 / 1,880.20 | 32.92× | 15.76× |
 
-On `spago-self`, dev takes **364.42 ms** (1,327.82 ms at `1cdcd2d`, 3.64× faster), release **426.88 ms** (1,120.53 ms, 2.62×) and tier 2 **456.90 ms** (1,144.66 ms, 2.51×). These are separate four-target runs on the same host, the earlier ones built with Blood 0.0.20.
+On `spago-self`, four-target builds took **405.32 ms** in dev, **424.87 ms** in release and **485.27 ms** in tier 2. The full `spago build` took **806.35 ms** with bpurs and **15,856.50 ms** with stock purs.
 
-All four projects passed `--strict --dev` with zero errors. Wall times were `codec-suite` 73.28 ms, `core-tests` 112.83 ms, `halogen-suite` 165.78 ms, `spago-self` 318.30 ms.
+All four projects passed `--strict --dev`.
+
+| Project | Modules | Wall | Peak RSS | Errors | Warnings |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `codec-suite` | 265 | 78.05 ms | 44.67 MiB | 0 | 14 |
+| `core-tests` | 355 | 127.92 ms | 66.97 MiB | 0 | 12 |
+| `halogen-suite` | 590 | 176.76 ms | 62.69 MiB | 0 | 15 |
+| `spago-self` | 1,030 | 326.45 ms | 139.73 MiB | 0 | 60 |
+
+The hardening suite also measured JavaScript builds and imported every emitted Spago module in Node. The build timings exclude imports.
+
+| Compiler flags | JS build | Peak RSS | CST.Range | Loaded | Skipped / failed | Regressions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--dev` | 306.265 ms | 109.34 MiB | 106,656 B | 1,030/1,030 | 0 / 0 | 7/7 |
+| `--release --verify-ir` | 369.658 ms | 160.89 MiB | 98,324 B | 1,030/1,030 | 0 / 0 | 7/7 |
+| `--release --tier2 --verify-ir` | 409.841 ms | 160.81 MiB | 98,324 B | 1,030/1,030 | 0 / 0 | 7/7 |
 
 ## Benchmarks
 
-### [360-module compile and daemon benchmarks](tests/bench/RESULTS.md)
+Compared with the measurements committed in `ff369bd` for `9c14e11`, warm `--release` time per RealAppBench iteration fell from 102.628 to 80.226 µs on V8 and from 107.804 to 86.586 µs on JSC. The minified release bundle grew from 23,352 to 23,758 bytes. The dev bundle grew from 62,650 to 84,866 bytes. On the 360-module corpus, a clean four-target build took 121.31 ms (previously 109.29 ms), while a daemon CLI no-op took 7.98 ms (previously 8.81 ms).
 
-The pinned corpus has 47,834 lines from package set `87.8.0`. Each scenario uses one warmup and three measured runs. The [stock baseline](tests/bench/baselines.json) uses `purs` alone for development builds and adds `purs-backend-es` for optimized builds, with `--int-tags` for tagged-int. Four-target builds emit CoreFn, docs, JS and source maps.
+### [Compile and daemon benchmarks](tests/bench/RESULTS.md)
+
+The pinned 360-module corpus has 47,834 lines from package set `87.8.0`. Each scenario uses one warmup and three measured runs. The [stock baseline](tests/bench/baselines.json) uses `purs` alone for development builds and adds `purs-backend-es` for optimized builds, with `--int-tags` for tagged-int. Four-target builds emit CoreFn, docs, JS and source maps.
 
 | Scenario | Stock ms | bpurs ms | Speedup | Stock / bpurs user s | Stock / bpurs RSS MiB | RSS ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Four-target clean | 7,750.45 | 109.29 | 70.92× | 19.12 / 0.36 | 757.69 / 72.45 | 10.46× |
-| Four-target no-op | 328.86 | 17.63 | 18.65× | 0.52 / 0.00 | 239.41 / 12.81 | 18.69× |
-| Four-target edit | 366.53 | 24.18 | 15.16× | 0.59 / 0.01 | 280.88 / 23.63 | 11.89× |
-| `--release` | 6,542.11 | 108.82 | 60.12× | 14.83 / 0.50 | 732.63 / 78.83 | 9.29× |
-| `--release --fast-and-loose --abi=tagged-int` | 6,796.70 | 109.55 | 62.04× | 15.20 / 0.51 | 732.63 / 78.41 | 9.34× |
-| `--release --fast-and-loose --abi=tagged-str` | 6,542.11 | 108.94 | 60.05× | 14.83 / 0.50 | 732.63 / 78.08 | 9.38× |
-| `--release --tier2` | 6,542.11 | 112.68 | 58.06× | 14.83 / 0.54 | 732.63 / 77.88 | 9.41× |
-| JS clean | 5,553.22 | 76.89 | 72.22× | 13.61 / 0.29 | 736.23 / 53.81 | 13.68× |
+| Four-target clean | 7,750.45 | 121.31 | 63.89× | 19.12 / 0.36 | 757.69 / 69.75 | 10.86× |
+| Four-target no-op | 328.86 | 19.62 | 16.76× | 0.52 / 0.01 | 239.41 / 11.92 | 20.08× |
+| Four-target edit | 366.53 | 26.95 | 13.60× | 0.59 / 0.01 | 280.88 / 22.41 | 12.53× |
+| CoreFn + backend-es | 6,542.11 | 1,575.00 | 4.15× | 14.83 / 2.81 | 732.63 / 460.38 | 1.59× |
+| CoreFn + backend-es (int tags) | 6,796.70 | 1,727.65 | 3.93× | 15.20 / 3.08 | 732.63 / 450.42 | 1.63× |
+| `--release` | 6,542.11 | 117.78 | 55.55× | 14.83 / 0.48 | 732.63 / 71.63 | 10.23× |
+| `--release --fast-and-loose --abi=tagged-int` | 6,796.70 | 114.32 | 59.45× | 15.20 / 0.48 | 732.63 / 72.86 | 10.06× |
+| `--release --fast-and-loose --abi=tagged-str` | 6,542.11 | 118.55 | 55.18× | 14.83 / 0.48 | 732.63 / 73.64 | 9.95× |
+| `--release --tier2` | 6,542.11 | 118.06 | 55.41× | 14.83 / 0.50 | 732.63 / 74.95 | 9.77× |
+| JS clean | 5,553.22 | 81.87 | 67.83× | 13.61 / 0.27 | 736.23 / 48.75 | 15.10× |
+| JS no-op | 312.88 | 21.14 | 14.80× | 0.55 / 0.01 | 313.30 / 11.55 | 27.13× |
+| JS edit | 318.43 | 25.13 | 12.67× | 0.57 / 0.01 | 319.56 / 21.39 | 14.94× |
 
-The daemon retained 360 interfaces. Timings include the loopback client process and `/usr/bin/time -l`.
+| Native JS flags | No-op ms | One-module edit ms |
+| --- | ---: | ---: |
+| `--release` | 19.09 | 25.85 |
+| `--release --fast-and-loose --abi=tagged-int` | 18.75 | 25.84 |
+| `--release --fast-and-loose --abi=tagged-str` | 19.05 | 25.69 |
+| `--release --tier2` | 18.21 | 25.78 |
 
-| Warm request | Stock fresh | bpurs fresh | Daemon | Stock / daemon | Fresh / daemon | Resident RSS | Target |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Four-target no-op | 328.86 ms | 17.63 ms | 8.81 ms | 37.33× | 2.00× | 81.75 MiB | <15 ms PASS |
-| Four-target edit | 366.53 ms | 24.18 ms | 16.14 ms | 22.71× | 1.50× | 81.75 MiB | <50 ms PASS |
-| JS no-op | 312.88 ms | 17.45 ms | 7.57 ms | 41.33× | 2.31× | 66.73 MiB | <15 ms PASS |
-| JS edit | 318.43 ms | 25.67 ms | 13.43 ms | 23.71× | 1.91× | 66.73 MiB | <50 ms PASS |
+### Spago clean and incremental builds
+
+These direct compiler runs use the same 1,030 files as the [ecosystem suite](tests/ecosystem/REPORT.md) through `--source-globs-file`. They omit `--verify-ir` and `--json-errors`. Each edit changes the build command’s help text in an isolated copy of `bin/src/Main.purs`. The ecosystem suite measures Spago itself and runs separate optimized builds with IR verification.
+
+| Spago sources, 1,030 modules | Clean ms | No-op ms | Edit ms | Clean RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| `--dev --codegen js` | 231.48 | 46.48 | 89.31 | 112.95 |
+| `--dev --codegen corefn,docs,js,sourcemaps` | 327.05 | 51.24 | 96.71 | 139.92 |
+| `--release --codegen js` | 296.22 | 48.56 | 101.87 | 155.42 |
+| `--release --codegen corefn,docs,js,sourcemaps` | 380.42 | 50.79 | 107.38 | 168.42 |
+| `--release --tier2 --codegen js` | 335.43 | 48.42 | 103.48 | 158.11 |
+| `--release --tier2 --codegen corefn,docs,js,sourcemaps` | 420.03 | 51.27 | 110.73 | 170.81 |
+
+### Persistent daemon
+
+Each row used a separate loopback server and a cold build. The medians cover five requests after one warmup per operation. Direct TCP measures connecting, sending the authenticated compile request and reading the reply in Node. Each no-op reported zero compilations and skipped every module. CLI timings include `/usr/bin/time -l` and a fresh `bpurs daemon compile` client. RSS covers the server after edits. Both 360-module configurations met the CLI goals of under 15 ms for a no-op and under 50 ms for an edit. On the larger four-target workspace the edit took 54.78 ms.
+
+| Modules | Targets | TCP no-op ms | CLI no-op ms | CLI edit ms | Server RSS MiB | Interfaces |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 360 | Four-target | 3.053 | 7.98 | 15.57 | 82.50 | 360 |
+| 360 | JS | 2.077 | 6.28 | 12.31 | 63.02 | 360 |
+| 1,030 | Four-target | 7.749 | 12.44 | 54.78 | 177.72 | 1,030 |
+| 1,030 | JS | 5.254 | 9.44 | 45.56 | 151.08 | 1,030 |
 
 ### [361-module real-app benchmark and 147 snapshots](tests/bench/BACKEND_ES_PARITY.md)
 
 The combined workload exercises checksums, Argonaut JSON, parsing, ordered collections and arrays. Short runs show median time across five runs of 200 iterations. Warm runs use 2,000 additional warmup iterations and five batches of 1,000. All modes matched stock output and checksums on both engines. Bundle sizes are for `RealAppBench`. The final column counts matching snapshot values on each engine.
 
-| Compiler | Build ms | V8 ms | JSC ms | Warm V8 µs/iter | Warm JSC µs/iter | Min / gzip KiB | Values per engine |
+| Compiler | Build ms | V8 ms | JSC ms | Warm V8 µs/iter | Warm JSC µs/iter | Min / gzip B | Values per engine |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Stock purs 0.15.17` | 5,345.2 | 25.46 | 25.52 | 122.954 | 122.712 | 37.9 / 9.4 | 131/131 |
-| `purs + purs-backend-es 1.4.3` | 6,920.1 | 21.34 | 25.33 | 103.321 | 126.110 | 23.0 / 6.8 | 128/131 |
-| `purs + purs-backend-es 1.4.3 --int-tags` | 6,907.1 | 20.33 | 24.77 | 98.803 | 126.391 | 21.5 / 6.6 | 128/131 |
-| `bpurs --dev` | 79.5 | 27.71 | 24.91 | 137.892 | 125.139 | 61.2 / 14.1 | 131/131 |
-| `bpurs --release` | 122.0 | 20.87 | 22.99 | 102.628 | 107.804 | 22.8 / 7.3 | 131/131 |
-| `bpurs --release --fast-and-loose --abi=tagged-int` | 121.7 | 19.97 | 25.20 | 100.253 | 104.941 | 24.3 / 7.5 | 131/131 |
-| `bpurs --release --tier2` | 119.8 | 20.94 | 21.68 | 103.823 | 102.149 | 22.8 / 7.3 | 131/131 |
+| `Stock purs 0.15.17` | 5,458.6 | 26.11 | 24.95 | 124.985 | 119.681 | 38,795 / 9,668 | 131/131 |
+| `purs + purs-backend-es 1.4.3` | 7,046.5 | 21.32 | 25.29 | 101.622 | 132.166 | 23,541 / 7,011 | 128/131 |
+| `purs + purs-backend-es 1.4.3 --int-tags` | 7,009.2 | 20.83 | 24.30 | 99.378 | 124.655 | 22,055 / 6,766 | 128/131 |
+| `bpurs --dev` | 89.3 | 25.82 | 25.70 | 124.408 | 119.249 | 84,866 / 18,766 | 131/131 |
+| `bpurs --release` | 140.2 | 16.86 | 20.68 | 80.226 | 86.586 | 23,758 / 7,628 | 131/131 |
+| `bpurs --release --fast-and-loose --abi=tagged-int` | 135.4 | 19.60 | 23.49 | 96.760 | 97.024 | 24,913 / 7,721 | 131/131 |
+| `bpurs --release --tier2` | 137.7 | 16.77 | 22.14 | 81.306 | 88.326 | 23,754 / 7,626 | 131/131 |
 
-Release compiled the application **56.7× faster** than the stock compiler plus backend-es. Its minified bundle was 23,352 B, against 23,541 B for backend-es. Warm time per iteration was 102.6 µs on V8 and 107.8 µs on JSC, compared with 103.3 µs and 126.1 µs for backend-es.
+All three optimized bpurs builds include `--verify-ir`. The stock compiler plus backend-es took **50.26×** as long to compile the application as `bpurs --release`.
 
 ### Profile-guided optimization
 
@@ -93,11 +142,11 @@ The PGO build trained on the same 360-module corpus. Each clean workload used on
 
 | Workload | Opt 3 wall / CPU | PGO wall / CPU | Wall change | Speedup | CPU change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `--dev --codegen js` | 77.59 ms / 0.29 s | 70.17 ms / 0.27 s | -9.56% | 1.11× | -6.90% |
-| `--codegen corefn,docs,js,sourcemaps` | 112.79 ms / 0.37 s | 103.19 ms / 0.34 s | -8.51% | 1.09× | -8.11% |
-| `--release --codegen js` | 105.67 ms / 0.50 s | 102.12 ms / 0.47 s | -3.36% | 1.03× | -6.00% |
+| `--dev --codegen js` | 87.01 ms / 0.30 s | 76.93 ms / 0.27 s | -11.58% | 1.13× | -10.00% |
+| `--codegen corefn,docs,js,sourcemaps` | 125.97 ms / 0.39 s | 114.26 ms / 0.35 s | -9.30% | 1.10× | -10.26% |
+| `--release --codegen js` | 117.93 ms / 0.49 s | 113.65 ms / 0.46 s | -3.63% | 1.04× | -6.12% |
 
-Blood discarded the profile of 29 functions as stale, mostly generated drop code (up to 3.4 million counts), and left 4,596 live functions unprofiled after merging the five fresh profiles. The PGO build completed.
+Blood reported 26 stale function profiles after merging five fresh training profiles with Xcode’s `llvm-profdata`. The largest were generated drop functions. The LLVM discard bound was 1,957,289 counts and 4,807 live functions were unprofiled. The build completed and the measurements use that binary.
 
 ### Native binary size and linkage
 
@@ -105,10 +154,10 @@ The stock `purs 0.15.17` executable is 141.83 MiB (148,715,584 B). On macOS arm6
 
 | Blood build flags | Stripped | Unstripped | Stock size / stripped |
 | --- | ---: | ---: | ---: |
-| `--opt 3` | 6.21 MiB (6,511,136 B) | 6.25 MiB (6,549,048 B) | 22.84× |
-| `--opt 3 --lto full` | 6.18 MiB (6,481,056 B) | 6.22 MiB (6,518,804 B) | 22.95× |
-| `--opt z --lto full` | 4.21 MiB (4,410,912 B) | 4.23 MiB (4,436,532 B) | 33.72× |
-| `--opt 3 --pgo` | 6.57 MiB (6,891,200 B) | 6.61 MiB (6,931,330 B) | 21.58× |
+| `--opt 3` | 6.40 MiB (6,708,752 B) | 6.44 MiB (6,747,810 B) | 22.17× |
+| `--opt 3 --lto full` | 6.42 MiB (6,727,520 B) | 6.45 MiB (6,766,710 B) | 22.11× |
+| `--opt z --lto full` | 4.35 MiB (4,559,408 B) | 4.37 MiB (4,585,912 B) | 32.62× |
+| `--opt 3 --pgo` | 6.65 MiB (6,974,128 B) | 6.69 MiB (7,014,758 B) | 21.32× |
 
 ---
 
@@ -117,7 +166,7 @@ The stock `purs 0.15.17` executable is 141.83 MiB (148,715,584 B). On macOS arm6
 ### Prerequisites
 
 - Stock **Blood `0.0.22+`** (`blood` on `PATH` or `BLOOD=/path/to/blood`)
-- **`blood-ml`** (`blood-ml` on `PATH` or `BLOOD_ML=/path/to/blood-ml`)
+- **`blood-ml 0.0.11`** (`blood-ml` on `PATH` or `BLOOD_ML=/path/to/blood-ml`)
 - Optional (for PGO & oracle/benchmark suites): `llvm-profdata` (or Xcode Command Line Tools `xcrun`), `node`, `bun`, `purs 0.15.17`, `spago 1.0.6`.
 
 ### Building from Source
@@ -126,7 +175,7 @@ The stock `purs 0.15.17` executable is 141.83 MiB (148,715,584 B). On macOS arm6
 # Fast release build (--opt 3, stripped, libc linkage verified) -> ./bpurs
 ./scripts/build_release.sh
 
-# Smallest single-binary build (4.21 MiB stripped)
+# Smallest single-binary build (4.35 MiB stripped)
 ./scripts/build_release.sh --opt z --lto full -o ./bpurs-small
 
 # Profile-Guided Optimized release build (trains in /tmp on the 360-module corpus)
@@ -156,7 +205,7 @@ You can also pass `bpurs` optimization flags via Spago's `pursArgs` (`--release`
 | `bpurs graph [FLAGS] [GLOBS...]` | Emit the module dependency graph as JSON (`purs graph` compatible) |
 | `bpurs bundle --entry <Mod>[.<ident>] [-o DIR] [--bundle-out FILE] [--run-main] [--minify]` | Tree-shake and bundle compiled ESM modules into a standalone `.mjs` file |
 | `bpurs daemon <start\|compile\|status\|stop> [FLAGS]` | Persistent loopback build daemon with warm resident interfaces (`<15 ms` no-op, `<50 ms` warm edits) |
-| `bpurs ide <server\|client> [FLAGS]` | Live-arena `purs ide` JSON protocol server (`load`, `type`, `complete`, `usages`, `list`, `rebuild`, `cwd`, `reset`, `quit`) |
+| `bpurs ide <server\|client> [FLAGS]` | Live-arena `purs ide` JSON protocol server (`load`, `type`, `complete` with `Prim` and `Prim.*` completions, `import`, `caseSplit`, `addClause`, `usages`, `list`, `rebuild`, `cwd`, `reset`, `quit`) |
 | `bpurs docs [--format markdown\|html\|json] [-o DIR] [GLOBS...]` | Generate Markdown, HTML, or JSON module documentation |
 | `bpurs hierarchy [FLAGS] [GLOBS...]` | Emit Graphviz DOT (`digraph ...`) of the module dependency graph |
 | `bpurs repl [FLAGS] [GLOBS...]` | Interactive and piped-stdin PureScript REPL (`:type`, `:import`, `:browse`, `:clear`, `:quit`) |
@@ -213,7 +262,7 @@ All compiler source code lives in `pkg/*/src/*.mbl` (translated to committed `ge
 ### One-Command Full Verification
 
 ```bash
-# Run workspace translation/typecheck, 288 Blood unit tests, release build, and all 6 JS integration/oracle suites
+# Run workspace translation/typecheck, 318 Blood unit tests, release build, and all 6 JS integration/oracle suites
 ./scripts/test_all.sh
 
 # First-time setup (fetches pinned purs-backend-es 1.4.3 & 360-module corpus into gitignored tests/oracles/.vendor/)
@@ -236,7 +285,7 @@ All compiler source code lives in `pkg/*/src/*.mbl` (translated to committed `ge
 - **Official PureScript `v0.15.17` 825-test suite**: `node tests/upstream/run_upstream.mjs --suite all --mode dev --jobs 8 --compiler ./bpurs`
 - **Spago `1.0.6` 4-suite ecosystem harness (2,240 modules)**: `node tests/ecosystem/run_ecosystem.mjs --bpurs ./bpurs`
 - **147-snapshot `purs-backend-es` parity & 361-module real-app V8/JSC benchmarks**: `node tests/bench/backend_es_parity.mjs --bpurs ./bpurs`
-- **Compile benchmarks**: `./tests/bench/run_bench.sh --compiler ./bpurs --label bpurs --out /tmp/bpurs-bench.json`. See [the methodology](tests/bench/RESULTS.md) for the daemon hook, native release modes and PGO pairs.
+- **Compile benchmarks**: `./tests/bench/run_bench.sh --compiler ./bpurs --label bpurs --out /tmp/bpurs-bench.json`. See [the methodology](tests/bench/RESULTS.md) for the daemon requests, native release modes and PGO pairs.
 
 ---
 

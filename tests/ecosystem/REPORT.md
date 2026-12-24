@@ -1,12 +1,12 @@
-# Spago 1.0.6 ecosystem results for `9c14e11`
+# Spago 1.0.6 ecosystem results for `eb19249`
 
 All **16/16 builds**, **24/24 runtime comparisons**, **126/126 core assertions** and **4/4 strict builds** passed. Node imported **1,030/1,030** modules from Spago itself in each of three configurations.
 
-On `spago-self`, dev takes **364.42 ms** (1,327.82 ms at `1cdcd2d`, 3.64× faster), release **426.88 ms** (1,120.53 ms, 2.62×) and tier 2 **456.90 ms** (1,144.66 ms, 2.51×). These are separate four-target runs on the same host, the earlier ones built with Blood 0.0.20.
+On `spago-self`, four-target builds took **405.32 ms** in dev, **424.87 ms** in release and **485.27 ms** in tier 2. The full `spago build` took **806.35 ms** with bpurs and **15,856.50 ms** with stock purs.
 
-Apple M4 Pro (14 cores, 24 GiB RAM), macOS 27.0.1 arm64, Node v26.15.1 (V8) and Bun 1.4.5 (JSC). The stripped `--opt 3` build of `9c14e11` is 6.21 MiB (6,511,136 B). The [manifest](manifest.json) pins package set `87.8.0` and the six-package Spago workspace at `641bf5f8007bdf3c7805c2d9eb46557fd7ec8fcc`. The [raw results](results.json) cover the main harness. Strict builds and Node imports were measured separately.
+Apple M4 Pro (14 cores, 24 GiB RAM), macOS 27.0.1 arm64, Node v26.15.1 (V8) and Bun 1.4.5 (JSC). The stripped `--opt 3` build of `eb19249` is 6.40 MiB (6,708,752 B). Built with Blood `0.0.22` (`609f4152`) and blood-ml `0.0.11` (`08c74f5c`).
 
-The suites ran sequentially on a shared host. An unrelated Python job was using one core.
+The [manifest](manifest.json) pins package set `87.8.0` and the six-package Spago workspace at `641bf5f8007bdf3c7805c2d9eb46557fd7ec8fcc`. The [raw results](results.json) include separate strict builds. The table uses the last complete run after two earlier runs overlapped unrelated compiler jobs. Node imports were measured with the hardening suite. The suites ran sequentially on a shared host. We checked load before each group, but unrelated jobs resumed during testing. Treat small timing differences with caution.
 
 ## Clean builds
 
@@ -14,32 +14,32 @@ Direct compiler columns show **wall ms / peak RSS MiB** for `--codegen corefn,do
 
 | Project | Modules / LOC | Stock | Dev | Release | Tier 2 | Spago stock / bpurs (ms) | Dev speedup | Spago speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `codec-suite` | 265 / 30,106 | 2,576.86 / 328.66 | 80.50 / 45.69 | 87.70 / 56.52 | 93.62 / 59.55 | 2,854.91 / 284.30 | 32.01× | 10.04× |
-| `core-tests` | 355 / 45,776 | 5,867.42 / 681.77 | 130.24 / 67.48 | 163.91 / 93.75 | 163.06 / 90.42 | 6,183.85 / 328.58 | 45.05× | 18.82× |
-| `halogen-suite` | 590 / 55,238 | 4,041.71 / 449.89 | 188.53 / 64.69 | 193.99 / 84.19 | 207.54 / 85.63 | 4,334.23 / 392.50 | 21.44× | 11.04× |
-| `spago-self` | 1,030 / 135,547 | 14,897.85 / 1,437.34 | 364.42 / 146.41 | 426.88 / 179.95 | 456.90 / 176.66 | 15,727.39 / 648.04 | 40.88× | 24.27× |
-| **Total** | 2,240 / 266,667 | 27,383.84 / 1,437.34 | 763.69 / 146.41 | 872.48 / 179.95 | 921.12 / 176.66 | 29,100.38 / 1,653.42 | 35.86× | 17.60× |
+| `codec-suite` | 265 / 30,106 | 2,606.11 / 330.61 | 91.92 / 44.34 | 101.12 / 54.70 | 107.77 / 56.83 | 3,175.90 / 305.13 | 28.35× | 10.41× |
+| `core-tests` | 355 / 45,776 | 5,839.86 / 696.70 | 145.45 / 71.23 | 169.03 / 87.20 | 177.31 / 86.19 | 6,229.77 / 343.37 | 40.15× | 18.14× |
+| `halogen-suite` | 590 / 55,238 | 4,000.90 / 459.77 | 206.38 / 65.53 | 230.66 / 83.72 | 234.76 / 82.31 | 4,370.29 / 425.35 | 19.39× | 10.27× |
+| `spago-self` | 1,030 / 135,547 | 15,502.55 / 1,320.42 | 405.32 / 145.53 | 424.87 / 175.70 | 485.27 / 165.59 | 15,856.50 / 806.35 | 38.25× | 19.66× |
+| **Total** | 2,240 / 266,667 | 27,949.42 / 1,320.42 | 849.07 / 145.53 | 925.68 / 175.70 | 1,005.11 / 165.59 | 29,632.46 / 1,880.20 | 32.92× | 15.76× |
 
 ### Stock divided by bpurs
 
 | Project | Dev time | Release time | Tier 2 time | Dev RSS | Release RSS | Tier 2 RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `codec-suite` | 32.01× | 29.38× | 27.52× | 7.19× | 5.81× | 5.52× |
-| `core-tests` | 45.05× | 35.80× | 35.98× | 10.10× | 7.27× | 7.54× |
-| `halogen-suite` | 21.44× | 20.83× | 19.47× | 6.95× | 5.34× | 5.25× |
-| `spago-self` | 40.88× | 34.90× | 32.61× | 9.82× | 7.99× | 8.14× |
-| **Total** | 35.86× | 31.39× | 29.73× | 9.82× | 7.99× | 8.14× |
+| `codec-suite` | 28.35× | 25.77× | 24.18× | 7.46× | 6.04× | 5.82× |
+| `core-tests` | 40.15× | 34.55× | 32.94× | 9.78× | 7.99× | 8.08× |
+| `halogen-suite` | 19.39× | 17.35× | 17.04× | 7.02× | 5.49× | 5.59× |
+| `spago-self` | 38.25× | 36.49× | 31.95× | 9.07× | 7.52× | 7.97× |
+| **Total** | 32.92× | 30.19× | 27.81× | 9.07× | 7.52× | 7.97× |
 
 ## Strict builds
 
-Each project used the same sources and four targets as the direct builds, plus `--strict --dev`. Warnings remain visible. Stock `purs` emitted 35 warnings on `spago-self`.
+Each project used the same sources and four targets as the direct builds, plus `--strict --dev`. Warnings remain visible.
 
 | Project | Modules | Wall | Peak RSS | Errors | Warnings |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `codec-suite` | 265 | 73.28 ms | 46.08 MiB | 0 | 14 |
-| `core-tests` | 355 | 112.83 ms | 70.62 MiB | 0 | 12 |
-| `halogen-suite` | 590 | 165.78 ms | 66.64 MiB | 0 | 15 |
-| `spago-self` | 1,030 | 318.30 ms | 147.45 MiB | 0 | 60 |
+| `codec-suite` | 265 | 78.05 ms | 44.67 MiB | 0 | 14 |
+| `core-tests` | 355 | 127.92 ms | 66.97 MiB | 0 | 12 |
+| `halogen-suite` | 590 | 176.76 ms | 62.69 MiB | 0 | 15 |
+| `spago-self` | 1,030 | 326.45 ms | 139.73 MiB | 0 | 60 |
 
 ## Node imports of Spago itself
 
@@ -47,31 +47,31 @@ The separate `check_hardening.mjs --spago-self` gate compiles JavaScript, then i
 
 | Compiler flags | JS build | Peak RSS | CST.Range | Loaded | Skipped / failed | Regressions |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `--dev` | 274.490 ms | 120.11 MiB | 108,389 B | 1,030/1,030 | 0 / 0 | 7/7 |
-| `--release --verify-ir` | 344.244 ms | 166.20 MiB | 98,324 B | 1,030/1,030 | 0 / 0 | 7/7 |
-| `--release --tier2 --verify-ir` | 374.108 ms | 165.89 MiB | 98,324 B | 1,030/1,030 | 0 / 0 | 7/7 |
+| `--dev` | 306.265 ms | 109.34 MiB | 106,656 B | 1,030/1,030 | 0 / 0 | 7/7 |
+| `--release --verify-ir` | 369.658 ms | 160.89 MiB | 98,324 B | 1,030/1,030 | 0 / 0 | 7/7 |
+| `--release --tier2 --verify-ir` | 409.841 ms | 160.81 MiB | 98,324 B | 1,030/1,030 | 0 / 0 | 7/7 |
 
 ## Runtime parity
 
-The three runnable projects produced byte-identical stdout to stock `purs 0.15.17` in each of four configurations on both engines. The separate `spago test` run passed all 126 assertions with identical stdout in 373.44 ms using bpurs and 547.03 ms using stock purs.
+The three runnable projects matched stock stdout in four bpurs configurations on Node and Bun. Both compilers passed all 126 assertions with identical stdout in `spago test`. The run took 383.23 ms with bpurs and 566.69 ms with stock purs.
 
 | Project | Build | Node v26.15.1 | Bun 1.4.5 | Stdout |
 | --- | ---: | ---: | ---: | ---: |
-| `codec-suite` | `stock` | 73.34 ms | 71.62 ms | Baseline |
-| `codec-suite` | `bpurs-dev` | 83.99 ms | 77.92 ms | Match |
-| `codec-suite` | `bpurs-release` | 68.95 ms | 64.69 ms | Match |
-| `codec-suite` | `bpurs-tier2` | 69.84 ms | 63.89 ms | Match |
-| `codec-suite` | `bpurs-spago` | 87.06 ms | 75.10 ms | Match |
-| `core-tests` | `stock` | 102.39 ms | 90.53 ms | Baseline |
-| `core-tests` | `bpurs-dev` | 114.71 ms | 94.50 ms | Match |
-| `core-tests` | `bpurs-release` | 99.68 ms | 104.48 ms | Match |
-| `core-tests` | `bpurs-tier2` | 97.16 ms | 78.25 ms | Match |
-| `core-tests` | `bpurs-spago` | 116.18 ms | 92.94 ms | Match |
-| `halogen-suite` | `stock` | 90.31 ms | 64.89 ms | Baseline |
-| `halogen-suite` | `bpurs-dev` | 138.91 ms | 91.42 ms | Match |
-| `halogen-suite` | `bpurs-release` | 78.00 ms | 57.69 ms | Match |
-| `halogen-suite` | `bpurs-tier2` | 79.57 ms | 55.05 ms | Match |
-| `halogen-suite` | `bpurs-spago` | 137.32 ms | 89.20 ms | Match |
+| `codec-suite` | `stock` | 74.32 ms | 159.77 ms | Baseline |
+| `codec-suite` | `bpurs-dev` | 85.08 ms | 76.90 ms | Match |
+| `codec-suite` | `bpurs-release` | 66.61 ms | 64.54 ms | Match |
+| `codec-suite` | `bpurs-tier2` | 67.99 ms | 61.72 ms | Match |
+| `codec-suite` | `bpurs-spago` | 85.64 ms | 73.70 ms | Match |
+| `core-tests` | `stock` | 95.94 ms | 91.58 ms | Baseline |
+| `core-tests` | `bpurs-dev` | 118.78 ms | 96.37 ms | Match |
+| `core-tests` | `bpurs-release` | 96.54 ms | 77.44 ms | Match |
+| `core-tests` | `bpurs-tier2` | 95.94 ms | 79.06 ms | Match |
+| `core-tests` | `bpurs-spago` | 119.14 ms | 95.41 ms | Match |
+| `halogen-suite` | `stock` | 97.84 ms | 68.61 ms | Baseline |
+| `halogen-suite` | `bpurs-dev` | 141.91 ms | 94.14 ms | Match |
+| `halogen-suite` | `bpurs-release` | 81.87 ms | 55.91 ms | Match |
+| `halogen-suite` | `bpurs-tier2` | 80.45 ms | 56.98 ms | Match |
+| `halogen-suite` | `bpurs-spago` | 138.30 ms | 89.68 ms | Match |
 
 ## Earlier fixes
 
