@@ -80,11 +80,12 @@ def core_prim_op_to_js_lowering(op : PrimOp) -> JsPrimLowering =
 
 record JoinEmitTarget
   join_id     : CoreJoinId
-  label       : str
+  label       : JsTextId
   is_continue : bool -- false = `break <label>;`, true = `continue <label>;`
-  slot_names  : Vec str
+  slots       : Vec JsTextId
 
 record CoreJsCtx
+  record_props : Vec JsPropEntry
   direct_lazy : Vec bool
   top_lams : Vec CoreExprId
   uses : Vec u32
@@ -399,11 +400,16 @@ def emit_core_expr(
   fails InternalError =
   let node = core.exprs[eid.raw.to_u64()]
   let sp = core_span_to_js(node.span)
-  -- Fast path: `let $arg = \p0 -> ... in Data_Function_Uncurried.mkFnN($arg)` -> native JS fn (NO IIFE!)
   if node.tag == 12u8 then
     let b = core.binds[node.a.to_u64()]
+    let rhs_tag = core.exprs[b.expr.raw.to_u64()].tag
+    if rhs_tag == CE_RECORD_LIT or rhs_tag == CE_LET then
+      case emit_record_table(core, core_mod, ps, mut js, eid, mut ctx)? of
+        .Some(table) -> return table
+        .None        -> ()
+    -- Lower a let-bound lambda passed directly to mkFnN as a native JS function.
     let body_n = core.exprs[node.b.to_u64()]
-    if core.exprs[b.expr.raw.to_u64()].tag == CE_LAM and body_n.tag == CE_APP then
+    if rhs_tag == CE_LAM and body_n.tag == CE_APP then
       let mk_ar = match_mk_fn_arity(core, CoreExprId(body_n.a))
       let arg_n = core.exprs[body_n.b.to_u64()]
       if mk_ar >= 1 and arg_n.tag == CE_VAR and CoreVarId(arg_n.a) == b.var_id then
@@ -614,6 +620,54 @@ def emit_uncurried_lam(
   ctx.join_targets = move saved_joins
   js.expr_fn(.None, pids.view_of(), body_stmts.view_of(), sp)?
 
+-- Optimizer fuel may run out partway through a table. Accept both a
+-- record and its ANF newtype wrapper, let x = record in Newtype x.
+def table_record(core : CoreArena, rhs : CoreExprId) -> Option CoreExprId =
+  let n = core.exprs[rhs.raw.to_u64()]
+  if n.tag == CE_RECORD_LIT then return .Some(rhs)
+  if n.tag != CE_LET then return .None
+  let b = core.binds[n.a.to_u64()]
+  if core.exprs[b.expr.raw.to_u64()].tag != CE_RECORD_LIT then return .None
+  let ret = core.exprs[n.b.to_u64()]
+  if ret.tag == CE_CTOR_APP then
+    let d = core.ctor_descs[ret.a.to_u64()]
+    if not d.is_newtype or d.args.len != 1u32 then return .None
+    ret = core.exprs[core.expr_lists[d.args.start.to_u64()].raw.to_u64()]
+  if ret.tag == CE_VAR and ret.a == b.var_id.raw then .Some(b.expr) else .None
+
+-- Recover [row0, ...] from let r0 = row0; ...; [r0, ...]. Check the
+-- entire chain before emitting. SSA and a single use in the matching array
+-- slot exclude references between rows. No row moves across another one.
+def emit_record_table(
+  core : CoreArena,
+  core_mod : CoreModule,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  root : CoreExprId,
+  mut ctx : CoreJsCtx
+) -> Option JsExprId
+  fails InternalError =
+  let cur = core.exprs[root.raw.to_u64()]
+  let rows : Vec CoreExprId = Vec.new()
+  while cur.tag == CE_LET
+    let b = core.binds[cur.a.to_u64()]
+    if ctx.uses[b.var_id.raw.to_u64()] != 1u32 then return .None
+    let record_id = table_record(core, b.expr) ?? return .None
+    rows.push(record_id)
+    cur = core.exprs[cur.b.to_u64()]
+  let count = rows.len()
+  if cur.tag != CE_ARRAY_LIT or cur.b.to_u64() != count then return .None
+  let step = root
+  for i in cur.a.to_u64()..cur.a.to_u64() + count
+    let row = core.exprs[step.raw.to_u64()]
+    let ref = core.exprs[core.expr_lists[i].raw.to_u64()]
+    if ref.tag != CE_VAR or ref.a != core.binds[row.a.to_u64()].var_id.raw then return .None
+    step = CoreExprId(row.b)
+  let elems : Vec JsExprId = Vec.with_capacity(count)
+  for rhs in rows
+    elems.push(emit_core_expr(core, core_mod, ps, mut js, rhs, mut ctx)?)
+  .Some(js.expr_array(elems.view_of(), core_span_to_js(cur.span))?)
+
 @inline(never)
 def emit_array(
   core : CoreArena,
@@ -649,15 +703,18 @@ def emit_record(
   fails InternalError =
   let s = node.a.to_u64()
   let len = node.b.to_u64()
-  let props : Vec JsPropEntry = Vec.with_capacity(len)
+  let mark = ctx.record_props.len()
+  ctx.record_props.reserve(len)
   let i : u64 = 0
   while i < len
     let fe = core.field_lists[s + i]
     let ve = emit_core_expr(core, core_mod, ps, mut js, fe.value, mut ctx)?
-    if fe.use_ps then props.push(prop_ps(fe.key_ps, ve))
-    else props.push(js.prop_utf8(core.resolve_text(fe.key_text), ve)?)
+    if fe.use_ps then ctx.record_props.push(prop_ps(fe.key_ps, ve))
+    else ctx.record_props.push(js.prop_utf8(core.resolve_text(fe.key_text), ve)?)
     i += 1
-  js.expr_object(props.view_of(), sp)?
+  let obj = js.expr_object(ctx.record_props.view_of()[mark..ctx.record_props.len()], sp)?
+  ctx.record_props.truncate(mark)
+  obj
 
 @inline(never)
 def emit_record_proj(
@@ -1562,13 +1619,13 @@ def emit_join_stmts(
   let plen = jinfo.params.len.to_u64()
 
   -- Allocate mutable slot vars `$jp_<j>_<i>` for join parameters
-  let slot_names : Vec str = Vec.with_capacity(plen)
+  let slots : Vec JsTextId = Vec.with_capacity(plen)
   let pi : u64 = 0
   while pi < plen
     let sname = "$$jp_${jid.raw}_${pi}"
     let slot_id = js.intern_text(sname)?
     out.push(js.stmt_var_decl(.Let, slot_id, .None, sp)?)
-    slot_names.push(move sname)
+    slots.push(slot_id)
     pi += 1
 
   if not jinfo.is_recursive then
@@ -1598,10 +1655,11 @@ def emit_join_stmts(
       -- General Non-recursive Join: `j<id>: { <cont> }; let p_i = $jp_i; <j_body>`
       let lbl = "j${jid.raw}"
       let lbl_id = js.intern_text(lbl)?
-      ctx.join_targets.push(JoinEmitTarget { join_id = jid, label = lbl.clone(), is_continue = false, slot_names = slot_names.clone() })
+      ctx.join_targets.push(JoinEmitTarget { join_id = jid, label = lbl_id, is_continue = false, slots = move slots })
       let cont_stmts : Vec JsStmtId = Vec.new()
       emit_core_return_stmts(core, core_mod, ps, mut js, cont, mut ctx, mut cont_stmts, dest)?
-      let _ = ctx.join_targets.try_pop()
+      let assert .Some(target) = ctx.join_targets.try_pop()
+      slots = move target.slots
       let blk = js.stmt_block(cont_stmts.view_of(), sp)?
       out.push(js.stmt_labeled(lbl_id, blk, sp)?)
       -- Fresh immutable bindings for join params (closure-safe)
@@ -1609,7 +1667,7 @@ def emit_join_stmts(
       while k < plen
         let pvar = core.var_lists[ps_ + k]
         let pjs = ctx.var_js_names[pvar.raw.to_u64()]
-        let slot_e = js.expr_ident(slot_names[k], sp)?
+        let slot_e = js.expr_ident_id(slots[k], sp)?
         out.push(js.stmt_const(pjs, slot_e, sp)?)
         k += 1
       return jinfo.body
@@ -1621,18 +1679,19 @@ def emit_join_stmts(
       let as_ = cont_node.b.to_u64()
       let alen = cont_node.c.to_u64()
       let ai : u64 = 0
-      while ai < alen and ai < slot_names.len()
+      while ai < alen and ai < slots.len()
         let arg_e = emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[as_ + ai], mut ctx)?
-        let slot_e = js.expr_ident(slot_names[ai], sp)?
+        let slot_e = js.expr_ident_id(slots[ai], sp)?
         out.push(js.stmt_assign(slot_e, arg_e, sp)?)
         ai += 1
     else
       let init_lbl = "j${jid.raw}_init"
       let init_lbl_id = js.intern_text(init_lbl)?
-      ctx.join_targets.push(JoinEmitTarget { join_id = jid, label = init_lbl.clone(), is_continue = false, slot_names = slot_names.clone() })
+      ctx.join_targets.push(JoinEmitTarget { join_id = jid, label = init_lbl_id, is_continue = false, slots = move slots })
       let cont_stmts : Vec JsStmtId = Vec.new()
       emit_core_return_stmts(core, core_mod, ps, mut js, cont, mut ctx, mut cont_stmts, dest)?
-      let _ = ctx.join_targets.try_pop()
+      let assert .Some(target) = ctx.join_targets.try_pop()
+      slots = move target.slots
       let init_blk = js.stmt_block(cont_stmts.view_of(), sp)?
       out.push(js.stmt_labeled(init_lbl_id, init_blk, sp)?)
 
@@ -1644,10 +1703,10 @@ def emit_join_stmts(
     while k < plen
       let pvar = core.var_lists[ps_ + k]
       let pjs = ctx.var_js_names[pvar.raw.to_u64()]
-      let slot_e = js.expr_ident(slot_names[k], sp)?
+      let slot_e = js.expr_ident_id(slots[k], sp)?
       loop_stmts.push(js.stmt_const(pjs, slot_e, sp)?)
       k += 1
-    ctx.join_targets.push(JoinEmitTarget { join_id = jid, label = loop_lbl.clone(), is_continue = true, slot_names = slot_names.clone() })
+    ctx.join_targets.push(JoinEmitTarget { join_id = jid, label = loop_lbl_id, is_continue = true, slots = move slots })
     emit_core_return_stmts(core, core_mod, ps, mut js, jinfo.body, mut ctx, mut loop_stmts, dest)?
     let _ = ctx.join_targets.try_pop()
     out.push(js.stmt_while_true(.Some(loop_lbl_id), loop_stmts.view_of(), sp)?)
@@ -1670,19 +1729,19 @@ def emit_jump_stmts(
   let alen = node.c.to_u64()
   case ctx.find_join(jid) of
     .Some(tidx) ->
-      let tgt = ctx.join_targets[tidx].clone()
       -- Evaluate all jump arguments before mutating slots (simultaneous parameter swap safety!)
       let eval_args : Vec JsExprId = Vec.with_capacity(alen)
       let ai : u64 = 0
       while ai < alen
         eval_args.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[as_ + ai], mut ctx)?)
         ai += 1
+      let tgt = ctx.join_targets[tidx]
       let si : u64 = 0
-      while si < eval_args.len() and si < tgt.slot_names.len()
-        let slot_e = js.expr_ident(tgt.slot_names[si], sp)?
+      while si < eval_args.len() and si < tgt.slots.len()
+        let slot_e = js.expr_ident_id(tgt.slots[si], sp)?
         out.push(js.stmt_assign(slot_e, eval_args[si], sp)?)
         si += 1
-      let lbl_id = js.intern_text(tgt.label)?
+      let lbl_id = tgt.label
       if tgt.is_continue then out.push(js.stmt_continue(.Some(lbl_id), sp)?)
       else out.push(js.stmt_break(.Some(lbl_id), sp)?)
     .None ->
@@ -1917,7 +1976,8 @@ pub def lower_core_to_js_module(
 ) -> (JsArena, JsModule)
   fails InternalError =
   let js = JsArena.with_capacity(core_arena.exprs.len() * 2 + 64, core_arena.binds.len() * 4 + 64)
-  let mod_str = core_arena.resolve_text(core_mod.name).to_owned()
+  js.prop_lists.reserve(core_arena.field_lists.len())
+  let mod_str = core_arena.resolve_text(core_mod.name)
   let mod_tid = js.intern_text(mod_str)?
   let jmod = JsModule.new(mod_tid)
 
@@ -1925,7 +1985,7 @@ pub def lower_core_to_js_module(
   let uses_lazy = module_uses_lazy_thunk(core_arena)
 
   -- Collect all top-level local JS identifiers so imported module aliases NEVER collide with them!
-  let used_top_names : Vec str = Vec.new()
+  let used_top_names : Vec str = Vec.with_capacity(core_mod.bind_groups.len() + core_mod.imports.len())
   if not core_mod.foreigns.is_empty() then used_top_names.push(r"$foreign")
   if uses_lazy then used_top_names.push(r"$runtime_lazy")
   let ldi : u64 = 0
@@ -1955,12 +2015,8 @@ pub def lower_core_to_js_module(
   case scan_core_scope(core_arena, core_mod, mut uses) of
     .Err(msg) -> fail InternalError.new("bpurs_core.to_js", msg)
     .Ok(_)    -> ()
-  let top_lams : Vec CoreExprId = Vec.with_capacity(core_arena.vars.len())
-  for _ in core_arena.vars
-    top_lams.push(INVALID_CORE_EXPR)
-  let direct_lazy : Vec bool = Vec.with_capacity(core_arena.vars.len())
-  for _ in core_arena.vars
-    direct_lazy.push(false)
+  let top_lams = Vec.filled(core_arena.vars.len(), INVALID_CORE_EXPR)
+  let direct_lazy = Vec.filled(core_arena.vars.len(), false)
   for group in core_mod.bind_groups
     let start = group.binds.start.to_u64()
     let end = start + group.binds.len.to_u64()
@@ -1972,12 +2028,13 @@ pub def lower_core_to_js_module(
       for i in start..end
         direct_lazy[core_arena.binds[i].var_id.raw.to_u64()] = true
   let ctx = CoreJsCtx {
+    record_props = Vec.new(),
     direct_lazy = move direct_lazy,
     top_lams = move top_lams,
     uses = move uses,
     excluded = Vec.new(),
     current_mod = core_mod.name,
-    current_mod_str = mod_str.clone(),
+    current_mod_str = mod_str.to_owned(),
     abi_mode = core_mod.abi_mode,
     var_js_names = move var_names,
     import_aliases = Vec.new(),
@@ -2115,8 +2172,8 @@ pub def lower_core_to_js_module(
     jmod.add_namespace_import(alias_id, path_id)
 
   -- 5. Emit ESM exports (foreign re-exports, local exports, module re-exports — strictly deduplicated!)
-  let emitted_export_names : Vec str = Vec.new()
-  let local_specs : Vec JsExportSpec = Vec.new()
+  let emitted_export_names : Vec str = Vec.with_capacity(core_mod.exports.len() + core_mod.re_exports.len())
+  let local_specs : Vec JsExportSpec = Vec.with_capacity(core_mod.exports.len())
   let foreign_specs : Vec JsExportSpec = Vec.new()
   let ei : u64 = 0
   while ei < core_mod.exports.len()
