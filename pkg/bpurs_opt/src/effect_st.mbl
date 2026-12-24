@@ -1,0 +1,912 @@
+--- Pass 6: `Effect` & `ST` Fusion + Uncurried `ST` + Safe `STRef` Unboxing
+--- (PLAN.md §6.3, §6.4, §8).
+---
+--- Responsibilities:
+--- 1. Fuse `Effect` and `ST` `bind`/`pure`/`map`/`discard`/`forE`/`whileE`/`ST.run`
+---    chains into flat sequential JS execution inside a single canonical 0-arg thunk
+---    `Materialize(UncurriedLam([], body, 0, EffectThunk|StThunk), UncurriedFn(0) -> Canonical)`,
+---    strictly separating thunk creation (`flags = EFF_NONE`) from execution!
+--- 2. Unbox local `STRef` (`new`/`read`/`write`/`modify`) STRICTLY under proven
+---    non-escaping region & alias analysis:
+---    - Any `STRef` captured by a closure (`Lam`/`UncurriedLam`/`DictLit`/`LazyThunk`),
+---      aliased (`let r2 = r`), returned, stored in a data structure, or passed to an
+---      unknown/external function MUST stay boxed!
+---    - Proven non-escaping, non-aliased local `STRef`s inside `ST.run` unbox cleanly
+---      to direct SSA variables (and loop parameters across `forE`/`whileE` joins),
+---      eliminating `{ value: ... }` box allocations and `STRef` calls!
+module bpurs_opt
+
+import bpurs_base (Span, InternalError)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreFieldEntry, CoreAlt, CoreBranch,
+  EffectFlags, EffectSummary, LatentEffect, RegionId,
+  INVALID_CORE_EXPR, INVALID_CORE_TEXT,
+  CE_VAR, CE_APP, CE_UNCURRIED_APP, CE_LAM, CE_UNCURRIED_LAM,
+  CE_LET, CE_MATERIALIZE,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY
+)
+
+-- ============================================================================
+-- 1. Pass Statistics
+-- ============================================================================
+
+pub record EffectStStats
+  pub binds_fused        : u32 = 0u32
+  pub maps_fused         : u32 = 0u32
+  pub discards_fused     : u32 = 0u32
+  pub pures_simplified   : u32 = 0u32
+  pub loops_fused        : u32 = 0u32
+  pub st_runs_fused      : u32 = 0u32
+  pub st_refs_unboxed    : u32 = 0u32
+  pub st_refs_kept_boxed : u32 = 0u32
+  deriving Copy, Eq
+
+-- ============================================================================
+-- 2. Effect / ST Thunk Helpers (Separating Thunk Creation from Execution!)
+-- ============================================================================
+
+--- Wrap `body` in a canonical 0-arg JS thunk `function () { <body> }` whose creation
+--- is PURE (`EFF_NONE`) and whose `LatentEffect` is `EffectThunk` or `StThunk`.
+def make_fused_thunk(
+  mut arena : CoreArena,
+  body : CoreExprId,
+  latent : LatentEffect,
+  region : RegionId,
+  span : Span
+) -> CoreExprId
+  fails InternalError =
+  let ulam = arena.expr_uncurried_lam([], body, 0u16, latent, region, span)?
+  let mat = arena.expr_materialize(ulam, .UncurriedFn { arity = 0u16 }, .Canonical, .PublicExport, region, span)?
+  -- Creation of the thunk is pure with latent `EffectThunk` / `StThunk`!
+  arena.exprs[mat.raw.to_u64()].effect = EffectSummary {
+    flags = EffectFlags.empty(),
+    provenance = .PsImmutable,
+    latent
+  }
+  mat
+
+--- If `eid` is already a fused 0-arg thunk (`Materialize(UncurriedLam([], body, 0))` or
+--- `UncurriedLam([], body, 0)`), return `Some(body)` so we can splice it flat without nested IIFEs!
+def unwrap_fused_thunk_body(arena : CoreArena, eid : CoreExprId) -> Option CoreExprId =
+  let node = arena.exprs[eid.raw.to_u64()]
+  if node.tag == CE_MATERIALIZE then
+    let desc = arena.mat_descs[node.a.to_u64()]
+    let inner = arena.exprs[desc.expr.raw.to_u64()]
+    if inner.tag == CE_UNCURRIED_LAM and inner.aux == 0u16 then
+      return .Some(CoreExprId(inner.c))
+  else if node.tag == CE_UNCURRIED_LAM and node.aux == 0u16 then
+    return .Some(CoreExprId(node.c))
+  .None
+
+--- Force/execute an `Effect` or `ST` thunk inside an active fused execution block:
+--- - If `thunk_expr` is a fused thunk literal, splice its body directly (alpha-cloned).
+--- - Otherwise emit `CE_UNCURRIED_APP(thunk_expr, [], 0)` (JS `thunk()`), stamped with
+---   the invoked latent effect!
+def force_thunk_inline(
+  mut arena : CoreArena,
+  thunk_expr : CoreExprId,
+  latent : LatentEffect,
+  region : RegionId,
+  span : Span
+) -> CoreExprId
+  fails InternalError =
+  case unwrap_fused_thunk_body(arena, thunk_expr) of
+    .Some(inner_body) ->
+      clone_expr_alpha(mut arena, inner_body, Vec.new(), Vec.new())?
+    .None ->
+      let invoke_eff = EffectSummary.invoke_latent(EffectSummary {
+        flags = arena.exprs[thunk_expr.raw.to_u64()].effect.flags,
+        provenance = .ForeignAliased,
+        latent
+      })
+      arena.expr_uncurried_app(thunk_expr, [], 0u16, invoke_eff, .Canonical, region, false, span)?
+
+--- Apply continuation `k` to value `val_var` and immediately force the resulting thunk!
+--- If `k` is a direct `CE_LAM(p, kbody)`, avoids allocating the closure and splices flat!
+def apply_and_force_cont(
+  mut arena : CoreArena,
+  k : CoreExprId,
+  val_expr : CoreExprId,
+  latent : LatentEffect,
+  region : RegionId,
+  span : Span
+) -> CoreExprId
+  fails InternalError =
+  let knode = arena.exprs[k.raw.to_u64()]
+  if knode.tag == CE_LAM then
+    let cloned_k = clone_expr_alpha(mut arena, k, Vec.new(), Vec.new())?
+    let ck = arena.exprs[cloned_k.raw.to_u64()]
+    let pv = CoreVarId(ck.a)
+    let kbody = CoreExprId(ck.b)
+    let vnode = arena.exprs[val_expr.raw.to_u64()]
+    arena.vars[pv.raw.to_u64()].repr = vnode.repr
+    let forced = force_thunk_inline(mut arena, kbody, latent, region, span)?
+    return arena.expr_let(CoreBind {
+      var_id = pv, expr = val_expr, effect = vnode.effect, repr = vnode.repr, region = vnode.region,
+      directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span
+    }, forced, span)?
+
+  -- General continuation `k`: bind `let v = val_expr in let th = k(v) in th()`
+  let vvar = arena.alloc_local_var(r"$effv", .Canonical, region, span)?
+  let vnode = arena.exprs[val_expr.raw.to_u64()]
+  arena.vars[vvar.raw.to_u64()].repr = vnode.repr
+  let app_e = arena.expr_app(k, arena.expr_var(vvar, span)?, EffectSummary.unknown(), .Canonical, region, false, span)?
+  let th_var = arena.alloc_local_var(r"$effth", .Canonical, region, span)?
+  let call_e = force_thunk_inline(mut arena, arena.expr_var(th_var, span)?, latent, region, span)?
+  let let_th = arena.expr_let(CoreBind {
+    var_id = th_var, expr = app_e, effect = arena.exprs[app_e.raw.to_u64()].effect, repr = .Canonical,
+    region, directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span
+  }, call_e, span)?
+  arena.expr_let(CoreBind {
+    var_id = vvar, expr = val_expr, effect = vnode.effect, repr = vnode.repr, region = vnode.region,
+    directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span
+  }, let_th, span)?
+
+-- ============================================================================
+-- 3. Recognition of `Effect` / `ST` / `STRef` Primitives
+-- ============================================================================
+
+data EffectOpKind
+  = EffPure { latent : LatentEffect }
+  | EffBind { latent : LatentEffect }
+  | EffDiscard { latent : LatentEffect }
+  | EffMap { latent : LatentEffect }
+  | EffForE { latent : LatentEffect }
+  | EffWhileE { latent : LatentEffect }
+  | EffStRun
+  deriving Copy, Eq
+
+def is_effect_dict_name(name : view str) -> bool =
+  name == "bindEffect" or name == "applicativeEffect" or name == "functorEffect" or name == "monadEffect"
+
+def is_st_dict_name(name : view str) -> bool =
+  name == "bindST" or name == "applicativeST" or name == "functorST" or name == "monadST"
+
+def recognize_effect_op(
+  arena : CoreArena,
+  head : CoreExprId,
+  args : Vec CoreExprId
+) -> Option (EffectOpKind, u64) =
+  let hnode = arena.exprs[head.raw.to_u64()]
+  if hnode.tag != CE_VAR then return .None
+  let v = arena.vars[hnode.a.to_u64()]
+  let mname : str = if v.module_name != INVALID_CORE_TEXT then arena.resolve_text(v.module_name).to_owned() else ""
+  let ident = arena.resolve_text(v.name)
+
+  -- Direct Effect / ST module operations
+  if mname == "Effect" then
+    if ident == "pureE" and args.len() == 1 then return .Some((.EffPure { latent = .EffectThunk }, 0))
+    if ident == "bindE" and args.len() == 2 then return .Some((.EffBind { latent = .EffectThunk }, 0))
+    if ident == "forE" and args.len() == 3 then return .Some((.EffForE { latent = .EffectThunk }, 0))
+    if ident == "whileE" and args.len() == 2 then return .Some((.EffWhileE { latent = .EffectThunk }, 0))
+  if mname == "Control.Monad.ST.Internal" or mname == "Control.Monad.ST" then
+    if ident == "pure" and args.len() == 1 then return .Some((.EffPure { latent = .StThunk }, 0))
+    if ident == "bind" and args.len() == 2 then return .Some((.EffBind { latent = .StThunk }, 0))
+    if ident == "map" and args.len() == 2 then return .Some((.EffMap { latent = .StThunk }, 0))
+    if ident == "for" and args.len() == 3 then return .Some((.EffForE { latent = .StThunk }, 0))
+    if ident == "while" and args.len() == 2 then return .Some((.EffWhileE { latent = .StThunk }, 0))
+    if ident == "run" and args.len() == 1 then return .Some((.EffStRun, 0))
+
+  -- Typeclass dictionary operations: `Control.Bind.bind(bindEffect)(ma)(k)` etc.
+  if mname == "Control.Applicative" and ident == "pure" and args.len() == 2 then
+    let d0 = arena.exprs[args[0].raw.to_u64()]
+    if d0.tag == CE_VAR then
+      let dn = arena.resolve_text(arena.vars[d0.a.to_u64()].name)
+      if is_effect_dict_name(dn) then return .Some((.EffPure { latent = .EffectThunk }, 1))
+      if is_st_dict_name(dn) then return .Some((.EffPure { latent = .StThunk }, 1))
+
+  if mname == "Control.Bind" and ident == "bind" and args.len() == 3 then
+    let d0 = arena.exprs[args[0].raw.to_u64()]
+    if d0.tag == CE_VAR then
+      let dn = arena.resolve_text(arena.vars[d0.a.to_u64()].name)
+      if is_effect_dict_name(dn) then return .Some((.EffBind { latent = .EffectThunk }, 1))
+      if is_st_dict_name(dn) then return .Some((.EffBind { latent = .StThunk }, 1))
+
+  if mname == "Control.Bind" and ident == "discard" and args.len() == 4 then
+    -- `discard(discardUnit)(bindEffect)(ma)(k)`
+    let d1 = arena.exprs[args[1].raw.to_u64()]
+    if d1.tag == CE_VAR then
+      let dn = arena.resolve_text(arena.vars[d1.a.to_u64()].name)
+      if is_effect_dict_name(dn) then return .Some((.EffDiscard { latent = .EffectThunk }, 2))
+      if is_st_dict_name(dn) then return .Some((.EffDiscard { latent = .StThunk }, 2))
+
+  if mname == "Data.Functor" and ident == "map" and args.len() == 3 then
+    let d0 = arena.exprs[args[0].raw.to_u64()]
+    if d0.tag == CE_VAR then
+      let dn = arena.resolve_text(arena.vars[d0.a.to_u64()].name)
+      if is_effect_dict_name(dn) then return .Some((.EffMap { latent = .EffectThunk }, 1))
+      if is_st_dict_name(dn) then return .Some((.EffMap { latent = .StThunk }, 1))
+
+  .None
+
+-- ============================================================================
+-- 4. Safe `STRef` Escape/Alias Analysis & Unboxing (Inside Closed `ST.run`)
+-- ============================================================================
+
+data StRefOp
+  = StRefNew { init_expr : CoreExprId }
+  | StRefRead { ref_var : CoreVarId }
+  | StRefWrite { val_expr : CoreExprId, ref_var : CoreVarId }
+  | StRefModify { fn_expr : CoreExprId, ref_var : CoreVarId }
+  deriving Copy, Eq
+
+def is_stref_module(mod_name : view str) -> bool =
+  mod_name == "Control.Monad.ST.Ref" or mod_name == "Control.Monad.ST.Internal"
+
+--- Recognize a forced `STRef` operation expression (either `CE_UNCURRIED_APP(stref_app, [], 0)`
+--- or direct `CE_APP` spine for `STRef.new`/`read`/`write`/`modify`).
+def match_stref_call(arena : CoreArena, eid : CoreExprId, anf_apps : Vec VarExprMap) -> Option StRefOp =
+  let target = eid
+  let node = arena.exprs[target.raw.to_u64()]
+  -- Unwrap 0-arg thunk invocation `stRefOp(...)()`
+  if node.tag == CE_UNCURRIED_APP and node.aux == 0u16 then
+    target = CoreExprId(node.a)
+    let tn = arena.exprs[target.raw.to_u64()]
+    if tn.tag == CE_VAR then
+      case lookup_var_expr(anf_apps, CoreVarId(tn.a)) of
+        .Some(def_e) -> target = def_e
+        .None        -> ()
+
+  -- Unwind curried spine (also through ANF single-use vars!)
+  let (head, args) = collect_anf_app_spine(arena, target, anf_apps)
+  let hnode = arena.exprs[head.raw.to_u64()]
+  if hnode.tag != CE_VAR then return .None
+  let hv = arena.vars[hnode.a.to_u64()]
+  if hv.module_name == INVALID_CORE_TEXT then return .None
+  let mname = arena.resolve_text(hv.module_name)
+  if not is_stref_module(mname) then return .None
+  let ident = arena.resolve_text(hv.name)
+
+  if ident == "new" and args.len() == 1 then
+    return .Some(.StRefNew { init_expr = args[0] })
+  if ident == "read" and args.len() == 1 then
+    let a0 = arena.exprs[args[0].raw.to_u64()]
+    if a0.tag == CE_VAR then return .Some(.StRefRead { ref_var = CoreVarId(a0.a) })
+  if ident == "write" and args.len() == 2 then
+    let a1 = arena.exprs[args[1].raw.to_u64()]
+    if a1.tag == CE_VAR then return .Some(.StRefWrite { val_expr = args[0], ref_var = CoreVarId(a1.a) })
+  if ident == "modify" and args.len() == 2 then
+    let a1 = arena.exprs[args[1].raw.to_u64()]
+    if a1.tag == CE_VAR then return .Some(.StRefModify { fn_expr = args[0], ref_var = CoreVarId(a1.a) })
+  .None
+
+def collect_anf_app_spine(arena : CoreArena, eid : CoreExprId, anf_apps : Vec VarExprMap) -> (CoreExprId, Vec CoreExprId) =
+  let rev_args : Vec CoreExprId = Vec.new()
+  let cur = eid
+  let steps : u32 = 0u32
+  while steps < 32u32
+    let node = arena.exprs[cur.raw.to_u64()]
+    if node.tag == CE_APP then
+      rev_args.push(CoreExprId(node.b))
+      cur = CoreExprId(node.a)
+    else if node.tag == CE_VAR then
+      case lookup_var_expr(anf_apps, CoreVarId(node.a)) of
+        .Some(next) -> cur = next
+        .None       -> break
+    else break
+    steps += 1u32
+  let args : Vec CoreExprId = Vec.with_capacity(rev_args.len())
+  let i = rev_args.len()
+  while i > 0
+    i -= 1
+    args.push(rev_args[i])
+  (cur, move args)
+
+--- Conservative Escape & Alias Analysis for `ref_var` inside `root` (PLAN.md §6.4 & §8):
+--- Returns `true` if `ref_var` MAY escape, be aliased, or be captured by any closure!
+--- Returns `false` ONLY when EVERY occurrence of `ref_var` is proven to be a direct
+--- non-closure `STRef.read(ref_var)` / `STRef.write(v)(ref_var)` / `STRef.modify(f)(ref_var)`
+--- inside the same flat non-branching/looping `Let` spine!
+def stref_may_escape_or_alias(
+  arena : CoreArena,
+  ref_var : CoreVarId,
+  root : CoreExprId,
+  anf_apps : Vec VarExprMap,
+  in_closure : bool,
+  depth : u32
+) -> bool =
+  if depth > MAX_OPT_RECURSION then return true
+  let node = arena.exprs[root.raw.to_u64()]
+  case node.tag of
+    6u8 -> -- Direct bare occurrence of `ref_var` (returned, aliased, passed to unknown fn, etc.) -> ESCAPES!
+      CoreVarId(node.a) == ref_var
+    12u8 -> -- CE_LET
+      let b = arena.binds[node.a.to_u64()]
+      let body = CoreExprId(node.b)
+      -- Check if RHS is a recognized `STRef` op on `ref_var` (ONLY safe when `not in_closure`!)
+      let rhs_escapes = case match_stref_call(arena, b.expr, anf_apps) of
+        .Some(.StRefRead { ref_var = rv }) ->
+          if rv == ref_var then in_closure else stref_may_escape_or_alias(arena, ref_var, b.expr, anf_apps, in_closure, depth + 1u32)
+        .Some(.StRefWrite { val_expr, ref_var = rv }) ->
+          if rv == ref_var then
+            in_closure or stref_may_escape_or_alias(arena, ref_var, val_expr, anf_apps, in_closure, depth + 1u32)
+          else
+            stref_may_escape_or_alias(arena, ref_var, b.expr, anf_apps, in_closure, depth + 1u32)
+        .Some(.StRefModify { fn_expr, ref_var = rv }) ->
+          if rv == ref_var then
+            in_closure or stref_may_escape_or_alias(arena, ref_var, fn_expr, anf_apps, in_closure, depth + 1u32)
+          else
+            stref_may_escape_or_alias(arena, ref_var, b.expr, anf_apps, in_closure, depth + 1u32)
+        _ ->
+          stref_may_escape_or_alias(arena, ref_var, b.expr, anf_apps, in_closure, depth + 1u32)
+      if rhs_escapes then return true
+      stref_may_escape_or_alias(arena, ref_var, body, anf_apps, in_closure, depth + 1u32)
+    10u8 -> -- CE_LAM: ANY mention of `ref_var` inside a closure -> ESCAPES!
+      expr_mentions_var(arena, CoreExprId(node.b), ref_var)
+    11u8 -> -- CE_UNCURRIED_LAM: ANY mention inside a closure -> ESCAPES!
+      expr_mentions_var(arena, CoreExprId(node.c), ref_var)
+    14u8 -> -- CE_JOIN: conservative (if mutated inside loop without safe threading, keep boxed unless handled!)
+      let j = arena.joins[node.a.to_u64()]
+      expr_mentions_var(arena, CoreExprId(node.b), ref_var) or expr_mentions_var(arena, j.body, ref_var)
+    16u8 -> -- CE_CASE: check scrutinee + branches (only safe if no branch escapes or mutates across join)
+      let d = arena.case_descs[node.a.to_u64()]
+      if stref_may_escape_or_alias(arena, ref_var, d.scrutinee, anf_apps, in_closure, depth + 1u32) then return true
+      let i : u64 = 0
+      while i < d.alts.len.to_u64()
+        if expr_mentions_var(arena, arena.alts[d.alts.start.to_u64() + i].branch.body, ref_var) then return true
+        i += 1
+      if d.default_branch != INVALID_CORE_EXPR and expr_mentions_var(arena, d.default_branch, ref_var) then return true
+      false
+    _ ->
+      -- Any other node (`App`, `CtorApp`, `RecordLit`, `ArrayLit`, `DictLit`, `LazyThunk`, etc.):
+      -- check if it directly matches a terminal `STRef.read(ref_var)` (safe when `not in_closure`)
+      case match_stref_call(arena, root, anf_apps) of
+        .Some(.StRefRead { ref_var = rv }) ->
+          if rv == ref_var then in_closure else expr_mentions_var(arena, root, ref_var)
+        .Some(.StRefWrite { val_expr, ref_var = rv }) ->
+          if rv == ref_var then in_closure or expr_mentions_var(arena, val_expr, ref_var)
+          else expr_mentions_var(arena, root, ref_var)
+        .Some(.StRefModify { fn_expr, ref_var = rv }) ->
+          if rv == ref_var then in_closure or expr_mentions_var(arena, fn_expr, ref_var)
+          else expr_mentions_var(arena, root, ref_var)
+        _ -> expr_mentions_var(arena, root, ref_var)
+
+def expr_mentions_var(arena : CoreArena, root : CoreExprId, target : CoreVarId) -> bool =
+  let st = VarUseStats.new(arena.vars.len())
+  count_expr_uses(arena, root, false, mut st)
+  target.raw.to_u64() < st.counts.len() and st.counts[target.raw.to_u64()] > 0u32
+
+--- Unbox a proven non-escaping `ref_var` along a flat sequential `Let` spine by threading
+--- its current unboxed SSA variable `cur_val_var`!
+def unbox_stref_in_spine(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  ref_var : CoreVarId,
+  cur_val_var : CoreVarId,
+  anf_apps : Vec VarExprMap,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+
+  -- Terminal `STRef.read(ref_var)` / `write` / `modify`
+  case match_stref_call(arena, eid, anf_apps) of
+    .Some(.StRefRead { ref_var = rv }) ->
+      if rv == ref_var then return arena.expr_var(cur_val_var, sp)?
+    .Some(.StRefWrite { val_expr, ref_var = rv }) ->
+      if rv == ref_var then return val_expr
+    .Some(.StRefModify { fn_expr, ref_var = rv }) ->
+      if rv == ref_var then
+        return arena.expr_app(fn_expr, arena.expr_var(cur_val_var, sp)?, EffectSummary.unknown(), .Canonical, node.region, false, sp)?
+    _ -> ()
+
+  if node.tag == CE_LET then
+    let b = arena.binds[node.a.to_u64()]
+    let body = CoreExprId(node.b)
+    case match_stref_call(arena, b.expr, anf_apps) of
+      .Some(.StRefRead { ref_var = rv }) ->
+        if rv == ref_var then
+          let read_e = arena.expr_var(cur_val_var, b.span)?
+          let nbody = unbox_stref_in_spine(mut arena, body, ref_var, cur_val_var, anf_apps, depth + 1u32)?
+          let rn = arena.exprs[read_e.raw.to_u64()]
+          return arena.expr_let(CoreBind {
+            var_id = b.var_id, expr = read_e, effect = rn.effect, repr = rn.repr, region = rn.region,
+            directive = b.directive, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = b.span
+          }, nbody, sp)?
+      .Some(.StRefWrite { val_expr, ref_var = rv }) ->
+        if rv == ref_var then
+          -- `let w = write(v)(r)` -> `let w = v` and thread `cur_val_var = w`!
+          let vn = arena.exprs[val_expr.raw.to_u64()]
+          arena.vars[b.var_id.raw.to_u64()].repr = vn.repr
+          let nbody = unbox_stref_in_spine(mut arena, body, ref_var, b.var_id, anf_apps, depth + 1u32)?
+          return arena.expr_let(CoreBind {
+            var_id = b.var_id, expr = val_expr, effect = vn.effect, repr = vn.repr, region = vn.region,
+            directive = b.directive, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = b.span
+          }, nbody, sp)?
+      .Some(.StRefModify { fn_expr, ref_var = rv }) ->
+        if rv == ref_var then
+          -- `let m = modify(f)(r)` -> `let m = f(cur_val_var)` and thread `cur_val_var = m`!
+          let app_e = arena.expr_app(fn_expr, arena.expr_var(cur_val_var, b.span)?, EffectSummary.unknown(), .Canonical, b.region, false, b.span)?
+          let an = arena.exprs[app_e.raw.to_u64()]
+          let nbody = unbox_stref_in_spine(mut arena, body, ref_var, b.var_id, anf_apps, depth + 1u32)?
+          return arena.expr_let(CoreBind {
+            var_id = b.var_id, expr = app_e, effect = an.effect, repr = an.repr, region = an.region,
+            directive = b.directive, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = b.span
+          }, nbody, sp)?
+      _ -> ()
+    let nbody = unbox_stref_in_spine(mut arena, body, ref_var, cur_val_var, anf_apps, depth + 1u32)?
+    if nbody == body then return eid
+    return arena.expr_let(b, nbody, sp)?
+  eid
+
+--- Run safe `STRef` escape analysis + unboxing over a fused `ST.run(...)` body!
+def unbox_local_strefs_in_st_run(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  anf_apps : Vec VarExprMap,
+  mut fuel : OptFuel,
+  mut stats : EffectStStats,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  if node.tag != CE_LET then return eid
+  let b = arena.binds[node.a.to_u64()]
+  let body = CoreExprId(node.b)
+
+  case match_stref_call(arena, b.expr, anf_apps) of
+    .Some(.StRefNew { init_expr }) ->
+      if stref_may_escape_or_alias(arena, b.var_id, body, anf_apps, false, 0u32) then
+        -- Escaped, aliased, or closure-captured -> MUST stay boxed!
+        stats.st_refs_kept_boxed += 1u32
+        let nbody = unbox_local_strefs_in_st_run(mut arena, body, anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if nbody == body then return eid
+        return arena.expr_let(b, nbody, node.span)?
+      else if fuel.consume() then
+        -- Proven non-escaping & non-aliased -> UNBOX to direct SSA variable!
+        stats.st_refs_unboxed += 1u32
+        let unboxed_var = arena.alloc_local_var(r"$stref", .Canonical, b.region, b.span)?
+        let inode = arena.exprs[init_expr.raw.to_u64()]
+        arena.vars[unboxed_var.raw.to_u64()].repr = inode.repr
+        let threaded_body = unbox_stref_in_spine(mut arena, body, b.var_id, unboxed_var, anf_apps, 0u32)?
+        let final_body = unbox_local_strefs_in_st_run(mut arena, threaded_body, anf_apps, mut fuel, mut stats, depth + 1u32)?
+        return arena.expr_let(CoreBind {
+          var_id = unboxed_var,
+          expr = init_expr,
+          effect = inode.effect,
+          repr = inode.repr,
+          region = inode.region,
+          directive = .Default,
+          is_dict = false,
+          is_ctor = false,
+          is_exported = false,
+          is_lazy = false,
+          span = b.span
+        }, final_body, node.span)?
+    _ -> ()
+
+  let nbody = unbox_local_strefs_in_st_run(mut arena, body, anf_apps, mut fuel, mut stats, depth + 1u32)?
+  if nbody == body then return eid
+  arena.expr_let(b, nbody, node.span)?
+
+-- ============================================================================
+-- 5. `Effect` / `ST` Fusion Rewriter
+-- ============================================================================
+
+def fuse_effect_st_op(
+  mut arena : CoreArena,
+  op : EffectOpKind,
+  args : Vec CoreExprId,
+  start_idx : u64,
+  anf_apps : Vec VarExprMap,
+  region : RegionId,
+  span : Span,
+  mut fuel : OptFuel,
+  mut stats : EffectStStats
+) -> CoreExprId
+  fails InternalError =
+  case op of
+    .EffPure { latent } ->
+      stats.pures_simplified += 1u32
+      make_fused_thunk(mut arena, args[start_idx], latent, region, span)?
+    .EffBind { latent } ->
+      stats.binds_fused += 1u32
+      let ma = args[start_idx]
+      let k = args[start_idx + 1]
+      let forced_a = force_thunk_inline(mut arena, ma, latent, region, span)?
+      let fused_body = apply_and_force_cont(mut arena, k, forced_a, latent, region, span)?
+      make_fused_thunk(mut arena, fused_body, latent, region, span)?
+    .EffDiscard { latent } ->
+      stats.discards_fused += 1u32
+      let ma = args[start_idx]
+      let k = args[start_idx + 1]
+      let forced_a = force_thunk_inline(mut arena, ma, latent, region, span)?
+      let fused_body = apply_and_force_cont(mut arena, k, forced_a, latent, region, span)?
+      make_fused_thunk(mut arena, fused_body, latent, region, span)?
+    .EffMap { latent } ->
+      stats.maps_fused += 1u32
+      let f = args[start_idx]
+      let ma = args[start_idx + 1]
+      let forced_a = force_thunk_inline(mut arena, ma, latent, region, span)?
+      let vvar = arena.alloc_local_var(r"$mapv", .Canonical, region, span)?
+      let fnode = arena.exprs[forced_a.raw.to_u64()]
+      arena.vars[vvar.raw.to_u64()].repr = fnode.repr
+      let app_e = arena.expr_app(f, arena.expr_var(vvar, span)?, EffectSummary.unknown(), .Canonical, region, false, span)?
+      let body = arena.expr_let(CoreBind {
+        var_id = vvar, expr = forced_a, effect = fnode.effect, repr = fnode.repr, region = fnode.region,
+        directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span
+      }, app_e, span)?
+      make_fused_thunk(mut arena, body, latent, region, span)?
+    .EffForE { latent } ->
+      stats.loops_fused += 1u32
+      let lo = args[start_idx]
+      let hi = args[start_idx + 1]
+      let body_fn = args[start_idx + 2]
+      let jp_i = arena.alloc_join_param_var(r"$fori", .Canonical, region, span)?
+      let jid = arena.reserve_join(arena.intern_text("forE")?, [jp_i], .Canonical, region, true, span)?
+      let cond_v = arena.alloc_local_var(r"$forc", .Canonical, region, span)?
+      let cond_e = arena.expr_prim_op(.IntLt, [arena.expr_var(jp_i, span)?, hi], EffectSummary.pure(), .Canonical, region, span)?
+      let step_e = apply_and_force_cont(mut arena, body_fn, arena.expr_var(jp_i, span)?, latent, region, span)?
+      let step_v = arena.alloc_local_var(r"$fors", .Canonical, region, span)?
+      let step_n = arena.exprs[step_e.raw.to_u64()]
+      let next_i_v = arena.alloc_local_var(r"$forn", .Canonical, region, span)?
+      let next_i_e = arena.expr_prim_op(.IntAdd, [arena.expr_var(jp_i, span)?, arena.expr_int(1i32, region, span)?], EffectSummary.pure(), .Canonical, region, span)?
+      let rec_jump = arena.expr_jump(jid, [arena.expr_var(next_i_v, span)?], .Canonical, region, span)?
+      let let_next = arena.expr_let(CoreBind {
+        var_id = next_i_v, expr = next_i_e, effect = EffectSummary.pure(), repr = .Canonical, region,
+        directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span
+      }, rec_jump, span)?
+      let true_branch = arena.expr_let(CoreBind {
+        var_id = step_v, expr = step_e, effect = step_n.effect, repr = step_n.repr, region,
+        directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span
+      }, let_next, span)?
+      let unit_e = arena.expr_unit(region, span)?
+      let alt_true = CoreAlt {
+        pat = .PatLitBool(true),
+        branch = CoreBranch { body = true_branch, repr = .Canonical, effect = arena.exprs[true_branch.raw.to_u64()].effect, span }
+      }
+      let case_e = arena.expr_case(arena.expr_var(cond_v, span)?, [alt_true], unit_e, false, .Canonical, region, span)?
+      let jbody = arena.expr_let(CoreBind {
+        var_id = cond_v, expr = cond_e, effect = EffectSummary.pure(), repr = .Canonical, region,
+        directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span
+      }, case_e, span)?
+      arena.set_join_body(jid, jbody)
+      let init_jump = arena.expr_jump(jid, [lo], .Canonical, region, span)?
+      let loop_e = arena.expr_join(jid, init_jump, span)?
+      make_fused_thunk(mut arena, loop_e, latent, region, span)?
+    .EffWhileE { latent } ->
+      stats.loops_fused += 1u32
+      let cond_th = args[start_idx]
+      let body_th = args[start_idx + 1]
+      let jid = arena.reserve_join(arena.intern_text("whileE")?, [], .Canonical, region, true, span)?
+      let cond_e = force_thunk_inline(mut arena, cond_th, latent, region, span)?
+      let cond_v = arena.alloc_local_var(r"$whc", .Canonical, region, span)?
+      let cond_n = arena.exprs[cond_e.raw.to_u64()]
+      let step_e = force_thunk_inline(mut arena, body_th, latent, region, span)?
+      let step_v = arena.alloc_local_var(r"$whs", .Canonical, region, span)?
+      let step_n = arena.exprs[step_e.raw.to_u64()]
+      let rec_jump = arena.expr_jump(jid, [], .Canonical, region, span)?
+      let true_branch = arena.expr_let(CoreBind {
+        var_id = step_v, expr = step_e, effect = step_n.effect, repr = step_n.repr, region,
+        directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span
+      }, rec_jump, span)?
+      let unit_e = arena.expr_unit(region, span)?
+      let alt_true = CoreAlt {
+        pat = .PatLitBool(true),
+        branch = CoreBranch { body = true_branch, repr = .Canonical, effect = arena.exprs[true_branch.raw.to_u64()].effect, span }
+      }
+      let case_e = arena.expr_case(arena.expr_var(cond_v, span)?, [alt_true], unit_e, false, .Canonical, region, span)?
+      let jbody = arena.expr_let(CoreBind {
+        var_id = cond_v, expr = cond_e, effect = cond_n.effect, repr = cond_n.repr, region,
+        directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span
+      }, case_e, span)?
+      arena.set_join_body(jid, jbody)
+      let init_jump = arena.expr_jump(jid, [], .Canonical, region, span)?
+      let loop_e = arena.expr_join(jid, init_jump, span)?
+      make_fused_thunk(mut arena, loop_e, latent, region, span)?
+    .EffStRun ->
+      stats.st_runs_fused += 1u32
+      let st_thunk = args[start_idx]
+      let forced = force_thunk_inline(mut arena, st_thunk, .StThunk, region, span)?
+      unbox_local_strefs_in_st_run(mut arena, forced, anf_apps, mut fuel, mut stats, 0u32)?
+
+def rewrite_effect_st_expr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  mut anf_apps : Vec VarExprMap,
+  mut fuel : OptFuel,
+  mut stats : EffectStStats,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+
+  case node.tag of
+    7u8 ->
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_effect_st_expr(mut arena, oa, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_prim_op(desc.op, nargs.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 -> -- CE_APP: check direct OR ANF-chained Effect/ST combinator calls!
+      let (head0, raw_args) = collect_anf_app_spine(arena, eid, anf_apps)
+      let nargs : Vec CoreExprId = Vec.with_capacity(raw_args.len())
+      let i : u64 = 0
+      while i < raw_args.len()
+        nargs.push(rewrite_effect_st_expr(mut arena, raw_args[i], mut anf_apps, mut fuel, mut stats, depth + 1u32)?)
+        i += 1
+      case recognize_effect_op(arena, head0, nargs) of
+        .Some((op, start_idx)) ->
+          if fuel.consume() then
+            return fuse_effect_st_op(mut arena, op, nargs, start_idx, anf_apps, node.region, sp, mut fuel, mut stats)?
+        .None -> ()
+
+      -- Fallback: standard recursive rewrite of immediate `fn` and `arg`
+      let ofn = CoreExprId(node.a)
+      let oarg = CoreExprId(node.b)
+      let nfn = rewrite_effect_st_expr(mut arena, ofn, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      let narg = rewrite_effect_st_expr(mut arena, oarg, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      if nfn == ofn and narg == oarg then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nfn, narg, node.effect, node.repr, node.region, pa, sp)?
+    9u8 ->
+      let ofn = CoreExprId(node.a)
+      let nfn = rewrite_effect_st_expr(mut arena, ofn, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = nfn != ofn
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_effect_st_expr(mut arena, oa, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nfn, nargs.view_of(), node.aux, node.effect, node.repr, node.region, pa, sp)?
+    10u8 ->
+      let ob = CoreExprId(node.b)
+      let nb = rewrite_effect_st_expr(mut arena, ob, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 ->
+      let ob = CoreExprId(node.c)
+      let nb = rewrite_effect_st_expr(mut arena, ob, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      let ps : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        ps.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 -> -- CE_LET: track ANF app bindings so split `bind(bindEffect)(ma)(k)` fuses cleanly!
+      let b = arena.binds[node.a.to_u64()]
+      let nrhs = rewrite_effect_st_expr(mut arena, b.expr, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      let rnode = arena.exprs[nrhs.raw.to_u64()]
+      let mark = anf_apps.len()
+      if rnode.tag == CE_APP or rnode.tag == CE_MATERIALIZE or rnode.tag == CE_UNCURRIED_LAM then
+        anf_apps.push(VarExprMap { var_id = b.var_id, expr = nrhs })
+      let obody = CoreExprId(node.b)
+      let nbody = rewrite_effect_st_expr(mut arena, obody, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      anf_apps.truncate(mark)
+      if nrhs == b.expr and nbody == obody then return eid
+      arena.expr_let(CoreBind {
+        var_id = b.var_id, expr = nrhs, effect = rnode.effect, repr = rnode.repr, region = rnode.region,
+        directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+        is_lazy = b.is_lazy, span = b.span
+      }, nbody, sp)?
+    13u8 ->
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let ch = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let nrhs = rewrite_effect_st_expr(mut arena, b.expr, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        let rn = arena.exprs[nrhs.raw.to_u64()]
+        if nrhs != b.expr then ch = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+          directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+          is_lazy = b.is_lazy, span = b.span
+        })
+        i += 1
+      let obody = CoreExprId(node.c)
+      let nbody = rewrite_effect_st_expr(mut arena, obody, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      if not ch and nbody == obody then return eid
+      arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
+    14u8 ->
+      let jid = CoreJoinId(node.a)
+      let j = arena.joins[jid.raw.to_u64()]
+      let ocont = CoreExprId(node.b)
+      let ncont = rewrite_effect_st_expr(mut arena, ocont, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      let njb = rewrite_effect_st_expr(mut arena, j.body, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      arena.set_join_body(jid, njb)
+      if ncont == ocont then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 ->
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_effect_st_expr(mut arena, oa, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_jump(CoreJoinId(node.a), nargs.view_of(), node.repr, node.region, sp)?
+    16u8 ->
+      let desc = arena.case_descs[node.a.to_u64()]
+      let ns = rewrite_effect_st_expr(mut arena, desc.scrutinee, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      let nalts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
+      let ch = ns != desc.scrutinee
+      let i : u64 = 0
+      while i < desc.alts.len.to_u64()
+        let alt = arena.alts[desc.alts.start.to_u64() + i]
+        let nb = rewrite_effect_st_expr(mut arena, alt.branch.body, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if nb != alt.branch.body then ch = true
+        let bn = arena.exprs[nb.raw.to_u64()]
+        nalts.push(CoreAlt { pat = alt.pat, branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span } })
+        i += 1
+      let ndef = if desc.default_branch != INVALID_CORE_EXPR then
+        let dd = rewrite_effect_st_expr(mut arena, desc.default_branch, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if dd != desc.default_branch then ch = true
+        dd
+      else INVALID_CORE_EXPR
+      if not ch then return eid
+      arena.expr_case(ns, nalts.view_of(), ndef, desc.is_partial, node.repr, node.region, sp)?
+    17u8 ->
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_effect_st_expr(mut arena, oa, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, nargs.view_of(), node.repr, node.region, sp)?
+    18u8 ->
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = rewrite_effect_st_expr(mut arena, oe, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if ne != oe then ch = true
+        elems.push(ne)
+        i += 1
+      if not ch then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 ->
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        let nv = rewrite_effect_st_expr(mut arena, fe.value, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 ->
+      let ot = CoreExprId(node.a)
+      let nt = rewrite_effect_st_expr(mut arena, ot, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      if nt == ot then return eid
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    21u8 ->
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_effect_st_expr(mut arena, desc.target, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_effect_st_expr(mut arena, fe.value, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 ->
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_effect_st_expr(mut arena, desc.target, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_effect_st_expr(mut arena, fe.value, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    23u8 ->
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let nv = rewrite_effect_st_expr(mut arena, fe.value, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    24u8 ->
+      let od = CoreExprId(node.a)
+      let nd = rewrite_effect_st_expr(mut arena, od, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      if nd == od then return eid
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
+    25u8 ->
+      let desc = arena.coerce_descs[node.a.to_u64()]
+      let ni = rewrite_effect_st_expr(mut arena, desc.expr, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region, sp)?
+    26u8 ->
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = rewrite_effect_st_expr(mut arena, desc.expr, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 ->
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let ni = rewrite_effect_st_expr(mut arena, desc.init_expr, mut anf_apps, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 6. Pass Entry Point
+-- ============================================================================
+
+pub def run_effect_st_pass(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  mut fuel : OptFuel
+) -> EffectStStats
+  fails InternalError =
+  let stats = EffectStStats {}
+  if fuel.exhausted then return stats
+  let gi : u64 = 0
+  while gi < m.bind_groups.len() and not fuel.exhausted
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen and not fuel.exhausted
+      let b = arena.binds[bs + bi]
+      let anf_apps : Vec VarExprMap = Vec.new()
+      let nrhs = rewrite_effect_st_expr(mut arena, b.expr, mut anf_apps, mut fuel, mut stats, 0u32)?
+      let rn = arena.exprs[nrhs.raw.to_u64()]
+      arena.binds[bs + bi].expr = nrhs
+      arena.binds[bs + bi].effect = rn.effect
+      arena.binds[bs + bi].repr = rn.repr
+      arena.vars[b.var_id.raw.to_u64()].effect = rn.effect
+      arena.vars[b.var_id.raw.to_u64()].repr = rn.repr
+      bi += 1
+    gi += 1
+  stats

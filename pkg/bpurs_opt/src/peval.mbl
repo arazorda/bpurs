@@ -1,0 +1,1007 @@
+--- Pass 3: Partial Evaluation, Constant Folding & Higher-Order Fusion
+--- (PLAN.md §4.6, §6.2, §6.3, §6.4).
+---
+--- Single source of truth: `bpurs_base.prim_ops`!
+--- - `IntMul` uses `eval_int_mul` (`((x * y) | 0)` in IEEE-754 f64 — NEVER `Math.imul`!).
+--- - `IntZshr` folds ONLY on saturated `CE_PRIM_OP(.IntZshr)` (`eval_int_zshr_saturated`);
+---   opaque higher-order `Data.Int.Bits.zshr` calls remain untouched!
+--- - Short-circuit Booleans (`&&`/`||`) preserve exact right-hand laziness.
+--- - Float (`Number`) folding preserves `-0.0`, `NaN`, `±Infinity` and NEVER re-associates
+---   or applies unsafe algebraic identities (`x + 0.0`, `x * 0.0`, `x == x`).
+--- - Beta reduction, case-of-known-constructor/literal/record, known record-projection &
+---   closed-update folding, controlled inlining gated by `should_inline_with_directive`
+---   plus fuel & code-growth budgets (stops conservatively on exhaustion!).
+module bpurs_opt
+
+import bpurs_base (
+  Span, PrimOp, InternalError,
+  eval_int_add, eval_int_sub, eval_int_mul, eval_int_neg, eval_int_div, eval_int_mod,
+  eval_int_shl, eval_int_shr, eval_int_zshr_saturated,
+  is_f64_nan
+)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreFieldEntry, CoreAlt, CoreBranch,
+  EffectSummary, FastAndLooseMode, InlineDirective, ReprKind, RegionId,
+  INVALID_CORE_EXPR,
+  CE_LIT_INT, CE_LIT_NUM, CE_LIT_CHAR, CE_LIT_STR, CE_LIT_BOOL,
+  CE_VAR, CE_LAM, CE_UNCURRIED_LAM,
+  CE_CTOR_APP, CE_RECORD_LIT, CE_RECORD_UPDATE_CLOSED,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY,
+  can_dce, can_inline_adjacent_once, should_inline_with_directive,
+  compute_expr_cost, reprs_agree
+)
+
+-- ============================================================================
+-- 1. Pass Statistics
+-- ============================================================================
+
+pub record PevalStats
+  pub const_folds      : u32 = 0u32
+  pub beta_reductions  : u32 = 0u32
+  pub case_known_ctors : u32 = 0u32
+  pub case_known_lits  : u32 = 0u32
+  pub record_folds     : u32 = 0u32
+  pub inlines          : u32 = 0u32
+  pub rounds_run       : u32 = 0u32
+  pub fuel_exhausted   : bool = false
+  deriving Copy, Eq
+
+-- ============================================================================
+-- 2. Exact PureScript 0.15.17 Constant Folding (via `bpurs_base.prim_ops`)
+-- ============================================================================
+
+--- Resolve an expression through known pure value bindings (for constant folding / case / record).
+def resolve_known(arena : CoreArena, eid : CoreExprId, env : Vec VarExprMap) -> CoreExprId =
+  let cur = eid
+  let steps : u8 = 0u8
+  while steps < 8u8
+    let node = arena.exprs[cur.raw.to_u64()]
+    if node.tag != CE_VAR then return cur
+    case lookup_var_expr(env, CoreVarId(node.a)) of
+      .Some(next) -> cur = next
+      .None       -> return cur
+    steps += 1u8
+  cur
+
+--- Constant-fold a saturated `CE_PRIM_OP` using exact `bpurs_base.prim_ops` semantics.
+def try_fold_prim_op(
+  mut arena : CoreArena,
+  op : PrimOp,
+  args : Vec CoreExprId,
+  env : Vec VarExprMap,
+  region : RegionId,
+  span : Span,
+  mode : FastAndLooseMode
+) -> Option CoreExprId
+  fails InternalError =
+  -- Unary ops
+  if args.len() == 1 then
+    let a0 = resolve_known(arena, args[0], env)
+    let n0 = arena.exprs[a0.raw.to_u64()]
+    case op of
+      .IntNeg ->
+        if n0.tag == CE_LIT_INT then
+          return .Some(arena.expr_int(eval_int_neg(n0.a.to_i32()), region, span)?)
+      .IntComplement ->
+        if n0.tag == CE_LIT_INT then
+          let v : u32 = n0.a ^ 0xFFFFFFFFu32
+          return .Some(arena.expr_int(v.to_i32(), region, span)?)
+      .NumNeg ->
+        if n0.tag == CE_LIT_NUM then
+          let x = arena.f64s[n0.a.to_u64()]
+          -- NEVER fold `-(0.0)` to `0.0 - 0.0` (+0.0)! Preserve exact IEEE-754 `-0.0` in JS!
+          if x != 0.0 and not is_f64_nan(x) then
+            return .Some(arena.expr_num(0.0 - x, region, span)?)
+      .BoolNot ->
+        if n0.tag == CE_LIT_BOOL then
+          return .Some(arena.expr_bool(n0.a == 0u32, region, span)?)
+      _ -> ()
+    return .None
+
+  if args.len() != 2 then return .None
+  let a0 = resolve_known(arena, args[0], env)
+  let a1 = resolve_known(arena, args[1], env)
+  let n0 = arena.exprs[a0.raw.to_u64()]
+  let n1 = arena.exprs[a1.raw.to_u64()]
+
+  -- Short-circuit Boolean reductions (safe even when RHS is non-literal!)
+  if op == .BoolAnd and n0.tag == CE_LIT_BOOL then
+    if n0.a == 0u32 then return .Some(arena.expr_bool(false, region, span)?) -- `false && x -> false`
+    else return .Some(args[1]) -- `true && x -> x`
+  if op == .BoolOr and n0.tag == CE_LIT_BOOL then
+    if n0.a != 0u32 then return .Some(arena.expr_bool(true, region, span)?) -- `true || x -> true`
+    else return .Some(args[1]) -- `false || x -> x`
+
+  -- Both operands literal Int
+  if n0.tag == CE_LIT_INT and n1.tag == CE_LIT_INT then
+    let x = n0.a.to_i32()
+    let y = n1.a.to_i32()
+    case op of
+      .IntAdd -> return .Some(arena.expr_int(eval_int_add(x, y), region, span)?)
+      .IntSub -> return .Some(arena.expr_int(eval_int_sub(x, y), region, span)?)
+      .IntMul -> return .Some(arena.expr_int(eval_int_mul(x, y), region, span)?) -- exact `((x*y)|0)`, NOT Math.imul!
+      .IntDiv ->
+        let q = eval_int_div(x, y)
+        -- Guard `i32::MIN / -1 = +2147483648` which overflows signed i32 in JS float space
+        if q >= -2147483648i64 and q <= 2147483647i64 then
+          return .Some(arena.expr_int(q.to_i32(), region, span)?)
+        return .None
+      .IntMod   -> return .Some(arena.expr_int(eval_int_mod(x, y), region, span)?)
+      .IntAnd   -> return .Some(arena.expr_int((n0.a & n1.a).to_i32(), region, span)?)
+      .IntOr    -> return .Some(arena.expr_int((n0.a | n1.a).to_i32(), region, span)?)
+      .IntXor   -> return .Some(arena.expr_int((n0.a ^ n1.a).to_i32(), region, span)?)
+      .IntShl   -> return .Some(arena.expr_int(eval_int_shl(x, y), region, span)?)
+      .IntShr   -> return .Some(arena.expr_int(eval_int_shr(x, y), region, span)?)
+      .IntZshr  -> return .Some(arena.expr_int(eval_int_zshr_saturated(x, y), region, span)?)
+      .IntEq    -> return .Some(arena.expr_bool(x == y, region, span)?)
+      .IntNotEq -> return .Some(arena.expr_bool(x != y, region, span)?)
+      .IntLt    -> return .Some(arena.expr_bool(x < y, region, span)?)
+      .IntLte   -> return .Some(arena.expr_bool(x <= y, region, span)?)
+      .IntGt    -> return .Some(arena.expr_bool(x > y, region, span)?)
+      .IntGte   -> return .Some(arena.expr_bool(x >= y, region, span)?)
+      _         -> ()
+
+  -- Both operands literal Number (IEEE-754 f64; NEVER re-associate, NEVER lose `-0.0`, NEVER fold div-by-zero in Blood)
+  if n0.tag == CE_LIT_NUM and n1.tag == CE_LIT_NUM then
+    let x = arena.f64s[n0.a.to_u64()]
+    let y = arena.f64s[n1.a.to_u64()]
+    case op of
+      .NumAdd ->
+        let r = x + y
+        if not bpurs_base.is_f64_neg_zero(r) and not is_f64_nan(r) then
+          return .Some(arena.expr_num(r, region, span)?)
+      .NumSub ->
+        let r = x - y
+        if not bpurs_base.is_f64_neg_zero(r) and not is_f64_nan(r) then
+          return .Some(arena.expr_num(r, region, span)?)
+      .NumMul ->
+        let r = x * y
+        if not bpurs_base.is_f64_neg_zero(r) and not is_f64_nan(r) then
+          return .Some(arena.expr_num(r, region, span)?)
+      .NumDiv ->
+        -- Leave division by 0.0 / NaN / -0.0 to JS runtime so exact IEEE-754 ±Infinity / NaN / -0.0 is guaranteed
+        if y != 0.0 and not is_f64_nan(x) and not is_f64_nan(y) then
+          let r = x / y
+          if not bpurs_base.is_f64_neg_zero(r) and not is_f64_nan(r) then
+            return .Some(arena.expr_num(r, region, span)?)
+        return .None
+      .NumEq    -> return .Some(arena.expr_bool(x == y, region, span)?)
+      .NumNotEq -> return .Some(arena.expr_bool(x != y, region, span)?)
+      .NumLt    -> return .Some(arena.expr_bool(x < y, region, span)?)
+      .NumLte   -> return .Some(arena.expr_bool(x <= y, region, span)?)
+      .NumGt    -> return .Some(arena.expr_bool(x > y, region, span)?)
+      .NumGte   -> return .Some(arena.expr_bool(x >= y, region, span)?)
+      _         -> ()
+
+  -- Literal Booleans
+  if n0.tag == CE_LIT_BOOL and n1.tag == CE_LIT_BOOL then
+    let bx = n0.a != 0u32
+    let by = n1.a != 0u32
+    case op of
+      .BoolEq    -> return .Some(arena.expr_bool(bx == by, region, span)?)
+      .BoolNotEq -> return .Some(arena.expr_bool(bx != by, region, span)?)
+      _          -> ()
+
+  -- Literal Chars
+  if n0.tag == CE_LIT_CHAR and n1.tag == CE_LIT_CHAR then
+    case op of
+      .CharEq    -> return .Some(arena.expr_bool(n0.a == n1.a, region, span)?)
+      .CharNotEq -> return .Some(arena.expr_bool(n0.a != n1.a, region, span)?)
+      _          -> ()
+
+  -- Literal Strings (interned PsStrId equality)
+  if n0.tag == CE_LIT_STR and n1.tag == CE_LIT_STR then
+    case op of
+      .StrEq    -> return .Some(arena.expr_bool(n0.a == n1.a, region, span)?)
+      .StrNotEq -> return .Some(arena.expr_bool(n0.a != n1.a, region, span)?)
+      _         -> ()
+
+  -- Safe Int algebraic identities (ONLY for exact 32-bit Ints with pure dropped operand; NEVER for floats!)
+  if op == .IntAdd then
+    if n1.tag == CE_LIT_INT and n1.a == 0u32 and can_dce(arena.exprs[args[1].raw.to_u64()].effect, mode) then
+      return .Some(args[0])
+    if n0.tag == CE_LIT_INT and n0.a == 0u32 and can_dce(arena.exprs[args[0].raw.to_u64()].effect, mode) then
+      return .Some(args[1])
+  else if op == .IntSub then
+    if n1.tag == CE_LIT_INT and n1.a == 0u32 and can_dce(arena.exprs[args[1].raw.to_u64()].effect, mode) then
+      return .Some(args[0])
+  else if op == .IntMul then
+    if n1.tag == CE_LIT_INT and n1.a == 1u32 and can_dce(arena.exprs[args[1].raw.to_u64()].effect, mode) then
+      return .Some(args[0])
+    if n0.tag == CE_LIT_INT and n0.a == 1u32 and can_dce(arena.exprs[args[0].raw.to_u64()].effect, mode) then
+      return .Some(args[1])
+
+  .None
+
+-- ============================================================================
+-- 3. Record Projection & Closed-Update Folding
+-- ============================================================================
+
+def field_key_matches(fe : CoreFieldEntry, is_ps : bool, key_raw : u32) -> bool =
+  if fe.use_ps != is_ps then return false
+  if is_ps then fe.key_ps.raw == key_raw
+  else fe.key_text.raw == key_raw
+
+def try_fold_record_proj(
+  mut arena : CoreArena,
+  target_orig : CoreExprId,
+  is_ps : bool,
+  key_raw : u32,
+  env : Vec VarExprMap,
+  mode : FastAndLooseMode
+) -> Option CoreExprId
+  fails InternalError =
+  let resolved = resolve_known(arena, target_orig, env)
+  let rnode = arena.exprs[resolved.raw.to_u64()]
+  let target_was_var = arena.exprs[target_orig.raw.to_u64()].tag == CE_VAR
+
+  -- Case 1: Projection of a known `CE_RECORD_LIT`
+  if rnode.tag == CE_RECORD_LIT then
+    let fs = rnode.a.to_u64()
+    let flen = rnode.b.to_u64()
+    -- If inline (not already bound to a var), verify all sibling fields can be DCE'd safely!
+    if not target_was_var then
+      let ci : u64 = 0
+      while ci < flen
+        let fe = arena.field_lists[fs + ci]
+        if not field_key_matches(fe, is_ps, key_raw) then
+          if not can_dce(arena.exprs[fe.value.raw.to_u64()].effect, mode) then return .None
+        ci += 1
+    let i : u64 = 0
+    while i < flen
+      let fe = arena.field_lists[fs + i]
+      if field_key_matches(fe, is_ps, key_raw) then
+        -- Must be safe to duplicate if referenced through a bound var
+        if target_was_var and not can_dce(arena.exprs[fe.value.raw.to_u64()].effect, mode) then return .None
+        return .Some(clone_expr_alpha(mut arena, fe.value, Vec.new(), Vec.new())?)
+      i += 1
+    return .None
+
+  -- Case 2: Projection of a known `CE_RECORD_UPDATE_CLOSED`
+  if rnode.tag == CE_RECORD_UPDATE_CLOSED then
+    let desc = arena.update_descs[rnode.a.to_u64()]
+    let us = desc.updates.start.to_u64()
+    let ulen = desc.updates.len.to_u64()
+    let i : u64 = 0
+    while i < ulen
+      let fe = arena.field_lists[us + i]
+      if field_key_matches(fe, is_ps, key_raw) then
+        if not target_was_var then
+          if not can_dce(arena.exprs[desc.target.raw.to_u64()].effect, mode) then return .None
+        return .Some(clone_expr_alpha(mut arena, fe.value, Vec.new(), Vec.new())?)
+      i += 1
+    -- Not in `updates` -> if in `copy_fields`, project from `desc.target`!
+    if target_was_var or can_dce(rnode.effect, mode) then
+      let cs = desc.copy_fields.start.to_u64()
+      let clen = desc.copy_fields.len.to_u64()
+      let ci : u64 = 0
+      while ci < clen
+        let lbl = arena.label_lists[cs + ci]
+        let matches = if lbl.use_ps != is_ps then false
+        else if is_ps then lbl.key_ps.raw == key_raw
+        else lbl.key_text.raw == key_raw
+        if matches then
+          return try_fold_record_proj(mut arena, desc.target, is_ps, key_raw, env, mode)?
+        ci += 1
+  .None
+
+--- Fuse `CE_RECORD_UPDATE_CLOSED(CE_RECORD_LIT(fields), copy, updates)` into one `CE_RECORD_LIT`!
+def try_fold_closed_record_update(
+  mut arena : CoreArena,
+  target_orig : CoreExprId,
+  updates : Vec CoreFieldEntry,
+  env : Vec VarExprMap,
+  repr : ReprKind,
+  region : RegionId,
+  span : Span,
+  mode : FastAndLooseMode
+) -> Option CoreExprId
+  fails InternalError =
+  let resolved = resolve_known(arena, target_orig, env)
+  let rnode = arena.exprs[resolved.raw.to_u64()]
+  if rnode.tag != CE_RECORD_LIT then return .None
+  if not can_dce(rnode.effect, mode) then return .None
+  let fs = rnode.a.to_u64()
+  let flen = rnode.b.to_u64()
+  let merged : Vec CoreFieldEntry = Vec.with_capacity(flen + updates.len())
+  let i : u64 = 0
+  while i < flen
+    let orig_f = arena.field_lists[fs + i]
+    let replaced = false
+    let ui : u64 = 0
+    while ui < updates.len()
+      let uf = updates[ui]
+      if uf.use_ps == orig_f.use_ps and ((uf.use_ps and uf.key_ps == orig_f.key_ps) or (not uf.use_ps and uf.key_text == orig_f.key_text)) then
+        merged.push(uf)
+        replaced = true
+        break
+      ui += 1
+    if not replaced then
+      let cloned_val = clone_expr_alpha(mut arena, orig_f.value, Vec.new(), Vec.new())?
+      merged.push(CoreFieldEntry { key_text = orig_f.key_text, key_ps = orig_f.key_ps, value = cloned_val, use_ps = orig_f.use_ps })
+    i += 1
+  .Some(arena.expr_record_lit(merged.view_of(), repr, region, span)?)
+
+-- ============================================================================
+-- 4. Case-of-Known-Constructor / Known-Literal / Known-Record
+-- ============================================================================
+
+def try_fold_case(
+  mut arena : CoreArena,
+  scrut_orig : CoreExprId,
+  alts : Vec CoreAlt,
+  default_branch : CoreExprId,
+  env : Vec VarExprMap,
+  mode : FastAndLooseMode,
+  mut stats : PevalStats
+) -> Option CoreExprId
+  fails InternalError =
+  let scrut = resolve_known(arena, scrut_orig, env)
+  let snode = arena.exprs[scrut.raw.to_u64()]
+  let scrut_was_var = arena.exprs[scrut_orig.raw.to_u64()].tag == CE_VAR
+
+  -- 1. Known `CE_CTOR_APP`
+  if snode.tag == CE_CTOR_APP then
+    let cdesc = arena.ctor_descs[snode.a.to_u64()]
+    if not scrut_was_var and not can_dce(snode.effect, mode) then return .None
+    let ai : u64 = 0
+    while ai < alts.len()
+      let alt = alts[ai]
+      case alt.pat of
+        .PatCtor { ctor_name, fields, .. } ->
+          if ctor_name == cdesc.ctor_name and fields.len == cdesc.args.len then
+            stats.case_known_ctors += 1u32
+            let cur = alt.branch.body
+            let k = fields.len.to_u64()
+            while k > 0
+              k -= 1
+              let fv = arena.var_lists[fields.start.to_u64() + k]
+              let arg_e = clone_expr_alpha(mut arena, arena.expr_lists[cdesc.args.start.to_u64() + k], Vec.new(), Vec.new())?
+              let anode = arena.exprs[arg_e.raw.to_u64()]
+              arena.vars[fv.raw.to_u64()].repr = anode.repr
+              cur = arena.expr_let(CoreBind {
+                var_id = fv,
+                expr = arg_e,
+                effect = anode.effect,
+                repr = anode.repr,
+                region = anode.region,
+                directive = .Default,
+                is_dict = false,
+                is_ctor = false,
+                is_exported = false,
+                is_lazy = false,
+                span = alt.branch.span
+              }, cur, alt.branch.span)?
+            return .Some(cur)
+        .PatDefault ->
+          stats.case_known_ctors += 1u32
+          return .Some(alt.branch.body)
+        _ -> ()
+      ai += 1
+    if default_branch != INVALID_CORE_EXPR then
+      stats.case_known_ctors += 1u32
+      return .Some(default_branch)
+    return .None
+
+  -- 2. Known literal (`Int`, `Bool`, `Char`, `Str`)
+  if snode.tag == CE_LIT_INT or snode.tag == CE_LIT_BOOL or snode.tag == CE_LIT_CHAR or snode.tag == CE_LIT_STR then
+    let ai : u64 = 0
+    while ai < alts.len()
+      let alt = alts[ai]
+      let matched = case alt.pat of
+        .PatLitInt(v) -> snode.tag == CE_LIT_INT and snode.a == v.to_u32()
+        .PatLitBool(b) -> snode.tag == CE_LIT_BOOL and (snode.a != 0u32) == b
+        .PatLitChar(c) -> snode.tag == CE_LIT_CHAR and snode.a == c
+        .PatLitStr(ps) -> snode.tag == CE_LIT_STR and snode.a == ps.raw
+        .PatDefault -> true
+        _ -> false
+      if matched then
+        stats.case_known_lits += 1u32
+        return .Some(alt.branch.body)
+      ai += 1
+    if default_branch != INVALID_CORE_EXPR then
+      stats.case_known_lits += 1u32
+      return .Some(default_branch)
+    return .None
+
+  -- 3. Known `CE_RECORD_LIT` against `PatRecord`
+  if snode.tag == CE_RECORD_LIT and (scrut_was_var or can_dce(snode.effect, mode)) then
+    if alts.len() >= 1 then
+      case alts[0].pat of
+        .PatRecord { fields } ->
+          let cur = alts[0].branch.body
+          let k = fields.len.to_u64()
+          while k > 0
+            k -= 1
+            let rpf = arena.record_pat_fields[fields.start.to_u64() + k]
+            let found_val : Option CoreExprId = .None
+            let fi : u64 = 0
+            while fi < snode.b.to_u64()
+              let fe = arena.field_lists[snode.a.to_u64() + fi]
+              if fe.use_ps == rpf.use_ps and ((fe.use_ps and fe.key_ps == rpf.key_ps) or (not fe.use_ps and fe.key_text == rpf.key_text)) then
+                found_val = .Some(fe.value)
+                break
+              fi += 1
+            case found_val of
+              .Some(ve) ->
+                let cloned = clone_expr_alpha(mut arena, ve, Vec.new(), Vec.new())?
+                let vnode = arena.exprs[cloned.raw.to_u64()]
+                arena.vars[rpf.var_id.raw.to_u64()].repr = vnode.repr
+                cur = arena.expr_let(CoreBind {
+                  var_id = rpf.var_id,
+                  expr = cloned,
+                  effect = vnode.effect,
+                  repr = vnode.repr,
+                  region = vnode.region,
+                  directive = .Default,
+                  is_dict = false,
+                  is_ctor = false,
+                  is_exported = false,
+                  is_lazy = false,
+                  span = alts[0].branch.span
+                }, cur, alts[0].branch.span)?
+              .None -> return .None
+          stats.record_folds += 1u32
+          return .Some(cur)
+        _ -> ()
+  .None
+
+-- ============================================================================
+-- 5. Top-Level Inlining Candidate Table & Expression Simplifier
+-- ============================================================================
+
+record InlineCandidate
+  var_id    : CoreVarId
+  expr      : CoreExprId
+  effect    : EffectSummary
+  directive : InlineDirective
+  cost      : u16
+  deriving Copy, Eq
+
+def lookup_inline_cand(cands : Vec InlineCandidate, vid : CoreVarId) -> Option InlineCandidate =
+  let i : u64 = 0
+  while i < cands.len()
+    if cands[i].var_id == vid then return .Some(cands[i])
+    i += 1
+  .None
+
+--- Check whether `var_id` is used immediately and only once as the direct scrutinee/arg
+--- with zero intervening computations (for `can_inline_adjacent_once`).
+def is_immediately_adjacent_use(arena : CoreArena, var_id : CoreVarId, body : CoreExprId) -> bool =
+  let bnode = arena.exprs[body.raw.to_u64()]
+  case bnode.tag of
+    6u8  -> CoreVarId(bnode.a) == var_id -- `let x = rhs in x`
+    8u8  -> arena.exprs[bnode.a.to_u64()].tag == CE_VAR and CoreVarId(arena.exprs[bnode.a.to_u64()].a) == var_id
+    20u8 -> arena.exprs[bnode.a.to_u64()].tag == CE_VAR and CoreVarId(arena.exprs[bnode.a.to_u64()].a) == var_id
+    24u8 -> arena.exprs[bnode.a.to_u64()].tag == CE_VAR and CoreVarId(arena.exprs[bnode.a.to_u64()].a) == var_id
+    _    -> false
+
+def peval_expr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  mut env : Vec VarExprMap,
+  top_cands : Vec InlineCandidate,
+  use_stats : VarUseStats,
+  cfg : OptConfig,
+  mut fuel : OptFuel,
+  mut stats : PevalStats,
+  mut changed : bool,
+  in_lam : bool,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+
+  case node.tag of
+    6u8 -> -- CE_VAR: inline pure constant/known value if gated by `should_inline_with_directive`
+      let vid = CoreVarId(node.a)
+      case lookup_var_expr(env, vid) of
+        .Some(bound_e) ->
+          let bnode = arena.exprs[bound_e.raw.to_u64()]
+          -- Always safe to substitute pure atomic literals/vars when `reprs_agree`
+          if (bnode.tag <= CE_VAR) and reprs_agree(node.repr, bnode.repr) and fuel.consume() then
+            stats.inlines += 1u32
+            changed = true
+            return clone_expr_alpha(mut arena, bound_e, Vec.new(), Vec.new())?
+        .None -> ()
+      -- Top-level non-recursive constant/small-value inlining (strictly legality + directive gated!)
+      case lookup_inline_cand(top_cands, vid) of
+        .Some(cand) ->
+          let rnode = arena.exprs[cand.expr.raw.to_u64()]
+          if rnode.tag != CE_LAM and rnode.tag != CE_UNCURRIED_LAM and reprs_agree(node.repr, rnode.repr) then
+            let uc = if vid.raw.to_u64() < use_stats.counts.len() then use_stats.counts[vid.raw.to_u64()] else 2u32
+            let ul = in_lam or (vid.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[vid.raw.to_u64()])
+            if should_inline_with_directive(cand.effect, cand.directive, uc, ul, 0u16, cand.cost, cfg.max_inline_cost, cfg.fast_and_loose) then
+              if fuel.can_grow(cand.cost.to_u32()) and fuel.consume() then
+                stats.inlines += 1u32
+                changed = true
+                return clone_expr_alpha(mut arena, cand.expr, Vec.new(), Vec.new())?
+        .None -> ()
+      eid
+    7u8 -> -- CE_PRIM_OP
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let new_args : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let sub_ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = peval_expr(mut arena, oa, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if na != oa then sub_ch = true
+        new_args.push(na)
+        i += 1
+      if not fuel.exhausted then
+        case try_fold_prim_op(mut arena, desc.op, new_args, env, node.region, sp, cfg.fast_and_loose)? of
+          .Some(folded) ->
+            if fuel.consume() then
+              stats.const_folds += 1u32
+              changed = true
+              return folded
+          .None -> ()
+      if not sub_ch then return eid
+      arena.expr_prim_op(desc.op, new_args.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 -> -- CE_APP: beta reduction & higher-order function inlining!
+      let ofn = CoreExprId(node.a)
+      let oarg = CoreExprId(node.b)
+      let nfn = peval_expr(mut arena, ofn, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      let narg = peval_expr(mut arena, oarg, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+
+      -- Resolve function head through local env or top-level inline candidates when applied!
+      let fn_resolved = resolve_known(arena, nfn, env)
+      let fnode = arena.exprs[fn_resolved.raw.to_u64()]
+
+      -- Top-level function inlining at saturated/applied call sites (higher-order fusion!)
+      if fnode.tag == CE_VAR then
+        let fvid = CoreVarId(fnode.a)
+        case lookup_inline_cand(top_cands, fvid) of
+          .Some(cand) ->
+            let cnode = arena.exprs[cand.expr.raw.to_u64()]
+            if cnode.tag == CE_LAM then
+              let uc = if fvid.raw.to_u64() < use_stats.counts.len() then use_stats.counts[fvid.raw.to_u64()] else 2u32
+              let ul = in_lam or (fvid.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[fvid.raw.to_u64()])
+              if should_inline_with_directive(cand.effect, cand.directive, uc, ul, 1u16, cand.cost, cfg.max_inline_cost, cfg.fast_and_loose) then
+                if fuel.can_grow(cand.cost.to_u32()) and fuel.consume() then
+                  let cloned_lam = clone_expr_alpha(mut arena, cand.expr, Vec.new(), Vec.new())?
+                  let cl = arena.exprs[cloned_lam.raw.to_u64()]
+                  let param_v = CoreVarId(cl.a)
+                  let body_e = CoreExprId(cl.b)
+                  let anode = arena.exprs[narg.raw.to_u64()]
+                  arena.vars[param_v.raw.to_u64()].repr = anode.repr
+                  stats.inlines += 1u32
+                  stats.beta_reductions += 1u32
+                  changed = true
+                  return arena.expr_let(CoreBind {
+                    var_id = param_v,
+                    expr = narg,
+                    effect = anode.effect,
+                    repr = anode.repr,
+                    region = anode.region,
+                    directive = .Default,
+                    is_dict = false,
+                    is_ctor = false,
+                    is_exported = false,
+                    is_lazy = false,
+                    span = sp
+                  }, body_e, sp)?
+          .None -> ()
+
+      -- Direct beta reduction: `(\p -> body) arg` -> `let p' = arg in body'`
+      if fnode.tag == CE_LAM and fuel.consume() then
+        let cloned_lam = if fn_resolved == nfn then nfn else clone_expr_alpha(mut arena, fn_resolved, Vec.new(), Vec.new())?
+        let cl = arena.exprs[cloned_lam.raw.to_u64()]
+        let param_v = CoreVarId(cl.a)
+        let body_e = CoreExprId(cl.b)
+        let anode = arena.exprs[narg.raw.to_u64()]
+        arena.vars[param_v.raw.to_u64()].repr = anode.repr
+        stats.beta_reductions += 1u32
+        changed = true
+        return arena.expr_let(CoreBind {
+          var_id = param_v,
+          expr = narg,
+          effect = anode.effect,
+          repr = anode.repr,
+          region = anode.region,
+          directive = .Default,
+          is_dict = false,
+          is_ctor = false,
+          is_exported = false,
+          is_lazy = false,
+          span = sp
+        }, body_e, sp)?
+
+      if nfn == ofn and narg == oarg then return eid
+      let pure_a = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nfn, narg, node.effect, node.repr, node.region, pure_a, sp)?
+    9u8 -> -- CE_UNCURRIED_APP
+      let ofn = CoreExprId(node.a)
+      let nfn = peval_expr(mut arena, ofn, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      let new_args : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let sub_ch = nfn != ofn
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = peval_expr(mut arena, oa, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if na != oa then sub_ch = true
+        new_args.push(na)
+        i += 1
+
+      -- Beta reduce `UncurriedApp(UncurriedLam(params, body), args)`
+      let fn_resolved = resolve_known(arena, nfn, env)
+      let fnode = arena.exprs[fn_resolved.raw.to_u64()]
+      if fnode.tag == CE_UNCURRIED_LAM and fnode.b == new_args.len().to_u32() and fuel.consume() then
+        let cloned_ul = if fn_resolved == nfn then nfn else clone_expr_alpha(mut arena, fn_resolved, Vec.new(), Vec.new())?
+        let cu = arena.exprs[cloned_ul.raw.to_u64()]
+        let cur = CoreExprId(cu.c)
+        let k = new_args.len()
+        while k > 0
+          k -= 1
+          let pv = arena.var_lists[cu.a.to_u64() + k]
+          let ae = new_args[k]
+          let anode = arena.exprs[ae.raw.to_u64()]
+          arena.vars[pv.raw.to_u64()].repr = anode.repr
+          cur = arena.expr_let(CoreBind {
+            var_id = pv,
+            expr = ae,
+            effect = anode.effect,
+            repr = anode.repr,
+            region = anode.region,
+            directive = .Default,
+            is_dict = false,
+            is_ctor = false,
+            is_exported = false,
+            is_lazy = false,
+            span = sp
+          }, cur, sp)?
+        stats.beta_reductions += 1u32
+        changed = true
+        return cur
+
+      if not sub_ch then return eid
+      let pure_a = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nfn, new_args.view_of(), node.aux, node.effect, node.repr, node.region, pure_a, sp)?
+    10u8 -> -- CE_LAM
+      let ob = CoreExprId(node.b)
+      let nb = peval_expr(mut arena, ob, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, true, depth + 1u32)?
+      if nb == ob then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 -> -- CE_UNCURRIED_LAM
+      let ob = CoreExprId(node.c)
+      let nb = peval_expr(mut arena, ob, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, true, depth + 1u32)?
+      if nb == ob then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        params.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(params.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 -> -- CE_LET
+      let b = arena.binds[node.a.to_u64()]
+      let nrhs = peval_expr(mut arena, b.expr, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      let rnode = arena.exprs[nrhs.raw.to_u64()]
+      arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
+      let obody = CoreExprId(node.b)
+
+      -- Record pure/known bindings in `env` for downstream constant folding, case-of-known-ctor,
+      -- record projection folding, and local beta reduction!
+      let mark = env.len()
+      let bind_known = rnode.tag <= CE_VAR
+        or rnode.tag == CE_CTOR_APP
+        or rnode.tag == CE_RECORD_LIT
+        or rnode.tag == CE_RECORD_UPDATE_CLOSED
+        or rnode.tag == CE_LAM
+        or rnode.tag == CE_UNCURRIED_LAM
+      if bind_known and can_dce(rnode.effect, cfg.fast_and_loose) then
+        -- Also verify local inlining legality before exposing non-atomic lambdas/ctors for substitution
+        let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() then use_stats.counts[b.var_id.raw.to_u64()] else 2u32
+        let ul = in_lam or (b.var_id.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[b.var_id.raw.to_u64()])
+        let cost = compute_expr_cost(arena, nrhs, cfg.max_inline_cost + 1u16)
+        if rnode.tag <= CE_VAR or should_inline_with_directive(rnode.effect, b.directive, uc, ul, 0u16, cost, cfg.max_inline_cost, cfg.fast_and_loose) then
+          env.push(VarExprMap { var_id = b.var_id, expr = nrhs })
+
+      let nbody = peval_expr(mut arena, obody, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      env.truncate(mark)
+
+      -- Simplify trivial `let x = rhs in x` when adjacent single-use is legal!
+      if arena.exprs[nbody.raw.to_u64()].tag == CE_VAR and CoreVarId(arena.exprs[nbody.raw.to_u64()].a) == b.var_id then
+        if can_inline_adjacent_once(rnode.effect, in_lam, cfg.fast_and_loose) and fuel.consume() then
+          stats.inlines += 1u32
+          changed = true
+          return nrhs
+
+      if nrhs == b.expr and nbody == obody and reprs_agree(b.repr, rnode.repr) then
+        return eid
+      arena.expr_let(CoreBind {
+        var_id = b.var_id,
+        expr = nrhs,
+        effect = rnode.effect,
+        repr = rnode.repr,
+        region = rnode.region,
+        directive = b.directive,
+        is_dict = b.is_dict,
+        is_ctor = b.is_ctor,
+        is_exported = b.is_exported,
+        is_lazy = b.is_lazy,
+        span = b.span
+      }, nbody, sp)?
+    13u8 -> -- CE_LET_REC
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let sub_ch = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let nrhs = peval_expr(mut arena, b.expr, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        let rnode = arena.exprs[nrhs.raw.to_u64()]
+        if nrhs != b.expr then sub_ch = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id,
+          expr = nrhs,
+          effect = rnode.effect,
+          repr = rnode.repr,
+          region = rnode.region,
+          directive = b.directive,
+          is_dict = b.is_dict,
+          is_ctor = b.is_ctor,
+          is_exported = b.is_exported,
+          is_lazy = b.is_lazy,
+          span = b.span
+        })
+        i += 1
+      let obody = CoreExprId(node.c)
+      let nbody = peval_expr(mut arena, obody, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      if not sub_ch and nbody == obody then return eid
+      arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
+    14u8 -> -- CE_JOIN
+      let jid = CoreJoinId(node.a)
+      let jinfo = arena.joins[jid.raw.to_u64()]
+      let ocont = CoreExprId(node.b)
+      let ncont = peval_expr(mut arena, ocont, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      let njbody = peval_expr(mut arena, jinfo.body, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam or jinfo.is_recursive, depth + 1u32)?
+      arena.set_join_body(jid, njbody)
+      if ncont == ocont then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 -> -- CE_JUMP
+      let new_args : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let sub_ch = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = peval_expr(mut arena, oa, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if na != oa then sub_ch = true
+        new_args.push(na)
+        i += 1
+      if not sub_ch then return eid
+      arena.expr_jump(CoreJoinId(node.a), new_args.view_of(), node.repr, node.region, sp)?
+    16u8 -> -- CE_CASE
+      let desc = arena.case_descs[node.a.to_u64()]
+      let nscrut = peval_expr(mut arena, desc.scrutinee, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      let new_alts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
+      let sub_ch = nscrut != desc.scrutinee
+      let i : u64 = 0
+      while i < desc.alts.len.to_u64()
+        let alt = arena.alts[desc.alts.start.to_u64() + i]
+        let nb = peval_expr(mut arena, alt.branch.body, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if nb != alt.branch.body then sub_ch = true
+        let bn = arena.exprs[nb.raw.to_u64()]
+        new_alts.push(CoreAlt {
+          pat = alt.pat,
+          branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span }
+        })
+        i += 1
+      let ndef = if desc.default_branch != INVALID_CORE_EXPR then
+        let d = peval_expr(mut arena, desc.default_branch, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if d != desc.default_branch then sub_ch = true
+        d
+      else INVALID_CORE_EXPR
+
+      -- Try case-of-known-constructor / literal / record!
+      if not fuel.exhausted then
+        case try_fold_case(mut arena, nscrut, new_alts, ndef, env, cfg.fast_and_loose, mut stats)? of
+          .Some(reduced) ->
+            if fuel.consume() then
+              changed = true
+              return reduced
+          .None -> ()
+
+      if not sub_ch then return eid
+      arena.expr_case(nscrut, new_alts.view_of(), ndef, desc.is_partial, node.repr, node.region, sp)?
+    17u8 -> -- CE_CTOR_APP
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let new_args : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let sub_ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = peval_expr(mut arena, oa, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if na != oa then sub_ch = true
+        new_args.push(na)
+        i += 1
+      if not sub_ch then return eid
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, new_args.view_of(), node.repr, node.region, sp)?
+    18u8 -> -- CE_ARRAY_LIT
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let sub_ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = peval_expr(mut arena, oe, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if ne != oe then sub_ch = true
+        elems.push(ne)
+        i += 1
+      if not sub_ch then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 -> -- CE_RECORD_LIT
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(node.b.to_u64())
+      let sub_ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        let nv = peval_expr(mut arena, fe.value, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if nv != fe.value then sub_ch = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not sub_ch then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 -> -- CE_RECORD_PROJ
+      let ot = CoreExprId(node.a)
+      let nt = peval_expr(mut arena, ot, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      let is_ps = (node.flags & CEFLAG_PS_KEY) != 0u8
+      if not fuel.exhausted then
+        case try_fold_record_proj(mut arena, nt, is_ps, node.b, env, cfg.fast_and_loose)? of
+          .Some(folded) ->
+            if fuel.consume() then
+              stats.record_folds += 1u32
+              changed = true
+              return folded
+          .None -> ()
+      if nt == ot then return eid
+      if is_ps then arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    21u8 -> -- CE_RECORD_UPDATE_CLOSED
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = peval_expr(mut arena, desc.target, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let sub_ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = peval_expr(mut arena, fe.value, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if nv != fe.value then sub_ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not fuel.exhausted then
+        case try_fold_closed_record_update(mut arena, nt, updates, env, node.repr, node.region, sp, cfg.fast_and_loose)? of
+          .Some(fused) ->
+            if fuel.consume() then
+              stats.record_folds += 1u32
+              changed = true
+              return fused
+          .None -> ()
+      if not sub_ch then return eid
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 -> -- CE_RECORD_UPDATE_OPEN (preserve own-property copy semantics!)
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = peval_expr(mut arena, desc.target, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let sub_ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = peval_expr(mut arena, fe.value, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        if nv != fe.value then sub_ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not sub_ch then return eid
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    23u8 -> -- CE_DICT_LIT
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let sub_ch = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let nv = peval_expr(mut arena, fe.value, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, true, depth + 1u32)?
+        if nv != fe.value then sub_ch = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not sub_ch then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    24u8 -> -- CE_DICT_PROJ
+      let od = CoreExprId(node.a)
+      let nd = peval_expr(mut arena, od, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      if nd == od then return eid
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
+    25u8 -> -- CE_COERCE
+      let desc = arena.coerce_descs[node.a.to_u64()]
+      let ni = peval_expr(mut arena, desc.expr, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region, sp)?
+    26u8 -> -- CE_MATERIALIZE
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = peval_expr(mut arena, desc.expr, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 -> -- CE_LAZY_THUNK
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let ni = peval_expr(mut arena, desc.init_expr, mut env, top_cands, use_stats, cfg, mut fuel, mut stats, mut changed, true, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 6. Pass Entry Point (Bounded Fixed-Point with Conservative Fuel Exhaustion)
+-- ============================================================================
+
+pub def run_peval_pass(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  config : OptConfig,
+  mut fuel : OptFuel
+) -> PevalStats
+  fails InternalError =
+  let stats = PevalStats {}
+  let max_rounds = if config.max_peval_rounds == 0u8 then 1u8 else config.max_peval_rounds
+  let round : u8 = 0u8
+  while round < max_rounds and not fuel.exhausted
+    stats.rounds_run += 1u32
+    let use_stats = count_module_uses(arena, m)
+    -- Gather non-recursive top-level inlining candidates
+    let top_cands : Vec InlineCandidate = Vec.new()
+    let gi0 : u64 = 0
+    while gi0 < m.bind_groups.len()
+      let grp = m.bind_groups[gi0]
+      if not grp.is_rec then
+        let bi0 : u64 = 0
+        while bi0 < grp.binds.len.to_u64()
+          let b = arena.binds[grp.binds.start.to_u64() + bi0]
+          if not b.is_lazy and not b.is_dict and b.directive != .Never then
+            let cost = compute_expr_cost(arena, b.expr, 256u16)
+            top_cands.push(InlineCandidate {
+              var_id = b.var_id,
+              expr = b.expr,
+              effect = b.effect,
+              directive = b.directive,
+              cost
+            })
+          bi0 += 1
+      gi0 += 1
+
+    let changed = false
+    let gi : u64 = 0
+    while gi < m.bind_groups.len() and not fuel.exhausted
+      let grp = m.bind_groups[gi]
+      let bs = grp.binds.start.to_u64()
+      let blen = grp.binds.len.to_u64()
+      let bi : u64 = 0
+      while bi < blen and not fuel.exhausted
+        let b = arena.binds[bs + bi]
+        let env : Vec VarExprMap = Vec.new()
+        let nrhs = peval_expr(mut arena, b.expr, mut env, top_cands, use_stats, config, mut fuel, mut stats, mut changed, false, 0u32)?
+        let rnode = arena.exprs[nrhs.raw.to_u64()]
+        arena.binds[bs + bi].expr = nrhs
+        arena.binds[bs + bi].effect = rnode.effect
+        arena.binds[bs + bi].repr = rnode.repr
+        arena.vars[b.var_id.raw.to_u64()].effect = rnode.effect
+        arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
+        bi += 1
+      gi += 1
+
+    if not changed then break
+    round += 1u8
+
+  stats.fuel_exhausted = fuel.exhausted
+  stats

@@ -1,0 +1,445 @@
+--- Phase 5 Tier-1 Optimizer Configuration, Fuel Budget & `-- @inline` Directives
+--- (PLAN.md §4.6, §6.3, §6.4).
+---
+--- Hard invariants:
+--- - Default configuration is `AbiCanonical` + `StrictCompat` (100% PureScript 0.15.17 ABI
+---   and runtime semantics compatibility).
+--- - `--fast-and-loose --abi=tagged-str|tagged-int` are strictly opt-in.
+--- - `-- @inline` directives (`always`, `never`, `arity=N`, `export`, dictionary-property
+---   directives) control profitability ONLY and NEVER override `bpurs_core.effects` legality!
+--- - Fuel exhaustion (`OptFuel`) conservatively stops further optimization without failing
+---   or miscompiling (PLAN.md §4.6).
+module bpurs_opt
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreAbiMode, FastAndLooseMode, InlineDirective
+)
+
+-- ============================================================================
+-- 1. Tier-1 Optimizer Configuration (`OptConfig`)
+-- ============================================================================
+
+pub record OptConfig
+  pub abi_mode : CoreAbiMode = .AbiCanonical
+  pub fast_and_loose : FastAndLooseMode = .StrictCompat
+  pub fuel_limit : u32 = 50000u32
+  pub max_inline_cost : u16 = 40u16
+  pub max_code_growth : u32 = 4096u32
+  pub max_peval_rounds : u8 = 4u8
+  pub verify_each_pass : bool = false
+  pub enable_erasure_repr : bool = true
+  pub enable_peval : bool = true
+  pub enable_uncurry : bool = true
+  pub enable_dict_spec : bool = true
+  pub enable_effect_st : bool = true
+  pub enable_loopify : bool = true
+  pub enable_cleanup : bool = true
+  deriving Copy, Eq
+
+--- Default `--release` configuration: Canonical 0.15.17 JS ABI + StrictCompat semantics.
+pub def OptConfig.release_canonical() -> OptConfig = OptConfig {}
+
+--- Opt-in `purs-backend-es` parity mode with string-tagged ADTs (`--fast-and-loose --abi=tagged-str`).
+pub def OptConfig.fast_and_loose_tagged_str() -> OptConfig =
+  OptConfig {
+    abi_mode = .AbiTaggedStr,
+    fast_and_loose = .FastAndLoose
+  }
+
+--- Opt-in `purs-backend-es` parity mode with int-tagged ADTs (`--fast-and-loose --abi=tagged-int`).
+pub def OptConfig.fast_and_loose_tagged_int() -> OptConfig =
+  OptConfig {
+    abi_mode = .AbiTaggedInt,
+    fast_and_loose = .FastAndLoose
+  }
+
+--- Enable `verify_core_module` after every pass (used in debug & test mode).
+pub def OptConfig.with_verify(self : OptConfig, enable : bool = true) -> OptConfig =
+  OptConfig {
+    abi_mode = self.abi_mode,
+    fast_and_loose = self.fast_and_loose,
+    fuel_limit = self.fuel_limit,
+    max_inline_cost = self.max_inline_cost,
+    max_code_growth = self.max_code_growth,
+    max_peval_rounds = self.max_peval_rounds,
+    verify_each_pass = enable,
+    enable_erasure_repr = self.enable_erasure_repr,
+    enable_peval = self.enable_peval,
+    enable_uncurry = self.enable_uncurry,
+    enable_dict_spec = self.enable_dict_spec,
+    enable_effect_st = self.enable_effect_st,
+    enable_loopify = self.enable_loopify,
+    enable_cleanup = self.enable_cleanup
+  }
+
+--- Copy config with a custom fuel budget (for bounded optimization & fuel exhaustion tests).
+pub def OptConfig.with_fuel(self : OptConfig, fuel : u32) -> OptConfig =
+  OptConfig {
+    abi_mode = self.abi_mode,
+    fast_and_loose = self.fast_and_loose,
+    fuel_limit = fuel,
+    max_inline_cost = self.max_inline_cost,
+    max_code_growth = self.max_code_growth,
+    max_peval_rounds = self.max_peval_rounds,
+    verify_each_pass = self.verify_each_pass,
+    enable_erasure_repr = self.enable_erasure_repr,
+    enable_peval = self.enable_peval,
+    enable_uncurry = self.enable_uncurry,
+    enable_dict_spec = self.enable_dict_spec,
+    enable_effect_st = self.enable_effect_st,
+    enable_loopify = self.enable_loopify,
+    enable_cleanup = self.enable_cleanup
+  }
+
+-- ============================================================================
+-- 2. Bounded Fuel & Code-Growth Tracker (`OptFuel`)
+-- ============================================================================
+
+--- Tracks remaining optimization rewrite fuel and cumulative node-growth budget.
+--- On exhaustion, callers conservatively stop rewriting (never failing or miscompiling).
+pub record OptFuel
+  pub remaining     : u32
+  pub exhausted     : bool
+  pub nodes_added   : u32
+  pub max_growth    : u32
+  pub growth_capped : bool
+  deriving Copy, Eq
+
+pub def OptFuel.new(fuel_limit, max_growth : u32) -> OptFuel =
+  OptFuel {
+    remaining = fuel_limit,
+    exhausted = fuel_limit == 0u32,
+    nodes_added = 0u32,
+    max_growth,
+    growth_capped = false
+  }
+
+@inline
+pub def OptFuel.consume(mut self : OptFuel, cost : u32 = 1u32) -> bool =
+  if self.exhausted or self.remaining < cost then
+    self.remaining = 0u32
+    self.exhausted = true
+    return false
+  self.remaining -= cost
+  true
+
+@inline
+pub def OptFuel.can_grow(mut self : OptFuel, extra_nodes : u32) -> bool =
+  if self.growth_capped then return false
+  let next = self.nodes_added.to_u64() + extra_nodes.to_u64()
+  if next > self.max_growth.to_u64() then
+    self.growth_capped = true
+    return false
+  self.nodes_added = next.to_u32()
+  true
+
+-- ============================================================================
+-- 3. `-- @inline` Directive Parser & Resolver (Profitability ONLY!)
+-- ============================================================================
+
+--- A parsed `-- @inline` directive targeting a binding, module-qualified binding,
+--- dictionary property (`dict.prop`), or attached declaration (`target_name == ""`).
+pub record ParsedInlineDirective
+  pub target_module : str
+  pub target_name   : str
+  pub dict_prop     : str
+  pub directive     : InlineDirective
+  deriving Eq
+
+--- Table of parsed `-- @inline` directives for a module / compilation unit.
+pub record DirectiveTable
+  pub entries : Vec ParsedInlineDirective
+  deriving Eq
+
+pub def DirectiveTable.empty() -> DirectiveTable =
+  DirectiveTable { entries = Vec.new() }
+
+pub def DirectiveTable.add_binding(
+  mut self : DirectiveTable,
+  target_module, target_name : view str,
+  directive : InlineDirective
+) =
+  self.entries.push(ParsedInlineDirective {
+    target_module = target_module.to_owned(),
+    target_name = target_name.to_owned(),
+    dict_prop = "",
+    directive
+  })
+
+pub def DirectiveTable.add_dict_prop(
+  mut self : DirectiveTable,
+  target_module, dict_name, prop_name : view str,
+  directive : InlineDirective
+) =
+  self.entries.push(ParsedInlineDirective {
+    target_module = target_module.to_owned(),
+    target_name = dict_name.to_owned(),
+    dict_prop = prop_name.to_owned(),
+    directive
+  })
+
+def is_ascii_ws(b : u8) -> bool =
+  b == 32u8 or b == 9u8 or b == 13u8 or b == 10u8
+
+def is_ascii_digit(b : u8) -> bool =
+  b >= 48u8 and b <= 57u8
+
+def is_ascii_upper(b : u8) -> bool =
+  b >= 65u8 and b <= 90u8
+
+def trim_ascii_bounds(s : view str) -> (u64, u64) =
+  let start : u64 = 0
+  let end = s.len()
+  while start < end and is_ascii_ws(s.byte(start))
+    start += 1
+  while end > start and is_ascii_ws(s.byte(end - 1))
+    end -= 1
+  (start, end)
+
+def parse_u16_digits(s : view str) -> Option u16 =
+  if s.is_empty() then return .None
+  let acc : u32 = 0u32
+  let i : u64 = 0
+  while i < s.len()
+    let b = s.byte(i)
+    if not is_ascii_digit(b) then return .None
+    acc = acc * 10u32 + (b - 48u8).to_u32()
+    if acc > 65535u32 then return .None
+    i += 1
+  .Some(acc.to_u16())
+
+def parse_directive_kind(tok : view str) -> Option InlineDirective =
+  if tok == "always" then .Some(.Always)
+  else if tok == "never" then .Some(.Never)
+  else if tok == "export" then .Some(.Export)
+  else if tok.len() > 6 and tok[0..6] == "arity=" then
+    case parse_u16_digits(tok[6..tok.len()]) of
+      .Some(n) -> .Some(.Arity(n))
+      .None    -> .None
+  else .None
+
+def split_ws_tokens(s : view str) -> Vec str =
+  let out : Vec str = Vec.new()
+  let n = s.len()
+  let i : u64 = 0
+  while i < n
+    while i < n and is_ascii_ws(s.byte(i))
+      i += 1
+    if i >= n then break
+    let start = i
+    while i < n and not is_ascii_ws(s.byte(i))
+      i += 1
+    let tok = s[start..i]
+    out.push(tok.clone())
+  out
+
+--- Split a directive target specifier:
+--- - `"foo"` -> `("", "foo", "")`
+--- - `"Mod.Sub.foo"` -> `("Mod.Sub", "foo", "")`
+--- - `"eqInt.eq"` -> `("", "eqInt", "eq")`
+--- - `"Data.Eq.eqInt.eq"` -> `("Data.Eq", "eqInt", "eq")`
+def parse_directive_target(target : view str) -> (str, str, str) =
+  let parts : Vec str = Vec.new()
+  let n = target.len()
+  let start : u64 = 0
+  let i : u64 = 0
+  while i <= n
+    if i == n or target.byte(i) == 46u8 then -- '.'
+      if i > start then
+        let seg = target[start..i]
+        parts.push(seg.clone())
+      start = i + 1
+    i += 1
+  if parts.is_empty() then return ("", "", "")
+  if parts.len() == 1 then return ("", parts[0].clone(), "")
+
+  -- Leading uppercase segments belong to the module name (`Data.Eq`),
+  -- followed by either `binding` or `dict.prop`.
+  let mod_end : u64 = 0
+  while mod_end < parts.len() and parts[mod_end].len() > 0 and is_ascii_upper(parts[mod_end].byte(0))
+    mod_end += 1
+
+  let mod_s = ""
+  let mi : u64 = 0
+  while mi < mod_end
+    if mi > 0 then mod_s = "${mod_s}.${parts[mi]}"
+    else mod_s = parts[mi].clone()
+    mi += 1
+
+  let rem = parts.len() - mod_end
+  if rem == 0 then
+    -- All-uppercase (e.g. constructor target): last segment is target name
+    let last_idx = parts.len() - 1
+    let m2 = ""
+    let k : u64 = 0
+    while k < last_idx
+      if k > 0 then m2 = "${m2}.${parts[k]}"
+      else m2 = parts[k].clone()
+      k += 1
+    (move m2, parts[last_idx].clone(), "")
+  else if rem == 1 then
+    (move mod_s, parts[mod_end].clone(), "")
+  else
+    (move mod_s, parts[mod_end].clone(), parts[mod_end + 1].clone())
+
+--- Parse a single comment/source line containing a `-- @inline ...` directive.
+--- Supported forms (matching `purs-backend-es`):
+--- - `-- @inline always|never|arity=N|export` (attached to next binding)
+--- - `-- @inline <target> always|never|arity=N|export`
+--- - `-- @inline <Mod>.<target> always|never|arity=N|export`
+--- - `-- @inline <dict>.<prop> always|never|arity=N|export`
+--- - `-- @inline <Mod>.<dict>.<prop> always|never|arity=N|export`
+pub def parse_inline_directive_line(line : view str) -> Option ParsedInlineDirective =
+  let (s, e) = trim_ascii_bounds(line)
+  if e - s < 10 then return .None
+  let trimmed = line[s..e]
+  if trimmed[0..2] != "--" then return .None
+  let rest_slice = trimmed[2..trimmed.len()]
+  let (rs, re) = trim_ascii_bounds(rest_slice)
+  let body = rest_slice[rs..re]
+  if body.len() < 8 or body[0..7] != "@inline" then return .None
+  if body.len() > 7 and not is_ascii_ws(body.byte(7)) then return .None
+  let after = body[7..body.len()]
+  let toks = split_ws_tokens(after)
+  if toks.len() == 1 then
+    case parse_directive_kind(toks[0]) of
+      .Some(dir) ->
+        return .Some(ParsedInlineDirective {
+          target_module = "",
+          target_name = "",
+          dict_prop = "",
+          directive = dir
+        })
+      .None -> return .None
+  else if toks.len() >= 2 then
+    -- Support both `-- @inline <target> <kind>` AND `-- @inline <kind> <target>`
+    case parse_directive_kind(toks[1]) of
+      .Some(dir) ->
+        let (tm, tn, dp) = parse_directive_target(toks[0])
+        return .Some(ParsedInlineDirective {
+          target_module = move tm,
+          target_name = move tn,
+          dict_prop = move dp,
+          directive = dir
+        })
+      .None ->
+        case parse_directive_kind(toks[0]) of
+          .Some(dir) ->
+            let (tm, tn, dp) = parse_directive_target(toks[1])
+            return .Some(ParsedInlineDirective {
+              target_module = move tm,
+              target_name = move tn,
+              dict_prop = move dp,
+              directive = dir
+            })
+          .None -> return .None
+  .None
+
+--- Scan a multi-line directive block or PureScript source text for all `-- @inline` directives.
+--- Standalone `-- @inline always` directives immediately preceding a declaration `foo ...`
+--- automatically attach to `foo`.
+pub def parse_inline_directives_from_source(source : view str) -> DirectiveTable =
+  let table = DirectiveTable.empty()
+  let pending : Option InlineDirective = .None
+  let n = source.len()
+  let start : u64 = 0
+  let i : u64 = 0
+  while i <= n
+    if i == n or source.byte(i) == 10u8 then
+      let line = source[start..i]
+      let (ts, te) = trim_ascii_bounds(line)
+      if te > ts then
+        let trimmed = line[ts..te]
+        case parse_inline_directive_line(trimmed) of
+          .Some(parsed) ->
+            if parsed.target_name.is_empty() then
+              pending = .Some(parsed.directive)
+            else
+              table.entries.push(move parsed)
+              pending = .None
+          .None ->
+            if trimmed.len() >= 2 and trimmed[0..2] == "--" then
+              -- Another comment line keeps `pending` alive
+              ()
+            else
+              case pending of
+                .Some(dir) ->
+                  -- Attach to the leading identifier on this declaration line
+                  let toks = split_ws_tokens(trimmed)
+                  if not toks.is_empty() then
+                    table.add_binding("", toks[0], dir)
+                  pending = .None
+                .None -> ()
+      start = i + 1
+    i += 1
+  table
+
+--- Resolve effective `InlineDirective` for binding `(mod_name, bind_name)` using
+--- precedence: module-qualified entry > unqualified entry > existing binding directive > `.Default`.
+--- NOTE: Profitability ONLY; callers MUST still gate with `bpurs_core.can_inline`!
+pub def resolve_binding_directive(
+  table : DirectiveTable,
+  mod_name, bind_name : view str,
+  existing : InlineDirective = .Default
+) -> InlineDirective =
+  let best_qual : Option InlineDirective = .None
+  let best_unqual : Option InlineDirective = .None
+  let i : u64 = 0
+  while i < table.entries.len()
+    let e = table.entries[i]
+    if e.dict_prop.is_empty() and e.target_name == bind_name then
+      if e.target_module == mod_name and not mod_name.is_empty() then
+        best_qual = .Some(e.directive)
+      else if e.target_module.is_empty() then
+        best_unqual = .Some(e.directive)
+    i += 1
+  case best_qual of
+    .Some(d) -> d
+    .None -> case best_unqual of
+      .Some(d) -> d
+      .None    -> existing
+
+--- Resolve effective `InlineDirective` for dictionary property `(mod_name, dict_name, prop_name)`.
+pub def resolve_dict_prop_directive(
+  table : DirectiveTable,
+  mod_name, dict_name, prop_name : view str
+) -> InlineDirective =
+  let best_qual : Option InlineDirective = .None
+  let best_unqual : Option InlineDirective = .None
+  let i : u64 = 0
+  while i < table.entries.len()
+    let e = table.entries[i]
+    if e.target_name == dict_name and e.dict_prop == prop_name then
+      if e.target_module == mod_name and not mod_name.is_empty() then
+        best_qual = .Some(e.directive)
+      else if e.target_module.is_empty() then
+        best_unqual = .Some(e.directive)
+    i += 1
+  case best_qual of
+    .Some(d) -> d
+    .None -> case best_unqual of
+      .Some(d) -> d
+      .None    -> .Default
+
+--- Apply parsed directives from `table` onto matching top-level `CoreBind` entries.
+--- Never modifies `EffectSummary` or bypasses effect legality!
+pub def apply_directives_to_module(
+  mut arena : CoreArena,
+  m : CoreModule,
+  table : DirectiveTable
+) =
+  if table.entries.is_empty() then return
+  let mod_name = arena.resolve_text(m.name).to_owned()
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let b = arena.binds[bs + bi]
+      let bname = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
+      let resolved = resolve_binding_directive(table, mod_name, bname, b.directive)
+      arena.binds[bs + bi].directive = resolved
+      bi += 1
+    gi += 1

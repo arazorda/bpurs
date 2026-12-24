@@ -1,0 +1,1084 @@
+--- Pass 8: Legality-Gated DCE, CSE, Lambda Hoisting & Post-Opt Init Revalidation
+--- (PLAN.md §5.4, §6.3, §6.4, §8).
+---
+--- Responsibilities:
+--- 1. Legality-gated CSE (`can_cse`): shares structurally equal pure expressions within
+---    a lexical `Let` chain while refusing throws, divergence (in `StrictCompat`),
+---    mutable reads/writes, unknown calls, and observable-identity allocations!
+--- 2. Legality-gated Lambda Hoisting (`can_hoist`): lifts closed lambdas out of inner
+---    functions/loops into private top-level bindings while preserving `/* #__PURE__ */`.
+--- 3. Legality-gated Local & Top-Level DCE (`can_dce`): removes dead pure bindings while
+---    STRICTLY preserving strict unused expressions with side effects (`unsafePerformEffect`,
+---    `Debug.Trace`, throws, divergence in `StrictCompat`, mutable writes, unknown calls).
+--- 4. Post-Optimization Recursive Initialization Revalidation: re-checks every recursive
+---    binding group after hoisting & DCE, inserting/validating `LazyThunk` / `LazyForce`
+---    guards so zero strict init cycles or `LazyForceMismatch` invariants can ever slip by!
+module bpurs_opt
+
+import bpurs_base (InternalError)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreBindGroup, CoreFieldEntry, CoreAlt, CoreBranch, CoreVarFlags,
+  INVALID_CORE_EXPR, INVALID_CORE_TEXT,
+  CE_PRIM_OP, CE_APP, CE_UNCURRIED_APP, CE_LAM, CE_UNCURRIED_LAM,
+  CE_CTOR_APP, CE_RECORD_PROJ, CE_DICT_PROJ, CE_LAZY_THUNK,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY,
+  can_dce, can_cse, can_hoist, reprs_agree
+)
+
+-- ============================================================================
+-- 1. Pass Statistics
+-- ============================================================================
+
+pub record CleanupStats
+  pub dce_local_removed : u32 = 0u32
+  pub dce_top_removed   : u32 = 0u32
+  pub cse_eliminated    : u32 = 0u32
+  pub lambdas_hoisted   : u32 = 0u32
+  pub lazy_revalidated  : u32 = 0u32
+  pub lazy_thunks_added : u32 = 0u32
+  deriving Copy, Eq
+
+-- ============================================================================
+-- 2. Variable Renaming Helper (for CSE `v2 -> v1` without binder duplication)
+-- ============================================================================
+
+def rename_free_var(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  from_v, to_v : CoreVarId,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or eid == INVALID_CORE_EXPR then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+  case node.tag of
+    6u8 -> -- CE_VAR
+      if CoreVarId(node.a) == from_v then
+        return arena.expr_var(to_v, sp)?
+      eid
+    7u8 ->
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rename_free_var(mut arena, oa, from_v, to_v, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_prim_op(desc.op, nargs.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 ->
+      let nf = rename_free_var(mut arena, CoreExprId(node.a), from_v, to_v, depth + 1u32)?
+      let na = rename_free_var(mut arena, CoreExprId(node.b), from_v, to_v, depth + 1u32)?
+      if nf == CoreExprId(node.a) and na == CoreExprId(node.b) then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nf, na, node.effect, node.repr, node.region, pa, sp)?
+    9u8 ->
+      let nf = rename_free_var(mut arena, CoreExprId(node.a), from_v, to_v, depth + 1u32)?
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = nf != CoreExprId(node.a)
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rename_free_var(mut arena, oa, from_v, to_v, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nf, nargs.view_of(), node.aux, node.effect, node.repr, node.region, pa, sp)?
+    10u8 ->
+      let nb = rename_free_var(mut arena, CoreExprId(node.b), from_v, to_v, depth + 1u32)?
+      if nb == CoreExprId(node.b) then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 ->
+      let nb = rename_free_var(mut arena, CoreExprId(node.c), from_v, to_v, depth + 1u32)?
+      if nb == CoreExprId(node.c) then return eid
+      let ps : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        ps.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 ->
+      let b = arena.binds[node.a.to_u64()]
+      let nrhs = rename_free_var(mut arena, b.expr, from_v, to_v, depth + 1u32)?
+      let nbody = rename_free_var(mut arena, CoreExprId(node.b), from_v, to_v, depth + 1u32)?
+      if nrhs == b.expr and nbody == CoreExprId(node.b) then return eid
+      let rn = arena.exprs[nrhs.raw.to_u64()]
+      arena.expr_let(CoreBind {
+        var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+        directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+        is_lazy = b.is_lazy, span = b.span
+      }, nbody, sp)?
+    13u8 ->
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let ch = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let nrhs = rename_free_var(mut arena, b.expr, from_v, to_v, depth + 1u32)?
+        let rn = arena.exprs[nrhs.raw.to_u64()]
+        if nrhs != b.expr then ch = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+          directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+          is_lazy = b.is_lazy, span = b.span
+        })
+        i += 1
+      let nbody = rename_free_var(mut arena, CoreExprId(node.c), from_v, to_v, depth + 1u32)?
+      if not ch and nbody == CoreExprId(node.c) then return eid
+      arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
+    14u8 ->
+      let jid = CoreJoinId(node.a)
+      let j = arena.joins[jid.raw.to_u64()]
+      let ncont = rename_free_var(mut arena, CoreExprId(node.b), from_v, to_v, depth + 1u32)?
+      let njb = rename_free_var(mut arena, j.body, from_v, to_v, depth + 1u32)?
+      arena.set_join_body(jid, njb)
+      if ncont == CoreExprId(node.b) then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 ->
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rename_free_var(mut arena, oa, from_v, to_v, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_jump(CoreJoinId(node.a), nargs.view_of(), node.repr, node.region, sp)?
+    16u8 ->
+      let desc = arena.case_descs[node.a.to_u64()]
+      let ns = rename_free_var(mut arena, desc.scrutinee, from_v, to_v, depth + 1u32)?
+      let nalts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
+      let ch = ns != desc.scrutinee
+      let i : u64 = 0
+      while i < desc.alts.len.to_u64()
+        let alt = arena.alts[desc.alts.start.to_u64() + i]
+        let nb = rename_free_var(mut arena, alt.branch.body, from_v, to_v, depth + 1u32)?
+        if nb != alt.branch.body then ch = true
+        let bn = arena.exprs[nb.raw.to_u64()]
+        nalts.push(CoreAlt { pat = alt.pat, branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span } })
+        i += 1
+      let ndef = if desc.default_branch != INVALID_CORE_EXPR then
+        let dd = rename_free_var(mut arena, desc.default_branch, from_v, to_v, depth + 1u32)?
+        if dd != desc.default_branch then ch = true
+        dd
+      else INVALID_CORE_EXPR
+      if not ch then return eid
+      arena.expr_case(ns, nalts.view_of(), ndef, desc.is_partial, node.repr, node.region, sp)?
+    17u8 ->
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rename_free_var(mut arena, oa, from_v, to_v, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, nargs.view_of(), node.repr, node.region, sp)?
+    18u8 ->
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = rename_free_var(mut arena, oe, from_v, to_v, depth + 1u32)?
+        if ne != oe then ch = true
+        elems.push(ne)
+        i += 1
+      if not ch then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 ->
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        let nv = rename_free_var(mut arena, fe.value, from_v, to_v, depth + 1u32)?
+        if nv != fe.value then ch = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 ->
+      let nt = rename_free_var(mut arena, CoreExprId(node.a), from_v, to_v, depth + 1u32)?
+      if nt == CoreExprId(node.a) then return eid
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    21u8 ->
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rename_free_var(mut arena, desc.target, from_v, to_v, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rename_free_var(mut arena, fe.value, from_v, to_v, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 ->
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rename_free_var(mut arena, desc.target, from_v, to_v, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rename_free_var(mut arena, fe.value, from_v, to_v, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    23u8 ->
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let nv = rename_free_var(mut arena, fe.value, from_v, to_v, depth + 1u32)?
+        if nv != fe.value then ch = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    24u8 ->
+      let nd = rename_free_var(mut arena, CoreExprId(node.a), from_v, to_v, depth + 1u32)?
+      if nd == CoreExprId(node.a) then return eid
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
+    25u8 ->
+      let desc = arena.coerce_descs[node.a.to_u64()]
+      let ni = rename_free_var(mut arena, desc.expr, from_v, to_v, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region, sp)?
+    26u8 ->
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = rename_free_var(mut arena, desc.expr, from_v, to_v, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 ->
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let ni = rename_free_var(mut arena, desc.init_expr, from_v, to_v, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 3. Closed-Lambda Check (for Legality-Gated Lambda Hoisting)
+-- ============================================================================
+
+--- Returns `true` iff `lam_expr` has ZERO free lexical variables (`VarLocal`, `VarParam`,
+--- `VarJoinParam`) outside its own bound variables and ZERO free `CoreJoinId`s.
+def is_closed_hoistable_lambda(arena : CoreArena, lam_expr : CoreExprId) -> bool =
+  let bound : Vec CoreVarId = Vec.new()
+  let bound_joins : Vec CoreJoinId = Vec.new()
+  check_expr_closed(arena, lam_expr, mut bound, mut bound_joins, 0u32)
+
+def vec_has_var(xs : Vec CoreVarId, v : CoreVarId) -> bool =
+  let i : u64 = 0
+  while i < xs.len()
+    if xs[i] == v then return true
+    i += 1
+  false
+
+def vec_has_join(xs : Vec CoreJoinId, j : CoreJoinId) -> bool =
+  let i : u64 = 0
+  while i < xs.len()
+    if xs[i] == j then return true
+    i += 1
+  false
+
+def check_expr_closed(
+  arena : CoreArena,
+  eid : CoreExprId,
+  mut bound : Vec CoreVarId,
+  mut bound_joins : Vec CoreJoinId,
+  depth : u32
+) -> bool =
+  if depth > MAX_OPT_RECURSION then return false
+  let node = arena.exprs[eid.raw.to_u64()]
+  case node.tag of
+    6u8 -> -- CE_VAR
+      let vid = CoreVarId(node.a)
+      let v = arena.vars[vid.raw.to_u64()]
+      if v.kind.is_lexical_binder() then vec_has_var(bound, vid)
+      else true
+    7u8 ->
+      let d = arena.prim_descs[node.a.to_u64()]
+      let i : u64 = 0
+      while i < d.args.len.to_u64()
+        if not check_expr_closed(arena, arena.expr_lists[d.args.start.to_u64() + i], mut bound, mut bound_joins, depth + 1u32) then return false
+        i += 1
+      true
+    8u8 ->
+      check_expr_closed(arena, CoreExprId(node.a), mut bound, mut bound_joins, depth + 1u32)
+        and check_expr_closed(arena, CoreExprId(node.b), mut bound, mut bound_joins, depth + 1u32)
+    9u8 ->
+      if not check_expr_closed(arena, CoreExprId(node.a), mut bound, mut bound_joins, depth + 1u32) then return false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        if not check_expr_closed(arena, arena.expr_lists[node.b.to_u64() + i], mut bound, mut bound_joins, depth + 1u32) then return false
+        i += 1
+      true
+    10u8 ->
+      let mark = bound.len()
+      bound.push(CoreVarId(node.a))
+      let ok = check_expr_closed(arena, CoreExprId(node.b), mut bound, mut bound_joins, depth + 1u32)
+      bound.truncate(mark)
+      ok
+    11u8 ->
+      let mark = bound.len()
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        bound.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      let ok = check_expr_closed(arena, CoreExprId(node.c), mut bound, mut bound_joins, depth + 1u32)
+      bound.truncate(mark)
+      ok
+    12u8 ->
+      let b = arena.binds[node.a.to_u64()]
+      if not check_expr_closed(arena, b.expr, mut bound, mut bound_joins, depth + 1u32) then return false
+      let mark = bound.len()
+      bound.push(b.var_id)
+      let ok = check_expr_closed(arena, CoreExprId(node.b), mut bound, mut bound_joins, depth + 1u32)
+      bound.truncate(mark)
+      ok
+    13u8 ->
+      let mark = bound.len()
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        bound.push(arena.binds[node.a.to_u64() + i].var_id)
+        i += 1
+      let ok = true
+      let j : u64 = 0
+      while j < node.b.to_u64()
+        if not check_expr_closed(arena, arena.binds[node.a.to_u64() + j].expr, mut bound, mut bound_joins, depth + 1u32) then
+          ok = false
+          break
+        j += 1
+      if ok then ok = check_expr_closed(arena, CoreExprId(node.c), mut bound, mut bound_joins, depth + 1u32)
+      bound.truncate(mark)
+      ok
+    14u8 ->
+      let jid = CoreJoinId(node.a)
+      let j = arena.joins[jid.raw.to_u64()]
+      let jmark = bound_joins.len()
+      bound_joins.push(jid)
+      let ok_c = check_expr_closed(arena, CoreExprId(node.b), mut bound, mut bound_joins, depth + 1u32)
+      let vmark = bound.len()
+      let pi : u64 = 0
+      while pi < j.params.len.to_u64()
+        bound.push(arena.var_lists[j.params.start.to_u64() + pi])
+        pi += 1
+      let ok_b = if ok_c then check_expr_closed(arena, j.body, mut bound, mut bound_joins, depth + 1u32) else false
+      bound.truncate(vmark)
+      bound_joins.truncate(jmark)
+      ok_b
+    15u8 ->
+      if not vec_has_join(bound_joins, CoreJoinId(node.a)) then return false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        if not check_expr_closed(arena, arena.expr_lists[node.b.to_u64() + i], mut bound, mut bound_joins, depth + 1u32) then return false
+        i += 1
+      true
+    16u8 ->
+      let d = arena.case_descs[node.a.to_u64()]
+      if not check_expr_closed(arena, d.scrutinee, mut bound, mut bound_joins, depth + 1u32) then return false
+      let i : u64 = 0
+      while i < d.alts.len.to_u64()
+        let alt = arena.alts[d.alts.start.to_u64() + i]
+        let mark = bound.len()
+        case alt.pat of
+          .PatCtor { fields, .. } ->
+            let fi : u64 = 0
+            while fi < fields.len.to_u64()
+              bound.push(arena.var_lists[fields.start.to_u64() + fi])
+              fi += 1
+          .PatArray { elems, .. } ->
+            let ei : u64 = 0
+            while ei < elems.len.to_u64()
+              bound.push(arena.var_lists[elems.start.to_u64() + ei])
+              ei += 1
+          .PatRecord { fields } ->
+            let fi : u64 = 0
+            while fi < fields.len.to_u64()
+              bound.push(arena.record_pat_fields[fields.start.to_u64() + fi].var_id)
+              fi += 1
+          _ -> ()
+        let ok = check_expr_closed(arena, alt.branch.body, mut bound, mut bound_joins, depth + 1u32)
+        bound.truncate(mark)
+        if not ok then return false
+        i += 1
+      if d.default_branch != INVALID_CORE_EXPR then
+        return check_expr_closed(arena, d.default_branch, mut bound, mut bound_joins, depth + 1u32)
+      true
+    17u8 ->
+      let d = arena.ctor_descs[node.a.to_u64()]
+      let i : u64 = 0
+      while i < d.args.len.to_u64()
+        if not check_expr_closed(arena, arena.expr_lists[d.args.start.to_u64() + i], mut bound, mut bound_joins, depth + 1u32) then return false
+        i += 1
+      true
+    18u8 ->
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        if not check_expr_closed(arena, arena.expr_lists[node.a.to_u64() + i], mut bound, mut bound_joins, depth + 1u32) then return false
+        i += 1
+      true
+    19u8 ->
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        if not check_expr_closed(arena, arena.field_lists[node.a.to_u64() + i].value, mut bound, mut bound_joins, depth + 1u32) then return false
+        i += 1
+      true
+    20u8 -> check_expr_closed(arena, CoreExprId(node.a), mut bound, mut bound_joins, depth + 1u32)
+    24u8 -> check_expr_closed(arena, CoreExprId(node.a), mut bound, mut bound_joins, depth + 1u32)
+    25u8 -> check_expr_closed(arena, arena.coerce_descs[node.a.to_u64()].expr, mut bound, mut bound_joins, depth + 1u32)
+    26u8 -> check_expr_closed(arena, arena.mat_descs[node.a.to_u64()].expr, mut bound, mut bound_joins, depth + 1u32)
+    28u8 -> true -- CE_LAZY_FORCE targets top-level lazy var
+    _    -> node.tag <= 5u8 or node.tag == 29u8
+
+-- ============================================================================
+-- 4. Expression Cleanup: CSE + Lambda Hoisting + Local DCE
+-- ============================================================================
+
+def is_cse_eligible_tag(tag : u8) -> bool =
+  tag == CE_PRIM_OP or tag == CE_APP or tag == CE_UNCURRIED_APP
+    or tag == CE_CTOR_APP or tag == CE_RECORD_PROJ or tag == CE_DICT_PROJ
+
+def cleanup_expr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  mut cse_env : Vec VarExprMap,
+  mut hoisted : Vec CoreBind,
+  inside_fn : bool,
+  cfg : OptConfig,
+  mut fuel : OptFuel,
+  mut stats : CleanupStats,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+
+  case node.tag of
+    7u8 ->
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = cleanup_expr(mut arena, oa, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_prim_op(desc.op, nargs.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 ->
+      let nf = cleanup_expr(mut arena, CoreExprId(node.a), mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      let na = cleanup_expr(mut arena, CoreExprId(node.b), mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      if nf == CoreExprId(node.a) and na == CoreExprId(node.b) then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nf, na, node.effect, node.repr, node.region, pa, sp)?
+    9u8 ->
+      let nf = cleanup_expr(mut arena, CoreExprId(node.a), mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = nf != CoreExprId(node.a)
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = cleanup_expr(mut arena, oa, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nf, nargs.view_of(), node.aux, node.effect, node.repr, node.region, pa, sp)?
+    10u8 -> -- CE_LAM: clean body, and hoist if closed & inside another function!
+      let ob = CoreExprId(node.b)
+      let sub_cse : Vec VarExprMap = Vec.new()
+      let nb = cleanup_expr(mut arena, ob, mut sub_cse, mut hoisted, true, cfg, mut fuel, mut stats, depth + 1u32)?
+      let cur_lam = if nb == ob then eid else arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+      let cur_node = arena.exprs[cur_lam.raw.to_u64()]
+      -- Hoist closed inner lambdas ONLY when `can_hoist` passes and not at outer top-level spine!
+      if inside_fn and depth > 1u32 and can_hoist(cur_node.effect, cfg.fast_and_loose) and is_closed_hoistable_lambda(arena, cur_lam) and fuel.consume() then
+        let hname = arena.intern_text("hoist_${stats.lambdas_hoisted}")?
+        let hvid = arena.alloc_var(hname, .VarTopLevel, INVALID_CORE_TEXT, cur_node.repr, cur_node.region, cur_node.effect, 1u16, CoreVarFlags.default(), sp)?
+        hoisted.push(CoreBind {
+          var_id = hvid, expr = cur_lam, effect = cur_node.effect, repr = cur_node.repr, region = cur_node.region,
+          directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = sp
+        })
+        stats.lambdas_hoisted += 1u32
+        return arena.expr_var(hvid, sp)?
+      cur_lam
+    11u8 -> -- CE_UNCURRIED_LAM
+      let ob = CoreExprId(node.c)
+      let sub_cse : Vec VarExprMap = Vec.new()
+      let nb = cleanup_expr(mut arena, ob, mut sub_cse, mut hoisted, true, cfg, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      let ps : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        ps.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 -> -- CE_LET: Legality-Gated CSE + Legality-Gated Local DCE!
+      let b = arena.binds[node.a.to_u64()]
+      let nrhs = cleanup_expr(mut arena, b.expr, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      let rnode = arena.exprs[nrhs.raw.to_u64()]
+
+      -- 1. Legality-gated CSE (`can_cse`): reuse identical earlier pure in-scope binding!
+      if is_cse_eligible_tag(rnode.tag) and can_cse(rnode.effect, cfg.fast_and_loose) then
+        let ci = cse_env.len()
+        while ci > 0
+          ci -= 1
+          let prev = cse_env[ci]
+          if exprs_structurally_equal(arena, prev.expr, nrhs) and reprs_agree(arena.vars[prev.var_id.raw.to_u64()].repr, rnode.repr) and fuel.consume() then
+            stats.cse_eliminated += 1u32
+            let renamed = rename_free_var(mut arena, CoreExprId(node.b), b.var_id, prev.var_id, 0u32)?
+            return cleanup_expr(mut arena, renamed, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+
+      let mark = cse_env.len()
+      if is_cse_eligible_tag(rnode.tag) and can_cse(rnode.effect, cfg.fast_and_loose) then
+        cse_env.push(VarExprMap { var_id = b.var_id, expr = nrhs })
+
+      let obody = CoreExprId(node.b)
+      let nbody = cleanup_expr(mut arena, obody, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      cse_env.truncate(mark)
+
+      -- 2. Legality-gated Local DCE (`can_dce`):
+      --    ONLY drop unused binding if `can_dce(rnode.effect, cfg.fast_and_loose)` is TRUE!
+      --    Strict unused expressions with throws/writes/unknown/`unsafePerformEffect`/divergence STAY!
+      let use_st = VarUseStats.new(arena.vars.len())
+      count_expr_uses(arena, nbody, false, mut use_st)
+      let uses = if b.var_id.raw.to_u64() < use_st.counts.len() then use_st.counts[b.var_id.raw.to_u64()] else 0u32
+      if uses == 0u32 and can_dce(rnode.effect, cfg.fast_and_loose) and fuel.consume() then
+        stats.dce_local_removed += 1u32
+        return nbody
+
+      if nrhs == b.expr and nbody == obody then return eid
+      arena.expr_let(CoreBind {
+        var_id = b.var_id, expr = nrhs, effect = rnode.effect, repr = rnode.repr, region = rnode.region,
+        directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+        is_lazy = b.is_lazy, span = b.span
+      }, nbody, sp)?
+    13u8 ->
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let ch = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let sub_cse : Vec VarExprMap = Vec.new()
+        let nrhs = cleanup_expr(mut arena, b.expr, mut sub_cse, mut hoisted, true, cfg, mut fuel, mut stats, depth + 1u32)?
+        let rn = arena.exprs[nrhs.raw.to_u64()]
+        if nrhs != b.expr then ch = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+          directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+          is_lazy = b.is_lazy, span = b.span
+        })
+        i += 1
+      let nbody = cleanup_expr(mut arena, CoreExprId(node.c), mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      if not ch and nbody == CoreExprId(node.c) then return eid
+      arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
+    14u8 ->
+      let jid = CoreJoinId(node.a)
+      let j = arena.joins[jid.raw.to_u64()]
+      let ocont = CoreExprId(node.b)
+      let ncont = cleanup_expr(mut arena, ocont, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      let sub_cse = cse_env.clone()
+      let njb = cleanup_expr(mut arena, j.body, mut sub_cse, mut hoisted, inside_fn or j.is_recursive, cfg, mut fuel, mut stats, depth + 1u32)?
+      arena.set_join_body(jid, njb)
+      if ncont == ocont then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 ->
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = cleanup_expr(mut arena, oa, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_jump(CoreJoinId(node.a), nargs.view_of(), node.repr, node.region, sp)?
+    16u8 ->
+      let desc = arena.case_descs[node.a.to_u64()]
+      let ns = cleanup_expr(mut arena, desc.scrutinee, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nalts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
+      let ch = ns != desc.scrutinee
+      let i : u64 = 0
+      while i < desc.alts.len.to_u64()
+        let alt = arena.alts[desc.alts.start.to_u64() + i]
+        let bcse = cse_env.clone()
+        let nb = cleanup_expr(mut arena, alt.branch.body, mut bcse, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nb != alt.branch.body then ch = true
+        let bn = arena.exprs[nb.raw.to_u64()]
+        nalts.push(CoreAlt { pat = alt.pat, branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span } })
+        i += 1
+      let ndef = if desc.default_branch != INVALID_CORE_EXPR then
+        let dcse = cse_env.clone()
+        let dd = cleanup_expr(mut arena, desc.default_branch, mut dcse, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if dd != desc.default_branch then ch = true
+        dd
+      else INVALID_CORE_EXPR
+      if not ch then return eid
+      arena.expr_case(ns, nalts.view_of(), ndef, desc.is_partial, node.repr, node.region, sp)?
+    17u8 ->
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = cleanup_expr(mut arena, oa, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, nargs.view_of(), node.repr, node.region, sp)?
+    18u8 ->
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = cleanup_expr(mut arena, oe, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if ne != oe then ch = true
+        elems.push(ne)
+        i += 1
+      if not ch then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 ->
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        let nv = cleanup_expr(mut arena, fe.value, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 ->
+      let nt = cleanup_expr(mut arena, CoreExprId(node.a), mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      if nt == CoreExprId(node.a) then return eid
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    21u8 ->
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = cleanup_expr(mut arena, desc.target, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = cleanup_expr(mut arena, fe.value, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 ->
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = cleanup_expr(mut arena, desc.target, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = cleanup_expr(mut arena, fe.value, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    23u8 ->
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let sub_cse : Vec VarExprMap = Vec.new()
+        let nv = cleanup_expr(mut arena, fe.value, mut sub_cse, mut hoisted, true, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    24u8 ->
+      let nd = cleanup_expr(mut arena, CoreExprId(node.a), mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      if nd == CoreExprId(node.a) then return eid
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
+    25u8 ->
+      let desc = arena.coerce_descs[node.a.to_u64()]
+      let ni = cleanup_expr(mut arena, desc.expr, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region, sp)?
+    26u8 ->
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = cleanup_expr(mut arena, desc.expr, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 ->
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let sub_cse : Vec VarExprMap = Vec.new()
+      let ni = cleanup_expr(mut arena, desc.init_expr, mut sub_cse, mut hoisted, true, cfg, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 5. Top-Level Legality-Gated DCE
+-- ============================================================================
+
+def is_var_in_exports(m : CoreModule, vid : CoreVarId) -> bool =
+  let i : u64 = 0
+  while i < m.exports.len()
+    if m.exports[i].var_id == vid then return true
+    i += 1
+  false
+
+def run_top_level_dce(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  cfg : OptConfig,
+  mut stats : CleanupStats
+)
+  fails InternalError =
+  let nvars = arena.vars.len()
+  let live : Vec bool = Vec.with_capacity(nvars)
+  let i : u64 = 0
+  while i < nvars
+    live.push(false)
+    i += 1
+
+  -- Seed roots: exported bindings + any top-level binding whose RHS cannot be legally DCE'd!
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bi : u64 = 0
+    while bi < grp.binds.len.to_u64()
+      let b = arena.binds[grp.binds.start.to_u64() + bi]
+      if b.is_exported or is_var_in_exports(m, b.var_id) or not can_dce(b.effect, cfg.fast_and_loose) then
+        live[b.var_id.raw.to_u64()] = true
+      bi += 1
+    gi += 1
+
+  -- Fixed-point reachability over live bindings
+  let changed = true
+  while changed
+    changed = false
+    let gi2 : u64 = 0
+    while gi2 < m.bind_groups.len()
+      let grp = m.bind_groups[gi2]
+      let bi2 : u64 = 0
+      while bi2 < grp.binds.len.to_u64()
+        let b = arena.binds[grp.binds.start.to_u64() + bi2]
+        if live[b.var_id.raw.to_u64()] then
+          let uses = VarUseStats.new(arena.vars.len())
+          count_expr_uses(arena, b.expr, false, mut uses)
+          let vi : u64 = 0
+          while vi < uses.counts.len() and vi < live.len()
+            if uses.counts[vi] > 0u32 and not live[vi] then
+              live[vi] = true
+              changed = true
+            vi += 1
+        bi2 += 1
+      gi2 += 1
+
+  -- Rebuild bind groups dropping unreachable pure private bindings
+  let new_groups : Vec CoreBindGroup = Vec.with_capacity(m.bind_groups.len())
+  let gi3 : u64 = 0
+  while gi3 < m.bind_groups.len()
+    let grp = m.bind_groups[gi3]
+    let kept : Vec CoreBind = Vec.with_capacity(grp.binds.len.to_u64())
+    let bi3 : u64 = 0
+    while bi3 < grp.binds.len.to_u64()
+      let b = arena.binds[grp.binds.start.to_u64() + bi3]
+      if live[b.var_id.raw.to_u64()] then
+        kept.push(b)
+      else
+        stats.dce_top_removed += 1u32
+      bi3 += 1
+    if not kept.is_empty() then
+      let br = arena.push_binds(kept.view_of())?
+      new_groups.push(CoreBindGroup { is_rec = grp.is_rec, binds = br })
+    gi3 += 1
+  m.bind_groups = move new_groups
+
+-- ============================================================================
+-- 6. Post-Optimization Recursive Initialization Revalidation (`LazyThunk`/`LazyForce`)
+-- ============================================================================
+
+def collect_unguarded_group_deps(
+  arena : CoreArena,
+  root : CoreExprId,
+  group_vars : [CoreVarId],
+  mut deps : Vec u64
+) =
+  let work : Vec CoreExprId = Vec.with_capacity(16)
+  work.push(root)
+  let steps : u32 = 0u32
+  while not work.is_empty()
+    steps += 1u32
+    if steps > 4096u32 then break
+    case work.try_pop() of
+      .None -> break
+      .Some(eid) ->
+        let node = arena.exprs[eid.raw.to_u64()]
+        case node.tag of
+          6u8 ->
+            let v = CoreVarId(node.a)
+            let gi : u64 = 0
+            while gi < group_vars.len
+              if group_vars[gi] == v then
+                deps.push(gi)
+                break
+              gi += 1
+          7u8 ->
+            let d = arena.prim_descs[node.a.to_u64()]
+            let i : u64 = 0
+            while i < d.args.len.to_u64()
+              work.push(arena.expr_lists[d.args.start.to_u64() + i])
+              i += 1
+          8u8 ->
+            work.push(CoreExprId(node.a))
+            work.push(CoreExprId(node.b))
+          9u8 ->
+            work.push(CoreExprId(node.a))
+            let i : u64 = 0
+            while i < node.c.to_u64()
+              work.push(arena.expr_lists[node.b.to_u64() + i])
+              i += 1
+          10u8 -> () -- guarded by Lam
+          11u8 -> () -- guarded by UncurriedLam
+          12u8 ->
+            work.push(arena.binds[node.a.to_u64()].expr)
+            work.push(CoreExprId(node.b))
+          14u8 ->
+            let j = arena.joins[node.a.to_u64()]
+            if j.body != INVALID_CORE_EXPR then work.push(j.body)
+            work.push(CoreExprId(node.b))
+          16u8 ->
+            let d = arena.case_descs[node.a.to_u64()]
+            work.push(d.scrutinee)
+            let i : u64 = 0
+            while i < d.alts.len.to_u64()
+              work.push(arena.alts[d.alts.start.to_u64() + i].branch.body)
+              i += 1
+            if d.default_branch != INVALID_CORE_EXPR then work.push(d.default_branch)
+          17u8 ->
+            let d = arena.ctor_descs[node.a.to_u64()]
+            let i : u64 = 0
+            while i < d.args.len.to_u64()
+              work.push(arena.expr_lists[d.args.start.to_u64() + i])
+              i += 1
+          19u8 ->
+            let i : u64 = 0
+            while i < node.b.to_u64()
+              work.push(arena.field_lists[node.a.to_u64() + i].value)
+              i += 1
+          20u8 -> work.push(CoreExprId(node.a))
+          23u8 ->
+            let d = arena.dict_descs[node.a.to_u64()]
+            if d.dict_params.is_empty() then
+              let i : u64 = 0
+              while i < d.members.len.to_u64()
+                work.push(arena.field_lists[d.members.start.to_u64() + i].value)
+                i += 1
+          24u8 -> work.push(CoreExprId(node.a))
+          25u8 -> work.push(arena.coerce_descs[node.a.to_u64()].expr)
+          26u8 -> work.push(arena.mat_descs[node.a.to_u64()].expr)
+          27u8 -> () -- guarded by LazyThunk
+          28u8 ->
+            let v = arena.lazy_descs[node.a.to_u64()].var_id
+            let gi : u64 = 0
+            while gi < group_vars.len
+              if group_vars[gi] == v then
+                deps.push(gi)
+                break
+              gi += 1
+          _ -> ()
+
+def revalidate_recursive_init(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  mut stats : CleanupStats
+)
+  fails InternalError =
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    -- Ensure lazy flag consistency on every `CE_LAZY_THUNK` binding
+    let bi0 : u64 = 0
+    while bi0 < blen
+      let b = arena.binds[bs + bi0]
+      if arena.exprs[b.expr.raw.to_u64()].tag == CE_LAZY_THUNK then
+        arena.binds[bs + bi0].is_lazy = true
+        arena.vars[b.var_id.raw.to_u64()].is_lazy = true
+      bi0 += 1
+
+    if grp.is_rec and blen > 0 then
+      stats.lazy_revalidated += 1u32
+      let group_vars : Vec CoreVarId = Vec.with_capacity(blen)
+      let i : u64 = 0
+      while i < blen
+        group_vars.push(arena.binds[bs + i].var_id)
+        i += 1
+
+      -- Build adjacency list of unguarded immediate dependencies & check actual cycles!
+      let adj : Vec (Vec u64) = Vec.with_capacity(blen)
+      let ak : u64 = 0
+      while ak < blen
+        let deps : Vec u64 = Vec.new()
+        let b_ak = arena.binds[bs + ak]
+        let rn_ak = arena.exprs[b_ak.expr.raw.to_u64()]
+        if rn_ak.tag != CE_LAM and rn_ak.tag != CE_UNCURRIED_LAM and rn_ak.tag != CE_LAZY_THUNK then
+          collect_unguarded_group_deps(arena, b_ak.expr, group_vars.view_of(), mut deps)
+        adj.push(move deps)
+        ak += 1
+
+      -- Detect nodes on any directed cycle (node `k` can reach `k` in >= 1 steps)
+      let k : u64 = 0
+      while k < blen
+        let b = arena.binds[bs + k]
+        let rnode = arena.exprs[b.expr.raw.to_u64()]
+        if rnode.tag != CE_LAM and rnode.tag != CE_UNCURRIED_LAM and rnode.tag != CE_LAZY_THUNK and not adj[k].is_empty() then
+          let visited : Vec bool = Vec.with_capacity(blen)
+          let vi : u64 = 0
+          while vi < blen
+            visited.push(false)
+            vi += 1
+          let work : Vec u64 = Vec.new()
+          let ei : u64 = 0
+          while ei < adj[k].len()
+            work.push(adj[k][ei])
+            ei += 1
+          let in_cycle = false
+          while not work.is_empty()
+            case work.try_pop() of
+              .None -> break
+              .Some(u) ->
+                if u == k then
+                  in_cycle = true
+                  break
+                if u < blen and not visited[u] then
+                  visited[u] = true
+                  let ej : u64 = 0
+                  while ej < adj[u].len()
+                    work.push(adj[u][ej])
+                    ej += 1
+          if in_cycle then
+            -- Wrap in `CE_LAZY_THUNK` to break strict initialization cycle safely!
+            let orig_name = arena.vars[b.var_id.raw.to_u64()].name
+            let thunk = arena.expr_lazy_thunk(b.var_id, orig_name, b.expr, 0u32, b.repr, b.region, b.span)?
+            let tnode = arena.exprs[thunk.raw.to_u64()]
+            arena.binds[bs + k].expr = thunk
+            arena.binds[bs + k].effect = tnode.effect
+            arena.binds[bs + k].is_lazy = true
+            arena.vars[b.var_id.raw.to_u64()].is_lazy = true
+            adj[k].clear()
+            stats.lazy_thunks_added += 1u32
+        k += 1
+    gi += 1
+
+-- ============================================================================
+-- 7. Pass Entry Point
+-- ============================================================================
+
+pub def run_cleanup_pass(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  config : OptConfig,
+  mut fuel : OptFuel
+) -> CleanupStats
+  fails InternalError =
+  let stats = CleanupStats {}
+
+  -- 1. Expression-level CSE + Lambda Hoisting + Local DCE
+  let new_groups : Vec CoreBindGroup = Vec.with_capacity(m.bind_groups.len() + 4)
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let hoisted : Vec CoreBind = Vec.new()
+    if not fuel.exhausted then
+      let bs = grp.binds.start.to_u64()
+      let blen = grp.binds.len.to_u64()
+      let bi : u64 = 0
+      while bi < blen and not fuel.exhausted
+        let b = arena.binds[bs + bi]
+        let cse_env : Vec VarExprMap = Vec.new()
+        let nrhs = cleanup_expr(mut arena, b.expr, mut cse_env, mut hoisted, false, config, mut fuel, mut stats, 0u32)?
+        let rn = arena.exprs[nrhs.raw.to_u64()]
+        arena.binds[bs + bi].expr = nrhs
+        arena.binds[bs + bi].effect = rn.effect
+        arena.binds[bs + bi].repr = rn.repr
+        arena.vars[b.var_id.raw.to_u64()].effect = rn.effect
+        arena.vars[b.var_id.raw.to_u64()].repr = rn.repr
+        bi += 1
+    if not hoisted.is_empty() then
+      let hr = arena.push_binds(hoisted.view_of())?
+      new_groups.push(CoreBindGroup { is_rec = false, binds = hr })
+    new_groups.push(grp)
+    gi += 1
+  m.bind_groups = move new_groups
+
+  -- 2. Top-level legality-gated DCE
+  if not fuel.exhausted then
+    run_top_level_dce(mut arena, mut m, config, mut stats)?
+
+  -- 3. Post-optimization recursive initialization revalidation (`LazyThunk` / `LazyForce`)
+  revalidate_recursive_init(mut arena, mut m, mut stats)?
+
+  stats

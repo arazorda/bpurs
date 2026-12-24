@@ -1,0 +1,617 @@
+--- Pass 2: Representation Legality & Newtype/Coerce Erasure (PLAN.md §6.2, §6.3, §6.4).
+---
+--- Responsibilities:
+--- 1. Enforce `AbiCanonical` at public/foreign/`unsafeCoerce`/cross-module boundaries by default;
+---    apply `TaggedStr` / `TaggedInt` to module ADTs when opted in via `--abi=tagged-str|tagged-int`.
+--- 2. Insert explicit `CE_MATERIALIZE` nodes wherever specialized representations cross
+---    external, foreign, or `unsafeCoerce` boundaries.
+--- 3. Validate `Coercible` layout agreement (`check_coercible_layout_agreement` /
+---    `reprs_coercible_compatible`) and erase verified `CE_COERCE` nodes.
+--- 4. Erase newtype constructor wraps (`CtorApp { is_newtype = true }`, `App(NewtypeCtor, x)`)
+---    and single-alt newtype unwraps (`Case` with `PatCtor { is_newtype = true }`) inside
+---    expressions while preserving exported plain identity functions (`var Age = x => x`,
+---    NO `.create`!).
+module bpurs_opt
+
+import bpurs_base (InternalError)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreFieldEntry, CoreAlt, CoreBranch,
+  CoreAbiMode, ReprKind, RegionBoundaryKind,
+  INVALID_CORE_EXPR, INVALID_CORE_TEXT,
+  CE_VAR, CE_LET, CE_JUMP, CE_CASE, CE_CTOR_APP,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY,
+  default_adt_repr_for_abi, repr_allowed_at_boundary, required_target_repr,
+  check_coercible_layout_agreement, reprs_coercible_compatible, reprs_agree
+)
+
+-- ============================================================================
+-- 1. Pass Statistics
+-- ============================================================================
+
+pub record ReprErasureStats
+  pub newtypes_erased : u32 = 0u32
+  pub coerces_erased : u32 = 0u32
+  pub tagged_ctors_applied : u32 = 0u32
+  pub materializations_inserted : u32 = 0u32
+  pub coercions_checked : u32 = 0u32
+  pub coercions_rejected : u32 = 0u32
+  deriving Copy, Eq
+
+-- ============================================================================
+-- 2. Tagged ADT Representation Analysis (for `--abi=tagged-str|tagged-int`)
+-- ============================================================================
+
+--- Collect `CoreVarId`s that hold non-newtype sum-ADT values in `m` (either matched by
+--- a non-newtype sum `PatCtor` or bound to a non-newtype `CE_CTOR_APP`), so their
+--- representation can be upgraded consistently to `TaggedStr` / `TaggedInt` when opted in.
+def collect_tagged_adt_vars(arena : CoreArena, m : CoreModule, target_repr : ReprKind) -> Vec bool =
+  let nvars = arena.vars.len()
+  let tagged : Vec bool = Vec.with_capacity(nvars)
+  let i : u64 = 0
+  while i < nvars
+    tagged.push(arena.vars[i].repr == target_repr)
+    i += 1
+
+  -- Mark vars matched by non-newtype sum `PatCtor` or bound to non-newtype `CE_CTOR_APP`
+  let round : u8 = 0u8
+  while round < 3u8
+    let changed = false
+    let ei : u64 = 0
+    while ei < arena.exprs.len()
+      let node = arena.exprs[ei]
+      if node.tag == CE_CASE then
+        let desc = arena.case_descs[node.a.to_u64()]
+        let has_sum_ctor_pat = false
+        let ai : u64 = 0
+        while ai < desc.alts.len.to_u64()
+          case arena.alts[desc.alts.start.to_u64() + ai].pat of
+            .PatCtor { is_newtype, is_product, .. } ->
+              if not is_newtype and not is_product then has_sum_ctor_pat = true
+            _ -> ()
+          ai += 1
+        if has_sum_ctor_pat then
+          let snode = arena.exprs[desc.scrutinee.raw.to_u64()]
+          if snode.tag == CE_VAR then
+            let vidx = snode.a.to_u64()
+            if vidx < tagged.len() and not tagged[vidx] then
+              let vkind = arena.vars[vidx].kind
+              if vkind == .VarLocal or vkind == .VarParam or vkind == .VarJoinParam or vkind == .VarTopLevel then
+                tagged[vidx] = true
+                changed = true
+      else if node.tag == CE_LET then
+        let b = arena.binds[node.a.to_u64()]
+        let rnode = arena.exprs[b.expr.raw.to_u64()]
+        let rhs_is_tagged = expr_produces_tagged_adt(arena, b.expr, tagged)
+        if rhs_is_tagged and b.var_id.raw.to_u64() < tagged.len() and not tagged[b.var_id.raw.to_u64()] then
+          tagged[b.var_id.raw.to_u64()] = true
+          changed = true
+        let _ = rnode
+      ei += 1
+
+    -- Also check top-level bindings whose RHS directly constructs a non-newtype ADT
+    let gi : u64 = 0
+    while gi < m.bind_groups.len()
+      let grp = m.bind_groups[gi]
+      let bi : u64 = 0
+      while bi < grp.binds.len.to_u64()
+        let b = arena.binds[grp.binds.start.to_u64() + bi]
+        if expr_produces_tagged_adt(arena, b.expr, tagged) then
+          let vidx = b.var_id.raw.to_u64()
+          if vidx < tagged.len() and not tagged[vidx] then
+            tagged[vidx] = true
+            changed = true
+        bi += 1
+      gi += 1
+
+    if not changed then break
+    round += 1u8
+  tagged
+
+def expr_produces_tagged_adt(arena : CoreArena, eid : CoreExprId, tagged : Vec bool) -> bool =
+  let idx = eid.raw.to_u64()
+  if idx >= arena.exprs.len() then return false
+  let node = arena.exprs[idx]
+  if node.tag == CE_CTOR_APP then
+    let desc = arena.ctor_descs[node.a.to_u64()]
+    return not desc.is_newtype and not desc.is_product
+  if node.tag == CE_VAR then
+    let vidx = node.a.to_u64()
+    if vidx < tagged.len() then return tagged[vidx]
+  false
+
+def is_unsafe_coerce_var(arena : CoreArena, vid : CoreVarId) -> bool =
+  let idx = vid.raw.to_u64()
+  if idx >= arena.vars.len() then return false
+  let v = arena.vars[idx]
+  let name = arena.resolve_text(v.name)
+  if name != "unsafeCoerce" then return false
+  if v.module_name == INVALID_CORE_TEXT then return true
+  arena.resolve_text(v.module_name) == "Unsafe.Coerce"
+
+-- ============================================================================
+-- 3. Expression Rewriter for Newtype/Coerce Erasure & Representation Materialization
+-- ============================================================================
+
+def ensure_boundary_repr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  boundary : RegionBoundaryKind,
+  abi : CoreAbiMode,
+  mut stats : ReprErasureStats
+) -> CoreExprId
+  fails InternalError =
+  let node = arena.exprs[eid.raw.to_u64()]
+  if repr_allowed_at_boundary(node.repr, boundary, abi) then
+    return eid
+  let target = required_target_repr(node.repr, boundary, abi)
+  stats.materializations_inserted += 1u32
+  arena.expr_materialize(eid, node.repr, target, boundary, node.region, node.span)?
+
+def rewrite_erasure_repr_expr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  abi : CoreAbiMode,
+  tagged_vars : Vec bool,
+  mut fuel : OptFuel,
+  mut stats : ReprErasureStats,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+
+  case node.tag of
+    6u8 -> -- CE_VAR: sync with updated var repr
+      let vid = CoreVarId(node.a)
+      let vrepr = arena.vars[vid.raw.to_u64()].repr
+      if not reprs_agree(vrepr, node.repr) then
+        arena.exprs[eid.raw.to_u64()].repr = vrepr
+      eid
+    7u8 -> -- CE_PRIM_OP
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let new_args : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let changed = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_erasure_repr_expr(mut arena, oa, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then changed = true
+        new_args.push(na)
+        i += 1
+      if not changed then return eid
+      arena.expr_prim_op(desc.op, new_args.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 -> -- CE_APP
+      let ofn = CoreExprId(node.a)
+      let oarg = CoreExprId(node.b)
+      let nfn = rewrite_erasure_repr_expr(mut arena, ofn, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      let narg = rewrite_erasure_repr_expr(mut arena, oarg, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+
+      -- 1. Newtype constructor application erasure: `Age(x) -> x` (preserving exported `var Age = x => x`!)
+      let fn_node = arena.exprs[nfn.raw.to_u64()]
+      if fn_node.tag == CE_VAR then
+        let fvid = CoreVarId(fn_node.a)
+        let fvar = arena.vars[fvid.raw.to_u64()]
+        if fvar.kind == .VarNewtypeCtor and fuel.consume() then
+          stats.newtypes_erased += 1u32
+          return narg
+        -- 2. Foreign / `unsafeCoerce` call argument boundary: MUST be Canonical!
+        if is_unsafe_coerce_var(arena, fvid) then
+          narg = ensure_boundary_repr(mut arena, narg, .UnsafeCoerce, abi, mut stats)?
+        else if fvar.kind == .VarForeign then
+          narg = ensure_boundary_repr(mut arena, narg, .ForeignImport, abi, mut stats)?
+
+      if nfn == ofn and narg == oarg then return eid
+      let pure_a = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nfn, narg, node.effect, node.repr, node.region, pure_a, sp)?
+    9u8 -> -- CE_UNCURRIED_APP
+      let ofn = CoreExprId(node.a)
+      let nfn = rewrite_erasure_repr_expr(mut arena, ofn, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      let fn_node = arena.exprs[nfn.raw.to_u64()]
+      let is_foreign_call = fn_node.tag == CE_VAR and arena.vars[fn_node.a.to_u64()].kind == .VarForeign
+      let new_args : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let changed = nfn != ofn
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_erasure_repr_expr(mut arena, oa, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        if is_foreign_call then
+          na = ensure_boundary_repr(mut arena, na, .ForeignImport, abi, mut stats)?
+        if na != oa then changed = true
+        new_args.push(na)
+        i += 1
+      if not changed then return eid
+      let pure_a = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nfn, new_args.view_of(), node.aux, node.effect, node.repr, node.region, pure_a, sp)?
+    10u8 -> -- CE_LAM
+      let ob = CoreExprId(node.b)
+      let nb = rewrite_erasure_repr_expr(mut arena, ob, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 -> -- CE_UNCURRIED_LAM
+      let ob = CoreExprId(node.c)
+      let nb = rewrite_erasure_repr_expr(mut arena, ob, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        params.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(params.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 -> -- CE_LET
+      let b = arena.binds[node.a.to_u64()]
+      let nrhs = rewrite_erasure_repr_expr(mut arena, b.expr, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      let rhs_node = arena.exprs[nrhs.raw.to_u64()]
+      -- Keep var repr synchronized with rewritten RHS repr!
+      arena.vars[b.var_id.raw.to_u64()].repr = rhs_node.repr
+      let obody = CoreExprId(node.b)
+      let nbody = rewrite_erasure_repr_expr(mut arena, obody, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      if nrhs == b.expr and nbody == obody and reprs_agree(b.repr, rhs_node.repr) then
+        let bn = arena.exprs[nbody.raw.to_u64()]
+        if reprs_agree(node.repr, bn.repr) then return eid
+      arena.expr_let(CoreBind {
+        var_id = b.var_id,
+        expr = nrhs,
+        effect = rhs_node.effect,
+        repr = rhs_node.repr,
+        region = rhs_node.region,
+        directive = b.directive,
+        is_dict = b.is_dict,
+        is_ctor = b.is_ctor,
+        is_exported = b.is_exported,
+        is_lazy = b.is_lazy,
+        span = b.span
+      }, nbody, sp)?
+    13u8 -> -- CE_LET_REC
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let changed = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let nrhs = rewrite_erasure_repr_expr(mut arena, b.expr, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        let rnode = arena.exprs[nrhs.raw.to_u64()]
+        arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
+        if nrhs != b.expr or not reprs_agree(b.repr, rnode.repr) then changed = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id,
+          expr = nrhs,
+          effect = rnode.effect,
+          repr = rnode.repr,
+          region = rnode.region,
+          directive = b.directive,
+          is_dict = b.is_dict,
+          is_ctor = b.is_ctor,
+          is_exported = b.is_exported,
+          is_lazy = b.is_lazy,
+          span = b.span
+        })
+        i += 1
+      let obody = CoreExprId(node.c)
+      let nbody = rewrite_erasure_repr_expr(mut arena, obody, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      if not changed and nbody == obody then return eid
+      arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
+    14u8 -> -- CE_JOIN
+      let jid = CoreJoinId(node.a)
+      let jinfo = arena.joins[jid.raw.to_u64()]
+      let ncont = rewrite_erasure_repr_expr(mut arena, CoreExprId(node.b), abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      let njbody = rewrite_erasure_repr_expr(mut arena, jinfo.body, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      arena.set_join_body(jid, njbody)
+      -- Synchronize Join result_repr with non-diverging body/cont repr
+      let res_repr = jinfo.result_repr
+      let jbn = arena.exprs[njbody.raw.to_u64()]
+      if jbn.tag != CE_JUMP and jbn.tag != 29u8 then
+        res_repr = jbn.repr
+      else
+        let cn = arena.exprs[ncont.raw.to_u64()]
+        if cn.tag != CE_JUMP and cn.tag != 29u8 then res_repr = cn.repr
+      arena.joins[jid.raw.to_u64()].result_repr = res_repr
+      if ncont == CoreExprId(node.b) and reprs_agree(node.repr, res_repr) then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 -> -- CE_JUMP
+      let new_args : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let changed = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_erasure_repr_expr(mut arena, oa, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then changed = true
+        new_args.push(na)
+        i += 1
+      if not changed then return eid
+      arena.expr_jump(CoreJoinId(node.a), new_args.view_of(), node.repr, node.region, sp)?
+    16u8 -> -- CE_CASE
+      let desc = arena.case_descs[node.a.to_u64()]
+      let nscrut = rewrite_erasure_repr_expr(mut arena, desc.scrutinee, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+
+      -- Erase single-alt newtype unwrap `case x of Age y -> body` -> `let y = x in body`!
+      if desc.alts.len == 1u32 and desc.default_branch == INVALID_CORE_EXPR then
+        let alt0 = arena.alts[desc.alts.start.to_u64()]
+        case alt0.pat of
+          .PatCtor { is_newtype, fields, .. } ->
+            if is_newtype and fuel.consume() then
+              stats.newtypes_erased += 1u32
+              let nbody = rewrite_erasure_repr_expr(mut arena, alt0.branch.body, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+              if fields.len >= 1u32 then
+                let fv = arena.var_lists[fields.start.to_u64()]
+                let snode = arena.exprs[nscrut.raw.to_u64()]
+                arena.vars[fv.raw.to_u64()].repr = snode.repr
+                return arena.expr_let(CoreBind {
+                  var_id = fv,
+                  expr = nscrut,
+                  effect = snode.effect,
+                  repr = snode.repr,
+                  region = snode.region,
+                  directive = .Default,
+                  is_dict = false,
+                  is_ctor = false,
+                  is_exported = false,
+                  is_lazy = false,
+                  span = alt0.branch.span
+                }, nbody, sp)?
+              else
+                return nbody
+          _ -> ()
+
+      let new_alts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
+      let res_repr : Option ReprKind = .None
+      let i : u64 = 0
+      while i < desc.alts.len.to_u64()
+        let alt = arena.alts[desc.alts.start.to_u64() + i]
+        let nb = rewrite_erasure_repr_expr(mut arena, alt.branch.body, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        let bn = arena.exprs[nb.raw.to_u64()]
+        if bn.tag != CE_JUMP and bn.tag != 29u8 then
+          case res_repr of
+            .None -> res_repr = .Some(bn.repr)
+            .Some(prev_r) ->
+              if not reprs_agree(prev_r, bn.repr) then res_repr = .Some(.Canonical)
+        new_alts.push(CoreAlt {
+          pat = alt.pat,
+          branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span }
+        })
+        i += 1
+      let ndef = if desc.default_branch != INVALID_CORE_EXPR then
+        let d = rewrite_erasure_repr_expr(mut arena, desc.default_branch, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        let dn = arena.exprs[d.raw.to_u64()]
+        if dn.tag != CE_JUMP and dn.tag != 29u8 then
+          case res_repr of
+            .None -> res_repr = .Some(dn.repr)
+            .Some(prev_r) ->
+              if not reprs_agree(prev_r, dn.repr) then res_repr = .Some(.Canonical)
+        d
+      else INVALID_CORE_EXPR
+
+      let final_repr = case res_repr of
+        .Some(r) -> r
+        .None    -> node.repr
+
+      -- Harmonize any branch whose repr differs from `final_repr` via explicit `Materialize`
+      let hi : u64 = 0
+      while hi < new_alts.len()
+        let b = new_alts[hi].branch
+        let bn = arena.exprs[b.body.raw.to_u64()]
+        if bn.tag != CE_JUMP and bn.tag != 29u8 and not reprs_agree(final_repr, bn.repr) then
+          stats.materializations_inserted += 1u32
+          let mb = arena.expr_materialize(b.body, bn.repr, final_repr, .JoinEntry, node.region, b.span)?
+          let mn = arena.exprs[mb.raw.to_u64()]
+          new_alts[hi] = CoreAlt {
+            pat = new_alts[hi].pat,
+            branch = CoreBranch { body = mb, repr = mn.repr, effect = mn.effect, span = b.span }
+          }
+        hi += 1
+      if ndef != INVALID_CORE_EXPR then
+        let dn = arena.exprs[ndef.raw.to_u64()]
+        if dn.tag != CE_JUMP and dn.tag != 29u8 and not reprs_agree(final_repr, dn.repr) then
+          stats.materializations_inserted += 1u32
+          ndef = arena.expr_materialize(ndef, dn.repr, final_repr, .JoinEntry, node.region, sp)?
+
+      arena.expr_case(nscrut, new_alts.view_of(), ndef, desc.is_partial, final_repr, node.region, sp)?
+    17u8 -> -- CE_CTOR_APP
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let new_args : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        new_args.push(rewrite_erasure_repr_expr(mut arena, oa, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?)
+        i += 1
+      -- Saturated newtype constructor application -> erase directly to its payload!
+      if desc.is_newtype and new_args.len() == 1 and fuel.consume() then
+        stats.newtypes_erased += 1u32
+        return new_args[0]
+      let target_repr = if not desc.is_newtype and not desc.is_product and (abi == .AbiTaggedStr or abi == .AbiTaggedInt) then
+        let tr = default_adt_repr_for_abi(abi)
+        if node.repr != tr then stats.tagged_ctors_applied += 1u32
+        tr
+      else node.repr
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, new_args.view_of(), target_repr, node.region, sp)?
+    18u8 -> -- CE_ARRAY_LIT
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let changed = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = rewrite_erasure_repr_expr(mut arena, oe, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        if ne != oe then changed = true
+        elems.push(ne)
+        i += 1
+      if not changed then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 -> -- CE_RECORD_LIT
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(node.b.to_u64())
+      let changed = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        let nv = rewrite_erasure_repr_expr(mut arena, fe.value, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then changed = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not changed then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 -> -- CE_RECORD_PROJ
+      let ot = CoreExprId(node.a)
+      let nt = rewrite_erasure_repr_expr(mut arena, ot, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      if nt == ot then return eid
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    21u8 -> -- CE_RECORD_UPDATE_CLOSED
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_erasure_repr_expr(mut arena, desc.target, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let changed = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_erasure_repr_expr(mut arena, fe.value, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then changed = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not changed then return eid
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 -> -- CE_RECORD_UPDATE_OPEN
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_erasure_repr_expr(mut arena, desc.target, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let changed = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_erasure_repr_expr(mut arena, fe.value, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then changed = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not changed then return eid
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    23u8 -> -- CE_DICT_LIT
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let changed = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let nv0 = rewrite_erasure_repr_expr(mut arena, fe.value, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+        let nv = ensure_boundary_repr(mut arena, nv0, .DictMember, abi, mut stats)?
+        if nv != fe.value then changed = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not changed then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    24u8 -> -- CE_DICT_PROJ
+      let od = CoreExprId(node.a)
+      let nd = rewrite_erasure_repr_expr(mut arena, od, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      if nd == od then return eid
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
+    25u8 -> -- CE_COERCE: validate layout agreement & erase if sound!
+      let desc = arena.coerce_descs[node.a.to_u64()]
+      let ni = rewrite_erasure_repr_expr(mut arena, desc.expr, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      let inode = arena.exprs[ni.raw.to_u64()]
+      stats.coercions_checked += 1u32
+      if reprs_agree(desc.source_repr, inode.repr) and reprs_coercible_compatible(desc.source_repr, desc.target_repr) and fuel.consume() then
+        stats.coerces_erased += 1u32
+        return ni
+      -- Incompatible `Coerce` layout: keep node intact so `verify_core_module` reports `InvalidCoerceLayout`!
+      stats.coercions_rejected += 1u32
+      if ni == desc.expr then return eid
+      arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region, sp)?
+    26u8 -> -- CE_MATERIALIZE
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = rewrite_erasure_repr_expr(mut arena, desc.expr, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      let inode = arena.exprs[ni.raw.to_u64()]
+      -- Drop redundant identity materialization (`Canonical -> Canonical`)
+      if reprs_agree(inode.repr, desc.to_repr) and repr_allowed_at_boundary(desc.to_repr, desc.boundary, abi) then
+        return ni
+      if ni == desc.expr then return eid
+      arena.expr_materialize(ni, inode.repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 -> -- CE_LAZY_THUNK
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let ni = rewrite_erasure_repr_expr(mut arena, desc.init_expr, abi, tagged_vars, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 4. Pass Entry Point
+-- ============================================================================
+
+pub def run_erasure_repr_pass(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  config : OptConfig,
+  mut fuel : OptFuel
+) -> ReprErasureStats
+  fails InternalError =
+  let stats = ReprErasureStats {}
+  let abi = config.abi_mode
+  m.abi_mode = abi
+  m.fast_and_loose = config.fast_and_loose
+  if not m.regions.is_empty() then
+    m.regions[0].default_repr = default_adt_repr_for_abi(abi)
+
+  -- 1. Check module-level `CoercibleConstraint`s
+  let ci : u64 = 0
+  while ci < m.coercions.len()
+    stats.coercions_checked += 1u32
+    if not check_coercible_layout_agreement(m.coercions[ci]) then
+      stats.coercions_rejected += 1u32
+    ci += 1
+
+  -- 2. Opt-in TaggedStr / TaggedInt representation propagation
+  let tagged_vars : Vec bool = if abi == .AbiTaggedStr or abi == .AbiTaggedInt then
+    let target_r = default_adt_repr_for_abi(abi)
+    let tv = collect_tagged_adt_vars(arena, m, target_r)
+    let vi : u64 = 0
+    while vi < tv.len() and vi < arena.vars.len()
+      if tv[vi] then
+        arena.vars[vi].repr = target_r
+      vi += 1
+    move tv
+  else Vec.new()
+
+  -- 3. Rewrite all top-level bindings (erasing internal newtypes & valid coerces,
+  --    inserting explicit Materialize at public/foreign boundaries)
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let b = arena.binds[bs + bi]
+      let nrhs0 = rewrite_erasure_repr_expr(mut arena, b.expr, abi, tagged_vars, mut fuel, mut stats, 0u32)?
+      let nrhs = if b.is_exported then
+        ensure_boundary_repr(mut arena, nrhs0, .PublicExport, abi, mut stats)?
+      else nrhs0
+      let rnode = arena.exprs[nrhs.raw.to_u64()]
+      arena.binds[bs + bi].expr = nrhs
+      arena.binds[bs + bi].effect = rnode.effect
+      arena.binds[bs + bi].repr = rnode.repr
+      arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
+      arena.vars[b.var_id.raw.to_u64()].effect = rnode.effect
+      bi += 1
+    gi += 1
+
+  -- 4. Second pass over `CE_VAR` nodes to guarantee every `CE_VAR` agrees with updated top-level var reprs
+  let ei : u64 = 0
+  while ei < arena.exprs.len()
+    if arena.exprs[ei].tag == CE_VAR then
+      let vidx = arena.exprs[ei].a.to_u64()
+      if vidx < arena.vars.len() then
+        arena.exprs[ei].repr = arena.vars[vidx].repr
+    ei += 1
+
+  stats
