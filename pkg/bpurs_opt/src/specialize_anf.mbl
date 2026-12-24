@@ -1,0 +1,177 @@
+--- Recognize saturated calls split across consecutive ANF bindings. Matching
+--- the complete chain avoids moving computations across intervening effects.
+module bpurs_opt
+
+import bpurs_base (InternalError, Span)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreTextId, CoreBind, CoreAlt, CoreBranch,
+  CE_VAR, CE_LET, CE_LAM, CE_APP, CE_DICT_PROJ, CEFLAG_SUPERCLASS_THUNK,
+  EffectSummary, DepOptFacts, RegionId, query_dep_opt_fact, materialize_unfolding_expr
+)
+
+record AnfCall
+  head   : CoreExprId
+  first  : CoreExprId
+  second : CoreExprId
+  third  : CoreExprId
+  deriving Copy
+
+def is_ref(arena : CoreArena, eid : CoreExprId, v : CoreVarId) -> bool =
+  let n = arena.exprs[eid.raw.to_u64()]
+  n.tag == CE_VAR and n.a == v.raw
+
+-- let f = h(a) in let g = f(b) in g(c)
+def anf_call(arena : CoreArena, root : CoreExprId) -> Option AnfCall =
+  let n = arena.exprs[root.raw.to_u64()]
+  if n.tag != CE_LET or n.repr != .Canonical then return .None
+  let inner = arena.exprs[n.b.to_u64()]
+  if inner.tag != CE_LET then return .None
+  let f = arena.binds[n.a.to_u64()]
+  let g = arena.binds[inner.a.to_u64()]
+  if f.is_lazy or g.is_lazy or f.directive == .Never or g.directive == .Never then return .None
+  let a = arena.exprs[f.expr.raw.to_u64()]
+  let b = arena.exprs[g.expr.raw.to_u64()]
+  let c = arena.exprs[inner.b.to_u64()]
+  if a.tag != CE_APP or b.tag != CE_APP or c.tag != CE_APP then return .None
+  if not is_ref(arena, CoreExprId(b.a), f.var_id) or not is_ref(arena, CoreExprId(c.a), g.var_id) then return .None
+  let x = CoreExprId(a.b)
+  let y = CoreExprId(b.b)
+  let z = CoreExprId(c.b)
+  if not arena.is_atom(x) or not arena.is_atom(y) or not arena.is_atom(z) then return .None
+  if is_ref(arena, y, f.var_id) or is_ref(arena, z, f.var_id) or is_ref(arena, z, g.var_id) then return .None
+  .Some(AnfCall { head = CoreExprId(a.a), first = x, second = y, third = z })
+
+def bool_choice(mut arena : CoreArena, cond, yes, no : CoreExprId, reg : RegionId, sp : Span) -> CoreExprId
+  fails InternalError =
+  let branch = CoreBranch { body = yes, repr = .Canonical, effect = arena.exprs[yes.raw.to_u64()].effect, span = sp }
+  arena.expr_case(cond, [CoreAlt { pat = .PatLitBool(true), branch }], no, false, .Canonical, reg, sp)?
+
+-- Require the published comparison implementation and its three canonical
+-- constructors. Missing or changed facts invalidate the optimization.
+def primitive_ordering(mut arena : CoreArena, mut m : CoreModule, facts : DepOptFacts, name, impl_name : view str, sp : Span) -> Option AnfCall
+  fails InternalError =
+  let at = query_dep_opt_fact(facts, "Data.Ord", name, mut m.opt_dep_reads) ?? return .None
+  let fact = facts.facts[at]
+  if not fact.is_dict or fact.directive == .Never then return .None
+  for field in fact.dict_fields
+    if field.field_name != "compare" then continue
+    let body = materialize_unfolding_expr(mut arena, mut m, field.value_expr_bytes.view_of(), sp)? ?? return .None
+    let ord = anf_call(arena, body) ?? return .None
+    if expr_is_var_named(arena, ord.head, "Data.Ord", impl_name)
+      and arena.vars[arena.exprs[ord.head.raw.to_u64()].a.to_u64()].kind == .VarImported
+      and expr_is_var_named(arena, ord.first, "Data.Ordering", "LT")
+      and expr_is_var_named(arena, ord.second, "Data.Ordering", "EQ")
+      and expr_is_var_named(arena, ord.third, "Data.Ordering", "GT")
+    then
+      for e in [ord.first, ord.second, ord.third]
+        let ctor = arena.vars[arena.exprs[e.raw.to_u64()].a.to_u64()]
+        if ctor.kind != .VarAdtCtor or ctor.arity != 0u16 then return .None
+      return .Some(ord)
+  .None
+
+-- Only reread immutable locals or literal atoms. In particular an imported
+-- live binding or foreign getter must still be evaluated exactly once.
+def stable_operand(arena : CoreArena, e : CoreExprId) -> bool =
+  let n = arena.exprs[e.raw.to_u64()]
+  n.repr == .Canonical and (n.tag < CE_VAR or (n.tag == CE_VAR and arena.vars[n.a.to_u64()].kind.is_lexical_binder()))
+
+def specialize_compare(mut arena : CoreArena, mut m : CoreModule, call : AnfCall, facts : DepOptFacts, recursive : bool, reg : RegionId, sp : Span, mut fuel : OptFuel) -> Option CoreExprId
+  fails InternalError =
+  if m.abi_mode != .AbiCanonical or not stable_operand(arena, call.second) or not stable_operand(arena, call.third) then return .None
+  let d = arena.exprs[call.first.raw.to_u64()]
+  if d.tag != CE_VAR then return .None
+  let dv = arena.vars[d.a.to_u64()]
+  let known_int = dv.kind == .VarImported and expr_is_var_named(arena, call.first, "Data.Ord", "ordInt")
+  let known_string = dv.kind == .VarImported and expr_is_var_named(arena, call.first, "Data.Ord", "ordString")
+  let guarded = recursive and dv.kind == .VarParam
+  if not known_int and not known_string and not guarded then return .None
+  let ord = if known_string then
+    primitive_ordering(mut arena, mut m, facts, "ordString", r"ordStringImpl$f", sp)? ?? return .None
+  else
+    primitive_ordering(mut arena, mut m, facts, "ordInt", r"ordIntImpl$f", sp)? ?? return .None
+  if guarded and primitive_ordering(mut arena, mut m, facts, "ordString", r"ordStringImpl$f", sp)? is .None then return .None
+  if not fuel.can_grow(if guarded then 16u32 else 4u32) or not fuel.consume() then return .None
+
+  -- The stock comparator uses JS < and === with no numeric coercion or
+  -- subtraction. These opcodes lower to those exact operators on atoms.
+  let lt = arena.expr_prim_op(.IntLt, [call.second, call.third], EffectSummary.pure(), .Canonical, reg, sp)?
+  let eq = arena.expr_prim_op(.IntEq, [call.second, call.third], EffectSummary.pure(), .Canonical, reg, sp)?
+  let ge = bool_choice(mut arena, eq, ord.second, ord.third, reg, sp)?
+  let fast = bool_choice(mut arena, lt, ord.first, ge, reg, sp)?
+  if not guarded then return .Some(fast)
+
+  -- A recursive walk can be shared by many different orders. Check dictionary
+  -- identity before taking the fast path and leave other instances untouched.
+  let mod_id = arena.intern_text("Data.Ord")?
+  let ints = arena.alloc_var(arena.intern_text("ordInt")?, .VarImported, mod_id)?
+  let strings = arena.alloc_var(arena.intern_text("ordString")?, .VarImported, mod_id)?
+  let is_int = arena.expr_prim_op(.IntEq, [call.first, arena.expr_var(ints)?])?
+  let is_string = arena.expr_prim_op(.IntEq, [call.first, arena.expr_var(strings)?])?
+  let builtin = arena.expr_prim_op(.BoolOr, [is_string, is_int])?
+  let compare = arena.expr_app(call.head, call.first)?
+  let slow = arena.expr_app(arena.expr_app(compare, call.second)?, call.third)?
+  .Some(bool_choice(mut arena, builtin, fast, slow, reg, sp)?)
+
+def bind_local(mut arena : CoreArena, v : CoreVarId, rhs, body : CoreExprId, sp : Span) -> CoreExprId
+  fails InternalError =
+  let n = arena.exprs[rhs.raw.to_u64()]
+  arena.expr_let(CoreBind {
+    var_id = v, expr = rhs, effect = n.effect, repr = n.repr, region = n.region,
+    directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = sp
+  }, body, sp)?
+
+-- foldlArray reads length once and visits every index, including holes. Use a
+-- Number counter so very large arrays never wrap at the signed Int boundary.
+def specialize_array_fold(mut arena : CoreArena, mut m : CoreModule, call : AnfCall, env : Vec VarExprMap, facts : DepOptFacts, reg : RegionId, sp : Span, mut fuel : OptFuel) -> Option CoreExprId
+  fails InternalError =
+  if m.abi_mode != .AbiCanonical or not stable_operand(arena, call.first) or not stable_operand(arena, call.second) or not stable_operand(arena, call.third) then return .None
+  let step = arena.exprs[resolve_known(arena, call.first, env).raw.to_u64()]
+  if step.tag != CE_LAM or arena.exprs[step.b.to_u64()].tag != CE_LAM then return .None
+  -- Only consume an existing dependency, with a verified worker ABI.
+  if not m.imports.any(\imp -> arena.resolve_text(imp.module_name) == "Data.Array") then return .None
+  let dict = query_dep_opt_fact(facts, "Data.Foldable", "foldableArray", mut m.opt_dep_reads) ?? return .None
+  if not facts.facts[dict].is_dict or facts.facts[dict].directive == .Never then return .None
+  let at = query_dep_opt_fact(facts, "Data.Array", "unsafeIndex", mut m.opt_dep_reads) ?? return .None
+  if facts.facts[at].directive == .Never then return .None
+  let wid = case facts.facts[at].worker_abi of
+    .WorkerUncurried { worker_name, arity } ->
+      if arity != 3u16 then return .None
+      arena.intern_text(worker_name)?
+    .WorkerNone -> return .None
+  if not fuel.can_grow(24u32) or not fuel.consume() then return .None
+  let worker = arena.alloc_var(wid, .VarImported, arena.intern_text("Data.Array")?, .UncurriedFn { arity = 3u16 })?
+  let size = arena.alloc_local_var("length", .Canonical, reg, sp)?
+  let len = arena.expr_record_proj_utf8(call.third, arena.intern_text("length")?, .Canonical, reg, sp)?
+  arena.exprs[len.raw.to_u64()].effect = EffectSummary.foreign_call()
+  let i = arena.alloc_join_param_var("i", .Canonical, reg, sp)?
+  let acc = arena.alloc_join_param_var("acc", .Canonical, reg, sp)?
+  let j = arena.reserve_join(arena.intern_text("foldl")?, [i, acc], .Canonical, reg, true, sp)?
+  let index = arena.expr_var(i, sp)?
+  let current = arena.expr_var(acc, sp)?
+  let element = arena.expr_uncurried_app(arena.expr_var(worker)?, [arena.expr_unit()?, call.third, index], 3u16, EffectSummary.foreign_call(), .Canonical, reg, false, sp)?
+  let update = arena.expr_app(arena.expr_app(call.first, current)?, element)?
+  let next = arena.expr_prim_op(.NumAdd, [index, arena.expr_num(1.0)?])?
+  let continue_fold = arena.expr_jump(j, [next, update], .Canonical, reg, sp)?
+  let cond = arena.expr_prim_op(.NumLt, [index, arena.expr_var(size)?])?
+  let body = bool_choice(mut arena, cond, continue_fold, current, reg, sp)?
+  arena.set_join_body(j, body)
+  let entry = arena.expr_jump(j, [arena.expr_num(0.0)?, call.second], .Canonical, reg, sp)?
+  let loop_expr = arena.expr_join(j, entry, sp)?
+  .Some(bind_local(mut arena, size, len, loop_expr, sp)?)
+
+def specialize_anf_call(mut arena : CoreArena, mut m : CoreModule, root : CoreExprId, env : Vec VarExprMap, facts : DepOptFacts, recursive : bool, mut fuel : OptFuel) -> Option CoreExprId
+  fails InternalError =
+  if fuel.growth_capped or facts.is_empty() then return .None
+  let call = anf_call(arena, root) ?? return .None
+  let n = arena.exprs[root.raw.to_u64()]
+  let h = arena.exprs[call.head.raw.to_u64()]
+  if h.tag == CE_VAR and arena.vars[h.a.to_u64()].kind == .VarImported and expr_is_var_named(arena, call.head, "Data.Ord", "compare") then
+    let mark = m.imports.len()
+    let result = specialize_compare(mut arena, mut m, call, facts, recursive, n.region, n.span, mut fuel)?
+    if result is .None then m.imports.truncate(mark)
+    return result
+  if h.tag == CE_DICT_PROJ and (h.flags & CEFLAG_SUPERCLASS_THUNK) == 0u8 and arena.resolve_text(CoreTextId(h.b)) == "foldl" and expr_is_var_named(arena, CoreExprId(h.a), "Data.Foldable", "foldableArray") then
+    if arena.vars[arena.exprs[h.a.to_u64()].a.to_u64()].kind != .VarImported then return .None
+    return specialize_array_fold(mut arena, mut m, call, env, facts, n.region, n.span, mut fuel)?
+  .None
