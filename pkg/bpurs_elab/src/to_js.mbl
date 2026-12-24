@@ -40,6 +40,7 @@ data ActiveTco
 
 --- Mutable lowering context shared across one module's lowering pass.
 record Projection
+  is_call   : bool
   module_id : u32
   dict_id   : u32
   field_id  : u32
@@ -48,20 +49,22 @@ record Projection
   deriving Copy
 
 record LowerCtx
-  collect_projections : bool
-  projections : Vec Projection
-  current_mod : ElabTextId
-  current_mod_str : str
-  fresh_counter : u32
-  active_lazy : Vec ElabTextId -- names in current Rec group requiring `$lazy_<n>(line)`
-  shadowed : Vec ElabTextId -- lexically shadowed local names
-  hoisted_dict_map : Vec (ElabTextId, ElabExprId) -- hoisted CSE top-level name -> RHS expr
-  import_aliases : Vec (ElabTextId, str) -- imported module ElabTextId -> collision-free JS alias
-  top_names : Vec str -- top-level JS declarations/aliases in module
-  local_renames : Vec (ElabTextId, str) -- stack of renamed local bindings avoiding top-level shadowing
-  enable_tco : bool
-  tco_depth : u32
-  has_line_index : bool
+  projection_depth  : u64
+  projection_end    : u64
+  curried_functions : Set ElabTextId
+  projections       : Vec Projection
+  current_mod       : ElabTextId
+  current_mod_str   : str
+  fresh_counter     : u32
+  active_lazy       : Vec ElabTextId -- names in current Rec group requiring `$lazy_<n>(line)`
+  shadowed          : Vec ElabTextId -- lexically shadowed local names
+  hoisted_dict_map  : Vec (ElabTextId, ElabExprId) -- hoisted CSE top-level name -> RHS expr
+  import_aliases    : Vec (ElabTextId, str) -- imported module ElabTextId -> collision-free JS alias
+  top_names         : Vec str -- top-level JS declarations/aliases in module
+  local_renames     : Vec (ElabTextId, str) -- stack of renamed local bindings avoiding top-level shadowing
+  enable_tco        : bool
+  tco_depth         : u32
+  has_line_index    : bool
 
 def LowerCtx.resolve_import_alias(self : LowerCtx, arena : ElabArena, mod_id : ElabTextId) -> str =
   let i : u64 = 0
@@ -354,6 +357,7 @@ def find_saturated_prim_op(
               let mod_name = if rh.a != INVALID_ELAB_TEXT.raw then arena.resolve_text(ElabTextId(rh.a)).to_owned() else ctx.current_mod_str.clone()
               let mem_name = arena.resolve_text(ElabTextId(rh.b)).to_owned()
               let dict_name = arena.resolve_text(ElabTextId(rd.b)).to_owned()
+              if args.len() == 2 and is_function_composition(arena, rh, rd) then return .Some((move mod_name, move dict_name, move mem_name, 0u64))
               case is_inline_prim_op(mod_name, dict_name, mem_name, args.len()) of
                 .Some(true)  -> return .Some((move mod_name, move dict_name, move mem_name, 0u64))
                 .Some(false) -> return .None
@@ -381,9 +385,16 @@ def find_saturated_prim_op(
     let dnode = arena.exprs[args[0].raw.to_u64()]
     if dnode.tag == EE_VAR then
       let dict_name = arena.resolve_text(ElabTextId(dnode.b)).to_owned()
+      if args.len() == 3 and is_function_composition(arena, hnode, dnode) then return .Some((move mod_name, move dict_name, move mem_name, 1u64))
       if is_inline_prim_op(mod_name, dict_name, mem_name, args.len() - 1) == .Some(true) then
         return .Some((move mod_name, move dict_name, move mem_name, 1u64))
   .None
+
+def is_function_composition(arena : ElabArena, head, dict : ElabExprNode) -> bool =
+  if elab_var_kind_from_u8(head.aux) != .VarImported or elab_var_kind_from_u8(dict.aux) != .VarImported then return false
+  if head.a == INVALID_ELAB_TEXT.raw or head.a != dict.a or arena.resolve_text(ElabTextId(head.a)) != "Control.Semigroupoid" then return false
+  let name = arena.resolve_text(ElabTextId(head.b))
+  (name == "compose" or name == "composeFlipped") and arena.resolve_text(ElabTextId(dict.b)) == "semigroupoidFn"
 
 --- Whether a primitive is lowered to an operator, or `.None` if this names no primitive.
 def is_inline_prim_op(mod_name, dict_name, mem_name : view str, args : u64) -> Option bool =
@@ -431,6 +442,11 @@ pub def lower_expr(
       let stmts = lower_let_stmts(arena, ps, mut js, expr, .NoTco, mut ctx, lazy_plan, li, src)?
       js.expr_iife(stmts.view_of(), false, js_span)?
     11u8 -> -- EE_CASE
+      if boolean_branches(arena, node) is .Some((test, yes, no)) then
+        let cond = lower_expr(arena, ps, mut js, test, false, mut ctx, lazy_plan, li, src)?
+        let yes_e = lower_expr(arena, ps, mut js, yes, false, mut ctx, lazy_plan, li, src)?
+        let no_e = lower_expr(arena, ps, mut js, no, false, mut ctx, lazy_plan, li, src)?
+        return js.expr_ternary(cond, yes_e, no_e, js_span)?
       let stmts = lower_case_stmts(arena, ps, mut js, expr, .NoTco, mut ctx, lazy_plan, li, src)?
       js.expr_iife(stmts.view_of(), false, js_span)?
     12u8 -> -- EE_ACCESSOR
@@ -448,8 +464,18 @@ pub def lower_expr(
     _ ->
       js.expr_undefined(js_span)?
 
--- Only saturated calls can erase the adapter. Flatten literal lambdas
--- without changing evaluation of arbitrary curried function expressions.
+--- A total Boolean match needs neither a temporary function nor a failure path.
+def boolean_branches(arena : ElabArena, node : ElabExprNode) -> Option (ElabExprId, ElabExprId, ElabExprId) =
+  let desc = arena.case_descs[node.a.to_u64()]
+  if desc.is_partial or desc.scrutinees.len != 1u32 or desc.alts.len != 2u32 then return .None
+  let a = arena.case_alts[desc.alts.start.to_u64()]
+  let b = arena.case_alts[desc.alts.start.to_u64() + 1]
+  if a.is_guarded or b.is_guarded or a.binders.len != 1u32 or b.binders.len != 1u32 then return .None
+  let x = arena.binders[arena.binder_lists[a.binders.start.to_u64()].raw.to_u64()]
+  let y = arena.binders[arena.binder_lists[b.binders.start.to_u64()].raw.to_u64()]
+  if x.tag != EB_LIT_BOOL or y.tag != EB_LIT_BOOL or x.a == y.a then return .None
+  let test = arena.expr_lists[desc.scrutinees.start.to_u64()]
+  if x.a != 0u32 then .Some((test, a.body, b.body)) else .Some((test, b.body, a.body))
 
 @inline(never)
 def lower_array_expr(
@@ -525,13 +551,15 @@ def lower_abs_expr(
   let rename_mark = ctx.local_renames.len()
   if rename_mark > 0 then ctx.local_renames.push((param_id, param_js.clone()))
   -- Keep projections inside the outer function, after module initialization.
-  let collect = not ctx.collect_projections and arena.exprs[node.b.to_u64()].tag == EE_ABS
-  if collect then ctx.collect_projections = true
+  let collect = ctx.projection_depth == 0 and arena.exprs[node.b.to_u64()].tag == EE_ABS
+  if collect then
+    ctx.projection_depth = ctx.shadowed.len()
+    ctx.projection_end = ctx.projection_depth
   let body_stmts = lower_tail_stmts(arena, ps, mut js, ElabExprId(node.b), .NoTco, mut ctx, lazy_plan, li, src)?
   ctx.shadowed.truncate(mark)
   ctx.local_renames.truncate(rename_mark)
   if collect then
-    ctx.collect_projections = false
+    ctx.projection_depth = 0
     if not ctx.projections.is_empty() then
       let stmts : Vec JsStmtId = Vec.with_capacity(ctx.projections.len() + body_stmts.len())
       for proj in ctx.projections
@@ -568,6 +596,12 @@ def lower_dict_ctor_expr(
     ctx.shadowed.push(pid)
     js_params.push(js.intern_text(ident_to_js(arena.resolve_text(pid)))?)
     pi += 1
+  -- A parameterized instance builds a fresh record at the last dictionary
+  -- parameter. Projections shared by its methods belong in that scope.
+  let collect = ps_len > 0 and ctx.projection_depth == 0
+  if collect then
+    ctx.projection_depth = mark + 1
+    ctx.projection_end = ctx.shadowed.len()
   let ms = desc.members.start.to_u64()
   let mlen = desc.members.len.to_u64()
   let props : Vec JsPropEntry = Vec.with_capacity(mlen)
@@ -580,6 +614,20 @@ def lower_dict_ctor_expr(
     else props.push(js.prop_utf8(arena.resolve_text(f.key_text), v)?)
     mi += 1
   ctx.shadowed.truncate(mark)
+  if collect then
+    ctx.projection_depth = 0
+    if not ctx.projections.is_empty() then
+      let body : Vec JsStmtId = Vec.new()
+      for proj in ctx.projections
+        body.push(proj.decl)
+      ctx.projections.clear()
+      body.push(js.stmt_return(js.expr_object(props.view_of(), js_span)?)?)
+      let k = ps_len - 1
+      let cur = js.expr_fn(.None, [js_params[k]], body.view_of(), js_span)?
+      while k > 0
+        k -= 1
+        cur = js.expr_fn(.None, [js_params[k]], [js.stmt_return(cur)?], js_span)?
+      return cur
   build_dict_expr(mut js, js_params.view_of(), props.view_of(), js_span)?
 
 @inline(never)
@@ -600,10 +648,10 @@ def lower_dict_proj_expr(
   -- Only direct reads of imported dictionary values are invariant. Never
   -- lift a superclass thunk, local dictionary, lazy force, or application.
   let dict = arena.exprs[node.a.to_u64()]
-  let lift = ctx.collect_projections and node.aux == 0u8 and dict.tag == EE_VAR and elab_var_kind_from_u8(dict.aux) == .VarImported and dict.a != INVALID_ELAB_TEXT.raw and dict.a != ctx.current_mod.raw
+  let lift = ctx.projection_depth > 0 and node.aux == 0u8 and dict.tag == EE_VAR and elab_var_kind_from_u8(dict.aux) == .VarImported and dict.a != INVALID_ELAB_TEXT.raw and dict.a != ctx.current_mod.raw
   if lift then
     for proj in ctx.projections
-      if proj.module_id == dict.a and proj.dict_id == dict.b and proj.field_id == node.b then return proj.ref
+      if not proj.is_call and proj.module_id == dict.a and proj.dict_id == dict.b and proj.field_id == node.b then return proj.ref
   let dict_e = lower_expr(arena, ps, mut js, ElabExprId(node.a), allow_pure, mut ctx, lazy_plan, li, src)?
   let mname = arena.resolve_text(ElabTextId(node.b))
   let is_thunk = node.aux != 0u8
@@ -616,7 +664,7 @@ def lower_dict_proj_expr(
     let name = ctx.fresh_var(r"$method")
     let decl = js.stmt_const(name, read, js_span)?
     let ref = js.expr_ident(name, js_span)?
-    ctx.projections.push(Projection { module_id = dict.a, dict_id = dict.b, field_id = node.b, ref, decl })
+    ctx.projections.push(Projection { is_call = false, module_id = dict.a, dict_id = dict.b, field_id = node.b, ref, decl })
     ref
 
 def lower_uncurried(
@@ -670,6 +718,60 @@ def lower_uncurried(
     return .Some(js.expr_fn(.None, [], all_stmts.view_of(), span)?)
   .Some(js.expr_fn(.None, ids.view_of(), stmts.view_of(), span)?)
 
+def is_liftable_selector(arena : ElabArena, head : ElabExprNode, ctx : LowerCtx) -> bool =
+  if head.tag != EE_VAR then return false
+  let name = ElabTextId(head.b)
+  case elab_var_kind_from_u8(head.aux) of
+    .VarImported -> (head.flags & EEFLAG_CLASS_MEMBER) != 0u8
+    .VarTopLevel -> ctx.curried_functions.contains(name) and not vec_contains_text(ctx.shadowed, name)
+    _ -> false
+
+--- A point-free definition like `bindFlipped = flip bind` also produces
+--- a closure. Require a direct selector on this parameter: evaluating an
+--- arbitrary argument to flip early could force a lazy or recursive binding.
+def returns_closure(arena : ElabArena, fn_node : ElabExprNode, ctx : LowerCtx) -> bool =
+  if fn_node.tag != EE_ABS then return false
+  let body = arena.exprs[fn_node.b.to_u64()]
+  if body.tag == EE_ABS or (body.tag == EE_DICT_PROJ and body.aux == 0u8) then return true
+  if body.tag != EE_APP then return false
+  let flip = arena.exprs[body.a.to_u64()]
+  if flip.tag != EE_VAR or elab_var_kind_from_u8(flip.aux) != .VarImported or flip.a == INVALID_ELAB_TEXT.raw then return false
+  if arena.resolve_text(ElabTextId(flip.a)) != "Data.Function" or arena.resolve_text(ElabTextId(flip.b)) != "flip" then return false
+  let arg = arena.exprs[body.b.to_u64()]
+  if arg.tag != EE_APP or (arg.flags & EEFLAG_DICT_APP) == 0u8 or not is_liftable_selector(arena, arena.exprs[arg.a.to_u64()], ctx) then return false
+  let dict = arena.exprs[arg.b.to_u64()]
+  dict.tag == EE_VAR and elab_var_kind_from_u8(dict.aux) == .VarLocal and dict.b == fn_node.a
+
+--- Lift only a class selector or a previously initialized function whose
+--- first application produces a closure. Resolve the dictionary lexically
+--- before moving the call so an inner binder cannot escape its scope.
+def lift_dictionary_call(
+  arena : ElabArena, node, head : ElabExprNode, callee : JsExprId,
+  mut js : JsArena, mut ctx : LowerCtx, li : LineIndex, src : view str
+) -> Option JsExprId
+  fails InternalError =
+  if not is_liftable_selector(arena, head, ctx) then return .None
+  let first = node
+  while arena.exprs[first.a.to_u64()].tag == EE_APP
+    first = arena.exprs[first.a.to_u64()]
+  if (first.flags & EEFLAG_DICT_APP) == 0u8 then return .None
+  let dict = arena.exprs[first.b.to_u64()]
+  if dict.tag != EE_VAR or elab_var_kind_from_u8(dict.aux) != .VarLocal then return .None
+  let pos = ctx.shadowed.len()
+  while pos > 0 and ctx.shadowed[pos - 1].raw != dict.b
+    pos -= 1
+  if pos < ctx.projection_depth or pos > ctx.projection_end or ctx.is_lazy_active(ElabTextId(dict.b)) then return .None
+  for proj in ctx.projections
+    if proj.is_call and proj.module_id == head.a and proj.dict_id == dict.b and proj.field_id == head.b then return .Some(proj.ref)
+  let span = span_to_js(first.span)
+  let arg = lower_var_expr(arena, mut js, dict, ctx, li, src)?
+  let read = js.expr_call(callee, [arg], false, span)?
+  let temp = ctx.fresh_var(r"$method")
+  let decl = js.stmt_const(temp, read, span)?
+  let ref = js.expr_ident(temp, span)?
+  ctx.projections.push(Projection { is_call = true, module_id = head.a, dict_id = dict.b, field_id = head.b, ref, decl })
+  .Some(ref)
+
 --- Lower an `EE_APP` spine:
 --- 1. Saturated `bpurs_base.lookup_prim_op` -> inline JS primop (`(a * b) | 0`, `(a >>> b) | 0`, `a && b`, etc.)
 --- 2. Saturated `VarNewtypeCtor` (`Age x`) -> erased directly to `x`!
@@ -704,6 +806,23 @@ def lower_app_expr(
       .Some(e) -> return e
       .None    -> ()
 
+  -- Saturated ($) preserves left-to-right evaluation. Only erase it
+  -- when doing so cannot introduce a JavaScript method receiver.
+  if hnode.tag == EE_VAR and hkind == .VarImported and hnode.a != INVALID_ELAB_TEXT.raw and args.len() == 2 then
+    if arena.resolve_text(ElabTextId(hnode.a)) == "Data.Function" and arena.resolve_text(ElabTextId(hnode.b)) == "apply" then
+      let fn_node = arena.exprs[args[0].raw.to_u64()]
+      let kind = elab_var_kind_from_u8(fn_node.aux)
+      if fn_node.tag == EE_VAR and kind == .VarAdtCtor and fn_node.c == 1u32 then
+        let ctor = lower_ctor_base_expr(arena, mut js, ElabTextId(fn_node.a), ElabTextId(fn_node.b), ctx, js_span)?
+        let arg = lower_expr(arena, ps, mut js, args[1], allow_pure, mut ctx, lazy_plan, li, src)?
+        return js.expr_new(ctor, [arg], allow_pure and is_pure_top_level_expr(arena, expr), js_span)?
+      let direct = fn_node.tag == EE_VAR and (kind == .VarLocal or kind == .VarTopLevel)
+      let selector = fn_node.tag == EE_APP and (fn_node.flags & EEFLAG_DICT_APP) != 0u8 and is_liftable_selector(arena, arena.exprs[fn_node.a.to_u64()], ctx)
+      if direct or selector or fn_node.tag == EE_ABS then
+        let callee = lower_expr(arena, ps, mut js, args[0], false, mut ctx, lazy_plan, li, src)?
+        let arg = lower_expr(arena, ps, mut js, args[1], false, mut ctx, lazy_plan, li, src)?
+        return js.expr_call(callee, [arg], false, js_span)?
+
   -- 2. Newtype constructor application `Age(x)` erases directly to `x`!
   if hnode.tag == EE_VAR and hkind == .VarNewtypeCtor and args.len() >= 1 then
     let cur = lower_expr(arena, ps, mut js, args[0], allow_pure, mut ctx, lazy_plan, li, src)?
@@ -722,6 +841,10 @@ def lower_app_expr(
   let top_pure = allow_pure and is_pure_top_level_expr(arena, expr)
   let cur = lower_expr(arena, ps, mut js, head, top_pure, mut ctx, lazy_plan, li, src)?
   let i : u64 = 0
+  if ctx.projection_depth > 0 and hnode.tag == EE_VAR then
+    if lift_dictionary_call(arena, node, hnode, cur, mut js, mut ctx, li, src)? is .Some(ref) then
+      cur = ref
+      i = 1
   while i < args.len()
     let a = lower_expr(arena, ps, mut js, args[i], top_pure, mut ctx, lazy_plan, li, src)?
     cur = js.expr_call(cur, [a], top_pure, js_span)?
@@ -748,6 +871,18 @@ def lower_prim_call(
   let js_args : Vec JsExprId = Vec.with_capacity(args.len())
   for i in start..args.len()
     js_args.push(lower_expr(arena, ps, mut js, args[i], false, mut ctx, lazy_plan, li, src)?)
+  if mod_name == "Control.Semigroupoid" and dict_name == "semigroupoidFn" then
+    -- Keep each composition monomorphic. Capture both functions once in
+    -- source order, including in the flipped case, without binding JS this.
+    let f = ctx.fresh_var(r"$f")
+    let g = ctx.fresh_var(r"$g")
+    let x = ctx.fresh_var(r"$x")
+    let outer = js.expr_ident(if mem_name == "compose" then f else g, js_span)?
+    let inner = js.expr_ident(if mem_name == "compose" then g else f, js_span)?
+    let arg = js.expr_ident(x, js_span)?
+    let call = js.expr_call(outer, [js.expr_call(inner, [arg], false, js_span)?], false, js_span)?
+    let fn_e = js.expr_fn(.None, [js.intern_text(x)?], [js.stmt_return(call)?], js_span)?
+    return js.expr_iife([js.stmt_const(f, js_args[0], js_span)?, js.stmt_const(g, js_args[1], js_span)?, js.stmt_return(fn_e)?], false, js_span)?
   build_prim_op_call(mut js, mod_name, dict_name, mem_name, js_args.view_of(), .Saturated, js_span)?
 
 @inline(never)
@@ -1538,6 +1673,8 @@ def compile_binder_wrap(
           let sub_b = arena.binder_lists[s + k]
           let field_e = build_adt_field_get(mut js, scrut_expr, k.to_u32(), js_span)?
           cur = compile_binder_wrap(arena, mut js, sub_b, field_e, move cur, ctx)?
+        -- A product has no other constructor. Its field patterns can still fail.
+        if desc.siblings == 1u32 then return move cur
         -- Test `scrut instanceof Ctor`
         let ctor_e = lower_ctor_base_expr(arena, mut js, desc.module_name, desc.ctor_name, ctx, js_span)?
         let cond = build_adt_instanceof(mut js, scrut_expr, ctor_e, js_span)?
@@ -1601,6 +1738,12 @@ def lower_case_stmts(
   let desc = arena.case_descs[node.a.to_u64()]
   let js_span = span_to_js(node.span)
   let out : Vec JsStmtId = Vec.new()
+
+  if boolean_branches(arena, node) is .Some((test, yes, no)) then
+    let cond = lower_expr(arena, ps, mut js, test, false, mut ctx, lazy_plan, li, src)?
+    let yes_stmts = lower_tail_stmts(arena, ps, mut js, yes, tco, mut ctx, lazy_plan, li, src)?
+    let no_stmts = lower_tail_stmts(arena, ps, mut js, no, tco, mut ctx, lazy_plan, li, src)?
+    return [js.stmt_if(cond, yes_stmts.view_of(), no_stmts.view_of(), js_span)?]
 
   -- Evaluate each scrutinee once (reuse simple variable scrutinees directly)
   let ss = desc.scrutinees.start.to_u64()
@@ -1774,7 +1917,9 @@ pub def lower_module_to_js(
     current_mod = m.name,
     current_mod_str = mod_name_str.clone(),
     fresh_counter = 0u32,
-    collect_projections = false,
+    projection_depth = 0,
+    projection_end = 0,
+    curried_functions = Set.new(),
     projections = Vec.new(),
     active_lazy = Vec.new(),
     shadowed = Vec.new(),
@@ -1967,6 +2112,9 @@ pub def lower_module_to_js(
             let init_e = lower_expr(arena, ps, mut js, b.expr, allow_pure, mut ctx, lazy_plan, li, source_text)?
             let jname = ident_to_js(arena.resolve_text(b.name))
             jmod.add_stmt(js.stmt_var(jname, init_e, span_to_js(b.span))?)
+            let fn_node = arena.exprs[b.expr.raw.to_u64()]
+            if not grp.is_rec and returns_closure(arena, fn_node, ctx) then
+              let _ = ctx.curried_functions.insert(b.name)
         bi += 1
     gi += 1
 
