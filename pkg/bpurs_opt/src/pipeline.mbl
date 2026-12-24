@@ -1,0 +1,194 @@
+--- Phase 5 Tier-1 Optimizer Pipeline Driver (PLAN.md §4.1 Stage B, §6.4).
+---
+--- Executes Passes 2 -> 8 in deterministic sequence over a `CoreModule`, running
+--- `bpurs_core.verify_core_module` after EVERY enabled pass when `cfg.verify_each_pass`
+--- is true, and recomputes finalized `OptFactSummary` entries ready for `.psmi` Stage B
+--- serialization (`bpurs_core.encode_opt_fact_summary_bytes` / `opt_fact_digest32`).
+module bpurs_opt
+
+import std.bytes (Bytes)
+import bpurs_base (PsStrInterner, InternalError)
+import bpurs_elab (ElabArena, ElabModule)
+import bpurs_js (JsEmitOptions)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, OptFactSummary, VerifyResult,
+  verify_core_module, lower_elab_to_core, emit_core_to_js,
+  compute_expr_cost, core_expr_arity
+)
+
+const FINAL_UNFOLD_COST_CAP : u16 = 80u16
+
+-- ============================================================================
+-- 1. Pipeline Results & Per-Pass Verification Reporting
+-- ============================================================================
+
+pub record PassVerifyFailure
+  pub pass_name     : str
+  pub verify_result : VerifyResult
+  deriving Eq
+
+pub record OptStats
+  pub erasure_repr   : ReprErasureStats = ReprErasureStats {}
+  pub peval          : PevalStats = PevalStats {}
+  pub uncurry        : UncurryStats = UncurryStats {}
+  pub dict_spec      : DictSpecStats = DictSpecStats {}
+  pub effect_st      : EffectStStats = EffectStStats {}
+  pub loopify        : LoopifyStats = LoopifyStats {}
+  pub cleanup        : CleanupStats = CleanupStats {}
+  pub passes_run     : u32 = 0u32
+  pub fuel_remaining : u32 = 0u32
+  pub fuel_exhausted : bool = false
+  deriving Eq
+
+pub record OptResult
+  pub ok : bool
+  pub stats : OptStats
+  pub verify_failures : Vec PassVerifyFailure
+  deriving Eq
+
+-- ============================================================================
+-- 2. Finalized `OptFactSummary` Recomputation (Stage B `.psmi` Handoff)
+-- ============================================================================
+
+--- Recompute finalized per-binding `OptFactSummary` entries on `m.opt_facts` after
+--- all Tier-1 passes finish (reflecting final arity, effect, repr, directive, cost,
+--- unfolding candidate, and private helper dependencies).
+pub def recompute_opt_facts(mut arena : CoreArena, mut m : CoreModule) =
+  let facts : Vec OptFactSummary = Vec.with_capacity(m.bind_groups.len() * 2 + 4)
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let b = arena.binds[bs + bi]
+      let rnode = arena.exprs[b.expr.raw.to_u64()]
+      let arity = core_expr_arity(arena, b.expr)
+      arena.vars[b.var_id.raw.to_u64()].arity = arity
+      arena.vars[b.var_id.raw.to_u64()].effect = rnode.effect
+      arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
+      let cost = compute_expr_cost(arena, b.expr)
+      let unfolding : Option CoreExprId = if not grp.is_rec and not b.is_lazy and b.directive != .Never and cost <= FINAL_UNFOLD_COST_CAP then
+        .Some(b.expr)
+      else .None
+      let priv_deps = collect_opt_private_deps(arena, b.expr, b.var_id)
+      facts.push(OptFactSummary {
+        var_id = b.var_id,
+        name = arena.vars[b.var_id.raw.to_u64()].name,
+        unfolding_candidate = unfolding,
+        arity,
+        effect = rnode.effect,
+        repr = rnode.repr,
+        directive = b.directive,
+        inline_cost = cost,
+        private_helper_deps = move priv_deps
+      })
+      bi += 1
+    gi += 1
+  m.opt_facts = move facts
+
+def maybe_verify_after_pass(
+  arena : CoreArena,
+  m : CoreModule,
+  pass_name : view str,
+  cfg : OptConfig,
+  mut failures : Vec PassVerifyFailure
+) =
+  if not cfg.verify_each_pass then return
+  let vres = verify_core_module(arena, m)
+  if not vres.ok then
+    failures.push(PassVerifyFailure {
+      pass_name = pass_name.to_owned(),
+      verify_result = move vres
+    })
+
+-- ============================================================================
+-- 3. Tier-1 Optimizer Pipeline Entry Points
+-- ============================================================================
+
+--- Run the full Phase 5 Tier-1 optimizer pipeline (Passes 2 -> 8) on `m` in `arena`.
+--- - When `cfg.verify_each_pass` is true, runs `bpurs_core.verify_core_module` after
+---   EVERY enabled pass and records any violation in `OptResult.verify_failures`.
+--- - Conservatively stops further rewrites if `cfg.fuel_limit` is exhausted (never fails!).
+--- - Recomputes finalized `m.opt_facts` for `.psmi` Stage B serialization.
+pub def optimize_tier1(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  config : OptConfig = OptConfig.release_canonical(),
+  directives : DirectiveTable = DirectiveTable.empty()
+) -> OptResult
+  fails InternalError =
+  let stats = OptStats {}
+  let fuel = OptFuel.new(config.fuel_limit, config.max_code_growth)
+  let failures : Vec PassVerifyFailure = Vec.new()
+
+  -- Apply `-- @inline` directives (profitability ONLY; never overrides `effects`!)
+  apply_directives_to_module(mut arena, m, directives)
+
+  -- Pass 2: Representation Legality & Newtype/Coerce Erasure
+  if config.enable_erasure_repr then
+    stats.erasure_repr = run_erasure_repr_pass(mut arena, mut m, config, mut fuel)?
+    stats.passes_run += 1u32
+    maybe_verify_after_pass(arena, m, "erasure_repr", config, mut failures)
+
+  -- Pass 3: Partial Evaluation, Constant Folding & Higher-Order Fusion
+  if config.enable_peval then
+    stats.peval = run_peval_pass(mut arena, mut m, config, mut fuel)?
+    stats.passes_run += 1u32
+    maybe_verify_after_pass(arena, m, "peval", config, mut failures)
+
+  -- Pass 4: Arity Analysis & Worker/Wrapper Uncurrying
+  if config.enable_uncurry then
+    stats.uncurry = run_uncurry_pass(mut arena, mut m, config, mut fuel)?
+    stats.passes_run += 1u32
+    maybe_verify_after_pass(arena, m, "uncurry", config, mut failures)
+
+  -- Pass 5: Dictionary Specialization & Devirtualization
+  if config.enable_dict_spec then
+    stats.dict_spec = run_dict_spec_pass(mut arena, mut m, config, directives, mut fuel)?
+    stats.passes_run += 1u32
+    maybe_verify_after_pass(arena, m, "dict_spec", config, mut failures)
+
+  -- Pass 6: `Effect` & `ST` Fusion + Uncurried `ST` + Safe `STRef` Unboxing
+  if config.enable_effect_st then
+    stats.effect_st = run_effect_st_pass(mut arena, mut m, mut fuel)?
+    stats.passes_run += 1u32
+    maybe_verify_after_pass(arena, m, "effect_st", config, mut failures)
+
+  -- Pass 7: Self & Mutually Recursive TCO + Join-Point Loopification
+  if config.enable_loopify then
+    stats.loopify = run_loopify_pass(mut arena, mut m, mut fuel)?
+    stats.passes_run += 1u32
+    maybe_verify_after_pass(arena, m, "loopify", config, mut failures)
+
+  -- Pass 8: Legality-Gated DCE, CSE, Lambda Hoisting & Post-Opt Init Revalidation
+  if config.enable_cleanup then
+    stats.cleanup = run_cleanup_pass(mut arena, mut m, config, mut fuel)?
+    stats.passes_run += 1u32
+    maybe_verify_after_pass(arena, m, "cleanup", config, mut failures)
+
+  -- Finalize `OptFactSummary`s ready for `.psmi` Stage B
+  recompute_opt_facts(mut arena, mut m)
+
+  stats.fuel_remaining = fuel.remaining
+  stats.fuel_exhausted = fuel.exhausted
+  let ok = failures.is_empty()
+  OptResult { ok, stats = move stats, verify_failures = move failures }
+
+--- End-to-end Phase 5 Stage B helper for `bpurs_driver --release`:
+--- Lowers `ElabModule -> CoreModule`, executes `optimize_tier1`, and emits ESM JS bytes.
+pub def optimize_elab_to_js(
+  elab_arena : ElabArena,
+  elab_mod : ElabModule,
+  ps : PsStrInterner,
+  config : OptConfig = OptConfig.release_canonical(),
+  directives : DirectiveTable = DirectiveTable.empty(),
+  js_options : JsEmitOptions = JsEmitOptions.default()
+) -> (Bytes, OptResult, CoreArena, CoreModule)
+  fails InternalError =
+  let (core, cmod) = lower_elab_to_core(elab_arena, elab_mod, config.abi_mode, config.fast_and_loose)?
+  let opt_res = optimize_tier1(mut core, mut cmod, config, directives)?
+  let js_bytes = emit_core_to_js(core, cmod, ps, js_options)?
+  (move js_bytes, move opt_res, move core, move cmod)

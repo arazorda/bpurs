@@ -1,0 +1,804 @@
+--- Pass 5: Dictionary Specialization & Devirtualization (PLAN.md §6.4).
+---
+--- Responsibilities:
+--- 1. Eliminate `CE_DICT_PROJ(d, member)` when `d` resolves to a known concrete
+---    `CE_DICT_LIT` (or parameterized `CE_DICT_LIT` applied to concrete dicts),
+---    including superclass thunks (`CEFLAG_SUPERCLASS_THUNK`: `dict.Eq0(undefined)` -> `eqDict`)!
+--- 2. Respect `-- @inline` dictionary-property directives (`resolve_dict_prop_directive`):
+---    skip devirtualizing any dictionary property explicitly marked `.Never`.
+--- 3. Specialize concrete local/top-level dictionary arguments on functions
+---    (`f(concreteDict)` -> private specialized `f$spec_K`) while preserving recursion
+---    (rewriting recursive self-calls carrying the same dictionary param to call `f$spec_K`)
+---    AND keeping the original exported function's canonical signature intact!
+module bpurs_opt
+
+import bpurs_base (InternalError)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreBindGroup, CoreFieldEntry, CoreAlt, CoreBranch, CoreVarFlags,
+  EffectSummary,
+  PUBLIC_REGION, INVALID_CORE_EXPR, INVALID_CORE_TEXT,
+  CE_VAR, CE_APP, CE_LAM, CE_DICT_LIT,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY,
+  compute_expr_cost
+)
+
+const MAX_DICT_SPECS_PER_MODULE : u32 = 32u32
+
+-- ============================================================================
+-- 1. Pass Statistics & Known-Dictionary / Specialization Tables
+-- ============================================================================
+
+pub record DictSpecStats
+  pub dict_projs_eliminated       : u32 = 0u32
+  pub superclass_projs_eliminated : u32 = 0u32
+  pub functions_specialized       : u32 = 0u32
+  deriving Copy, Eq
+
+record KnownDictEntry
+  var_id      : CoreVarId
+  dict_name   : CoreTextId
+  dict_expr   : CoreExprId -- points to `CE_DICT_LIT`
+  param_map   : Vec VarRemap -- non-empty if instantiated from parameterized dict
+  is_concrete : bool
+
+def lookup_known_dict(dicts : Vec KnownDictEntry, vid : CoreVarId) -> Option u64 =
+  let i = dicts.len()
+  while i > 0
+    i -= 1
+    if dicts[i].var_id == vid then return .Some(i)
+  .None
+
+record SpecFnEntry
+  orig_fn   : CoreVarId
+  dict_var  : CoreVarId
+  spec_var  : CoreVarId
+  spec_bind : CoreBind
+  is_rec_fn : bool
+  deriving Copy
+
+def lookup_spec_fn(specs : Vec SpecFnEntry, orig_fn, dict_var : CoreVarId) -> Option CoreVarId =
+  let i : u64 = 0
+  while i < specs.len()
+    if specs[i].orig_fn == orig_fn and specs[i].dict_var == dict_var then
+      return .Some(specs[i].spec_var)
+    i += 1
+  .None
+
+record TopFnInfo
+  var_id : CoreVarId
+  expr   : CoreExprId
+  is_rec : bool
+  deriving Copy, Eq
+
+def lookup_top_fn(fns : Vec TopFnInfo, vid : CoreVarId) -> Option TopFnInfo =
+  let i : u64 = 0
+  while i < fns.len()
+    if fns[i].var_id == vid then return .Some(fns[i])
+    i += 1
+  .None
+
+-- ============================================================================
+-- 2. Dictionary Member Lookup & Superclass Thunk Unwrapping
+-- ============================================================================
+
+def try_project_known_dict(
+  mut arena : CoreArena,
+  dict_expr : CoreExprId,
+  dict_name_tid : CoreTextId,
+  param_map : Vec VarRemap,
+  member_tid : CoreTextId,
+  is_superclass_thunk : bool,
+  mod_name : view str,
+  directives : DirectiveTable,
+  mut fuel : OptFuel,
+  mut stats : DictSpecStats
+) -> Option CoreExprId
+  fails InternalError =
+  let dnode = arena.exprs[dict_expr.raw.to_u64()]
+  if dnode.tag != CE_DICT_LIT then return .None
+  let desc = arena.dict_descs[dnode.a.to_u64()]
+  -- Parameterized dict only devirtualizable if every dict_param is mapped!
+  if desc.dict_params.len.to_u64() != param_map.len() then return .None
+
+  -- Respect `-- @inline <dict>.<prop> never` directive!
+  let dname = if dict_name_tid != INVALID_CORE_TEXT then arena.resolve_text(dict_name_tid).to_owned() else ""
+  let mname = arena.resolve_text(member_tid).to_owned()
+  if not dname.is_empty() then
+    let dir = resolve_dict_prop_directive(directives, mod_name, dname, mname)
+    if dir == .Never then return .None
+
+  let ms = desc.members.start.to_u64()
+  let mlen = desc.members.len.to_u64()
+  let i : u64 = 0
+  while i < mlen
+    let fe = arena.field_lists[ms + i]
+    if not fe.use_ps and fe.key_text == member_tid then
+      if not fuel.consume() then return .None
+      let cloned = clone_expr_alpha(mut arena, fe.value, param_map, Vec.new())?
+      -- Superclass thunk (`dict.Eq0(undefined)`): if member is `\u -> superDict`, unwrap directly!
+      if is_superclass_thunk then
+        let cn = arena.exprs[cloned.raw.to_u64()]
+        if cn.tag == CE_LAM then
+          stats.superclass_projs_eliminated += 1u32
+          return .Some(CoreExprId(cn.b))
+        stats.superclass_projs_eliminated += 1u32
+        return .Some(cloned)
+      stats.dict_projs_eliminated += 1u32
+      return .Some(cloned)
+    i += 1
+  .None
+
+--- Check whether `expr` projects from a dictionary variable `dict_param` (used to decide
+--- whether specializing a function on a concrete dictionary is profitable!).
+def expr_projects_dict_var(arena : CoreArena, root : CoreExprId, dict_param : CoreVarId) -> bool =
+  let work : Vec CoreExprId = Vec.with_capacity(16)
+  work.push(root)
+  let steps : u32 = 0u32
+  while not work.is_empty()
+    steps += 1u32
+    if steps > 1024u32 then break
+    case work.try_pop() of
+      .None -> break
+      .Some(eid) ->
+        let node = arena.exprs[eid.raw.to_u64()]
+        case node.tag of
+          24u8 -> -- CE_DICT_PROJ
+            let dn = arena.exprs[node.a.to_u64()]
+            if dn.tag == CE_VAR and CoreVarId(dn.a) == dict_param then return true
+            work.push(CoreExprId(node.a))
+          20u8 -> -- CE_RECORD_PROJ (dicts are JS objects too)
+            let dn = arena.exprs[node.a.to_u64()]
+            if dn.tag == CE_VAR and CoreVarId(dn.a) == dict_param then return true
+            work.push(CoreExprId(node.a))
+          7u8 ->
+            let d = arena.prim_descs[node.a.to_u64()]
+            let i : u64 = 0
+            while i < d.args.len.to_u64()
+              work.push(arena.expr_lists[d.args.start.to_u64() + i])
+              i += 1
+          8u8 ->
+            work.push(CoreExprId(node.a))
+            work.push(CoreExprId(node.b))
+          9u8 ->
+            work.push(CoreExprId(node.a))
+            let i : u64 = 0
+            while i < node.c.to_u64()
+              work.push(arena.expr_lists[node.b.to_u64() + i])
+              i += 1
+          10u8 -> work.push(CoreExprId(node.b))
+          11u8 -> work.push(CoreExprId(node.c))
+          12u8 ->
+            work.push(arena.binds[node.a.to_u64()].expr)
+            work.push(CoreExprId(node.b))
+          13u8 ->
+            let i : u64 = 0
+            while i < node.b.to_u64()
+              work.push(arena.binds[node.a.to_u64() + i].expr)
+              i += 1
+            work.push(CoreExprId(node.c))
+          14u8 ->
+            let j = arena.joins[node.a.to_u64()]
+            if j.body != INVALID_CORE_EXPR then work.push(j.body)
+            work.push(CoreExprId(node.b))
+          15u8 ->
+            let i : u64 = 0
+            while i < node.c.to_u64()
+              work.push(arena.expr_lists[node.b.to_u64() + i])
+              i += 1
+          16u8 ->
+            let d = arena.case_descs[node.a.to_u64()]
+            work.push(d.scrutinee)
+            let i : u64 = 0
+            while i < d.alts.len.to_u64()
+              work.push(arena.alts[d.alts.start.to_u64() + i].branch.body)
+              i += 1
+            if d.default_branch != INVALID_CORE_EXPR then work.push(d.default_branch)
+          17u8 ->
+            let d = arena.ctor_descs[node.a.to_u64()]
+            let i : u64 = 0
+            while i < d.args.len.to_u64()
+              work.push(arena.expr_lists[d.args.start.to_u64() + i])
+              i += 1
+          _ -> ()
+  false
+
+--- Rewrite recursive self-calls `orig_fn(dict_var)` inside a specialized body into `spec_var`.
+def rewrite_spec_recursive_calls(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  orig_fn, dict_var, spec_var : CoreVarId,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+  case node.tag of
+    8u8 -> -- CE_APP
+      let fn_e = CoreExprId(node.a)
+      let arg_e = CoreExprId(node.b)
+      let fnode = arena.exprs[fn_e.raw.to_u64()]
+      let anode = arena.exprs[arg_e.raw.to_u64()]
+      if fnode.tag == CE_VAR and CoreVarId(fnode.a) == orig_fn and anode.tag == CE_VAR and CoreVarId(anode.a) == dict_var then
+        return arena.expr_var(spec_var, sp)?
+      let nf = rewrite_spec_recursive_calls(mut arena, fn_e, orig_fn, dict_var, spec_var, depth + 1u32)?
+      let na = rewrite_spec_recursive_calls(mut arena, arg_e, orig_fn, dict_var, spec_var, depth + 1u32)?
+      if nf == fn_e and na == arg_e then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nf, na, node.effect, node.repr, node.region, pa, sp)?
+    9u8 -> -- CE_UNCURRIED_APP
+      let fn_e = CoreExprId(node.a)
+      let nf = rewrite_spec_recursive_calls(mut arena, fn_e, orig_fn, dict_var, spec_var, depth + 1u32)?
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = nf != fn_e
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_spec_recursive_calls(mut arena, oa, orig_fn, dict_var, spec_var, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nf, nargs.view_of(), node.aux, node.effect, node.repr, node.region, pa, sp)?
+    10u8 ->
+      let nb = rewrite_spec_recursive_calls(mut arena, CoreExprId(node.b), orig_fn, dict_var, spec_var, depth + 1u32)?
+      if nb == CoreExprId(node.b) then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 ->
+      let nb = rewrite_spec_recursive_calls(mut arena, CoreExprId(node.c), orig_fn, dict_var, spec_var, depth + 1u32)?
+      if nb == CoreExprId(node.c) then return eid
+      let ps : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        ps.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 ->
+      let b = arena.binds[node.a.to_u64()]
+      let nrhs = rewrite_spec_recursive_calls(mut arena, b.expr, orig_fn, dict_var, spec_var, depth + 1u32)?
+      let nbody = rewrite_spec_recursive_calls(mut arena, CoreExprId(node.b), orig_fn, dict_var, spec_var, depth + 1u32)?
+      if nrhs == b.expr and nbody == CoreExprId(node.b) then return eid
+      let rn = arena.exprs[nrhs.raw.to_u64()]
+      arena.expr_let(CoreBind {
+        var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+        directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+        is_lazy = b.is_lazy, span = b.span
+      }, nbody, sp)?
+    14u8 ->
+      let jid = CoreJoinId(node.a)
+      let j = arena.joins[jid.raw.to_u64()]
+      let ncont = rewrite_spec_recursive_calls(mut arena, CoreExprId(node.b), orig_fn, dict_var, spec_var, depth + 1u32)?
+      let njb = rewrite_spec_recursive_calls(mut arena, j.body, orig_fn, dict_var, spec_var, depth + 1u32)?
+      arena.set_join_body(jid, njb)
+      if ncont == CoreExprId(node.b) then return eid
+      arena.expr_join(jid, ncont, sp)?
+    16u8 ->
+      let d = arena.case_descs[node.a.to_u64()]
+      let ns = rewrite_spec_recursive_calls(mut arena, d.scrutinee, orig_fn, dict_var, spec_var, depth + 1u32)?
+      let nalts : Vec CoreAlt = Vec.with_capacity(d.alts.len.to_u64())
+      let ch = ns != d.scrutinee
+      let i : u64 = 0
+      while i < d.alts.len.to_u64()
+        let alt = arena.alts[d.alts.start.to_u64() + i]
+        let nb = rewrite_spec_recursive_calls(mut arena, alt.branch.body, orig_fn, dict_var, spec_var, depth + 1u32)?
+        if nb != alt.branch.body then ch = true
+        let bn = arena.exprs[nb.raw.to_u64()]
+        nalts.push(CoreAlt { pat = alt.pat, branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span } })
+        i += 1
+      let ndef = if d.default_branch != INVALID_CORE_EXPR then
+        let dd = rewrite_spec_recursive_calls(mut arena, d.default_branch, orig_fn, dict_var, spec_var, depth + 1u32)?
+        if dd != d.default_branch then ch = true
+        dd
+      else INVALID_CORE_EXPR
+      if not ch then return eid
+      arena.expr_case(ns, nalts.view_of(), ndef, d.is_partial, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 3. Expression Devirtualizer & Concrete Dictionary Specializer
+-- ============================================================================
+
+def rewrite_dict_spec_expr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  mut dicts : Vec KnownDictEntry,
+  top_fns : Vec TopFnInfo,
+  mut specs : Vec SpecFnEntry,
+  mod_name : view str,
+  directives : DirectiveTable,
+  cfg : OptConfig,
+  mut fuel : OptFuel,
+  mut stats : DictSpecStats,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+
+  case node.tag of
+    7u8 -> -- CE_PRIM_OP
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_dict_spec_expr(mut arena, oa, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_prim_op(desc.op, nargs.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 -> -- CE_APP: specialize `fn(concreteDict)` AND unwrap superclass app!
+      let ofn = CoreExprId(node.a)
+      let oarg = CoreExprId(node.b)
+      let nfn = rewrite_dict_spec_expr(mut arena, ofn, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      let narg = rewrite_dict_spec_expr(mut arena, oarg, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+
+      -- Case A: Beta-reduce immediately if `nfn` became a `CE_LAM` after devirtualization!
+      let fn_node = arena.exprs[nfn.raw.to_u64()]
+      if fn_node.tag == CE_LAM and fuel.consume() then
+        let pv = CoreVarId(fn_node.a)
+        let body = CoreExprId(fn_node.b)
+        let anode = arena.exprs[narg.raw.to_u64()]
+        arena.vars[pv.raw.to_u64()].repr = anode.repr
+        return arena.expr_let(CoreBind {
+          var_id = pv, expr = narg, effect = anode.effect, repr = anode.repr, region = anode.region,
+          directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = sp
+        }, body, sp)?
+
+      -- Case B: Function specialization on concrete dictionary argument `f(concreteDict)`!
+      let arg_node = arena.exprs[narg.raw.to_u64()]
+      if fn_node.tag == CE_VAR and arg_node.tag == CE_VAR then
+        let fvid = CoreVarId(fn_node.a)
+        let dvid = CoreVarId(arg_node.a)
+        case lookup_known_dict(dicts, dvid) of
+          .Some(didx) ->
+            if dicts[didx].is_concrete then
+              case lookup_spec_fn(specs, fvid, dvid) of
+                .Some(existing_spec) ->
+                  return arena.expr_var(existing_spec, sp)?
+                .None ->
+                  if specs.len().to_u32() < MAX_DICT_SPECS_PER_MODULE then
+                    case lookup_top_fn(top_fns, fvid) of
+                      .Some(finfo) ->
+                        let fexpr_node = arena.exprs[finfo.expr.raw.to_u64()]
+                        if fexpr_node.tag == CE_LAM then
+                          let dict_param = CoreVarId(fexpr_node.a)
+                          let fn_body = CoreExprId(fexpr_node.b)
+                          let cost = compute_expr_cost(arena, fn_body, 256u16)
+                          if expr_projects_dict_var(arena, fn_body, dict_param) and fuel.can_grow(cost.to_u32()) and fuel.consume() then
+                            let orig_name = arena.resolve_text(arena.vars[fvid.raw.to_u64()].name).to_owned()
+                            let spec_name = "${orig_name}_spec_${specs.len()}"
+                            let spec_tid = arena.intern_text(spec_name)?
+                            let spec_vid = arena.alloc_var(
+                              spec_tid,
+                              .VarTopLevel,
+                              INVALID_CORE_TEXT,
+                              .Canonical,
+                              PUBLIC_REGION,
+                              EffectSummary.pure(),
+                              0u16,
+                              CoreVarFlags.default(),
+                              sp
+                            )?
+                            -- Clone body substituting `dict_param -> dvid`!
+                            let vm : Vec VarRemap = [VarRemap { from = dict_param, to = dvid }]
+                            let cloned_body = clone_expr_alpha(mut arena, fn_body, vm, Vec.new())?
+                            -- Preserve recursion by pointing recursive `orig_fn(dvid)` calls to `spec_vid`!
+                            let rec_body = if finfo.is_rec then
+                              rewrite_spec_recursive_calls(mut arena, cloned_body, fvid, dvid, spec_vid, 0u32)?
+                            else cloned_body
+                            -- Immediately devirtualize dictionary projections inside the specialized body!
+                            let spec_body = rewrite_dict_spec_expr(mut arena, rec_body, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+                            let sb_node = arena.exprs[spec_body.raw.to_u64()]
+                            arena.vars[spec_vid.raw.to_u64()].repr = sb_node.repr
+                            arena.vars[spec_vid.raw.to_u64()].effect = sb_node.effect
+                            specs.push(SpecFnEntry {
+                              orig_fn = fvid,
+                              dict_var = dvid,
+                              spec_var = spec_vid,
+                              spec_bind = CoreBind {
+                                var_id = spec_vid,
+                                expr = spec_body,
+                                effect = sb_node.effect,
+                                repr = sb_node.repr,
+                                region = sb_node.region,
+                                directive = .Default,
+                                is_dict = false,
+                                is_ctor = false,
+                                is_exported = false,
+                                is_lazy = false,
+                                span = sp
+                              },
+                              is_rec_fn = finfo.is_rec
+                            })
+                            stats.functions_specialized += 1u32
+                            return arena.expr_var(spec_vid, sp)?
+                      .None -> ()
+          .None -> ()
+
+      if nfn == ofn and narg == oarg then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nfn, narg, node.effect, node.repr, node.region, pa, sp)?
+    9u8 -> -- CE_UNCURRIED_APP
+      let ofn = CoreExprId(node.a)
+      let nfn = rewrite_dict_spec_expr(mut arena, ofn, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = nfn != ofn
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_dict_spec_expr(mut arena, oa, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nfn, nargs.view_of(), node.aux, node.effect, node.repr, node.region, pa, sp)?
+    10u8 ->
+      let ob = CoreExprId(node.b)
+      let nb = rewrite_dict_spec_expr(mut arena, ob, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 ->
+      let ob = CoreExprId(node.c)
+      let nb = rewrite_dict_spec_expr(mut arena, ob, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      let ps : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        ps.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 -> -- CE_LET: record local `CE_DICT_LIT` & instantiated parameterized dicts!
+      let b = arena.binds[node.a.to_u64()]
+      let nrhs = rewrite_dict_spec_expr(mut arena, b.expr, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      let rnode = arena.exprs[nrhs.raw.to_u64()]
+      let mark = dicts.len()
+      register_binding_dict(arena, b.var_id, nrhs, mut dicts)
+      let obody = CoreExprId(node.b)
+      let nbody = rewrite_dict_spec_expr(mut arena, obody, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      dicts.truncate(mark)
+      if nrhs == b.expr and nbody == obody then return eid
+      arena.expr_let(CoreBind {
+        var_id = b.var_id, expr = nrhs, effect = rnode.effect, repr = rnode.repr, region = rnode.region,
+        directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+        is_lazy = b.is_lazy, span = b.span
+      }, nbody, sp)?
+    13u8 -> -- CE_LET_REC
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let ch = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let nrhs = rewrite_dict_spec_expr(mut arena, b.expr, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        let rn = arena.exprs[nrhs.raw.to_u64()]
+        if nrhs != b.expr then ch = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+          directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+          is_lazy = b.is_lazy, span = b.span
+        })
+        i += 1
+      let obody = CoreExprId(node.c)
+      let nbody = rewrite_dict_spec_expr(mut arena, obody, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      if not ch and nbody == obody then return eid
+      arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
+    14u8 ->
+      let jid = CoreJoinId(node.a)
+      let j = arena.joins[jid.raw.to_u64()]
+      let ocont = CoreExprId(node.b)
+      let ncont = rewrite_dict_spec_expr(mut arena, ocont, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      let njb = rewrite_dict_spec_expr(mut arena, j.body, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      arena.set_join_body(jid, njb)
+      if ncont == ocont then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 ->
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_dict_spec_expr(mut arena, oa, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_jump(CoreJoinId(node.a), nargs.view_of(), node.repr, node.region, sp)?
+    16u8 ->
+      let desc = arena.case_descs[node.a.to_u64()]
+      let ns = rewrite_dict_spec_expr(mut arena, desc.scrutinee, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nalts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
+      let ch = ns != desc.scrutinee
+      let i : u64 = 0
+      while i < desc.alts.len.to_u64()
+        let alt = arena.alts[desc.alts.start.to_u64() + i]
+        let nb = rewrite_dict_spec_expr(mut arena, alt.branch.body, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nb != alt.branch.body then ch = true
+        let bn = arena.exprs[nb.raw.to_u64()]
+        nalts.push(CoreAlt { pat = alt.pat, branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span } })
+        i += 1
+      let ndef = if desc.default_branch != INVALID_CORE_EXPR then
+        let dd = rewrite_dict_spec_expr(mut arena, desc.default_branch, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if dd != desc.default_branch then ch = true
+        dd
+      else INVALID_CORE_EXPR
+      if not ch then return eid
+      arena.expr_case(ns, nalts.view_of(), ndef, desc.is_partial, node.repr, node.region, sp)?
+    17u8 ->
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_dict_spec_expr(mut arena, oa, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, nargs.view_of(), node.repr, node.region, sp)?
+    18u8 ->
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = rewrite_dict_spec_expr(mut arena, oe, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if ne != oe then ch = true
+        elems.push(ne)
+        i += 1
+      if not ch then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 ->
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        let nv = rewrite_dict_spec_expr(mut arena, fe.value, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 -> -- CE_RECORD_PROJ (also devirtualize if projecting from a known dict!)
+      let ot = CoreExprId(node.a)
+      let nt = rewrite_dict_spec_expr(mut arena, ot, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      if (node.flags & CEFLAG_PS_KEY) == 0u8 then
+        case try_devirt_dict_target(mut arena, nt, CoreTextId(node.b), false, dicts, mod_name, directives, mut fuel, mut stats)? of
+          .Some(devirt) -> return devirt
+          .None         -> ()
+      if nt == ot then return eid
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    21u8 ->
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_dict_spec_expr(mut arena, desc.target, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_dict_spec_expr(mut arena, fe.value, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 ->
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_dict_spec_expr(mut arena, desc.target, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_dict_spec_expr(mut arena, fe.value, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    23u8 -> -- CE_DICT_LIT
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let nv = rewrite_dict_spec_expr(mut arena, fe.value, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    24u8 -> -- CE_DICT_PROJ: devirtualize direct `DictLit` OR known dict var!
+      let od = CoreExprId(node.a)
+      let nd = rewrite_dict_spec_expr(mut arena, od, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      let member_tid = CoreTextId(node.b)
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      case try_devirt_dict_target(mut arena, nd, member_tid, is_super, dicts, mod_name, directives, mut fuel, mut stats)? of
+        .Some(devirt) -> return devirt
+        .None         -> ()
+      if nd == od then return eid
+      arena.expr_dict_proj(nd, member_tid, is_super, node.repr, node.region, sp)?
+    25u8 ->
+      let desc = arena.coerce_descs[node.a.to_u64()]
+      let ni = rewrite_dict_spec_expr(mut arena, desc.expr, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region, sp)?
+    26u8 ->
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = rewrite_dict_spec_expr(mut arena, desc.expr, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 ->
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let ni = rewrite_dict_spec_expr(mut arena, desc.init_expr, mut dicts, top_fns, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+def try_devirt_dict_target(
+  mut arena : CoreArena,
+  dict_target : CoreExprId,
+  member_tid : CoreTextId,
+  is_super : bool,
+  dicts : Vec KnownDictEntry,
+  mod_name : view str,
+  directives : DirectiveTable,
+  mut fuel : OptFuel,
+  mut stats : DictSpecStats
+) -> Option CoreExprId
+  fails InternalError =
+  let dnode = arena.exprs[dict_target.raw.to_u64()]
+  if dnode.tag == CE_DICT_LIT then
+    return try_project_known_dict(mut arena, dict_target, INVALID_CORE_TEXT, Vec.new(), member_tid, is_super, mod_name, directives, mut fuel, mut stats)?
+  if dnode.tag == CE_VAR then
+    case lookup_known_dict(dicts, CoreVarId(dnode.a)) of
+      .Some(idx) ->
+        let entry = dicts[idx].clone()
+        return try_project_known_dict(mut arena, entry.dict_expr, entry.dict_name, entry.param_map, member_tid, is_super, mod_name, directives, mut fuel, mut stats)?
+      .None -> ()
+  .None
+
+def register_binding_dict(arena : CoreArena, vid : CoreVarId, expr : CoreExprId, mut dicts : Vec KnownDictEntry) =
+  let node = arena.exprs[expr.raw.to_u64()]
+  let vname = arena.vars[vid.raw.to_u64()].name
+  if node.tag == CE_DICT_LIT then
+    let desc = arena.dict_descs[node.a.to_u64()]
+    dicts.push(KnownDictEntry {
+      var_id = vid,
+      dict_name = vname,
+      dict_expr = expr,
+      param_map = Vec.new(),
+      is_concrete = desc.dict_params.is_empty()
+    })
+  else if node.tag == CE_APP then
+    -- Instantiated parameterized dictionary: `let d = dictBuilder(argDict)`!
+    let (head, args, _) = collect_core_app_spine(arena, expr)
+    let hnode = arena.exprs[head.raw.to_u64()]
+    if hnode.tag == CE_VAR then
+      case lookup_known_dict(dicts, CoreVarId(hnode.a)) of
+        .Some(bidx) ->
+          let base_expr = dicts[bidx].dict_expr
+          let bdesc = arena.dict_descs[arena.exprs[base_expr.raw.to_u64()].a.to_u64()]
+          if bdesc.dict_params.len.to_u64() == args.len() then
+            let pmap : Vec VarRemap = Vec.with_capacity(args.len())
+            let all_vars = true
+            let i : u64 = 0
+            while i < args.len()
+              let an = arena.exprs[args[i].raw.to_u64()]
+              if an.tag == CE_VAR then
+                pmap.push(VarRemap { from = arena.var_lists[bdesc.dict_params.start.to_u64() + i], to = CoreVarId(an.a) })
+              else
+                all_vars = false
+                break
+              i += 1
+            if all_vars then
+              dicts.push(KnownDictEntry {
+                var_id = vid,
+                dict_name = vname,
+                dict_expr = base_expr,
+                param_map = move pmap,
+                is_concrete = true
+              })
+        .None -> ()
+  else if node.tag == CE_VAR then
+    -- Alias to an existing known dict (e.g. after superclass unwrap!)
+    case lookup_known_dict(dicts, CoreVarId(node.a)) of
+      .Some(idx) ->
+        let e = dicts[idx].clone()
+        dicts.push(KnownDictEntry {
+          var_id = vid,
+          dict_name = vname,
+          dict_expr = e.dict_expr,
+          param_map = move e.param_map,
+          is_concrete = e.is_concrete
+        })
+      .None -> ()
+
+-- ============================================================================
+-- 4. Pass Entry Point
+-- ============================================================================
+
+pub def run_dict_spec_pass(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  config : OptConfig,
+  directives : DirectiveTable,
+  mut fuel : OptFuel
+) -> DictSpecStats
+  fails InternalError =
+  let stats = DictSpecStats {}
+  if fuel.exhausted then return stats
+  let mod_name = arena.resolve_text(m.name).to_owned()
+
+  -- 1. Collect all top-level known dictionaries and candidate functions
+  let dicts : Vec KnownDictEntry = Vec.new()
+  let top_fns : Vec TopFnInfo = Vec.new()
+  let gi0 : u64 = 0
+  while gi0 < m.bind_groups.len()
+    let grp = m.bind_groups[gi0]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi0 : u64 = 0
+    while bi0 < blen
+      let b = arena.binds[bs + bi0]
+      register_binding_dict(arena, b.var_id, b.expr, mut dicts)
+      if not b.is_dict and not b.is_lazy then
+        top_fns.push(TopFnInfo { var_id = b.var_id, expr = b.expr, is_rec = grp.is_rec })
+      bi0 += 1
+    gi0 += 1
+
+  -- 2. Devirtualize & specialize across every top-level binding, placing any newly
+  --    created private specialized bindings right BEFORE the group that invokes them
+  --    so top-level JS initialization order is always sound!
+  let specs : Vec SpecFnEntry = Vec.new()
+  let new_groups : Vec CoreBindGroup = Vec.with_capacity(m.bind_groups.len() + 4)
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let prev_spec_count = specs.len()
+    if not fuel.exhausted then
+      let bs = grp.binds.start.to_u64()
+      let blen = grp.binds.len.to_u64()
+      let bi : u64 = 0
+      while bi < blen and not fuel.exhausted
+        let b = arena.binds[bs + bi]
+        let nrhs = rewrite_dict_spec_expr(mut arena, b.expr, mut dicts, top_fns, mut specs, mod_name, directives, config, mut fuel, mut stats, 0u32)?
+        let rn = arena.exprs[nrhs.raw.to_u64()]
+        arena.binds[bs + bi].expr = nrhs
+        arena.binds[bs + bi].effect = rn.effect
+        arena.binds[bs + bi].repr = rn.repr
+        bi += 1
+    let si = prev_spec_count
+    while si < specs.len()
+      let s = specs[si]
+      let br = arena.push_binds([s.spec_bind])?
+      new_groups.push(CoreBindGroup { is_rec = s.is_rec_fn, binds = br })
+      si += 1
+    new_groups.push(grp)
+    gi += 1
+
+  m.bind_groups = move new_groups
+  stats

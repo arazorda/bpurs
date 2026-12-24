@@ -1,0 +1,796 @@
+--- Shared SSA-Preserving Core IR Manipulation Utilities for `bpurs_opt`.
+---
+--- Provides:
+--- - Alpha-renaming deep clone (`clone_expr_alpha`): guarantees global SSA binder uniqueness
+---   and fresh `CoreJoinId`s whenever expressions are inlined or specialized.
+--- - Variable substitution (`subst_expr_vars`) and use-count / under-lambda analysis.
+--- - Structural expression equality (`exprs_structurally_equal`) for legality-gated CSE.
+--- - Application & lambda spine extraction, metadata refresh, and private-dep collection.
+module bpurs_opt
+
+import bpurs_base (SliceRange, InternalError)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreFieldEntry, CoreLabel,
+  CoreRecordPatField, CoreAlt, CoreAltPat, CoreBranch, CoreVarFlags,
+  LatentEffect,
+  INVALID_CORE_EXPR, INVALID_CORE_TEXT,
+  CE_VAR, CE_APP, CE_LAM,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY,
+  reprs_agree
+)
+
+const MAX_OPT_RECURSION : u32 = 256u32
+
+-- ============================================================================
+-- 1. Small Associative Remapping Helpers (Var / Join / Expr)
+-- ============================================================================
+
+pub record VarRemap
+  pub from : CoreVarId
+  pub to   : CoreVarId
+  deriving Copy, Eq
+
+pub record JoinRemap
+  pub from : CoreJoinId
+  pub to   : CoreJoinId
+  deriving Copy, Eq
+
+pub record VarExprMap
+  pub var_id : CoreVarId
+  pub expr   : CoreExprId
+  deriving Copy, Eq
+
+pub def lookup_var_remap(map : Vec VarRemap, v : CoreVarId) -> Option CoreVarId =
+  let i = map.len()
+  while i > 0
+    i -= 1
+    if map[i].from == v then return .Some(map[i].to)
+  .None
+
+pub def lookup_join_remap(map : Vec JoinRemap, j : CoreJoinId) -> Option CoreJoinId =
+  let i = map.len()
+  while i > 0
+    i -= 1
+    if map[i].from == j then return .Some(map[i].to)
+  .None
+
+pub def lookup_var_expr(map : Vec VarExprMap, v : CoreVarId) -> Option CoreExprId =
+  let i = map.len()
+  while i > 0
+    i -= 1
+    if map[i].var_id == v then return .Some(map[i].expr)
+  .None
+
+--- Clone a variable's metadata with a fresh unique `CoreVarId` (preserving SSA uniqueness).
+pub def clone_fresh_var(mut arena : CoreArena, old_vid : CoreVarId) -> CoreVarId
+  fails InternalError =
+  let v = arena.vars[old_vid.raw.to_u64()]
+  arena.alloc_var(
+    v.name,
+    v.kind,
+    v.module_name,
+    v.repr,
+    v.region,
+    v.effect,
+    v.arity,
+    CoreVarFlags { is_exported = false, is_lazy = v.is_lazy },
+    v.span
+  )?
+
+-- ============================================================================
+-- 2. Alpha-Renaming Deep Clone (`clone_expr_alpha`)
+-- ============================================================================
+
+--- Deep-clone `eid`, assigning fresh unique `CoreVarId`s for every internal binder
+--- and fresh `CoreJoinId`s for every internal `Join`, while applying `var_map` to free vars.
+pub def clone_expr_alpha(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  var_map : Vec VarRemap,
+  join_map : Vec JoinRemap
+) -> CoreExprId
+  fails InternalError =
+  let vm = var_map.clone()
+  let jm = join_map.clone()
+  clone_expr_alpha_rec(mut arena, eid, mut vm, mut jm, 0u32)?
+
+def clone_expr_alpha_rec(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  mut vm : Vec VarRemap,
+  mut jm : Vec JoinRemap,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+  case node.tag of
+    0u8 -> arena.expr_int(node.a.to_i32(), node.region, sp)?
+    1u8 -> arena.expr_num(arena.f64s[node.a.to_u64()], node.region, sp)?
+    2u8 -> arena.expr_char(node.a, node.region, sp)?
+    3u8 -> arena.expr_str(bpurs_base.PsStrId(node.a), node.region, sp)?
+    4u8 -> arena.expr_bool(node.a != 0u32, node.region, sp)?
+    5u8 -> arena.expr_unit(node.region, sp)?
+    6u8 -> -- CE_VAR
+      let vid = CoreVarId(node.a)
+      let mapped = case lookup_var_remap(vm, vid) of
+        .Some(nv) -> nv
+        .None     -> vid
+      let out = arena.expr_var(mapped, sp)?
+      arena.exprs[out.raw.to_u64()].region = node.region
+      out
+    7u8 -> -- CE_PRIM_OP
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let args = clone_expr_slice(mut arena, desc.args, mut vm, mut jm, depth + 1u32)?
+      arena.expr_prim_op(desc.op, args.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 -> -- CE_APP
+      let nf = clone_expr_alpha_rec(mut arena, CoreExprId(node.a), mut vm, mut jm, depth + 1u32)?
+      let na = clone_expr_alpha_rec(mut arena, CoreExprId(node.b), mut vm, mut jm, depth + 1u32)?
+      let pure_a = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nf, na, node.effect, node.repr, node.region, pure_a, sp)?
+    9u8 -> -- CE_UNCURRIED_APP
+      let nf = clone_expr_alpha_rec(mut arena, CoreExprId(node.a), mut vm, mut jm, depth + 1u32)?
+      let args = clone_expr_slice(mut arena, SliceRange { start = node.b, len = node.c }, mut vm, mut jm, depth + 1u32)?
+      let pure_a = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nf, args.view_of(), node.aux, node.effect, node.repr, node.region, pure_a, sp)?
+    10u8 -> -- CE_LAM
+      let old_p = CoreVarId(node.a)
+      let new_p = clone_fresh_var(mut arena, old_p)?
+      let mark = vm.len()
+      vm.push(VarRemap { from = old_p, to = new_p })
+      let nb = clone_expr_alpha_rec(mut arena, CoreExprId(node.b), mut vm, mut jm, depth + 1u32)?
+      vm.truncate(mark)
+      arena.expr_lam(new_p, nb, node.effect.latent, node.region, sp)?
+    11u8 -> -- CE_UNCURRIED_LAM
+      let pr = SliceRange { start = node.a, len = node.b }
+      let mark = vm.len()
+      let new_params : Vec CoreVarId = Vec.with_capacity(pr.len.to_u64())
+      let i : u64 = 0
+      while i < pr.len.to_u64()
+        let op = arena.var_lists[pr.start.to_u64() + i]
+        let np = clone_fresh_var(mut arena, op)?
+        vm.push(VarRemap { from = op, to = np })
+        new_params.push(np)
+        i += 1
+      let nb = clone_expr_alpha_rec(mut arena, CoreExprId(node.c), mut vm, mut jm, depth + 1u32)?
+      vm.truncate(mark)
+      arena.expr_uncurried_lam(new_params.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 -> -- CE_LET
+      let b = arena.binds[node.a.to_u64()]
+      let new_rhs = clone_expr_alpha_rec(mut arena, b.expr, mut vm, mut jm, depth + 1u32)?
+      let new_v = clone_fresh_var(mut arena, b.var_id)?
+      let rnode = arena.exprs[new_rhs.raw.to_u64()]
+      arena.vars[new_v.raw.to_u64()].repr = rnode.repr
+      let mark = vm.len()
+      vm.push(VarRemap { from = b.var_id, to = new_v })
+      let new_body = clone_expr_alpha_rec(mut arena, CoreExprId(node.b), mut vm, mut jm, depth + 1u32)?
+      vm.truncate(mark)
+      arena.expr_let(CoreBind {
+        var_id = new_v,
+        expr = new_rhs,
+        effect = rnode.effect,
+        repr = rnode.repr,
+        region = b.region,
+        directive = b.directive,
+        is_dict = b.is_dict,
+        is_ctor = b.is_ctor,
+        is_exported = false,
+        is_lazy = b.is_lazy,
+        span = b.span
+      }, new_body, sp)?
+    13u8 -> -- CE_LET_REC
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let mark = vm.len()
+      let new_vars : Vec CoreVarId = Vec.with_capacity(blen)
+      let i : u64 = 0
+      while i < blen
+        let ob = arena.binds[bs + i]
+        let nv = clone_fresh_var(mut arena, ob.var_id)?
+        vm.push(VarRemap { from = ob.var_id, to = nv })
+        new_vars.push(nv)
+        i += 1
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let j : u64 = 0
+      while j < blen
+        let ob = arena.binds[bs + j]
+        let nrhs = clone_expr_alpha_rec(mut arena, ob.expr, mut vm, mut jm, depth + 1u32)?
+        let rnode = arena.exprs[nrhs.raw.to_u64()]
+        arena.vars[new_vars[j].raw.to_u64()].repr = rnode.repr
+        new_binds.push(CoreBind {
+          var_id = new_vars[j],
+          expr = nrhs,
+          effect = rnode.effect,
+          repr = rnode.repr,
+          region = ob.region,
+          directive = ob.directive,
+          is_dict = ob.is_dict,
+          is_ctor = ob.is_ctor,
+          is_exported = false,
+          is_lazy = ob.is_lazy,
+          span = ob.span
+        })
+        j += 1
+      let new_body = clone_expr_alpha_rec(mut arena, CoreExprId(node.c), mut vm, mut jm, depth + 1u32)?
+      vm.truncate(mark)
+      arena.expr_let_rec(new_binds.view_of(), new_body, sp)?
+    14u8 -> -- CE_JOIN
+      let old_jid = CoreJoinId(node.a)
+      let jinfo = arena.joins[old_jid.raw.to_u64()]
+      let ps = jinfo.params.start.to_u64()
+      let plen = jinfo.params.len.to_u64()
+      let new_params : Vec CoreVarId = Vec.with_capacity(plen)
+      let pi : u64 = 0
+      while pi < plen
+        let op = arena.var_lists[ps + pi]
+        new_params.push(clone_fresh_var(mut arena, op)?)
+        pi += 1
+      let new_jid = arena.reserve_join(jinfo.name, new_params.view_of(), jinfo.result_repr, jinfo.region, jinfo.is_recursive, jinfo.span)?
+      let jmark = jm.len()
+      jm.push(JoinRemap { from = old_jid, to = new_jid })
+      let new_cont = clone_expr_alpha_rec(mut arena, CoreExprId(node.b), mut vm, mut jm, depth + 1u32)?
+      if not jinfo.is_recursive then jm.truncate(jmark)
+      let vmark = vm.len()
+      let pk : u64 = 0
+      while pk < plen
+        vm.push(VarRemap { from = arena.var_lists[ps + pk], to = new_params[pk] })
+        pk += 1
+      let new_jbody = clone_expr_alpha_rec(mut arena, jinfo.body, mut vm, mut jm, depth + 1u32)?
+      vm.truncate(vmark)
+      if jinfo.is_recursive then jm.truncate(jmark)
+      arena.set_join_body(new_jid, new_jbody)
+      arena.expr_join(new_jid, new_cont, sp)?
+    15u8 -> -- CE_JUMP
+      let old_jid = CoreJoinId(node.a)
+      let new_jid = case lookup_join_remap(jm, old_jid) of
+        .Some(nj) -> nj
+        .None     -> old_jid
+      let args = clone_expr_slice(mut arena, SliceRange { start = node.b, len = node.c }, mut vm, mut jm, depth + 1u32)?
+      arena.expr_jump(new_jid, args.view_of(), node.repr, node.region, sp)?
+    16u8 -> -- CE_CASE
+      let desc = arena.case_descs[node.a.to_u64()]
+      let new_scrut = clone_expr_alpha_rec(mut arena, desc.scrutinee, mut vm, mut jm, depth + 1u32)?
+      let as_ = desc.alts.start.to_u64()
+      let alen = desc.alts.len.to_u64()
+      let new_alts : Vec CoreAlt = Vec.with_capacity(alen)
+      let ai : u64 = 0
+      while ai < alen
+        let alt = arena.alts[as_ + ai]
+        let vmark = vm.len()
+        let new_pat : CoreAltPat = case alt.pat of
+          .PatCtor { module_name, type_name, ctor_name, tag, arity, is_newtype, is_product, fields } ->
+            let nfs : Vec CoreVarId = Vec.with_capacity(fields.len.to_u64())
+            let fi : u64 = 0
+            while fi < fields.len.to_u64()
+              let ov = arena.var_lists[fields.start.to_u64() + fi]
+              let nv = clone_fresh_var(mut arena, ov)?
+              vm.push(VarRemap { from = ov, to = nv })
+              nfs.push(nv)
+              fi += 1
+            let nfr = arena.push_var_list(nfs.view_of())?
+            .PatCtor { module_name, type_name, ctor_name, tag, arity, is_newtype, is_product, fields = nfr }
+          .PatArray { len, elems } ->
+            let nes : Vec CoreVarId = Vec.with_capacity(elems.len.to_u64())
+            let ei : u64 = 0
+            while ei < elems.len.to_u64()
+              let ov = arena.var_lists[elems.start.to_u64() + ei]
+              let nv = clone_fresh_var(mut arena, ov)?
+              vm.push(VarRemap { from = ov, to = nv })
+              nes.push(nv)
+              ei += 1
+            let ner = arena.push_var_list(nes.view_of())?
+            .PatArray { len, elems = ner }
+          .PatRecord { fields } ->
+            let nrfs : Vec CoreRecordPatField = Vec.with_capacity(fields.len.to_u64())
+            let fi : u64 = 0
+            while fi < fields.len.to_u64()
+              let rf = arena.record_pat_fields[fields.start.to_u64() + fi]
+              let nv = clone_fresh_var(mut arena, rf.var_id)?
+              vm.push(VarRemap { from = rf.var_id, to = nv })
+              nrfs.push(CoreRecordPatField { key_text = rf.key_text, key_ps = rf.key_ps, var_id = nv, use_ps = rf.use_ps })
+              fi += 1
+            let nrr = arena.push_record_pat_fields(nrfs.view_of())?
+            .PatRecord { fields = nrr }
+          other -> other
+        let nb = clone_expr_alpha_rec(mut arena, alt.branch.body, mut vm, mut jm, depth + 1u32)?
+        let nb_node = arena.exprs[nb.raw.to_u64()]
+        vm.truncate(vmark)
+        new_alts.push(CoreAlt {
+          pat = new_pat,
+          branch = CoreBranch { body = nb, repr = nb_node.repr, effect = nb_node.effect, span = alt.branch.span }
+        })
+        ai += 1
+      let new_def = if desc.default_branch != INVALID_CORE_EXPR then
+        clone_expr_alpha_rec(mut arena, desc.default_branch, mut vm, mut jm, depth + 1u32)?
+      else INVALID_CORE_EXPR
+      arena.expr_case(new_scrut, new_alts.view_of(), new_def, desc.is_partial, node.repr, node.region, sp)?
+    17u8 -> -- CE_CTOR_APP
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let args = clone_expr_slice(mut arena, desc.args, mut vm, mut jm, depth + 1u32)?
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, args.view_of(), node.repr, node.region, sp)?
+    18u8 -> -- CE_ARRAY_LIT
+      let elems = clone_expr_slice(mut arena, SliceRange { start = node.a, len = node.b }, mut vm, mut jm, depth + 1u32)?
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 -> -- CE_RECORD_LIT
+      let fields = clone_field_slice(mut arena, SliceRange { start = node.a, len = node.b }, mut vm, mut jm, depth + 1u32)?
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 -> -- CE_RECORD_PROJ
+      let nt = clone_expr_alpha_rec(mut arena, CoreExprId(node.a), mut vm, mut jm, depth + 1u32)?
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    21u8 -> -- CE_RECORD_UPDATE_CLOSED
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = clone_expr_alpha_rec(mut arena, desc.target, mut vm, mut jm, depth + 1u32)?
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      let updates = clone_field_slice(mut arena, desc.updates, mut vm, mut jm, depth + 1u32)?
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 -> -- CE_RECORD_UPDATE_OPEN
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = clone_expr_alpha_rec(mut arena, desc.target, mut vm, mut jm, depth + 1u32)?
+      let updates = clone_field_slice(mut arena, desc.updates, mut vm, mut jm, depth + 1u32)?
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    23u8 -> -- CE_DICT_LIT
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let vmark = vm.len()
+      let nps : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        let op = arena.var_lists[desc.dict_params.start.to_u64() + pi]
+        let np = clone_fresh_var(mut arena, op)?
+        vm.push(VarRemap { from = op, to = np })
+        nps.push(np)
+        pi += 1
+      let nms = clone_field_slice(mut arena, desc.members, mut vm, mut jm, depth + 1u32)?
+      vm.truncate(vmark)
+      arena.expr_dict_lit(desc.class_module, desc.class_name, nps.view_of(), nms.view_of(), node.region, sp)?
+    24u8 -> -- CE_DICT_PROJ
+      let nd = clone_expr_alpha_rec(mut arena, CoreExprId(node.a), mut vm, mut jm, depth + 1u32)?
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
+    25u8 -> -- CE_COERCE
+      let desc = arena.coerce_descs[node.a.to_u64()]
+      let ni = clone_expr_alpha_rec(mut arena, desc.expr, mut vm, mut jm, depth + 1u32)?
+      arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region, sp)?
+    26u8 -> -- CE_MATERIALIZE
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = clone_expr_alpha_rec(mut arena, desc.expr, mut vm, mut jm, depth + 1u32)?
+      arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 -> -- CE_LAZY_THUNK
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let nv = case lookup_var_remap(vm, desc.var_id) of
+        .Some(v) -> v
+        .None    -> desc.var_id
+      let ni = clone_expr_alpha_rec(mut arena, desc.init_expr, mut vm, mut jm, depth + 1u32)?
+      arena.expr_lazy_thunk(nv, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    28u8 -> -- CE_LAZY_FORCE
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let nv = case lookup_var_remap(vm, desc.var_id) of
+        .Some(v) -> v
+        .None    -> desc.var_id
+      arena.expr_lazy_force(nv, desc.orig_name, desc.line_number, node.repr, node.region, sp)?
+    29u8 -> -- CE_FAIL
+      arena.expr_pattern_failure(CoreTextId(node.a), node.repr, node.region, sp)?
+    _ -> eid
+
+def clone_expr_slice(
+  mut arena : CoreArena,
+  r : SliceRange,
+  mut vm : Vec VarRemap,
+  mut jm : Vec JoinRemap,
+  depth : u32
+) -> Vec CoreExprId
+  fails InternalError =
+  let out : Vec CoreExprId = Vec.with_capacity(r.len.to_u64())
+  let i : u64 = 0
+  while i < r.len.to_u64()
+    out.push(clone_expr_alpha_rec(mut arena, arena.expr_lists[r.start.to_u64() + i], mut vm, mut jm, depth)?)
+    i += 1
+  out
+
+def clone_field_slice(
+  mut arena : CoreArena,
+  r : SliceRange,
+  mut vm : Vec VarRemap,
+  mut jm : Vec JoinRemap,
+  depth : u32
+) -> Vec CoreFieldEntry
+  fails InternalError =
+  let out : Vec CoreFieldEntry = Vec.with_capacity(r.len.to_u64())
+  let i : u64 = 0
+  while i < r.len.to_u64()
+    let fe = arena.field_lists[r.start.to_u64() + i]
+    let nv = clone_expr_alpha_rec(mut arena, fe.value, mut vm, mut jm, depth)?
+    out.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+    i += 1
+  out
+
+pub def copy_label_slice(arena : CoreArena, r : SliceRange) -> Vec CoreLabel =
+  let out : Vec CoreLabel = Vec.with_capacity(r.len.to_u64())
+  let i : u64 = 0
+  while i < r.len.to_u64()
+    out.push(arena.label_lists[r.start.to_u64() + i])
+    i += 1
+  out
+
+-- ============================================================================
+-- 3. Variable Use-Count & Under-Lambda Analysis
+-- ============================================================================
+
+pub record VarUseStats
+  pub counts       : Vec u32 -- indexed by `CoreVarId.raw`
+  pub under_lambda : Vec bool -- true iff any occurrence is inside a lambda/dict/lazy body
+
+pub def VarUseStats.new(nvars : u64) -> VarUseStats =
+  let counts : Vec u32 = Vec.with_capacity(nvars)
+  let under_lambda : Vec bool = Vec.with_capacity(nvars)
+  let i : u64 = 0
+  while i < nvars
+    counts.push(0u32)
+    under_lambda.push(false)
+    i += 1
+  VarUseStats { counts = move counts, under_lambda = move under_lambda }
+
+def ensure_use_capacity(mut st : VarUseStats, idx : u64) =
+  while st.counts.len() <= idx
+    st.counts.push(0u32)
+    st.under_lambda.push(false)
+
+pub def count_expr_uses(arena : CoreArena, eid : CoreExprId, in_lam : bool, mut st : VarUseStats) =
+  count_expr_uses_rec(arena, eid, in_lam, 0u32, mut st)
+
+def count_expr_uses_rec(arena : CoreArena, eid : CoreExprId, in_lam : bool, depth : u32, mut st : VarUseStats) =
+  if depth > MAX_OPT_RECURSION or eid == INVALID_CORE_EXPR then return
+  let idx = eid.raw.to_u64()
+  if idx >= arena.exprs.len() then return
+  let node = arena.exprs[idx]
+  case node.tag of
+    6u8 -> -- CE_VAR
+      let vidx = node.a.to_u64()
+      ensure_use_capacity(mut st, vidx)
+      st.counts[vidx] = st.counts[vidx] + 1u32
+      if in_lam then st.under_lambda[vidx] = true
+    7u8 -> -- CE_PRIM_OP
+      let d = arena.prim_descs[node.a.to_u64()]
+      let i : u64 = 0
+      while i < d.args.len.to_u64()
+        count_expr_uses_rec(arena, arena.expr_lists[d.args.start.to_u64() + i], in_lam, depth + 1u32, mut st)
+        i += 1
+    8u8 -> -- CE_APP
+      count_expr_uses_rec(arena, CoreExprId(node.a), in_lam, depth + 1u32, mut st)
+      count_expr_uses_rec(arena, CoreExprId(node.b), in_lam, depth + 1u32, mut st)
+    9u8 -> -- CE_UNCURRIED_APP
+      count_expr_uses_rec(arena, CoreExprId(node.a), in_lam, depth + 1u32, mut st)
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        count_expr_uses_rec(arena, arena.expr_lists[node.b.to_u64() + i], in_lam, depth + 1u32, mut st)
+        i += 1
+    10u8 -> count_expr_uses_rec(arena, CoreExprId(node.b), true, depth + 1u32, mut st) -- CE_LAM
+    11u8 -> count_expr_uses_rec(arena, CoreExprId(node.c), true, depth + 1u32, mut st) -- CE_UNCURRIED_LAM
+    12u8 -> -- CE_LET
+      let b = arena.binds[node.a.to_u64()]
+      count_expr_uses_rec(arena, b.expr, in_lam, depth + 1u32, mut st)
+      count_expr_uses_rec(arena, CoreExprId(node.b), in_lam, depth + 1u32, mut st)
+    13u8 -> -- CE_LET_REC
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        count_expr_uses_rec(arena, arena.binds[node.a.to_u64() + i].expr, in_lam, depth + 1u32, mut st)
+        i += 1
+      count_expr_uses_rec(arena, CoreExprId(node.c), in_lam, depth + 1u32, mut st)
+    14u8 -> -- CE_JOIN
+      let j = arena.joins[node.a.to_u64()]
+      count_expr_uses_rec(arena, CoreExprId(node.b), in_lam, depth + 1u32, mut st)
+      count_expr_uses_rec(arena, j.body, in_lam or j.is_recursive, depth + 1u32, mut st)
+    15u8 -> -- CE_JUMP
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        count_expr_uses_rec(arena, arena.expr_lists[node.b.to_u64() + i], in_lam, depth + 1u32, mut st)
+        i += 1
+    16u8 -> -- CE_CASE
+      let d = arena.case_descs[node.a.to_u64()]
+      count_expr_uses_rec(arena, d.scrutinee, in_lam, depth + 1u32, mut st)
+      let i : u64 = 0
+      while i < d.alts.len.to_u64()
+        count_expr_uses_rec(arena, arena.alts[d.alts.start.to_u64() + i].branch.body, in_lam, depth + 1u32, mut st)
+        i += 1
+      if d.default_branch != INVALID_CORE_EXPR then
+        count_expr_uses_rec(arena, d.default_branch, in_lam, depth + 1u32, mut st)
+    17u8 -> -- CE_CTOR_APP
+      let d = arena.ctor_descs[node.a.to_u64()]
+      let i : u64 = 0
+      while i < d.args.len.to_u64()
+        count_expr_uses_rec(arena, arena.expr_lists[d.args.start.to_u64() + i], in_lam, depth + 1u32, mut st)
+        i += 1
+    18u8 -> -- CE_ARRAY_LIT
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        count_expr_uses_rec(arena, arena.expr_lists[node.a.to_u64() + i], in_lam, depth + 1u32, mut st)
+        i += 1
+    19u8 -> -- CE_RECORD_LIT
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        count_expr_uses_rec(arena, arena.field_lists[node.a.to_u64() + i].value, in_lam, depth + 1u32, mut st)
+        i += 1
+    20u8 -> count_expr_uses_rec(arena, CoreExprId(node.a), in_lam, depth + 1u32, mut st)
+    21u8 -> count_record_upd_uses(arena, node.a, in_lam, depth, mut st)
+    22u8 -> count_record_upd_uses(arena, node.a, in_lam, depth, mut st)
+    23u8 -> -- CE_DICT_LIT
+      let d = arena.dict_descs[node.a.to_u64()]
+      let sub_lam = in_lam or not d.dict_params.is_empty()
+      let i : u64 = 0
+      while i < d.members.len.to_u64()
+        count_expr_uses_rec(arena, arena.field_lists[d.members.start.to_u64() + i].value, sub_lam, depth + 1u32, mut st)
+        i += 1
+    24u8 -> count_expr_uses_rec(arena, CoreExprId(node.a), in_lam, depth + 1u32, mut st)
+    25u8 -> count_expr_uses_rec(arena, arena.coerce_descs[node.a.to_u64()].expr, in_lam, depth + 1u32, mut st)
+    26u8 -> count_expr_uses_rec(arena, arena.mat_descs[node.a.to_u64()].expr, in_lam, depth + 1u32, mut st)
+    27u8 -> count_expr_uses_rec(arena, arena.lazy_descs[node.a.to_u64()].init_expr, true, depth + 1u32, mut st)
+    28u8 -> -- CE_LAZY_FORCE counts as a use of its target var!
+      let vidx = arena.lazy_descs[node.a.to_u64()].var_id.raw.to_u64()
+      ensure_use_capacity(mut st, vidx)
+      st.counts[vidx] = st.counts[vidx] + 1u32
+      if in_lam then st.under_lambda[vidx] = true
+    _ -> ()
+
+def count_record_upd_uses(arena : CoreArena, desc_idx : u32, in_lam : bool, depth : u32, mut st : VarUseStats) =
+  let d = arena.update_descs[desc_idx.to_u64()]
+  count_expr_uses_rec(arena, d.target, in_lam, depth + 1u32, mut st)
+  let i : u64 = 0
+  while i < d.updates.len.to_u64()
+    count_expr_uses_rec(arena, arena.field_lists[d.updates.start.to_u64() + i].value, in_lam, depth + 1u32, mut st)
+    i += 1
+
+pub def count_module_uses(arena : CoreArena, m : CoreModule) -> VarUseStats =
+  let st = VarUseStats.new(arena.vars.len())
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      count_expr_uses(arena, arena.binds[bs + bi].expr, false, mut st)
+      bi += 1
+    gi += 1
+  st
+
+-- ============================================================================
+-- 4. Application & Lambda Spine Helpers
+-- ============================================================================
+
+--- Unwind nested curried `CE_APP` spine: `((f a0) a1) a2` -> `(f, [a0, a1, a2], [app0, app1, app2])`.
+pub def collect_core_app_spine(arena : CoreArena, eid : CoreExprId) -> (CoreExprId, Vec CoreExprId, Vec CoreExprId) =
+  let rev_args : Vec CoreExprId = Vec.new()
+  let rev_apps : Vec CoreExprId = Vec.new()
+  let cur = eid
+  let steps : u32 = 0u32
+  while steps < 256u32
+    let node = arena.exprs[cur.raw.to_u64()]
+    if node.tag != CE_APP then break
+    rev_apps.push(cur)
+    rev_args.push(CoreExprId(node.b))
+    cur = CoreExprId(node.a)
+    steps += 1u32
+  let args : Vec CoreExprId = Vec.with_capacity(rev_args.len())
+  let apps : Vec CoreExprId = Vec.with_capacity(rev_apps.len())
+  let i = rev_args.len()
+  while i > 0
+    i -= 1
+    args.push(rev_args[i])
+    apps.push(rev_apps[i])
+  (cur, move args, move apps)
+
+--- Unwind a pure outer `CE_LAM` spine: `\p0 -> \p1 -> body` -> `([p0, p1], body, inner_latent)`.
+pub def collect_core_lam_spine(arena : CoreArena, eid : CoreExprId) -> (Vec CoreVarId, CoreExprId, LatentEffect) =
+  let params : Vec CoreVarId = Vec.new()
+  let cur = eid
+  let latent : LatentEffect = .PureValue
+  let steps : u32 = 0u32
+  while steps < 64u32
+    let node = arena.exprs[cur.raw.to_u64()]
+    if node.tag != CE_LAM then break
+    params.push(CoreVarId(node.a))
+    latent = node.effect.latent
+    cur = CoreExprId(node.b)
+    steps += 1u32
+  (move params, cur, latent)
+
+--- Check whether `v` is an imported/top-level var matching `(mod_name, ident_name)`.
+pub def var_matches_qualified(arena : CoreArena, vid : CoreVarId, mod_name, ident_name : view str) -> bool =
+  let idx = vid.raw.to_u64()
+  if idx >= arena.vars.len() then return false
+  let v = arena.vars[idx]
+  if arena.resolve_text(v.name) != ident_name then return false
+  if mod_name.is_empty() then return true
+  if v.module_name == INVALID_CORE_TEXT then return false
+  arena.resolve_text(v.module_name) == mod_name
+
+--- Check whether `eid` is a `CE_VAR` matching `(mod_name, ident_name)`.
+pub def expr_is_var_named(arena : CoreArena, eid : CoreExprId, mod_name, ident_name : view str) -> bool =
+  let node = arena.exprs[eid.raw.to_u64()]
+  if node.tag != CE_VAR then return false
+  var_matches_qualified(arena, CoreVarId(node.a), mod_name, ident_name)
+
+-- ============================================================================
+-- 5. Structural Expression Equality (for Legality-Gated CSE)
+-- ============================================================================
+
+--- Structural equality of pure side-effect-free expressions (literals, vars, primops,
+--- pure apps, projections, constructors, records, arrays). Does NOT equate binding forms.
+pub def exprs_structurally_equal(arena : CoreArena, a, b : CoreExprId, depth : u32 = 0u32) -> bool =
+  if a == b then return true
+  if depth > 32u32 then return false
+  let na = arena.exprs[a.raw.to_u64()]
+  let nb = arena.exprs[b.raw.to_u64()]
+  if na.tag != nb.tag then return false
+  if not reprs_agree(na.repr, nb.repr) then return false
+  case na.tag of
+    0u8 -> na.a == nb.a -- CE_LIT_INT
+    1u8 -> bpurs_base.is_f64_exact_same_value(arena.f64s[na.a.to_u64()], arena.f64s[nb.a.to_u64()]) -- CE_LIT_NUM
+    2u8 -> na.a == nb.a -- CE_LIT_CHAR
+    3u8 -> na.a == nb.a -- CE_LIT_STR
+    4u8 -> na.a == nb.a -- CE_LIT_BOOL
+    5u8 -> true -- CE_LIT_UNIT
+    6u8 -> na.a == nb.a -- CE_VAR
+    7u8 -> -- CE_PRIM_OP
+      let da = arena.prim_descs[na.a.to_u64()]
+      let db = arena.prim_descs[nb.a.to_u64()]
+      if da.op != db.op or da.args.len != db.args.len then return false
+      expr_slices_equal(arena, da.args, db.args, depth + 1u32)
+    8u8 -> -- CE_APP
+      exprs_structurally_equal(arena, CoreExprId(na.a), CoreExprId(nb.a), depth + 1u32)
+        and exprs_structurally_equal(arena, CoreExprId(na.b), CoreExprId(nb.b), depth + 1u32)
+    9u8 -> -- CE_UNCURRIED_APP
+      if na.aux != nb.aux or na.c != nb.c then return false
+      exprs_structurally_equal(arena, CoreExprId(na.a), CoreExprId(nb.a), depth + 1u32)
+        and expr_slices_equal(arena, SliceRange { start = na.b, len = na.c }, SliceRange { start = nb.b, len = nb.c }, depth + 1u32)
+    17u8 -> -- CE_CTOR_APP
+      let da = arena.ctor_descs[na.a.to_u64()]
+      let db = arena.ctor_descs[nb.a.to_u64()]
+      if da.ctor_name != db.ctor_name or da.module_name != db.module_name or da.tag != db.tag or da.args.len != db.args.len then
+        return false
+      expr_slices_equal(arena, da.args, db.args, depth + 1u32)
+    18u8 -> -- CE_ARRAY_LIT
+      if na.b != nb.b then return false
+      expr_slices_equal(arena, SliceRange { start = na.a, len = na.b }, SliceRange { start = nb.a, len = nb.b }, depth + 1u32)
+    19u8 -> -- CE_RECORD_LIT
+      if na.b != nb.b then return false
+      let i : u64 = 0
+      while i < na.b.to_u64()
+        let fa = arena.field_lists[na.a.to_u64() + i]
+        let fb = arena.field_lists[nb.a.to_u64() + i]
+        if fa.use_ps != fb.use_ps then return false
+        if fa.use_ps and fa.key_ps != fb.key_ps then return false
+        if not fa.use_ps and fa.key_text != fb.key_text then return false
+        if not exprs_structurally_equal(arena, fa.value, fb.value, depth + 1u32) then return false
+        i += 1
+      true
+    20u8 -> -- CE_RECORD_PROJ
+      if na.flags != nb.flags or na.b != nb.b then return false
+      exprs_structurally_equal(arena, CoreExprId(na.a), CoreExprId(nb.a), depth + 1u32)
+    24u8 -> -- CE_DICT_PROJ
+      if na.flags != nb.flags or na.b != nb.b then return false
+      exprs_structurally_equal(arena, CoreExprId(na.a), CoreExprId(nb.a), depth + 1u32)
+    _ -> false
+
+def expr_slices_equal(arena : CoreArena, a, b : SliceRange, depth : u32) -> bool =
+  if a.len != b.len then return false
+  let i : u64 = 0
+  while i < a.len.to_u64()
+    if not exprs_structurally_equal(arena, arena.expr_lists[a.start.to_u64() + i], arena.expr_lists[b.start.to_u64() + i], depth) then
+      return false
+    i += 1
+  true
+
+-- ============================================================================
+-- 6. Private Helper Dependency Collection (for Finalized `OptFactSummary`)
+-- ============================================================================
+
+pub def collect_opt_private_deps(arena : CoreArena, root : CoreExprId, self_var : CoreVarId) -> Vec CoreTextId =
+  let out : Vec CoreTextId = Vec.new()
+  let work : Vec CoreExprId = Vec.with_capacity(16)
+  work.push(root)
+  let steps : u32 = 0u32
+  while not work.is_empty()
+    steps += 1u32
+    if steps > 4096u32 then break
+    case work.try_pop() of
+      .None -> break
+      .Some(eid) ->
+        let idx = eid.raw.to_u64()
+        if idx >= arena.exprs.len() then continue
+        let node = arena.exprs[idx]
+        case node.tag of
+          6u8 -> -- CE_VAR
+            let vid = CoreVarId(node.a)
+            if vid != self_var and vid.raw.to_u64() < arena.vars.len() then
+              let v = arena.vars[vid.raw.to_u64()]
+              if v.kind == .VarTopLevel and not v.is_exported then
+                if not opt_vec_contains_text(out, v.name) then out.push(v.name)
+          7u8 ->
+            let d = arena.prim_descs[node.a.to_u64()]
+            push_opt_slice(arena, d.args, mut work)
+          8u8 ->
+            work.push(CoreExprId(node.a))
+            work.push(CoreExprId(node.b))
+          9u8 ->
+            work.push(CoreExprId(node.a))
+            push_opt_slice(arena, SliceRange { start = node.b, len = node.c }, mut work)
+          10u8 -> work.push(CoreExprId(node.b))
+          11u8 -> work.push(CoreExprId(node.c))
+          12u8 ->
+            work.push(arena.binds[node.a.to_u64()].expr)
+            work.push(CoreExprId(node.b))
+          13u8 ->
+            let i : u64 = 0
+            while i < node.b.to_u64()
+              work.push(arena.binds[node.a.to_u64() + i].expr)
+              i += 1
+            work.push(CoreExprId(node.c))
+          14u8 ->
+            let j = arena.joins[node.a.to_u64()]
+            if j.body != INVALID_CORE_EXPR then work.push(j.body)
+            work.push(CoreExprId(node.b))
+          15u8 -> push_opt_slice(arena, SliceRange { start = node.b, len = node.c }, mut work)
+          16u8 ->
+            let d = arena.case_descs[node.a.to_u64()]
+            work.push(d.scrutinee)
+            let i : u64 = 0
+            while i < d.alts.len.to_u64()
+              work.push(arena.alts[d.alts.start.to_u64() + i].branch.body)
+              i += 1
+            if d.default_branch != INVALID_CORE_EXPR then work.push(d.default_branch)
+          17u8 -> push_opt_slice(arena, arena.ctor_descs[node.a.to_u64()].args, mut work)
+          18u8 -> push_opt_slice(arena, SliceRange { start = node.a, len = node.b }, mut work)
+          19u8 ->
+            let i : u64 = 0
+            while i < node.b.to_u64()
+              work.push(arena.field_lists[node.a.to_u64() + i].value)
+              i += 1
+          20u8 -> work.push(CoreExprId(node.a))
+          21u8 ->
+            let d = arena.update_descs[node.a.to_u64()]
+            work.push(d.target)
+            let i : u64 = 0
+            while i < d.updates.len.to_u64()
+              work.push(arena.field_lists[d.updates.start.to_u64() + i].value)
+              i += 1
+          22u8 ->
+            let d = arena.update_descs[node.a.to_u64()]
+            work.push(d.target)
+            let i : u64 = 0
+            while i < d.updates.len.to_u64()
+              work.push(arena.field_lists[d.updates.start.to_u64() + i].value)
+              i += 1
+          23u8 ->
+            let d = arena.dict_descs[node.a.to_u64()]
+            let i : u64 = 0
+            while i < d.members.len.to_u64()
+              work.push(arena.field_lists[d.members.start.to_u64() + i].value)
+              i += 1
+          24u8 -> work.push(CoreExprId(node.a))
+          25u8 -> work.push(arena.coerce_descs[node.a.to_u64()].expr)
+          26u8 -> work.push(arena.mat_descs[node.a.to_u64()].expr)
+          27u8 -> work.push(arena.lazy_descs[node.a.to_u64()].init_expr)
+          _    -> ()
+  out
+
+def push_opt_slice(arena : CoreArena, r : SliceRange, mut work : Vec CoreExprId) =
+  let i : u64 = 0
+  while i < r.len.to_u64() and r.start.to_u64() + i < arena.expr_lists.len()
+    work.push(arena.expr_lists[r.start.to_u64() + i])
+    i += 1
+
+def opt_vec_contains_text(xs : Vec CoreTextId, target : CoreTextId) -> bool =
+  let i : u64 = 0
+  while i < xs.len()
+    if xs[i] == target then return true
+    i += 1
+  false
