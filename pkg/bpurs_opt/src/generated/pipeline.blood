@@ -3,6 +3,8 @@ namespace bpurs_opt
 
 priv const FINAL_UNFOLD_COST_CAP: u16 = 80u16
 
+priv const FINAL_ALWAYS_UNFOLD_COST_CAP: u16 = 250u16
+
 @derive(Eq)
 pub struct PassVerifyFailure {
     pub pass_name: str
@@ -35,9 +37,36 @@ pub struct OptResult {
     pub verify_failures: Vec<PassVerifyFailure>
 }
 
+priv fn find_top_bind_expr(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, target_vid: bpurs_core.CoreVarId) -> Option<bpurs_core.CoreExprId> {
+    let gi: u64 = 0
+    while gi < m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
+        let bs = grp.binds.start.to_u64()
+        let blen = grp.binds.len.to_u64()
+        let bi: u64 = 0
+        while bi < blen {
+            if arena.binds[bs + bi].var_id == target_vid {
+                return .Some(arena.binds[bs + bi].expr)
+            }
+            bi += 1
+        }
+        gi += 1
+    };
+    .None
+}
+
+priv fn is_exported_value_in_mod(m: bpurs_core.CoreModule, vid: bpurs_core.CoreVarId) -> bool {
+    let i: u64 = 0
+    while i < m.exports.len() {
+        if !m.exports[i].is_ctor && m.exports[i].var_id == vid { return true }
+        i += 1
+    }
+    false
+}
+
 /// Recompute finalized per-binding `OptFactSummary` entries on `m.opt_facts` after
-/// all Tier-1 passes finish (reflecting final arity, effect, repr, directive, cost,
-/// unfolding candidate, and private helper dependencies).
+/// all Tier-1 / Tier-2 passes finish (reflecting final arity, worker export `f$N`,
+/// effect, repr, directive, cost, unfolding candidate, and private helper dependencies).
 pub fn recompute_opt_facts(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule) {
     let facts: Vec<bpurs_core.OptFactSummary> = Vec.with_capacity(m.bind_groups.len() * 2 + 4)
     let gi: u64 = 0
@@ -49,16 +78,44 @@ pub fn recompute_opt_facts(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.Co
         while bi < blen {
             let b = arena.binds[bs + bi]
             let rnode = arena.exprs[b.expr.raw.to_u64()]
+            let is_exp = b.is_exported || is_exported_value_in_mod(m, b.var_id)
+            let is_dict = b.is_dict || rnode.tag == bpurs_core.CE_DICT_LIT
+            let w_name = bpurs_core.INVALID_CORE_TEXT
+            let w_arity: u16 = 0u16
+            let body_for_unfold = b.expr
             let arity = bpurs_core.core_expr_arity(arena, b.expr)
+            if rnode.tag == bpurs_core.CE_MATERIALIZE {
+                let mdesc = arena.mat_descs[rnode.a.to_u64()]
+                let inode = arena.exprs[mdesc.expr.raw.to_u64()]
+                if inode.tag == bpurs_core.CE_VAR {
+                    let wvid = bpurs_core.CoreVarId { raw: inode.a }
+                    let winfo = arena.vars[wvid.raw.to_u64()]
+                    match winfo.repr {
+                        .UncurriedFn { arity: war } => {
+                            if war >= 2u16 {
+                                w_name = winfo.name
+                                w_arity = war
+                                arity = war
+                                match find_top_bind_expr(arena, m, wvid) {
+                                    .Some(wexpr) => { body_for_unfold = wexpr }
+                                    .None => (),
+                                }
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+            }
             arena.vars[b.var_id.raw.to_u64()].arity = arity
             arena.vars[b.var_id.raw.to_u64()].effect = rnode.effect
             arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
-            let cost = bpurs_core.compute_expr_cost(arena, b.expr)
-            let unfolding: Option<bpurs_core.CoreExprId> = if !grp.is_rec && !b.is_lazy && b.directive != .Never && cost <= FINAL_UNFOLD_COST_CAP {
-                .Some(b.expr)
+            let cost = bpurs_core.compute_expr_cost(arena, body_for_unfold, FINAL_ALWAYS_UNFOLD_COST_CAP + 1u16)
+            let cost_limit = if b.directive == .Always || b.directive == .Export { FINAL_ALWAYS_UNFOLD_COST_CAP } else { FINAL_UNFOLD_COST_CAP }
+            let unfolding: Option<bpurs_core.CoreExprId> = if !grp.is_rec && !b.is_lazy && b.directive != .Never && (cost <= cost_limit || is_dict) {
+                .Some(body_for_unfold)
             } else { .None }
-            let priv_deps = collect_opt_private_deps(arena, b.expr, b.var_id)
-            facts.push(bpurs_core.OptFactSummary { var_id: b.var_id, name: arena.vars[b.var_id.raw.to_u64()].name, unfolding_candidate: unfolding, arity, effect: rnode.effect, repr: rnode.repr, directive: b.directive, inline_cost: cost, private_helper_deps: move priv_deps })
+            let priv_deps = collect_opt_private_deps(arena, body_for_unfold, b.var_id)
+            facts.push(bpurs_core.OptFactSummary { var_id: b.var_id, name: arena.vars[b.var_id.raw.to_u64()].name, unfolding_candidate: unfolding, arity, worker_name: w_name, worker_arity: w_arity, is_dict, is_exported: is_exp, effect: rnode.effect, repr: rnode.repr, directive: b.directive, inline_cost: cost, private_helper_deps: move priv_deps })
             bi += 1
         }
         gi += 1
@@ -74,15 +131,26 @@ priv fn maybe_verify_after_pass(arena: bpurs_core.CoreArena, m: bpurs_core.CoreM
     }
 }
 
-/// Run the full Phase 5 Tier-1 optimizer pipeline (Passes 2 -> 8) on `m` in `arena`.
-/// - When `cfg.verify_each_pass` is true, runs `bpurs_core.verify_core_module` after
-/// EVERY enabled pass and records any violation in `OptResult.verify_failures`.
-/// - Conservatively stops further rewrites if `cfg.fuel_limit` is exhausted (never fails!).
-/// - Recomputes finalized `m.opt_facts` for `.psmi` Stage B serialization.
-pub fn optimize_tier1(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, config: OptConfig = OptConfig.release_canonical(), directives: DirectiveTable = DirectiveTable.empty()) -> OptResult fails { bpurs_base.InternalError } {
+priv fn merge_peval_stats(mut dst: PevalStats, extra: PevalStats) {
+    dst.const_folds += extra.const_folds
+    dst.beta_reductions += extra.beta_reductions
+    dst.case_known_ctors += extra.case_known_ctors
+    dst.case_known_lits += extra.case_known_lits
+    dst.record_folds += extra.record_folds
+    dst.inlines += extra.inlines
+    dst.cross_mod_inlines += extra.cross_mod_inlines
+    dst.rounds_run += extra.rounds_run
+    if extra.fuel_exhausted { dst.fuel_exhausted = true }
+}
+
+/// Run the full Phase 5 Tier-1 optimizer pipeline (Passes 2 -> 8) on `m` in `arena`,
+/// consuming cross-module `dep_facts` (unfoldings, `f$N` workers, concrete dicts)
+/// and recording positive + negative reads in `m.opt_dep_reads`.
+pub fn optimize_tier1(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, config: OptConfig = OptConfig.release_canonical(), directives: DirectiveTable = DirectiveTable.empty(), dep_facts: bpurs_core.DepOptFacts = bpurs_core.DepOptFacts.empty()) -> OptResult fails { bpurs_base.InternalError } {
     let stats = OptStats {}
     let fuel = OptFuel.new(config.fuel_limit, config.max_code_growth)
     let failures: Vec<PassVerifyFailure> = Vec.new()
+    m.opt_dep_reads.clear()
     apply_directives_to_module(mut arena, m, directives)
     if config.enable_erasure_repr {
         stats.erasure_repr = run_erasure_repr_pass(mut arena, mut m, config, mut fuel)?
@@ -90,17 +158,17 @@ pub fn optimize_tier1(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreMod
         maybe_verify_after_pass(arena, m, "erasure_repr", config, mut failures)
     }
     if config.enable_peval {
-        stats.peval = run_peval_pass(mut arena, mut m, config, mut fuel)?
+        stats.peval = run_peval_pass(mut arena, mut m, config, mut fuel, dep_facts)?
         stats.passes_run += 1u32
         maybe_verify_after_pass(arena, m, "peval", config, mut failures)
     }
     if config.enable_uncurry {
-        stats.uncurry = run_uncurry_pass(mut arena, mut m, config, mut fuel)?
+        stats.uncurry = run_uncurry_pass(mut arena, mut m, config, mut fuel, dep_facts)?
         stats.passes_run += 1u32
         maybe_verify_after_pass(arena, m, "uncurry", config, mut failures)
     }
     if config.enable_dict_spec {
-        stats.dict_spec = run_dict_spec_pass(mut arena, mut m, config, directives, mut fuel)?
+        stats.dict_spec = run_dict_spec_pass(mut arena, mut m, config, directives, mut fuel, dep_facts)?
         stats.passes_run += 1u32
         maybe_verify_after_pass(arena, m, "dict_spec", config, mut failures)
     }
@@ -108,6 +176,12 @@ pub fn optimize_tier1(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreMod
         stats.effect_st = run_effect_st_pass(mut arena, mut m, mut fuel)?
         stats.passes_run += 1u32
         maybe_verify_after_pass(arena, m, "effect_st", config, mut failures)
+    }
+    if config.enable_peval && !fuel.exhausted && (stats.uncurry.cross_mod_calls_uncurried > 0u32 || stats.dict_spec.dict_projs_eliminated > 0u32 || stats.dict_spec.functions_specialized > 0u32 || stats.effect_st.binds_fused > 0u32) {
+        let post_cfg = OptConfig { abi_mode: config.abi_mode, fast_and_loose: config.fast_and_loose, fuel_limit: config.fuel_limit, max_inline_cost: config.max_inline_cost, max_code_growth: config.max_code_growth, max_peval_rounds: 2u8, verify_each_pass: config.verify_each_pass, enable_erasure_repr: config.enable_erasure_repr, enable_peval: config.enable_peval, enable_uncurry: config.enable_uncurry, enable_dict_spec: config.enable_dict_spec, enable_effect_st: config.enable_effect_st, enable_loopify: config.enable_loopify, enable_cleanup: config.enable_cleanup, enable_tier2: config.enable_tier2, enable_tier2_enum_smi: config.enable_tier2_enum_smi, enable_tier2_nullable_maybe: config.enable_tier2_nullable_maybe, enable_tier2_cpr_sroa: config.enable_tier2_cpr_sroa, enable_tier2_decision_tree: config.enable_tier2_decision_tree, enable_tier2_shape_int32: config.enable_tier2_shape_int32 }
+        let extra_pv = run_peval_pass(mut arena, mut m, post_cfg, mut fuel, dep_facts)?
+        merge_peval_stats(mut stats.peval, extra_pv)
+        maybe_verify_after_pass(arena, m, "peval_post", config, mut failures)
     }
     if config.enable_loopify {
         stats.loopify = run_loopify_pass(mut arena, mut m, mut fuel)?
@@ -127,25 +201,26 @@ pub fn optimize_tier1(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreMod
 }
 
 /// End-to-end Phase 5 Stage B helper for `bpurs_driver --release`:
-/// Lowers `ElabModule -> CoreModule`, executes `optimize_tier1`, and emits ESM JS bytes.
-pub fn optimize_elab_to_js(elab_arena: bpurs_elab.ElabArena, elab_mod: bpurs_elab.ElabModule, ps: bpurs_base.PsStrInterner, config: OptConfig = OptConfig.release_canonical(), directives: DirectiveTable = DirectiveTable.empty(), js_options: bpurs_js.JsEmitOptions = bpurs_js.JsEmitOptions.default()) -> (std.bytes.Bytes, OptResult, bpurs_core.CoreArena, bpurs_core.CoreModule) fails { bpurs_base.InternalError } {
+/// Lowers `ElabModule -> CoreModule`, executes `optimize_tier1`/`optimize_tier2`, and emits ESM JS bytes.
+pub fn optimize_elab_to_js(elab_arena: bpurs_elab.ElabArena, elab_mod: bpurs_elab.ElabModule, ps: bpurs_base.PsStrInterner, config: OptConfig = OptConfig.release_canonical(), directives: DirectiveTable = DirectiveTable.empty(), js_options: bpurs_js.JsEmitOptions = bpurs_js.JsEmitOptions.default(), dep_facts: bpurs_core.DepOptFacts = bpurs_core.DepOptFacts.empty()) -> (std.bytes.Bytes, OptResult, bpurs_core.CoreArena, bpurs_core.CoreModule) fails { bpurs_base.InternalError } {
     let (core, cmod) = bpurs_core.lower_elab_to_core(elab_arena, elab_mod, config.abi_mode, config.fast_and_loose)?
     let opt_res = if config.enable_tier2 {
-        optimize_tier2(mut core, mut cmod, config, directives)?
+        optimize_tier2(mut core, mut cmod, config, directives, dep_facts)?
     } else {
-        optimize_tier1(mut core, mut cmod, config, directives)?
+        optimize_tier1(mut core, mut cmod, config, directives, dep_facts)?
     }
     let js_bytes = bpurs_core.emit_core_to_js(core, cmod, ps, js_options)?;
     (move js_bytes, move opt_res, move core, move cmod)
 }
 
 /// Run the full Phase 5 Tier-1 + Phase 6 Tier-2 optimizer pipeline (T2-1 -> T2-5)
-/// over `m` in `arena`, running `bpurs_core.verify_core_module` after EVERY single
-/// pass when `config.verify_each_pass` is true!
-pub fn optimize_tier2(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, config: OptConfig = OptConfig.release_tier2_canonical(), directives: DirectiveTable = DirectiveTable.empty()) -> OptResult fails { bpurs_base.InternalError } {
+/// over `m` in `arena`, consuming cross-module `dep_facts` and running
+/// `bpurs_core.verify_core_module` after EVERY single pass when `config.verify_each_pass` is true!
+pub fn optimize_tier2(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, config: OptConfig = OptConfig.release_tier2_canonical(), directives: DirectiveTable = DirectiveTable.empty(), dep_facts: bpurs_core.DepOptFacts = bpurs_core.DepOptFacts.empty()) -> OptResult fails { bpurs_base.InternalError } {
     let stats = OptStats {}
     let fuel = OptFuel.new(config.fuel_limit, config.max_code_growth)
     let failures: Vec<PassVerifyFailure> = Vec.new()
+    m.opt_dep_reads.clear()
     apply_directives_to_module(mut arena, m, directives)
     if config.enable_erasure_repr {
         stats.erasure_repr = run_erasure_repr_pass(mut arena, mut m, config, mut fuel)?
@@ -153,17 +228,17 @@ pub fn optimize_tier2(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreMod
         maybe_verify_after_pass(arena, m, "erasure_repr", config, mut failures)
     }
     if config.enable_peval {
-        stats.peval = run_peval_pass(mut arena, mut m, config, mut fuel)?
+        stats.peval = run_peval_pass(mut arena, mut m, config, mut fuel, dep_facts)?
         stats.passes_run += 1u32
         maybe_verify_after_pass(arena, m, "peval", config, mut failures)
     }
     if config.enable_uncurry {
-        stats.uncurry = run_uncurry_pass(mut arena, mut m, config, mut fuel)?
+        stats.uncurry = run_uncurry_pass(mut arena, mut m, config, mut fuel, dep_facts)?
         stats.passes_run += 1u32
         maybe_verify_after_pass(arena, m, "uncurry", config, mut failures)
     }
     if config.enable_dict_spec {
-        stats.dict_spec = run_dict_spec_pass(mut arena, mut m, config, directives, mut fuel)?
+        stats.dict_spec = run_dict_spec_pass(mut arena, mut m, config, directives, mut fuel, dep_facts)?
         stats.passes_run += 1u32
         maybe_verify_after_pass(arena, m, "dict_spec", config, mut failures)
     }
@@ -171,6 +246,12 @@ pub fn optimize_tier2(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreMod
         stats.effect_st = run_effect_st_pass(mut arena, mut m, mut fuel)?
         stats.passes_run += 1u32
         maybe_verify_after_pass(arena, m, "effect_st", config, mut failures)
+    }
+    if config.enable_peval && !fuel.exhausted && (stats.dict_spec.dict_projs_eliminated > 0u32 || stats.dict_spec.functions_specialized > 0u32 || stats.effect_st.binds_fused > 0u32) {
+        let post_cfg = OptConfig { abi_mode: config.abi_mode, fast_and_loose: config.fast_and_loose, fuel_limit: config.fuel_limit, max_inline_cost: config.max_inline_cost, max_code_growth: config.max_code_growth, max_peval_rounds: 1u8, verify_each_pass: config.verify_each_pass, enable_erasure_repr: config.enable_erasure_repr, enable_peval: config.enable_peval, enable_uncurry: config.enable_uncurry, enable_dict_spec: config.enable_dict_spec, enable_effect_st: config.enable_effect_st, enable_loopify: config.enable_loopify, enable_cleanup: config.enable_cleanup, enable_tier2: config.enable_tier2, enable_tier2_enum_smi: config.enable_tier2_enum_smi, enable_tier2_nullable_maybe: config.enable_tier2_nullable_maybe, enable_tier2_cpr_sroa: config.enable_tier2_cpr_sroa, enable_tier2_decision_tree: config.enable_tier2_decision_tree, enable_tier2_shape_int32: config.enable_tier2_shape_int32 }
+        let extra_pv = run_peval_pass(mut arena, mut m, post_cfg, mut fuel, dep_facts)?
+        merge_peval_stats(mut stats.peval, extra_pv)
+        maybe_verify_after_pass(arena, m, "peval_post", config, mut failures)
     }
     if config.enable_loopify {
         stats.loopify = run_loopify_pass(mut arena, mut m, mut fuel)?
@@ -216,9 +297,9 @@ pub fn optimize_tier2(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreMod
 
 /// End-to-end Phase 6 Tier-2 helper: lowers `ElabModule -> CoreModule`, executes
 /// `optimize_tier2`, and emits ESM JS bytes.
-pub fn optimize_elab_to_js_tier2(elab_arena: bpurs_elab.ElabArena, elab_mod: bpurs_elab.ElabModule, ps: bpurs_base.PsStrInterner, config: OptConfig = OptConfig.release_tier2_canonical(), directives: DirectiveTable = DirectiveTable.empty(), js_options: bpurs_js.JsEmitOptions = bpurs_js.JsEmitOptions.default()) -> (std.bytes.Bytes, OptResult, bpurs_core.CoreArena, bpurs_core.CoreModule) fails { bpurs_base.InternalError } {
+pub fn optimize_elab_to_js_tier2(elab_arena: bpurs_elab.ElabArena, elab_mod: bpurs_elab.ElabModule, ps: bpurs_base.PsStrInterner, config: OptConfig = OptConfig.release_tier2_canonical(), directives: DirectiveTable = DirectiveTable.empty(), js_options: bpurs_js.JsEmitOptions = bpurs_js.JsEmitOptions.default(), dep_facts: bpurs_core.DepOptFacts = bpurs_core.DepOptFacts.empty()) -> (std.bytes.Bytes, OptResult, bpurs_core.CoreArena, bpurs_core.CoreModule) fails { bpurs_base.InternalError } {
     let (core, cmod) = bpurs_core.lower_elab_to_core(elab_arena, elab_mod, config.abi_mode, config.fast_and_loose)?
-    let opt_res = optimize_tier2(mut core, mut cmod, config, directives)?
+    let opt_res = optimize_tier2(mut core, mut cmod, config, directives, dep_facts)?
     let js_bytes = bpurs_core.emit_core_to_js(core, cmod, ps, js_options)?;
     (move js_bytes, move opt_res, move core, move cmod)
 }
