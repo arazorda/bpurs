@@ -419,8 +419,12 @@ function nesting(tmp, deps) {
     Operators: n => [`result :: Int\nresult = 1${list(n - 1, () => " + 1")}\n`, n],
     Where: n => [`result :: Int\nresult = x0\n  where\n${
       list(n, i => `  x${i} = x${i + 1} + 1\n`)}  x${n} = 0\n`, n],
+    // The tail call still becomes a loop: 100000 calls would overflow the stack.
+    TailCall: n => [`foreign import ext :: Int -> Int\nresult :: Int\nresult = go 100000 0\n` +
+      `go :: Int -> Int -> Int\ngo k acc = if k == 0 then acc else\n  let\n${
+      list(n, i => `    v${i} = ext ${i}\n`)}  in if ext k == 0 then v0 else go (k - 1) (acc + 1)\n`, 100000],
   };
-  const sizes = { DoBlock: 900, ElseIf: 450, Guards: 4000, Operators: 1000, Where: 2000 };
+  const sizes = { DoBlock: 900, ElseIf: 450, Guards: 4000, Operators: 1000, Where: 2000, TailCall: 1000 };
   const write = (name, n) => {
     const [body, expected] = programs[name](n);
     fs.writeFileSync(path.join(tmp, name + ".purs"), `module ${name} where\nimport Prelude\n${body}`);
@@ -428,6 +432,7 @@ function nesting(tmp, deps) {
   };
   const names = Object.keys(programs), files = names.map(name => name + ".purs");
   const expected = names.map(name => write(name, sizes[name]));
+  fs.writeFileSync(path.join(tmp, "TailCall.js"), "export const ext = n => n;\n");
   const flagSets = [["--dev"], ["--release", "--verify-ir"], ["--release", "--tier2", "--verify-ir"]];
   flagSets.forEach((flags, id) => {
     const out = "nesting" + id;

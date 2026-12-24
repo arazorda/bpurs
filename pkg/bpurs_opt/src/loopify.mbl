@@ -41,6 +41,9 @@ pub record LoopifyStats
 -- 2. Function Signature Extraction & Tail-Call Matching
 -- ============================================================================
 
+-- A tail call may follow hundreds of `let`s and branches. These walks need little stack per level.
+const MAX_TAIL_DEPTH : u32 = 4096u32
+
 record FnDecomp
   params       : Vec CoreVarId
   body         : CoreExprId
@@ -165,7 +168,7 @@ def scan_tail_calls(
   mut cross_hits : u32,
   depth : u32
 ) =
-  if depth > MAX_OPT_RECURSION or eid == INVALID_CORE_EXPR then return
+  if depth > MAX_TAIL_DEPTH or eid == INVALID_CORE_EXPR then return
   let node = arena.exprs[eid.raw.to_u64()]
   case match_tail_call(arena, eid, targets, anf_env) of
     .Some((tgt, _)) ->
@@ -229,6 +232,69 @@ def is_pure_tail_target_partial_app(
     steps += 1u32
   false
 
+--- The jump that replaces the tail call `eid`, or `eid` itself when an argument can't be converted.
+@inline(never)
+def build_tail_jump(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  tgt : TailTarget,
+  args : Vec CoreExprId,
+  loop_join : CoreJoinId,
+  with_tag : bool,
+  slot_count : u16,
+  outer_slot_vars : Vec CoreVarId,
+  region : RegionId
+) -> CoreExprId
+  fails InternalError =
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+  let jump_args : Vec CoreExprId = Vec.with_capacity(slot_count.to_u64() + 1)
+  if with_tag then
+    jump_args.push(arena.expr_int(tgt.tag, region, sp)?)
+  if with_tag and tgt.tag > 0i32 and not outer_slot_vars.is_empty() then
+    let oi : u64 = 0
+    while oi < outer_slot_vars.len()
+      jump_args.push(arena.expr_var(outer_slot_vars[oi], sp)?)
+      oi += 1
+  let i : u64 = 0
+  while i < args.len()
+    jump_args.push(args[i])
+    i += 1
+  if with_tag then
+    while jump_args.len() < slot_count.to_u64() + 1
+      jump_args.push(arena.expr_unit(region, sp)?)
+  -- A tagged constructor can flow into a polymorphic (canonical) slot.
+  -- Bind each conversion before the jump so its operands stay atomic.
+  let jinfo = arena.joins[loop_join.raw.to_u64()]
+  if jump_args.len() != jinfo.params.len.to_u64() then return eid
+  let conversions : Vec CoreBind = Vec.new()
+  let ck : u64 = 0
+  while ck < jump_args.len()
+    let jp = arena.var_lists[jinfo.params.start.to_u64() + ck]
+    let param = arena.vars[jp.raw.to_u64()]
+    let arg = jump_args[ck]
+    let an = arena.exprs[arg.raw.to_u64()]
+    if not reprs_agree(an.repr, param.repr) then
+      let from_tagged = an.repr == .TaggedStr or an.repr == .TaggedInt
+      let to_tagged = param.repr == .TaggedStr or param.repr == .TaggedInt
+      if not ((from_tagged and param.repr.is_canonical_value_compatible()) or (to_tagged and an.repr.is_canonical_value_compatible())) then return eid
+    if not arena.is_atom(arg) or not reprs_agree(an.repr, param.repr) then
+      let mat = if reprs_agree(an.repr, param.repr) then arg
+      else arena.expr_materialize(arg, an.repr, param.repr, .JoinEntry, region, sp)?
+      let tmp = arena.alloc_var(param.name, .VarLocal, INVALID_CORE_TEXT, param.repr, region, an.effect, 0u16, CoreVarFlags.default(), sp)?
+      conversions.push(CoreBind {
+        var_id = tmp, expr = mat, effect = an.effect, repr = param.repr, region,
+        directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = sp
+      })
+      jump_args[ck] = arena.expr_var(tmp, sp)?
+    ck += 1
+  let jump = arena.expr_jump(loop_join, jump_args.view_of(), node.repr, region, sp)?
+  let ci = conversions.len()
+  while ci > 0
+    ci -= 1
+    jump = arena.expr_let(conversions[ci], jump, sp)?
+  jump
+
 --- Rewrite tail calls matching `targets` in tail positions of `eid` into `CE_JUMP(loop_join, ...)`.
 --- For self TCO (`with_tag == false`), jump args are `args`.
 --- For mutual TCO (`with_tag == true`), jump args are:
@@ -249,58 +315,13 @@ def rewrite_tail_calls_to_jumps_ex(
   depth : u32
 ) -> CoreExprId
   fails InternalError =
-  if depth > MAX_OPT_RECURSION or eid == INVALID_CORE_EXPR then return eid
+  if depth > MAX_TAIL_DEPTH or eid == INVALID_CORE_EXPR then return eid
   let node = arena.exprs[eid.raw.to_u64()]
   let sp = node.span
 
   case match_tail_call(arena, eid, targets, anf_env) of
     .Some((tgt, args)) ->
-      let jump_args : Vec CoreExprId = Vec.with_capacity(slot_count.to_u64() + 1)
-      if with_tag then
-        jump_args.push(arena.expr_int(tgt.tag, region, sp)?)
-      if with_tag and tgt.tag > 0i32 and not outer_slot_vars.is_empty() then
-        let oi : u64 = 0
-        while oi < outer_slot_vars.len()
-          jump_args.push(arena.expr_var(outer_slot_vars[oi], sp)?)
-          oi += 1
-      let i : u64 = 0
-      while i < args.len()
-        jump_args.push(args[i])
-        i += 1
-      if with_tag then
-        while jump_args.len() < slot_count.to_u64() + 1
-          jump_args.push(arena.expr_unit(region, sp)?)
-      -- A tagged constructor can flow into a polymorphic (canonical) slot.
-      -- Bind each conversion before the jump so its operands stay atomic.
-      let jinfo = arena.joins[loop_join.raw.to_u64()]
-      if jump_args.len() != jinfo.params.len.to_u64() then return eid
-      let conversions : Vec CoreBind = Vec.new()
-      let ck : u64 = 0
-      while ck < jump_args.len()
-        let jp = arena.var_lists[jinfo.params.start.to_u64() + ck]
-        let param = arena.vars[jp.raw.to_u64()]
-        let arg = jump_args[ck]
-        let an = arena.exprs[arg.raw.to_u64()]
-        if not reprs_agree(an.repr, param.repr) then
-          let from_tagged = an.repr == .TaggedStr or an.repr == .TaggedInt
-          let to_tagged = param.repr == .TaggedStr or param.repr == .TaggedInt
-          if not ((from_tagged and param.repr.is_canonical_value_compatible()) or (to_tagged and an.repr.is_canonical_value_compatible())) then return eid
-        if not arena.is_atom(arg) or not reprs_agree(an.repr, param.repr) then
-          let mat = if reprs_agree(an.repr, param.repr) then arg
-          else arena.expr_materialize(arg, an.repr, param.repr, .JoinEntry, region, sp)?
-          let tmp = arena.alloc_var(param.name, .VarLocal, INVALID_CORE_TEXT, param.repr, region, an.effect, 0u16, CoreVarFlags.default(), sp)?
-          conversions.push(CoreBind {
-            var_id = tmp, expr = mat, effect = an.effect, repr = param.repr, region,
-            directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = sp
-          })
-          jump_args[ck] = arena.expr_var(tmp, sp)?
-        ck += 1
-      let jump = arena.expr_jump(loop_join, jump_args.view_of(), node.repr, region, sp)?
-      let ci = conversions.len()
-      while ci > 0
-        ci -= 1
-        jump = arena.expr_let(conversions[ci], jump, sp)?
-      return jump
+      return build_tail_jump(mut arena, eid, tgt, args, loop_join, with_tag, slot_count, outer_slot_vars, region)?
     .None -> ()
 
   case node.tag of
@@ -403,43 +424,33 @@ def try_loopify_self_bind(
   scan_tail_calls(arena, decomp.body, targets, mut anf_env, -1i32, mut total_hits, mut cross_hits, 0u32)
   if total_hits == 0u32 or not fuel.consume() then return .None
 
-  -- Allocate fresh join params matching each function parameter's `repr` & `region`!
-  let jparams : Vec CoreVarId = Vec.with_capacity(decomp.params.len())
-  let vm : Vec VarRemap = Vec.with_capacity(decomp.params.len())
+  -- The body keeps its variables: the old parameters become the loop's, and the function gets fresh ones.
+  let fn_params : Vec CoreVarId = Vec.with_capacity(decomp.params.len())
   let init_args : Vec CoreExprId = Vec.with_capacity(decomp.params.len())
   let i : u64 = 0
   while i < decomp.params.len()
     let pv = decomp.params[i]
     let pinfo = arena.vars[pv.raw.to_u64()]
-    let jp = arena.alloc_var(
-      pinfo.name,
-      .VarJoinParam,
-      INVALID_CORE_TEXT,
-      pinfo.repr,
-      decomp.region,
-      pinfo.effect,
-      pinfo.arity,
-      CoreVarFlags.default(),
-      pinfo.span
-    )?
-    jparams.push(jp)
-    vm.push(VarRemap { from = pv, to = jp })
-    init_args.push(arena.expr_var(pv, decomp.span)?)
+    let fresh = arena.alloc_var(pinfo.name, pinfo.kind, INVALID_CORE_TEXT, pinfo.repr, decomp.region, pinfo.effect, pinfo.arity, CoreVarFlags.default(), pinfo.span)?
+    arena.vars[pv.raw.to_u64()].kind = .VarJoinParam
+    arena.vars[pv.raw.to_u64()].region = decomp.region
+    fn_params.push(fresh)
+    init_args.push(arena.expr_var(fresh, decomp.span)?)
     i += 1
 
   let body_repr = arena.exprs[decomp.body.raw.to_u64()].repr
   let jname = arena.intern_text("tco")?
-  let jid = arena.reserve_join(jname, jparams.view_of(), body_repr, decomp.region, true, decomp.span)?
-
-  if not can_clone_expr(arena, decomp.body) then return .None
-  let cloned_body = clone_expr_alpha(mut arena, decomp.body, vm, Vec.new())?
+  let jid = arena.reserve_join(jname, decomp.params.view_of(), body_repr, decomp.region, true, decomp.span)?
   let rw_anf : Vec VarExprMap = Vec.new()
-  let loop_body = rewrite_tail_calls_to_jumps(mut arena, cloned_body, targets, jid, false, arity, mut rw_anf, decomp.region, 0u32)?
+  let loop_body = rewrite_tail_calls_to_jumps(mut arena, decomp.body, targets, jid, false, arity, mut rw_anf, decomp.region, 0u32)?
   arena.set_join_body(jid, loop_body)
 
   let init_jump = arena.expr_jump(jid, init_args.view_of(), body_repr, decomp.region, decomp.span)?
   let join_e = arena.expr_join(jid, init_jump, decomp.span)?
-  let new_fn = rebuild_fn_expr(mut arena, decomp, join_e)?
+  let looped = FnDecomp {
+    params = move fn_params, body = join_e, is_uncurried = decomp.is_uncurried, latent = decomp.latent, region = decomp.region, span = decomp.span
+  }
+  let new_fn = rebuild_fn_expr(mut arena, looped, join_e)?
   stats.self_tco_converted += 1u32
   .Some(new_fn)
 
