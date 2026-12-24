@@ -1,78 +1,81 @@
-# `bpurs` Real-World Spago `1.0.6` Ecosystem Evaluation Report (`51f2726`)
+# Spago 1.0.6 ecosystem results for `1cdcd2d`
 
-Evaluated on **Apple M4 Pro (14 logical cores, macOS arm64)** on `main` commit **`51f2726`** against stock **PureScript `0.15.17`** (`/opt/homebrew/bin/purs`, `141.83 MiB`) and **Spago `1.0.6`** across **4 real-world PureScript `0.15.17` ecosystem projects totaling 2,240 modules (266,667 LOC)**:
+All **16/16 builds**, **24/24 runtime comparisons**, **126/126 core assertions** and **4/4 strict builds** passed. Node imported **1,030/1,030** modules from Spago itself in each of three configurations.
 
-- **Compiler binary tested**: `/tmp/bpurs-final-51f2726` (`blood build bpurs_cli --opt 3`, `5.60 MiB` / `5,869,264` bytes unstripped — **25.3× smaller** than stock `purs 0.15.17` at `141.83 MiB` / `148,715,584` bytes).
-- **Runtimes**: Node `v26.15.1` (V8) & Bun `1.4.5` (JavaScriptCore). Harness verified executable under **both** `node` and `bun`.
-- **Pinned inputs**: PureScript package-set `87.8.0` (locked `spago.lock` digests in [`manifest.json`](manifest.json)) and pinned `purescript/spago` tag `1.0.6` (`641bf5f8007bdf3c7805c2d9eb46557fd7ec8fcc`, full 6-package workspace).
-- **Raw measurements**: [`results.json`](results.json).
+On `spago-self`, release fell from 10,171.53 ms at `51f2726` to **1,120.53 ms** (9.08× faster). Tier 2 fell from 12,444.61 ms to **1,144.66 ms** (10.87× faster). These are separate four-target runs on the same host.
 
----
+Apple M4 Pro (14 cores, 24 GiB RAM), macOS 27.0.1 arm64, Node v26.15.1 (V8) and Bun 1.4.5 (JSC). The stripped `--opt 3` build of `1cdcd2d` is 5.77 MiB (6,049,360 B). The [manifest](manifest.json) pins package set `87.8.0` and the six-package Spago workspace at `641bf5f8007bdf3c7805c2d9eb46557fd7ec8fcc`. The [raw results](results.json) cover the main harness. Strict builds and Node imports were measured separately.
 
-## 1. Executive Summary Matrix — **16 / 16 Modes PASS (100.0%)**
+The suites ran sequentially on a shared host. Of three full runs, the one reported here had the least observed competing build activity. One CPU sample showed an unrelated Cargo job.
 
-All direct compiler timings measure clean builds with Spago's full 4-target codegen (`--codegen corefn,docs,js,sourcemaps --json-errors`). `bpurs-spago` invokes real `PATH="<bpurs-shim>:$PATH" spago build` (plus `spago test` on `core-tests`).
+## Clean builds
 
-| Target | Modules | LOC | `stock-purs` (Wall / RSS) | `bpurs --dev` (Wall / RSS) | `bpurs --release --verify-ir` | `bpurs --tier2 --verify-ir` | `bpurs` via `spago build` | Clean Speedup (`dev` / `rel` / `t2` / `spago`) | RSS Ratio (`dev` / `rel` / `t2`) | Node & Bun Runtime Parity |
-|---|---:|---:|---|---|---|---|---|---|---|---|
-| **`codec-suite`** | 265 | 30,106 | PASS (`3,320.15 ms` / `336.81 MiB`) | **PASS** (`285.02 ms` / `40.94 MiB`) | **PASS** (`291.08 ms` / `50.25 MiB`) | **PASS** (`298.21 ms` / `51.19 MiB`) | **PASS** (`479.90 ms` vs `2,793.35 ms`) | **11.65× / 11.41× / 11.13× / 5.82×** | **8.23× / 6.70× / 6.58×** | **PASS (8/8)** |
-| **`core-tests`** (`spago test`) | 355 | 45,776 | PASS (`6,159.75 ms` / `711.91 MiB`) | **PASS** (`443.87 ms` / `62.08 MiB`) | **PASS** (`453.91 ms` / `89.08 MiB`) | **PASS** (`459.85 ms` / `83.13 MiB`) | **PASS** (`579.32 ms` vs `5,734.21 ms`) | **13.88× / 13.57× / 13.40× / 9.90×** | **11.47× / 7.99× / 8.56×** | **PASS (8/8 + 126/126 `spago test`)** |
-| **`halogen-suite`** | 590 | 55,238 | PASS (`3,591.42 ms` / `487.03 MiB`) | **PASS** (`681.89 ms` / `62.44 MiB`) | **PASS** (`744.70 ms` / `73.63 MiB`) | **PASS** (`592.16 ms` / `72.64 MiB`) | **PASS** (`874.93 ms` vs `3,787.83 ms`) | **5.27× / 4.82× / 6.06× / 4.33×** | **7.80× / 6.62× / 6.70×** | **PASS (8/8)** |
-| **`spago-self`** (full 6-pkg workspace) | 1,030 | 135,547 | PASS (`15,598.81 ms` / `1,319.59 MiB`) | **PASS** (`1,961.38 ms` / `130.52 MiB`) | **PASS** (`10,171.53 ms` / `249.72 MiB`) | **PASS** (`12,444.61 ms` / `241.34 MiB`) | **PASS** (`1,931.54 ms` vs `17,269.74 ms`) | **7.95× / 1.53× / 1.25× / 8.94×** | **10.11× / 5.28× / 5.47×** | N/A (compile-only target) |
-| **TOTAL (4 suites)** | **2,240** | **266,667** | **4/4 PASS** (`28,670.13 ms` sum / `1,319.59 MiB` max) | **4/4 PASS** (`3,372.16 ms` sum / `130.52 MiB` max) | **4/4 PASS** (`11,661.22 ms` sum / `249.72 MiB` max) | **4/4 PASS** (`13,794.83 ms` sum / `241.34 MiB` max) | **4/4 PASS** (`3,865.69 ms` vs `29,585.13 ms`) | **8.50× / 2.46× / 2.08× / 7.65×** | **10.11× / 5.28× / 5.47×** (peak) | **24 / 24 (100.0%)** |
+Direct compiler columns show **wall ms / peak RSS MiB** for `--codegen corefn,docs,js,sourcemaps --json-errors`. Release and tier 2 include `--verify-ir`. The Spago column compares two clean `spago build` invocations with the respective compiler on `PATH`. Totals sum times and take the maximum RSS. Module and line counts include dependencies in each workspace.
 
-### Key Highlights
-- **16 / 16 compiler modes PASS (100.0%)** with **0 errors, 0 crashes, 0 panics, and 0 IR verifier failures**: every single one of the **2,240 modules (266,667 LOC)** compiles cleanly across `--dev`, `--release --verify-ir`, `--release --tier2 --verify-ir`, and real **Spago `1.0.6` `spago build`**.
-- **5.27×–13.88× faster clean builds (`--dev`)** and **4.33×–9.90× faster real `spago build`** than stock `purs 0.15.17` / `spago 1.0.6`, while using **7.80×–11.47× less peak RSS** (`130.52 MiB` vs. `1,319.59 MiB` on full 1,030-module Spago self-hosting).
-- **100% Node & Bun runtime parity (24 / 24 checks)**: all 3 runnable suites (`codec-suite`, `halogen-suite`, `core-tests`) across all 4 `bpurs` build modes produce **byte-for-byte identical stdout** to stock `purs 0.15.17` on both **Node `v26.15.1`** and **Bun `1.4.5`**.
-- **Real `spago test` parity (`core-tests`)**: **126 / 126 assertions PASS** across 8 core libraries (`prelude`, `arrays`, `strings`, `lists`, `ordered-collections`, `parsing`, `argonaut`, `aff`) with byte-for-byte stdout parity (`444.76 ms` via `bpurs` vs. `557.19 ms` via stock `purs`).
-- **Full `--strict` verification (4 / 4 suites, including `spago-self` 1,030 / 1,030)**: all 2,240 modules compile cleanly with `--strict` enabled (`0 errors`).
+| Project | Modules / LOC | Stock | Dev | Release | Tier 2 | Spago stock / bpurs (ms) | Dev speedup | Spago speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `codec-suite` | 265 / 30,106 | 2,411.69 / 338.72 | 269.14 / 41.20 | 266.12 / 54.19 | 294.88 / 55.22 | 2,880.03 / 484.63 | 8.96× | 5.94× |
+| `core-tests` | 355 / 45,776 | 5,491.91 / 723.86 | 426.80 / 64.63 | 378.37 / 89.34 | 397.82 / 90.52 | 5,982.21 / 600.26 | 12.87× | 9.97× |
+| `halogen-suite` | 590 / 55,238 | 3,683.68 / 468.89 | 708.00 / 61.42 | 682.96 / 75.36 | 654.39 / 77.36 | 3,989.82 / 886.38 | 5.20× | 4.50× |
+| `spago-self` | 1,030 / 135,547 | 14,447.85 / 1,407.44 | 1,327.82 / 128.75 | 1,120.53 / 164.03 | 1,144.66 / 165.48 | 14,163.23 / 1,591.12 | 10.88× | 8.90× |
+| **Total** | 2,240 / 266,667 | 26,035.13 / 1,407.44 | 2,731.76 / 128.75 | 2,447.98 / 164.03 | 2,491.75 / 165.48 | 27,015.29 / 3,562.39 | 9.53× | 7.58× |
 
----
+### Stock divided by bpurs
 
-## 2. `--strict` Mode Verification Across All 4 Suites
+| Project | Dev time | Release time | Tier 2 time | Dev RSS | Release RSS | Tier 2 RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `codec-suite` | 8.96× | 9.06× | 8.18× | 8.22× | 6.25× | 6.13× |
+| `core-tests` | 12.87× | 14.51× | 13.81× | 11.20× | 8.10× | 8.00× |
+| `halogen-suite` | 5.20× | 5.39× | 5.63× | 7.63× | 6.22× | 6.06× |
+| `spago-self` | 10.88× | 12.89× | 12.62× | 10.93× | 8.58× | 8.51× |
+| **Total** | 9.53× | 10.64× | 10.45× | 10.93× | 8.58× | 8.51× |
 
-Verified live on `51f2726` with `/tmp/bpurs-final-51f2726 compile --strict --dev --codegen corefn,docs,js,sourcemaps --json-errors`:
+## Strict builds
 
-| Target | Modules | Status | Wall Time | Peak RSS | Errors | Warnings |
-|---|---:|---|---:|---:|---:|---:|
-| **`codec-suite`** | 265 | **PASS (265 / 265)** | `211.47 ms` | `38.86 MiB` | `0` | `14` |
-| **`core-tests`** | 355 | **PASS (355 / 355)** | `294.18 ms` | `64.84 MiB` | `0` | `12` |
-| **`halogen-suite`** | 590 | **PASS (590 / 590)** | `496.89 ms` | `58.89 MiB` | `0` | `15` |
-| **`spago-self`** | 1,030 | **PASS (1,030 / 1,030)** | `1,437.70 ms` | `130.81 MiB` | `0` | `60` |
+Each project used the same sources and four targets as the direct builds, plus `--strict --dev`. Warnings remain visible. Stock `purs` emitted 35 warnings on `spago-self`.
 
-*(Note: on `spago-self`, stock `purs 0.15.17` emits `35` warnings and `0` errors; `bpurs` emits `60` warnings and `0` errors across the 1,030-module workspace.)*
+| Project | Modules | Wall | Peak RSS | Errors | Warnings |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `codec-suite` | 265 | 238.22 ms | 43.25 MiB | 0 | 14 |
+| `core-tests` | 355 | 307.36 ms | 65.52 MiB | 0 | 12 |
+| `halogen-suite` | 590 | 530.95 ms | 61.05 MiB | 0 | 15 |
+| `spago-self` | 1,030 | 903.52 ms | 132.12 MiB | 0 | 60 |
 
----
+## Node imports of Spago itself
 
-## 3. Node `v26.15.1` & Bun `1.4.5` Runtime Parity Details
+The separate `check_hardening.mjs --spago-self` gate compiles JavaScript, then imports every emitted `index.js` in Node with Spago’s npm dependencies available. The times exclude imports. The gate checks seven named regressions, unresolved `self_dict_` references and a 1,000,000-byte limit for `PureScript.CST.Range/index.js`.
 
-Every runnable target is executed from its compiled ES modules (`import { main } from ".../index.js"; main();`) on both Node and Bun and compared byte-for-byte against stock `purs 0.15.17` stdout:
+| Compiler flags | JS build | Peak RSS | CST.Range | Loaded | Skipped / failed | Regressions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--dev` | 887.972 ms | 127.12 MiB | 108,389 B | 1,030/1,030 | 0 / 0 | 7/7 |
+| `--release --verify-ir` | 657.729 ms | 160.66 MiB | 277,497 B | 1,030/1,030 | 0 / 0 | 7/7 |
+| `--release --tier2 --verify-ir` | 692.251 ms | 159.48 MiB | 277,497 B | 1,030/1,030 | 0 / 0 | 7/7 |
 
-| Target | Mode | Node `v26.15.1` | Bun `1.4.5` | Stdout Parity vs. Stock `purs` |
-|---|---|---:|---:|---|
-| **`codec-suite`** | `stock-purs` | `70.00 ms` (PASS) | `62.82 ms` (PASS) | Baseline (Node == Bun) |
-| | `bpurs-dev` | `79.19 ms` (PASS) | `70.62 ms` (PASS) | **100% Byte-for-Byte Match** |
-| | `bpurs-release` | `82.74 ms` (PASS) | `74.19 ms` (PASS) | **100% Byte-for-Byte Match** |
-| | `bpurs-tier2` | `82.50 ms` (PASS) | `72.03 ms` (PASS) | **100% Byte-for-Byte Match** |
-| | `bpurs-spago` | `78.36 ms` (PASS) | `66.04 ms` (PASS) | **100% Byte-for-Byte Match** |
-| **`core-tests`** | `stock-purs` | `103.49 ms` (PASS) | `87.24 ms` (PASS) | Baseline (`126/126`, Node == Bun) |
-| | `bpurs-dev` | `120.36 ms` (PASS) | `97.14 ms` (PASS) | **100% Byte-for-Byte Match (`126/126`)** |
-| | `bpurs-release` | `138.10 ms` (PASS) | `126.30 ms` (PASS) | **100% Byte-for-Byte Match (`126/126`)** |
-| | `bpurs-tier2` | `140.96 ms` (PASS) | `127.97 ms` (PASS) | **100% Byte-for-Byte Match (`126/126`)** |
-| | `bpurs-spago` | `125.41 ms` (PASS) | `104.87 ms` (PASS) | **100% Byte-for-Byte Match (`126/126`)** |
-| | `spago test` | `444.76 ms` (`bpurs`) vs. `557.19 ms` (`stock`) | — | **100% Byte-for-Byte Match (`126/126`)** |
-| **`halogen-suite`** | `stock-purs` | `92.71 ms` (PASS) | `78.88 ms` (PASS) | Baseline (Node == Bun) |
-| | `bpurs-dev` | `145.22 ms` (PASS) | `93.08 ms` (PASS) | **100% Byte-for-Byte Match** |
-| | `bpurs-release` | `153.22 ms` (PASS) | `102.06 ms` (PASS) | **100% Byte-for-Byte Match** |
-| | `bpurs-tier2` | `157.24 ms` (PASS) | `102.74 ms` (PASS) | **100% Byte-for-Byte Match** |
-| | `bpurs-spago` | `138.35 ms` (PASS) | `91.77 ms` (PASS) | **100% Byte-for-Byte Match** |
+## Runtime parity
 
----
+The three runnable projects produced byte-identical stdout to stock `purs 0.15.17` in each of four configurations on both engines. The separate `spago test` run passed all 126 assertions with identical stdout in 414.69 ms using bpurs and 521.64 ms using stock purs.
 
-## 4. Resolution Summary (Previous Triage Bugs Closed)
+| Project | Build | Node v26.15.1 | Bun 1.4.5 | Stdout |
+| --- | ---: | ---: | ---: | ---: |
+| `codec-suite` | `stock` | 67.83 ms | 124.48 ms | Baseline |
+| `codec-suite` | `bpurs-dev` | 76.49 ms | 74.16 ms | Match |
+| `codec-suite` | `bpurs-release` | 82.74 ms | 76.28 ms | Match |
+| `codec-suite` | `bpurs-tier2` | 82.08 ms | 71.13 ms | Match |
+| `codec-suite` | `bpurs-spago` | 77.67 ms | 66.44 ms | Match |
+| `core-tests` | `stock` | 92.49 ms | 93.43 ms | Baseline |
+| `core-tests` | `bpurs-dev` | 110.02 ms | 88.62 ms | Match |
+| `core-tests` | `bpurs-release` | 129.34 ms | 95.30 ms | Match |
+| `core-tests` | `bpurs-tier2` | 130.67 ms | 95.10 ms | Match |
+| `core-tests` | `bpurs-spago` | 107.50 ms | 87.04 ms | Match |
+| `halogen-suite` | `stock` | 90.27 ms | 65.57 ms | Baseline |
+| `halogen-suite` | `bpurs-dev` | 138.21 ms | 100.13 ms | Match |
+| `halogen-suite` | `bpurs-release` | 144.92 ms | 101.03 ms | Match |
+| `halogen-suite` | `bpurs-tier2` | 154.34 ms | 95.44 ms | Match |
+| `halogen-suite` | `bpurs-spago` | 139.26 ms | 85.48 ms | Match |
 
-All 10 root-cause bugs identified in the initial ecosystem evaluation are fixed on `51f2726`:
+## Earlier fixes
+
+All 10 root-cause bugs identified in the initial ecosystem evaluation were already fixed at `51f2726`:
 - **Runtime / Elaboration (`BUG-RT-1`, `BUG-RT-2`)**: Fixed off-by-one instance constraint dictionary parameter numbering (`Data.Eq.eqRowCons`) and unbound local `where` dictionary references (`Halogen` `renderItem`), unlocking **24/24** Node & Bun parity and **126/126** `spago test` assertions.
 - **Parser / CST Layout (`BUG-PARSE-1..3`)**: Fixed `else\ninstance` layout separator, leading operators inside `do` blocks (`<|>`), and nested `let ... in ...` inside record literals in `do`-block `let` statements (`2,240 / 2,240` modules parse cleanly).
 - **Resolver / Kind Scope (`BUG-RES-1`)**: Fixed forward references to module-local `data` types used as kinds in `foreign import data` (`Data.ArrayBuffer.Types`).
@@ -80,17 +83,13 @@ All 10 root-cause bugs identified in the initial ecosystem evaluation are fixed 
 
 ---
 
-## 5. Reproducing Locally
+## Reproduction
 
 ```bash
-# 1. Build optimized bpurs into /tmp (do NOT commit binaries)
-blood build bpurs_cli --opt 3 -o /tmp/bpurs-final-51f2726
-
-# 2. Fetch pinned package-set 87.8.0 deps & clone pinned purescript/spago 1.0.6
+./scripts/build_release.sh --opt 3 -o /tmp/bpurs-opt3
 ./tests/ecosystem/setup.sh
-
-# 3. Run full 4-target ecosystem benchmark & Node/Bun parity harness (works on both Node and Bun)
-node tests/ecosystem/run_ecosystem.mjs --bpurs /tmp/bpurs-final-51f2726 --out tests/ecosystem/results.json
-# or:
-bun  tests/ecosystem/run_ecosystem.mjs --bpurs /tmp/bpurs-final-51f2726 --out tests/ecosystem/results.json
+node tests/ecosystem/run_ecosystem.mjs --bpurs /tmp/bpurs-opt3 --out tests/ecosystem/results.json
+node tests/compat/check_hardening.mjs --compiler /tmp/bpurs-opt3 --spago-self
 ```
+
+For each strict run, use the project directory and a fresh output directory. Pass each line from `spago sources` and `.spago/BuildInfo.purs` once to `bpurs compile --strict --dev --codegen corefn,docs,js,sourcemaps --json-errors`.

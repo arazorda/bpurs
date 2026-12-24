@@ -1,84 +1,95 @@
-# `bpurs` Official 4-Way Benchmark Results
+# Four-way compiler benchmark at `1cdcd2d`
 
-Measured on **Apple M4 Pro (14 logical cores, 24 GiB RAM, macOS arm64)** on the pinned **360-module real PureScript `0.15.17` ecosystem corpus** (package-set `87.8.0`, **47,834 LOC**, 1.81 MB `.purs` sources, critical path depth **39**, avg DAG width **9.23**, avg/max transitive deps **67.21 / 197**).
+Apple M4 Pro (14 cores, 24 GiB RAM), macOS 27.0.1 arm64, Node v26.15.1 (V8) and Bun 1.4.5 (JSC). The stripped `--opt 3` build of `1cdcd2d` is 5.77 MiB (6,049,360 B).
 
-- **Methodology**: `node tests/bench/bench.mjs --runs 3 --warmup 1` (median of 3 measured runs after 1 warmup; `/usr/bin/time -l` for User/Sys CPU and Peak RSS).
-- **Oracles**: stock `purs 0.15.17` (`tests/bench/baselines.json`), pinned `purs-backend-es 1.4.3` (`5e764325`), `spago 1.0.6`, Node `v26.15.1` (V8), Bun `1.4.5` (JSC).
-- **Raw Data**: [`tests/bench/baselines.json`](baselines.json) and [`tests/bench/bpurs_results.json`](bpurs_results.json).
-- **Correctness**: All 360/360 corpus modules compile with **0 errors**, pass **per-pass structural IR verification (`--verify-ir`)**, and execute `Main.main()` **100% byte-for-byte identical** to stock `purs 0.15.17` on **both Node v26.15.1 and Bun 1.4.5** across every mode (`--dev`, `--release`, `--release --fast-and-loose --abi=tagged-int`, `--release --fast-and-loose --abi=tagged-str`, and `--release --tier2`).
+The [bpurs measurements](bpurs_results.json) use the same corpus and toolchain pins as the [recorded stock baseline](baselines.json). The corpus has 360 modules, 47,834 lines, a critical path of 39 and an average DAG width of 9.23. Each scenario uses one warmup and the median of three measured runs. Wall time includes process launch and `/usr/bin/time -l`, which also reports user CPU and peak RSS. Speedups and memory ratios divide stock by bpurs. Suites ran sequentially on a shared host.
 
----
+## 1. Spago four-target builds
 
-## 1. Mode 1 (Primary): Spago 4-Target Mode (`--codegen corefn,docs,js,sourcemaps`)
+The `corefn,docs,js,sourcemaps` build runs in a fresh process each time. The edit changes the checksum constant in `BenchTarget.purs` without changing its signature.
 
-| Scenario (360 modules) | Stock `purs 0.15.17` | `bpurs` (`--opt 3`) | Speedup / Reduction |
-|---|---:|---:|---:|
-| **Clean build (Wall)** | 7,750.45 ms | **237.99 ms** | **32.6× faster** |
-| **Clean build (User CPU)** | 19.12 s | **0.58 s** | **33.0× less CPU** |
-| **Clean build (Peak RSS)** | 757.69 MiB | **63.09 MiB** | **12.0× less RAM** |
-| **Clean output size** | 74.99 MiB (1,874 files) | **32.63 MiB** (1,865 files) | **2.3× smaller** |
-| **Fresh-process no-op (Wall)** | 328.86 ms | **71.09 ms** | **4.6× faster** |
-| **Fresh-process no-op (Peak RSS)** | 239.41 MiB | **17.31 MiB** | **13.8× less RAM** |
-| **1-module body edit (Wall)** | 366.53 ms | **79.83 ms** | **4.6× faster** |
-| **1-module body edit (Peak RSS)** | 280.88 MiB | **26.17 MiB** | **10.7× less RAM** |
+| Scenario | Stock ms | bpurs ms | Speedup | Stock / bpurs user s | Stock / bpurs RSS MiB | RSS ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Four-target clean | 7,750.45 | 249.73 | 31.04× | 19.12 / 0.55 | 757.69 / 65.63 | 11.54× |
+| Four-target no-op | 328.86 | 63.00 | 5.22× | 0.52 / 0.02 | 239.41 / 18.02 | 13.29× |
+| Four-target edit | 366.53 | 70.94 | 5.17× | 0.59 / 0.02 | 280.88 / 27.50 | 10.21× |
 
-> Exceeds the PLAN.md §1.3 **20× clean-build stretch target** (achieving **32.6×** wall speedup and **12.0×** lower peak RSS).
+Clean output occupied 32.01 MiB (1,865 files) with bpurs and 74.99 MiB (1,874 files) with stock purs.
 
----
+## 2. Optimized JavaScript
 
-## 2. Mode 2: Optimized JS Pipeline — Stock `purs + purs-backend-es 1.4.3` vs. `bpurs` Native Optimizer
+The stock pipeline builds CoreFn with `purs 0.15.17`, then invokes `purs-backend-es 1.4.3`. The tagged-int comparison uses `--int-tags`. Pipeline times sum stage medians, and RSS uses the larger stage median. The first two rows below exercise CoreFn interoperability through the same external backend. The remaining rows use the native optimizer.
 
-| Pipeline (360 modules, clean build) | Wall Time | User CPU | Peak RSS | vs. Stock `purs + backend-es` | No-op / 1-mod |
-|---|---:|---:|---:|---:|---:|
-| Stock `purs` (`corefn`) + `purs-backend-es` (default str tags) | 6,542.11 ms | 14.83 s | 732.63 MiB | 1.0× (baseline) | — |
-| Stock `purs` (`corefn`) + `purs-backend-es --int-tags` | 6,796.70 ms | 15.20 s | 732.63 MiB | 1.0× (`--int-tags` baseline) | — |
-| `bpurs` (`corefn`) + `purs-backend-es` (interop check) | 1,452.93 ms | 2.81 s | 432.27 MiB | 4.5× faster | — |
-| **`bpurs --release` (Tier-1 Canonical ABI)** | **238.16 ms** | **0.74 s** | **72.98 MiB** | **27.5× faster / 10.0× less RAM** | **40.52 ms / 49.64 ms** |
-| **`bpurs --release --fast-and-loose --abi=tagged-int`** | **241.87 ms** | **0.75 s** | **74.83 MiB** | **28.1× faster / 9.8× less RAM** | **41.03 ms / 49.77 ms** |
-| **`bpurs --release --fast-and-loose --abi=tagged-str`** | **248.51 ms** | **0.74 s** | **74.22 MiB** | **26.3× faster / 9.9× less RAM** | **41.36 ms / 51.28 ms** |
-| **`bpurs --release --tier2` (Phase 6 Tier-2 Canonical)** | **246.93 ms** | **0.77 s** | **76.77 MiB** | **26.5× faster / 9.5× less RAM** | **40.90 ms / 49.83 ms** |
+| Scenario | Stock ms | bpurs ms | Speedup | Stock / bpurs user s | Stock / bpurs RSS MiB | RSS ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CoreFn + backend-es | 6,542.11 | 1,570.63 | 4.17× | 14.83 / 2.96 | 732.63 / 471.92 | 1.55× |
+| CoreFn + backend-es (int tags) | 6,796.70 | 1,576.37 | 4.31× | 15.20 / 2.97 | 732.63 / 477.80 | 1.53× |
+| `--release` | 6,542.11 | 178.73 | 36.60× | 14.83 / 0.68 | 732.63 / 81.84 | 8.95× |
+| `--release --fast-and-loose --abi=tagged-int` | 6,796.70 | 178.74 | 38.03× | 15.20 / 0.66 | 732.63 / 79.81 | 9.18× |
+| `--release --fast-and-loose --abi=tagged-str` | 6,542.11 | 172.72 | 37.88× | 14.83 / 0.67 | 732.63 / 82.58 | 8.87× |
+| `--release --tier2` | 6,542.11 | 179.99 | 36.35× | 14.83 / 0.70 | 732.63 / 81.73 | 8.96× |
 
----
+### Fresh-process incremental builds
 
-## 3. Mode 3: Minimal Native Output Mode (`--codegen js` only, `--dev`)
+| Native JS flags | No-op | One-module edit |
+| --- | ---: | ---: |
+| `--release` | 43.06 ms | 57.29 ms |
+| `--release --fast-and-loose --abi=tagged-int` | 39.97 ms | 49.31 ms |
+| `--release --fast-and-loose --abi=tagged-str` | 40.61 ms | 46.18 ms |
+| `--release --tier2` | 39.91 ms | 48.01 ms |
 
-| Scenario (360 modules) | Stock `purs 0.15.17` | `bpurs --dev` | Speedup / Reduction |
-|---|---:|---:|---:|
-| **Clean build (Wall)** | 5,553.22 ms | **169.21 ms** | **32.8× faster** |
-| **Clean build (User CPU)** | 13.61 s | **0.53 s** | **25.7× less CPU** |
-| **Clean build (Peak RSS)** | 736.23 MiB | **55.05 MiB** | **13.4× less RAM** |
-| **Clean output size** | 42.72 MiB (785 files) | **5.64 MiB** (785 files) | **7.6× smaller** |
-| **Fresh-process no-op (Wall)** | 312.88 ms | **39.29 ms** | **8.0× faster** |
-| **Fresh-process no-op (Peak RSS)** | 313.30 MiB | **10.06 MiB** | **31.1× less RAM** |
-| **1-module body edit (Wall)** | 318.43 ms | **47.86 ms** | **6.7× faster** |
-| **1-module body edit (Peak RSS)** | 319.56 MiB | **18.83 MiB** | **17.0× less RAM** |
+The four-target build and all four native release configurations reproduced stock `Main.main()` output on Node and Bun. Each native release configuration also passed a separate clean `--verify-ir` run. The measured release commands used `--codegen js` without verification.
 
----
+## 3. Development JavaScript
 
-## 4. Mode 4: Persistent Daemon Mode (`bpurs daemon`)
+| Scenario | Stock ms | bpurs ms | Speedup | Stock / bpurs user s | Stock / bpurs RSS MiB | RSS ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| JS clean | 5,553.22 | 160.43 | 34.61× | 13.61 / 0.48 | 736.23 / 60.70 | 12.13× |
+| JS no-op | 312.88 | 37.01 | 8.45× | 0.55 / 0.01 | 313.30 / 10.63 | 29.47× |
+| JS edit | 318.43 | 42.48 | 7.50× | 0.57 / 0.01 | 319.56 / 20.55 | 15.55× |
 
-Measured over loopback TCP (`127.0.0.1`, including `bpurs daemon compile` client process spawn, JSON round-trip, and `/usr/bin/time -l` overhead; median of 3 measured runs after 1 warmup on all **360 modules** with 360 warm resident `Shared<ModuleInterface>`s):
+Clean output occupied 5.88 MiB (785 files) with bpurs and 42.72 MiB (785 files) with stock purs.
 
-| Scenario (360 modules) | Stock `purs 0.15.17` | Fresh `bpurs` | **`bpurs daemon` (Mode 4)** | Speedup vs. `purs` / Fresh `bpurs` | Target |
-|---|---:|---:|---:|---:|---:|
-| **Spago 4-target warm no-op (Wall)** | 328.86 ms | 71.09 ms | **6.32 ms** | **52.0× / 11.2× faster** | `<15 ms` (PASS) |
-| **Spago 4-target 1-mod body edit (Wall)** | 366.53 ms | 79.83 ms | **13.71 ms** | **26.7× / 5.8× faster** | `<50 ms` (PASS) |
-| **JS-only warm no-op (Wall)** | 312.88 ms | 39.29 ms | **6.67 ms** | **46.9× / 5.9× faster** | `<15 ms` (PASS) |
-| **JS-only 1-mod body edit (Wall)** | 318.43 ms | 47.86 ms | **12.59 ms** | **25.3× / 3.8× faster** | `<50 ms` (PASS) |
-| **Daemon Resident RSS (360 warm ifaces)** | — | — | **64.33–69.91 MiB** (client: **2.97 MiB**) | — | `<100–200 MB` |
+## 4. Persistent daemon
 
-> Exceeds both PLAN.md §1.3 & §7 Mode 4 targets (**6.32 ms** vs. `<15 ms` no-op; **12.59–13.71 ms** vs. `<50 ms` warm 1-module edit). Direct Node/Bun client invocations without `/usr/bin/time -l` overhead run at **3.72–4.68 ms** no-op and **9.71–9.79 ms** 1-module edit.
+| Warm request | Stock fresh | bpurs fresh | Daemon | Stock / daemon | Fresh / daemon | Resident RSS | Target |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Four-target no-op | 328.86 ms | 63.00 ms | 11.29 ms | 29.13× | 5.58× | 76.83 MiB | <15 ms PASS |
+| Four-target edit | 366.53 ms | 70.94 ms | 17.27 ms | 21.22× | 4.11× | 76.83 MiB | <50 ms PASS |
+| JS no-op | 312.88 ms | 37.01 ms | 9.95 ms | 31.45× | 3.72× | 64.36 MiB | <15 ms PASS |
+| JS edit | 318.43 ms | 42.48 ms | 14.55 ms | 21.89× | 2.92× | 64.36 MiB | <50 ms PASS |
 
----
+The temporary `--daemon-cmd` hook started a separate loopback server for each target set. After a cold build it issued four no-ops and four successive edits through `bpurs daemon compile`, dropping the first sample of each. Each server reported 360 cached modules and 360 cached interfaces before shutdown. RSS is the server’s resident size after the edits, measured separately from the client.
 
-## 5. Native Binary Size & Dynamic Dependencies
+## Profile-guided optimization
 
-`bpurs` compiles to a **single native executable** linking **only `/usr/lib/libSystem.B.dylib`** (no GHC runtime, no Node.js/V8 runtime required for optimization):
+The PGO build trained on the same 360-module corpus. Each clean workload used one warmup pair and five measured pairs, always running stripped `--opt 3` first and stripped `--opt 3 --pgo` second. The first two measurement columns show median wall time and user CPU. Deltas compare medians.
 
-| Binary / Toolchain | Unstripped Size | Stripped Size | vs. Stock `purs` (`141.83 MiB`) |
-|---|---:|---:|---:|
-| Stock `purs 0.15.17` | 141.83 MiB | 141.83 MiB | 1.0× |
-| Stock `purs` + `node` + `purs-backend-es` | 282.97 MiB | 282.97 MiB | 2.0× larger |
-| `bpurs` (`--release --opt 3`) | 4.28 MiB (`4,492,342 B`) | **4.26 MiB** (`4,466,400 B`) | **33.3× smaller** |
-| `bpurs` (`--release --opt z`) | 3.15 MiB (`3,307,320 B`) | **3.14 MiB** (`3,288,256 B`) | **45.2× smaller** |
-| `bpurs` (`--release --opt z --lto full`) | 2.84 MiB (`2,973,996 B`) | **2.82 MiB** (`2,956,880 B`) | **50.3× smaller** (**100.3×** vs. `purs+node+bes`) |
+| Workload | Opt 3 wall / CPU | PGO wall / CPU | Wall change | Speedup | CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--dev --codegen js` | 173.89 ms / 0.48 s | 162.99 ms / 0.43 s | -6.27% | 1.07× | -10.42% |
+| `--codegen corefn,docs,js,sourcemaps` | 262.05 ms / 0.55 s | 259.92 ms / 0.50 s | -0.81% | 1.01× | -9.09% |
+| `--release --codegen js` | 181.21 ms / 0.67 s | 174.93 ms / 0.61 s | -3.47% | 1.04× | -8.96% |
+
+Blood reported one stale function with a discarded count bound of zero and 4,391 unprofiled live functions after merging the five fresh profiles. The PGO build completed.
+
+## Native binaries
+
+The stock `purs 0.15.17` executable is 141.83 MiB (148,715,584 B). On macOS arm64, `otool -L` listed only `/usr/lib/libSystem.B.dylib` for each stripped `bpurs` build.
+
+| Blood build flags | Stripped | Unstripped | Stock size / stripped |
+| --- | ---: | ---: | ---: |
+| `--opt 3` | 5.77 MiB (6,049,360 B) | 5.80 MiB (6,084,567 B) | 24.58× |
+| `--opt 3 --lto full` | 5.73 MiB (6,003,776 B) | 5.76 MiB (6,038,731 B) | 24.77× |
+| `--opt z --lto full` | 3.83 MiB (4,014,720 B) | 3.85 MiB (4,038,043 B) | 37.04× |
+| `--opt 3 --pgo` | 5.96 MiB (6,248,560 B) | 5.99 MiB (6,284,950 B) | 23.80× |
+
+## Reproduction
+
+```bash
+./scripts/build_release.sh --opt 3 -o /tmp/bpurs-opt3
+./tests/bench/run_bench.sh --compiler /tmp/bpurs-opt3 --label bpurs --out /tmp/bpurs-bench.json
+./scripts/build_pgo.sh --opt 3 -o /tmp/bpurs-pgo
+```
+
+The standard runner covers modes 1 and 3 and the external backend rows in mode 2. Its default mode 4 is a placeholder. To collect daemon timings, pass a hook with `--daemon-cmd`. The runner supplies the working directory, source list and edit target. The native release and PGO measurements above use separate invocations with the listed flags. The [JSON](bpurs_results.json) includes the individual samples.
