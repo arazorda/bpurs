@@ -23,7 +23,7 @@ import bpurs_core (
   INVALID_CORE_EXPR, INVALID_CORE_TEXT,
   CE_PRIM_OP, CE_APP, CE_UNCURRIED_APP, CE_LAM, CE_UNCURRIED_LAM,
   CE_CTOR_APP, CE_RECORD_PROJ, CE_DICT_PROJ, CE_LAZY_THUNK,
-  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY, CEFLAG_MAT_TYPED, CEFLAG_NO_INT32_OR_ZERO,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY, CEFLAG_NO_INT32_OR_ZERO,
   can_dce, can_cse, can_hoist, reprs_agree
 )
 
@@ -309,10 +309,7 @@ def rename_free_var(
       let desc = arena.mat_descs[node.a.to_u64()]
       let ni = rename_free_var(mut arena, desc.expr, from_v, to_v, depth + 1u32)?
       if ni == desc.expr then return eid
-      if (node.flags & CEFLAG_MAT_TYPED) != 0u8 then
-        arena.expr_materialize_typed(ni, desc.from_repr, desc.to_repr, desc.boundary, CoreTextId(node.b), CoreTextId(node.c), node.region, sp)?
-      else
-        arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+      rebuild_materialize(mut arena, node, ni)?
     27u8 ->
       let desc = arena.lazy_descs[node.a.to_u64()]
       let ni = rename_free_var(mut arena, desc.init_expr, from_v, to_v, depth + 1u32)?
@@ -595,7 +592,7 @@ def cleanup_expr(
         while ci > 0
           ci -= 1
           let prev = cse_env[ci]
-          if exprs_structurally_equal(arena, prev.expr, nrhs) and reprs_agree(arena.vars[prev.var_id.raw.to_u64()].repr, rnode.repr) and fuel.consume() then
+          if exprs_structurally_equal(arena, prev.expr, nrhs) and reprs_agree(arena.vars[prev.var_id.raw.to_u64()].repr, rnode.repr) and can_clone_expr(arena, CoreExprId(node.b)) and fuel.consume() then
             stats.cse_eliminated += 1u32
             let renamed = rename_free_var(mut arena, CoreExprId(node.b), b.var_id, prev.var_id, 0u32)?
             return cleanup_expr(mut arena, renamed, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
@@ -611,10 +608,7 @@ def cleanup_expr(
       -- 2. Legality-gated Local DCE (`can_dce`):
       --    ONLY drop unused binding if `can_dce(rnode.effect, cfg.fast_and_loose)` is TRUE!
       --    Strict unused expressions with throws/writes/unknown/`unsafePerformEffect`/divergence STAY!
-      let use_st = VarUseStats.new(arena.vars.len())
-      count_expr_uses(arena, nbody, false, mut use_st)
-      let uses = if b.var_id.raw.to_u64() < use_st.counts.len() then use_st.counts[b.var_id.raw.to_u64()] else 0u32
-      if uses == 0u32 and can_dce(rnode.effect, cfg.fast_and_loose) and fuel.consume() then
+      if can_dce(rnode.effect, cfg.fast_and_loose) and not expr_references_var(arena, nbody, b.var_id) and fuel.consume() then
         stats.dce_local_removed += 1u32
         return nbody
 
@@ -798,7 +792,7 @@ def cleanup_expr(
       let desc = arena.mat_descs[node.a.to_u64()]
       let ni = cleanup_expr(mut arena, desc.expr, mut cse_env, mut hoisted, inside_fn, cfg, mut fuel, mut stats, depth + 1u32)?
       if ni == desc.expr then return eid
-      arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+      rebuild_materialize(mut arena, node, ni)?
     27u8 ->
       let desc = arena.lazy_descs[node.a.to_u64()]
       let sub_cse : Vec VarExprMap = Vec.new()
@@ -811,17 +805,6 @@ def cleanup_expr(
 -- 5. Top-Level Legality-Gated DCE
 -- ============================================================================
 
-def is_var_in_exports(m : CoreModule, vid : CoreVarId) -> bool =
-  let i : u64 = 0
-  while i < m.exports.len()
-    if m.exports[i].var_id == vid then return true
-    i += 1
-  let wi : u64 = 0
-  while wi < m.worker_exports.len()
-    if m.worker_exports[wi].var_id == vid then return true
-    wi += 1
-  false
-
 def run_top_level_dce(
   mut arena : CoreArena,
   mut m : CoreModule,
@@ -831,10 +814,17 @@ def run_top_level_dce(
   fails InternalError =
   let nvars = arena.vars.len()
   let live : Vec bool = Vec.with_capacity(nvars)
+  let scanned : Vec bool = Vec.with_capacity(nvars)
   let i : u64 = 0
   while i < nvars
     live.push(false)
+    scanned.push(false)
     i += 1
+
+  for ex in m.exports
+    if ex.var_id.raw.to_u64() < nvars then live[ex.var_id.raw.to_u64()] = true
+  for ex in m.worker_exports
+    live[ex.var_id.raw.to_u64()] = true
 
   -- Seed roots: exported bindings + any top-level binding whose RHS cannot be legally DCE'd!
   let gi : u64 = 0
@@ -843,32 +833,31 @@ def run_top_level_dce(
     let bi : u64 = 0
     while bi < grp.binds.len.to_u64()
       let b = arena.binds[grp.binds.start.to_u64() + bi]
-      if b.is_exported or is_var_in_exports(m, b.var_id) or not can_dce(b.effect, cfg.fast_and_loose) then
+      if b.is_exported or not can_dce(b.effect, cfg.fast_and_loose) then
         live[b.var_id.raw.to_u64()] = true
       bi += 1
     gi += 1
 
-  -- Fixed-point reachability over live bindings
+  -- Only top-level binders can become new roots. Accumulate uses across
+  -- reachable RHSs and scan each RHS once, including recursive groups.
+  let uses = VarUseStats.new(nvars)
   let changed = true
   while changed
     changed = false
-    let gi2 : u64 = 0
-    while gi2 < m.bind_groups.len()
+    let gi2 = m.bind_groups.len()
+    while gi2 > 0
+      gi2 -= 1
       let grp = m.bind_groups[gi2]
-      let bi2 : u64 = 0
-      while bi2 < grp.binds.len.to_u64()
+      let bi2 = grp.binds.len.to_u64()
+      while bi2 > 0
+        bi2 -= 1
         let b = arena.binds[grp.binds.start.to_u64() + bi2]
-        if live[b.var_id.raw.to_u64()] then
-          let uses = VarUseStats.new(arena.vars.len())
+        let vi = b.var_id.raw.to_u64()
+        if not scanned[vi] and (live[vi] or uses.counts[vi] > 0u32) then
+          live[vi] = true
+          scanned[vi] = true
           count_expr_uses(arena, b.expr, false, mut uses)
-          let vi : u64 = 0
-          while vi < uses.counts.len() and vi < live.len()
-            if uses.counts[vi] > 0u32 and not live[vi] then
-              live[vi] = true
-              changed = true
-            vi += 1
-        bi2 += 1
-      gi2 += 1
+          changed = true
 
   -- Rebuild bind groups dropping unreachable pure private bindings
   let new_groups : Vec CoreBindGroup = Vec.with_capacity(m.bind_groups.len())
@@ -902,87 +891,25 @@ def collect_unguarded_group_deps(
 ) =
   let work : Vec CoreExprId = Vec.with_capacity(16)
   work.push(root)
-  let steps : u32 = 0u32
   while not work.is_empty()
-    steps += 1u32
-    if steps > 4096u32 then break
     case work.try_pop() of
       .None -> break
       .Some(eid) ->
         let node = arena.exprs[eid.raw.to_u64()]
         case node.tag of
-          6u8 ->
-            let v = CoreVarId(node.a)
+          6u8 | 28u8 ->
+            let v = if node.tag == 6u8 then CoreVarId(node.a) else arena.lazy_descs[node.a.to_u64()].var_id
             let gi : u64 = 0
             while gi < group_vars.len
               if group_vars[gi] == v then
                 deps.push(gi)
                 break
               gi += 1
-          7u8 ->
-            let d = arena.prim_descs[node.a.to_u64()]
-            let i : u64 = 0
-            while i < d.args.len.to_u64()
-              work.push(arena.expr_lists[d.args.start.to_u64() + i])
-              i += 1
-          8u8 ->
-            work.push(CoreExprId(node.a))
-            work.push(CoreExprId(node.b))
-          9u8 ->
-            work.push(CoreExprId(node.a))
-            let i : u64 = 0
-            while i < node.c.to_u64()
-              work.push(arena.expr_lists[node.b.to_u64() + i])
-              i += 1
-          10u8 -> () -- guarded by Lam
-          11u8 -> () -- guarded by UncurriedLam
-          12u8 ->
-            work.push(arena.binds[node.a.to_u64()].expr)
-            work.push(CoreExprId(node.b))
-          14u8 ->
-            let j = arena.joins[node.a.to_u64()]
-            if j.body != INVALID_CORE_EXPR then work.push(j.body)
-            work.push(CoreExprId(node.b))
-          16u8 ->
-            let d = arena.case_descs[node.a.to_u64()]
-            work.push(d.scrutinee)
-            let i : u64 = 0
-            while i < d.alts.len.to_u64()
-              work.push(arena.alts[d.alts.start.to_u64() + i].branch.body)
-              i += 1
-            if d.default_branch != INVALID_CORE_EXPR then work.push(d.default_branch)
-          17u8 ->
-            let d = arena.ctor_descs[node.a.to_u64()]
-            let i : u64 = 0
-            while i < d.args.len.to_u64()
-              work.push(arena.expr_lists[d.args.start.to_u64() + i])
-              i += 1
-          19u8 ->
-            let i : u64 = 0
-            while i < node.b.to_u64()
-              work.push(arena.field_lists[node.a.to_u64() + i].value)
-              i += 1
-          20u8 -> work.push(CoreExprId(node.a))
+          10u8 | 11u8 | 27u8 -> () -- lambdas and lazy initializers guard their bodies
           23u8 ->
-            let d = arena.dict_descs[node.a.to_u64()]
-            if d.dict_params.is_empty() then
-              let i : u64 = 0
-              while i < d.members.len.to_u64()
-                work.push(arena.field_lists[d.members.start.to_u64() + i].value)
-                i += 1
-          24u8 -> work.push(CoreExprId(node.a))
-          25u8 -> work.push(arena.coerce_descs[node.a.to_u64()].expr)
-          26u8 -> work.push(arena.mat_descs[node.a.to_u64()].expr)
-          27u8 -> () -- guarded by LazyThunk
-          28u8 ->
-            let v = arena.lazy_descs[node.a.to_u64()].var_id
-            let gi : u64 = 0
-            while gi < group_vars.len
-              if group_vars[gi] == v then
-                deps.push(gi)
-                break
-              gi += 1
-          _ -> ()
+            if arena.dict_descs[node.a.to_u64()].dict_params.is_empty() then
+              push_opt_children(arena, node, mut work)
+          _ -> push_opt_children(arena, node, mut work)
 
 def revalidate_recursive_init(
   mut arena : CoreArena,
@@ -1110,8 +1037,8 @@ pub def run_cleanup_pass(
   m.bind_groups = move new_groups
 
   -- 2. Top-level legality-gated DCE
-  if not fuel.exhausted then
-    run_top_level_dce(mut arena, mut m, config, mut stats)?
+  -- Reachability also prunes unused private workers when rewrite fuel ran out.
+  run_top_level_dce(mut arena, mut m, config, mut stats)?
 
   -- 3. Post-optimization recursive initialization revalidation (`LazyThunk` / `LazyForce`)
   revalidate_recursive_init(mut arena, mut m, mut stats)?

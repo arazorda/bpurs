@@ -446,9 +446,7 @@ def rewrite_uncurry_expr(
       -- If `recorded_partial` was consumed inside `nbody` (0 remaining uses of `b.var_id`),
       -- and the partial app was pure, drop the now-dead intermediate `let t = f(a)` immediately!
       if recorded_partial and nbody != obody then
-        let check_uses = VarUseStats.new(arena.vars.len())
-        count_expr_uses(arena, nbody, false, mut check_uses)
-        if b.var_id.raw.to_u64() < check_uses.counts.len() and check_uses.counts[b.var_id.raw.to_u64()] == 0u32 then
+        if not expr_references_var(arena, nbody, b.var_id) then
           return nbody
 
       if nrhs == b.expr and nbody == obody then return eid
@@ -653,7 +651,7 @@ def rewrite_uncurry_expr(
       let desc = arena.mat_descs[node.a.to_u64()]
       let ni = rewrite_uncurry_expr(mut arena, mut m, desc.expr, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       if ni == desc.expr then return eid
-      arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+      rebuild_materialize(mut arena, node, ni)?
     27u8 -> -- CE_LAZY_THUNK
       let desc = arena.lazy_descs[node.a.to_u64()]
       let sub_p : Vec PartialAppInfo = Vec.new()
@@ -682,6 +680,71 @@ def add_worker_export_unique(mut m : CoreModule, orig_name, worker_name : CoreTe
     i += 1
   m.worker_exports.push(CoreWorkerExport { orig_name, worker_name, var_id, arity })
 
+-- Export a worker for a saturated runFnN wrapper without exposing its private
+-- foreign symbol to the consumer. Only the stock adapter has this calling ABI.
+def foreign_wrapper_arity(arena : CoreArena, b : CoreBind) -> u16 =
+  let n = arena.exprs[b.expr.raw.to_u64()]
+  if n.tag != CE_APP or b.directive == .Never or b.is_lazy or b.is_dict then return 0u16
+  let head = arena.exprs[n.a.to_u64()]
+  let arg = arena.exprs[n.b.to_u64()]
+  if head.tag != CE_VAR or arg.tag != CE_VAR or arena.vars[arg.a.to_u64()].kind != .VarForeign then return 0u16
+  case match_run_fn_arity(arena, CoreVarId(head.a)) of
+    .Some(arity) -> arity
+    .None        -> 0u16
+
+-- A concrete bind can contain joins or private helpers that cannot cross the
+-- module boundary. Move its two-argument body to a worker and leave a tiny
+-- serializable curried member for dictionary projection and beta reduction.
+def split_bind_member(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  b : CoreBind,
+  mut workers : Vec CoreBind,
+  mut fuel : OptFuel,
+  mut stats : UncurryStats
+) -> CoreBind
+  fails InternalError =
+  let n = arena.exprs[b.expr.raw.to_u64()]
+  if n.tag != bpurs_core.CE_DICT_LIT or b.directive == .Never or b.is_lazy then return b
+  let d = arena.dict_descs[n.a.to_u64()]
+  if not d.dict_params.is_empty() or not (b.is_exported or is_bind_exported_in_mod(m, b.var_id)) then return b
+  let fields : Vec CoreFieldEntry = Vec.with_capacity(d.members.len.to_u64())
+  let changed = false
+  let i : u64 = 0
+  while i < d.members.len.to_u64()
+    let field = arena.field_lists[d.members.start.to_u64() + i]
+    i += 1
+    fields.push(field)
+    if field.use_ps or arena.resolve_text(field.key_text) != "bind" then continue
+    let (ps, body, latent) = collect_core_lam_spine(arena, field.value)
+    if ps.len() != 2 or not arena.vars[ps[0].raw.to_u64()].repr.is_canonical() or not arena.vars[ps[1].raw.to_u64()].repr.is_canonical() then continue
+    let cost = bpurs_core.compute_expr_cost(arena, body, 161u16)
+    if cost > 160u16 or cost < 8u16 or not fuel.can_grow(6u32) or not fuel.consume(6u32) then continue
+    let name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
+    let suffix = r"$bind$2"
+    let tid = arena.intern_text("${name}${suffix}")?
+    let reg = m.alloc_closed_region(PUBLIC_REGION, .Canonical)?
+    let worker = arena.expr_uncurried_lam(ps.view_of(), body, 2u16, latent, reg, n.span)?
+    let wn = arena.exprs[worker.raw.to_u64()]
+    let w = arena.alloc_var(tid, .VarTopLevel, INVALID_CORE_TEXT, wn.repr, reg, wn.effect, 2u16, CoreVarFlags.default(), n.span)?
+    workers.push(CoreBind {
+      var_id = w, expr = worker, effect = wn.effect, repr = wn.repr, region = reg,
+      directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = n.span
+    })
+    add_worker_export_unique(mut m, tid, tid, w, 2u16)
+    let x = clone_fresh_var(mut arena, ps[0])?
+    let k = clone_fresh_var(mut arena, ps[1])?
+    let bn = arena.exprs[body.raw.to_u64()]
+    let call = arena.expr_uncurried_app(arena.expr_var(w)?, [arena.expr_var(x)?, arena.expr_var(k)?], 2u16, bn.effect, bn.repr, n.region, false, n.span)?
+    let shim = arena.expr_lam(x, arena.expr_lam(k, call, latent)?)?
+    fields[i - 1].value = shim
+    changed = true
+    stats.workers_created += 1u32
+  if not changed then return b
+  let result = b
+  result.expr = arena.expr_dict_lit(d.class_module, d.class_name, [], fields.view_of(), n.region, n.span)?
+  result
+
 pub def run_uncurry_pass(
   mut arena : CoreArena,
   mut m : CoreModule,
@@ -709,7 +772,29 @@ pub def run_uncurry_pass(
     while bi < blen
       let b = arena.binds[bs + bi]
       let (params, body, latent) = collect_core_lam_spine(arena, b.expr)
-      if params.len() >= 2 and not b.is_lazy and not b.is_dict and fuel.consume() then
+      let native_arity = foreign_wrapper_arity(arena, b)
+      if not grp.is_rec and native_arity >= 2u16 and native_arity <= config.max_inline_cost
+        and fuel.remaining > native_arity.to_u32() and fuel.can_grow(native_arity.to_u32() + 4u32)
+        and fuel.consume(native_arity.to_u32())
+      then
+        let args : Vec CoreExprId = Vec.with_capacity(native_arity.to_u64())
+        while params.len() < native_arity.to_u64()
+          let p = arena.alloc_param_var("arg")?
+          params.push(p)
+          args.push(arena.expr_var(p)?)
+        let native = CoreExprId(arena.exprs[b.expr.raw.to_u64()].b)
+        -- runFnN captures the foreign binding once and calls it without a
+        -- receiver. Preserve both properties even for live ESM exports.
+        let nn = arena.exprs[native.raw.to_u64()]
+        let orig_name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
+        let suffix = r"$native"
+        let captured = arena.alloc_var(arena.intern_text("${orig_name}${suffix}")?, .VarTopLevel, INVALID_CORE_TEXT, nn.repr, nn.region)?
+        group_origs.push(CoreBind {
+          var_id = captured, expr = native, effect = nn.effect, repr = nn.repr, region = nn.region,
+          directive = .Never, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = b.span
+        })
+        body = arena.expr_uncurried_app(arena.expr_var(captured)?, args.view_of(), native_arity, EffectSummary.foreign_call(), .Canonical, PUBLIC_REGION, false, b.span)?
+      if params.len() >= 2 and not b.is_lazy and not b.is_dict and can_clone_expr(arena, body) and fuel.consume() then
         let reg = case worker_reg of
           .Some(r) -> r
           .None ->
@@ -788,7 +873,10 @@ pub def run_uncurry_pass(
         workers.push(WorkerEntry { orig_var = b.var_id, worker_var = worker_vid, arity, is_cross_mod = false })
         stats.workers_created += 1u32
       else
-        group_origs.push(b)
+        if not grp.is_rec and not fuel.exhausted then
+          group_origs.push(split_bind_member(mut arena, mut m, b, mut group_workers, mut fuel, mut stats)?)
+        else
+          group_origs.push(b)
       bi += 1
 
     if group_workers.is_empty() then
@@ -810,7 +898,51 @@ pub def run_uncurry_pass(
 
   m.bind_groups = move new_groups
 
-  -- Phase B: Rewrite saturated curried calls across the entire module (local + cross-module, effect-gated!)
+  rewrite_worker_calls(mut arena, mut m, mut workers, dep_facts, config, mut fuel, mut stats)?
+  stats
+
+-- A devirtualized method can now be exactly the curried wrapper of an
+-- imported worker. Reuse it directly, including at ANF-split call sites.
+def uncurry_projected_workers(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  config : OptConfig,
+  mut fuel : OptFuel,
+  mut stats : UncurryStats
+)
+  fails InternalError =
+  let workers : Vec WorkerEntry = Vec.new()
+  for grp in m.bind_groups
+    if grp.is_rec then continue
+    let i : u64 = 0
+    while i < grp.binds.len.to_u64()
+      let b = arena.binds[grp.binds.start.to_u64() + i]
+      i += 1
+      if b.directive == .Never or b.is_lazy or arena.exprs[b.expr.raw.to_u64()].tag != bpurs_core.CE_LAM then continue
+      let (ps, body, _) = collect_core_lam_spine(arena, b.expr)
+      let call = arena.exprs[body.raw.to_u64()]
+      if ps.len() != 2 or call.tag != bpurs_core.CE_UNCURRIED_APP or call.c != 2u32 or call.aux != 2u16 then continue
+      let fn_node = arena.exprs[call.a.to_u64()]
+      if fn_node.tag != CE_VAR then continue
+      let worker = arena.vars[fn_node.a.to_u64()]
+      if worker.kind != .VarImported or worker.repr != .UncurriedFn { arity = 2u16 } then continue
+      let a = arena.exprs[arena.expr_lists[call.b.to_u64()].raw.to_u64()]
+      let k = arena.exprs[arena.expr_lists[call.b.to_u64() + 1].raw.to_u64()]
+      if a.tag == CE_VAR and CoreVarId(a.a) == ps[0] and k.tag == CE_VAR and CoreVarId(k.a) == ps[1] then
+        workers.push(WorkerEntry { orig_var = b.var_id, worker_var = CoreVarId(fn_node.a), arity = 2u16, is_cross_mod = true })
+  if not workers.is_empty() then
+    rewrite_worker_calls(mut arena, mut m, mut workers, DepOptFacts.empty(), config, mut fuel, mut stats)?
+
+def rewrite_worker_calls(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  mut workers : Vec WorkerEntry,
+  dep_facts : DepOptFacts,
+  config : OptConfig,
+  mut fuel : OptFuel,
+  mut stats : UncurryStats
+)
+  fails InternalError =
   let use_stats = count_module_uses(arena, m)
   let gi2 : u64 = 0
   while gi2 < m.bind_groups.len() and not fuel.exhausted
@@ -831,5 +963,3 @@ pub def run_uncurry_pass(
         arena.binds[bs + bi2].repr = rnode.repr
       bi2 += 1
     gi2 += 1
-
-  stats

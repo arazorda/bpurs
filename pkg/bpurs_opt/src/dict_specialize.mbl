@@ -116,7 +116,12 @@ def try_project_known_dict(
   while i < mlen
     let fe = arena.field_lists[ms + i]
     if not fe.use_ps and fe.key_text == member_tid then
-      if not fuel.consume() then return .None
+      -- A projected member can itself contain expanded dictionary projections.
+      -- Never charge a truncated estimate as if it were the full clone cost.
+      let vcost = compute_expr_cost(arena, fe.value, 256u16)
+      if vcost == 256u16 then return .None
+      if vcost > 60u16 and not fuel.can_grow(vcost.to_u32()) then return .None
+      if not fuel.consume(vcost.to_u32()) then return .None
       let cloned = clone_expr_alpha(mut arena, fe.value, param_map, Vec.new())?
       -- Superclass thunk (`dict.Eq0(undefined)`): if member is `\u -> superDict`, unwrap directly!
       if is_superclass_thunk then
@@ -205,6 +210,31 @@ def expr_projects_dict_var(arena : CoreArena, root : CoreExprId, dict_param : Co
           _ -> ()
   false
 
+-- The original join may also be reachable through an unfolding. Clone the
+-- rewritten join as a unit so recursive jumps and parameters are remapped too.
+def rebuild_dict_join(mut arena : CoreArena, eid, cont, body : CoreExprId) -> CoreExprId
+  fails InternalError =
+  let node = arena.exprs[eid.raw.to_u64()]
+  let jid = CoreJoinId(node.a)
+  let j = arena.joins[node.a.to_u64()]
+  if body == j.body and cont == CoreExprId(node.b) then return eid
+  if not can_clone_expr(arena, body) or not can_clone_expr(arena, cont) then return eid
+  let params : Vec CoreVarId = Vec.with_capacity(j.params.len.to_u64())
+  let vm : Vec VarRemap = Vec.with_capacity(j.params.len.to_u64())
+  let i : u64 = 0
+  while i < j.params.len.to_u64()
+    let old = arena.var_lists[j.params.start.to_u64() + i]
+    let fresh = clone_fresh_var(mut arena, old)?
+    params.push(fresh)
+    vm.push(VarRemap { from = old, to = fresh })
+    i += 1
+  let fresh_id = arena.reserve_join(j.name, params.view_of(), j.result_repr, j.region, j.is_recursive, j.span)?
+  let jm : Vec JoinRemap = [JoinRemap { from = jid, to = fresh_id }]
+  let new_body = clone_expr_alpha(mut arena, body, vm, jm)?
+  arena.set_join_body(fresh_id, new_body)
+  let new_cont = clone_expr_alpha(mut arena, cont, Vec.new(), jm)?
+  arena.expr_join(fresh_id, new_cont, node.span)?
+
 --- Rewrite recursive self-calls `orig_fn(dict_var)` inside a specialized body into `spec_var`.
 def rewrite_spec_recursive_calls(
   mut arena : CoreArena,
@@ -273,9 +303,7 @@ def rewrite_spec_recursive_calls(
       let j = arena.joins[jid.raw.to_u64()]
       let ncont = rewrite_spec_recursive_calls(mut arena, CoreExprId(node.b), orig_fn, dict_var, spec_var, depth + 1u32)?
       let njb = rewrite_spec_recursive_calls(mut arena, j.body, orig_fn, dict_var, spec_var, depth + 1u32)?
-      arena.set_join_body(jid, njb)
-      if ncont == CoreExprId(node.b) then return eid
-      arena.expr_join(jid, ncont, sp)?
+      rebuild_dict_join(mut arena, eid, ncont, njb)?
     16u8 ->
       let d = arena.case_descs[node.a.to_u64()]
       let ns = rewrite_spec_recursive_calls(mut arena, d.scrutinee, orig_fn, dict_var, spec_var, depth + 1u32)?
@@ -302,6 +330,12 @@ def rewrite_spec_recursive_calls(
 -- 3. Expression Devirtualizer & Concrete Dictionary Specializer
 -- ============================================================================
 
+-- Local dictionaries remain useful for projections, but a specialized function
+-- is emitted at module scope and must never capture a local dictionary.
+def module_scoped_var(arena : CoreArena, vid : CoreVarId) -> bool =
+  let kind = arena.vars[vid.raw.to_u64()].kind
+  kind == .VarTopLevel or kind == .VarImported
+
 def is_known_concrete_dict(
   arena : CoreArena,
   mut m : CoreModule,
@@ -309,6 +343,7 @@ def is_known_concrete_dict(
   dep_facts : DepOptFacts,
   dvid : CoreVarId
 ) -> bool =
+  if not module_scoped_var(arena, dvid) then return false
   case lookup_known_dict(dicts, dvid) of
     .Some(didx) -> return dicts[didx].is_concrete
     .None       -> ()
@@ -394,7 +429,7 @@ def rewrite_dict_spec_expr(
                       let dict_param = CoreVarId(fexpr_node.a)
                       let fn_body = CoreExprId(fexpr_node.b)
                       let cost = compute_expr_cost(arena, fn_body, 256u16)
-                      if expr_projects_dict_var(arena, fn_body, dict_param) and fuel.can_grow(cost.to_u32()) and fuel.consume() then
+                      if cost < 256u16 and expr_projects_dict_var(arena, fn_body, dict_param) and fuel.can_grow(cost.to_u32()) and fuel.consume(cost.to_u32()) then
                         let orig_name = arena.resolve_text(arena.vars[fvid.raw.to_u64()].name).to_owned()
                         let spec_name = "${orig_name}_spec_${specs.len()}"
                         let spec_tid = arena.intern_text(spec_name)?
@@ -519,9 +554,7 @@ def rewrite_dict_spec_expr(
       let ocont = CoreExprId(node.b)
       let ncont = rewrite_dict_spec_expr(mut arena, mut m, ocont, mut dicts, top_fns, dep_facts, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
       let njb = rewrite_dict_spec_expr(mut arena, mut m, j.body, mut dicts, top_fns, dep_facts, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
-      arena.set_join_body(jid, njb)
-      if ncont == ocont then return eid
-      arena.expr_join(jid, ncont, sp)?
+      rebuild_dict_join(mut arena, eid, ncont, njb)?
     15u8 ->
       let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
       let ch = false
@@ -672,7 +705,7 @@ def rewrite_dict_spec_expr(
       let desc = arena.mat_descs[node.a.to_u64()]
       let ni = rewrite_dict_spec_expr(mut arena, mut m, desc.expr, mut dicts, top_fns, dep_facts, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
       if ni == desc.expr then return eid
-      arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+      rebuild_materialize(mut arena, node, ni)?
     27u8 ->
       let desc = arena.lazy_descs[node.a.to_u64()]
       let ni = rewrite_dict_spec_expr(mut arena, mut m, desc.init_expr, mut dicts, top_fns, dep_facts, mut specs, mod_name, directives, cfg, mut fuel, mut stats, depth + 1u32)?
@@ -722,13 +755,15 @@ def try_devirt_dict_target(
             while fi < fact.dict_fields.len()
               let df = fact.dict_fields[fi]
               if df.field_name == mname and not df.value_expr_bytes.is_empty() then
-                if not fuel.consume() then return .None
+                if fuel.growth_capped or fuel.remaining == 0u32 then return .None
                 case materialize_unfolding_expr(mut arena, mut m, df.value_expr_bytes.view_of(), sp)? of
                   .Some(mat_e) ->
                     let out_e = if is_super then
                       let mn = arena.exprs[mat_e.raw.to_u64()]
                       if mn.tag == CE_LAM then CoreExprId(mn.b) else mat_e
                     else mat_e
+                    let cost = compute_expr_cost(arena, out_e, 61u16)
+                    if cost > 60u16 or not fuel.can_grow(cost.to_u32()) or not fuel.consume(cost.to_u32()) then return .None
                     if reprs_agree(expected_repr, arena.exprs[out_e.raw.to_u64()].repr) then
                       if is_super then stats.superclass_projs_eliminated += 1u32
                       else stats.dict_projs_eliminated += 1u32
@@ -750,7 +785,7 @@ def register_binding_dict(arena : CoreArena, vid : CoreVarId, expr : CoreExprId,
       dict_name = vname,
       dict_expr = expr,
       param_map = Vec.new(),
-      is_concrete = desc.dict_params.is_empty()
+      is_concrete = module_scoped_var(arena, vid) and desc.dict_params.is_empty()
     })
   else if node.tag == CE_APP then
     -- Instantiated parameterized dictionary: `let d = dictBuilder(argDict)`!
@@ -763,11 +798,13 @@ def register_binding_dict(arena : CoreArena, vid : CoreVarId, expr : CoreExprId,
           let bdesc = arena.dict_descs[arena.exprs[base_expr.raw.to_u64()].a.to_u64()]
           if bdesc.dict_params.len.to_u64() == args.len() then
             let pmap : Vec VarRemap = Vec.with_capacity(args.len())
+            let concrete = module_scoped_var(arena, vid) and module_scoped_var(arena, CoreVarId(hnode.a))
             let all_vars = true
             let i : u64 = 0
             while i < args.len()
               let an = arena.exprs[args[i].raw.to_u64()]
               if an.tag == CE_VAR then
+                if not module_scoped_var(arena, CoreVarId(an.a)) then concrete = false
                 pmap.push(VarRemap { from = arena.var_lists[bdesc.dict_params.start.to_u64() + i], to = CoreVarId(an.a) })
               else
                 all_vars = false
@@ -779,7 +816,7 @@ def register_binding_dict(arena : CoreArena, vid : CoreVarId, expr : CoreExprId,
                 dict_name = vname,
                 dict_expr = base_expr,
                 param_map = move pmap,
-                is_concrete = true
+                is_concrete = concrete
               })
         .None -> ()
   else if node.tag == CE_VAR then
@@ -792,7 +829,7 @@ def register_binding_dict(arena : CoreArena, vid : CoreVarId, expr : CoreExprId,
           dict_name = vname,
           dict_expr = e.dict_expr,
           param_map = move e.param_map,
-          is_concrete = e.is_concrete
+          is_concrete = module_scoped_var(arena, vid) and e.is_concrete
         })
       .None -> ()
 
