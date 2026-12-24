@@ -1,0 +1,317 @@
+--- Source edits for the line-oriented purs ide protocol. Parse signatures
+--- with the compiler CST, so nested arrows and constraints stay intact.
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.json (Value)
+import std.sys (Fs)
+import std.text (join)
+
+import bpurs_base (DiagBag, PsStrInterner, SourceId, SymInterner)
+import bpurs_syntax (CstModule, CstTypeId, parse_cst)
+
+def ide_edit_error(msg : view str, mut out : Bytes) =
+  out.push_str("{\"resultType\":\"error\",\"result\":")
+  p7_push_json_str(msg, mut out)
+  out.push_str("}\n")
+
+def edit_lines(lines : Vec str, mut out : Bytes) =
+  out.push_str("{\"resultType\":\"success\",\"result\":[")
+  for i in 0..lines.len()
+    if i > 0 then out.push_byte(44u8)
+    p7_push_json_str(lines[i], mut out)
+  out.push_str("]}\n")
+
+record Signature
+  src       : str
+  parsed    : CstModule
+  syms      : SymInterner
+  name      : str
+  arguments : Vec CstTypeId
+  result    : CstTypeId
+
+def parse_signature(line : str) -> Option Signature =
+  let src = "module Edit where\n${line}"
+  let syms = SymInterner.new()
+  let strings = PsStrInterner.new()
+  let bag = DiagBag.new(8u32, 8u32)
+  let parsed = case try parse_cst(src, SourceId(0u32), mut syms, mut strings, mut bag) of
+    .Ok((.Some(m), _)) -> move m
+    _ -> return .None
+  if bag.has_errors() or parsed.decls.len != 1u32 then return .None
+  let decl = parsed.arena.ids.slice_view(parsed.decls)[0]
+  let (name, result) = case parsed.arena.decls[decl.to_u64()].kind of
+    .DeclValueSig { name, ty } -> ((syms.resolve(name) ?? "").to_owned(), ty)
+    _ -> return .None
+  let arguments : Vec CstTypeId = Vec.new()
+  loop
+    case parsed.arena.types[result.raw.to_u64()].kind of
+      .TyForall { body, .. } | .TyConstrained { body, .. } -> result = body
+      .TyArrow { dom, cod } ->
+        arguments.push(dom)
+        result = cod
+      _ -> break
+  .Some(Signature { src = move src, parsed = move parsed, syms = move syms, name = move name, arguments = move arguments, result })
+
+--- Split a type application into its head and its arguments, left to right.
+def Signature.application(self : Signature) -> (str, str, Vec CstTypeId) =
+  let args : Vec CstTypeId = Vec.new()
+  let id = self.result
+  loop
+    case self.parsed.arena.types[id.raw.to_u64()].kind of
+      .TyParens(inner) -> id = inner
+      .TyApp { head, arg } ->
+        args.push(arg)
+        id = head
+      .TyCon(n) ->
+        args.reverse()
+        return ((self.syms.resolve(n.qualifier) ?? "").to_owned(), (self.syms.resolve(n.name) ?? "").to_owned(), move args)
+      _ -> return ("", "", Vec.new())
+
+--- Substitute only type variable nodes, never record labels, string literals
+--- or substrings of longer variables. Leaf spans are in source order.
+def Signature.annotation(self : Signature, id : CstTypeId, bindings : Map str str) -> str =
+  let t = self.parsed.arena.types[id.raw.to_u64()]
+  let start = t.span.start.to_u64()
+  let end = t.span.end.to_u64()
+  let buf = Bytes.new()
+  let parens = case t.kind of
+    .TyApp { .. } | .TyArrow { .. } | .TyOp { .. } -> true
+    _ -> false
+  if parens then buf.push_str("(")
+  for part in self.parsed.arena.types
+    let a = part.span.start.to_u64()
+    let b = part.span.end.to_u64()
+    if a < start or b > end then continue
+    let replacement = case part.kind of
+      .TyVar(v) -> bindings.lookup((self.syms.resolve(v) ?? "").to_owned()) ?? continue
+      .TyCon(n) -> (self.syms.resolve(n.name) ?? "").to_owned()
+      _         -> continue
+    buf.push_str(self.src[start..a])
+    buf.push_str(replacement)
+    start = b
+  buf.push_str(self.src[start..end])
+  if parens then buf.push_str(")")
+  buf.into_str_lossy()
+
+def Signature.patterns(self : Signature, annotations : bool, bindings : Map str str) -> str =
+  let args : Vec str = Vec.new()
+  for arg in self.arguments
+    if annotations then
+      let ty = self.annotation(arg, bindings)
+      args.push("( _ :: ${ty})")
+    else args.push("_")
+  join(args, " ")
+
+--- The protocol counts Unicode characters, whereas Blood slices take bytes.
+def edit_offset(line : str, column : u64) -> Option u64 =
+  let pos : u64 = 0
+  for _ in 0..column
+    if pos == line.len() then return .None
+    pos += 1
+    while pos < line.len() and (line.byte(pos) & 192u8) == 128u8
+      pos += 1
+  .Some(pos)
+
+def case_split(state : IdeServerState, params : Value, line : str, annotations : bool, mut out : Bytes) =
+  let invalid = "Invalid case split range"
+  let first = ide_field_u64(params, "begin") ?? return ide_edit_error(invalid, mut out)
+  let last = ide_field_u64(params, "end") ?? return ide_edit_error(invalid, mut out)
+  let begin = edit_offset(line, first) ?? return ide_edit_error(invalid, mut out)
+  let end = edit_offset(line, last) ?? return ide_edit_error(invalid, mut out)
+  if begin >= end then return ide_edit_error(invalid, mut out)
+  let prefix = line[0..begin]
+  let suffix = line[end..]
+  let ty = ide_field_str(params, "type")
+  let requested = parse_signature("value :: ${ty}") ?? return ide_edit_error("Invalid type", mut out)
+  if not requested.arguments.is_empty() then return ide_edit_error("Not Found", mut out)
+  let (qualifier, name, args) = requested.application()
+  let clauses : Vec str = Vec.new()
+  for m in state.module_names()
+    if not qualifier.is_empty() and m != qualifier then continue
+    if state.modules.get_view(m) is .Some(rec) then
+      for s in rec.symbols
+        if s.parent_type.is_empty() or s.parent_type != name then continue
+        let ctor = parse_signature("value :: ${s.type_str}") ?? return ide_edit_error("Invalid constructor type", mut out)
+        let bindings : Map str str = Map.new()
+        if annotations then
+          let (_, _, vars) = ctor.application()
+          for i in 0..vars.len()
+            if i >= args.len() then break
+            let key = ctor.annotation(vars[i], Map.new())
+            bindings.insert(move key, requested.annotation(args[i], Map.new()))
+        let pattern = s.identifier.clone()
+        if not ctor.arguments.is_empty() then
+          let fields = ctor.patterns(annotations, bindings)
+          pattern = "(${pattern} ${fields})"
+        clauses.push("${prefix}${pattern}${suffix}")
+    if not clauses.is_empty() then return edit_lines(clauses, mut out)
+  ide_edit_error("Not Found", mut out)
+
+def ide_edit(state : IdeServerState, cmd : str, params : Value, mut out : Bytes)
+  needs Fs =
+  if cmd == "import" then return ide_import(state, params, mut out)
+  let option = params.get_view("annotations") ?? return ide_edit_error("Missing annotations", mut out)
+  let annotations = option.as_bool() ?? return ide_edit_error("Invalid annotations", mut out)
+  let line = ide_field_str(params, "line")
+  if cmd == "caseSplit" then return case_split(state, params, line, annotations, mut out)
+  let sig = parse_signature(line) ?? return ide_edit_error("Parsing the type signature failed", mut out)
+  let patterns = sig.patterns(annotations, Map.new())
+  edit_lines([line.clone(), "${sig.name} ${patterns} = ?${sig.name}"], mut out)
+
+record ImportEdit
+  target    : str
+  qualifier : str
+  item      : str
+
+def ImportEdit.render(self : ImportEdit, items : Vec str) -> str =
+  let list = if items.is_empty() then "" else " (${join(items, ", ")})"
+  let alias = if self.qualifier.is_empty() then "" else " as ${self.qualifier}"
+  "import ${self.target}${list}${alias}"
+
+def valid_module_name(name : str) -> bool =
+  if name.is_empty() then return false
+  let syms = SymInterner.new()
+  let strs = PsStrInterner.new()
+  let bag = DiagBag.new(4u32, 4u32)
+  case try parse_cst("module ${name} where", SourceId(0u32), mut syms, mut strs, mut bag) of
+    .Ok((.Some(m), _)) -> not bag.has_errors() and (syms.resolve(m.name) ?? "") == name
+    _ -> false
+
+def import_request(state : IdeServerState, params, command : Value, mut out : Bytes) -> Option ImportEdit =
+  let kind = ide_field_str(command, "importCommand")
+  let target = ide_field_str(command, "module")
+  let qualifier = ide_field_str(command, "qualifier")
+  let item = ""
+  if kind == "addImport" then
+    let ident = ide_field_str(command, "identifier")
+    let q = parse_ide_query(params)
+    q.exact = .Some(ident.clone())
+    if not target.is_empty() then q.modules = narrow(q.modules, [target.clone()])
+    let matches = ide_search(state, q)
+    matches.retain \m -> not m.import_item.is_empty()
+    if matches.is_empty() then
+      ide_edit_error("Symbol 'Couldn't find the given identifier. Have you loaded the corresponding module?' not found.", mut out)
+      return .None
+    target = matches[0].from_module.clone()
+    item = matches[0].import_item.clone()
+    if matches.len() > 1 then
+      -- A newtype and its identically named constructor need only one import.
+      if matches.len() == 2 and matches[1].from_module == target
+        and matches.any(\m -> m.import_item == ident) and matches.any(\m -> m.import_item == "${ident}(..)") then
+        item = "${ident}(..)"
+      else
+        out.push_str("{\"resultType\":\"success\",\"result\":[")
+        for i in 0..matches.len()
+          if i > 0 then out.push_str(",")
+          out.push_bytes(matches[i].json.view_of())
+        out.push_str("]}\n")
+        return .None
+  else if kind != "addQualifiedImport" and kind != "addImplicitImport" then
+    ide_edit_error("Unknown import command", mut out)
+    return .None
+  if not valid_module_name(target) or (kind == "addQualifiedImport" and qualifier.is_empty())
+    or (not qualifier.is_empty() and not valid_module_name(qualifier)) then
+    ide_edit_error("Invalid import module or qualifier", mut out)
+    return .None
+  .Some(ImportEdit { target = move target, qualifier = move qualifier, item = move item })
+
+--- Render ordinary import groups in purs order. If a block contains comments,
+--- retain its original text and change only the affected import.
+def import_source(src : str, edit : ImportEdit) -> Option str =
+  let syms = SymInterner.new()
+  let strs = PsStrInterner.new()
+  let bag = DiagBag.new(16u32, 16u32)
+  let parsed = case try parse_cst(src, SourceId(0u32), mut syms, mut strs, mut bag) of
+    .Ok((.Some(m), _)) -> move m
+    _ -> return .None
+  if not edit.item.is_empty() and ((syms.resolve(parsed.name) ?? "") == edit.target
+    or (edit.target == "Prim" and edit.qualifier.is_empty())) then return .Some(src.clone())
+  let start = parsed.header_span.end.to_u64()
+  let end = start
+  let implicit : Vec str = Vec.new()
+  let named : Vec str = Vec.new()
+  let inserted = false
+  let replacement : Option (u64, u64, str) = .None
+  for id in parsed.arena.ids.slice_view(parsed.imports)
+    let imp = parsed.arena.imports[id.to_u64()]
+    let alias = case imp.alias of
+      .Some(a) -> (syms.resolve(a) ?? "").to_owned()
+      .None    -> ""
+    let from = imp.span.start.to_u64()
+    end = imp.span.end.to_u64()
+    let text = src[from..end].clone()
+    if not inserted and not edit.item.is_empty() and not imp.is_hiding and alias == edit.qualifier
+      and (syms.resolve(imp.module_name) ?? "") == edit.target then
+      inserted = true
+      if imp.has_list then
+        let items : Vec str = Vec.new()
+        let covered = false
+        for k in parsed.arena.ids.slice_view(imp.items)
+          let span = parsed.arena.import_items[k.to_u64()].span
+          let old = src[span.start.to_u64()..span.end.to_u64()].clone()
+          if old == edit.item or old.starts_with("${edit.item}(") then covered = true
+          if edit.item.ends_with("(..)") then
+            let parent = edit.item[0..edit.item.len() - 4]
+            if old == parent or old.starts_with("${parent}(") then continue
+          items.push(move old)
+        if not covered or edit.item.ends_with("(..)") then items.push(edit.item.clone())
+        items.sort()
+        if text.contains("--") or text.contains("{-") then
+          -- Preserve inter-item comments rather than rewriting this list.
+          if not covered then inserted = false
+        else
+          text = edit.render(items)
+          replacement = .Some((from, end, text.clone()))
+    if (not imp.has_list or imp.is_hiding) and alias.is_empty() then implicit.push(move text)
+    else named.push(move text)
+
+  let added = if edit.item.is_empty() then edit.render(Vec.new()) else edit.render([edit.item.clone()])
+  let block = src[start..end]
+  -- Preserve trailing comments and parser recovery gaps verbatim.
+  let at = end
+  while at < src.len() and src.byte(at) != 10u8
+    at += 1
+  if bag.has_errors() or block.contains("--") or block.contains("{-") or not src[end..at].trim().is_empty() then
+    if move replacement is .Some((a, b, text)) then return .Some("${src[0..a]}${text}${src[b..]}")
+    if inserted then return .Some(src.clone())
+    return .Some("${src[0..at]}\n${added}${src[at..]}")
+  if not inserted then
+    if edit.item.is_empty() and edit.qualifier.is_empty() then implicit.push(added.clone())
+    else named.push(added.clone())
+  implicit.sort()
+  named.sort()
+  let groups : Vec str = [src[0..start].clone()]
+  if not implicit.is_empty() then groups.push(join(implicit, "\n"))
+  if not named.is_empty() then groups.push(join(named, "\n"))
+  while end < src.len() and (src.byte(end) == 10u8 or src.byte(end) == 13u8)
+    end += 1
+  if end < src.len() then groups.push(src[end..].clone())
+  .Some(join(groups, "\n\n"))
+
+def ide_import(state : IdeServerState, params : Value, mut out : Bytes)
+  needs Fs =
+  let command = params.get_view("importCommand") ?? return ide_edit_error("Missing importCommand", mut out)
+  let edit = import_request(state, params, command, mut out) ?? return ()
+  let path = resolve_path_against(state.project_dir, ide_field_str(params, "file"))
+  let text : Option str = try Fs.read_text(path)
+  let src = text ?? return ide_edit_error("Couldn't find file at: \"${path}\"", mut out)
+  let normalized = src.replace("\r\n", "\n")
+  let edited = import_source(normalized, edit) ?? return ide_edit_error("Failed to parse module header", mut out)
+  let lines = edited.split("\n")
+  if edited.ends_with("\n") then lines.truncate(lines.len() - 1)
+  let outfile = ide_field_str(params, "outfile")
+  if outfile.is_empty() then return edit_lines(lines, mut out)
+  -- The IDE listens on an unauthenticated local socket. Keep output writes
+  -- inside its project, resolving parent links before checking containment.
+  let root = Fs.resolve(state.project_dir) ?? return ide_edit_error("Invalid project directory", mut out)
+  let dest = Fs.resolve(resolve_path_against(root, outfile)) ?? return ide_edit_error("Invalid output path", mut out)
+  if not daemon_inside_root(dest, root) then return ide_edit_error("Output outside IDE project", mut out)
+  lines.push("")
+  let content = join(lines, if src.contains("\r\n") then "\r\n" else "\n")
+  case try Fs.write_atomic(dest, content) of
+    .Err(_) -> ide_edit_error("Could not write ${outfile}", mut out)
+    .Ok(()) ->
+      out.push_str("{\"resultType\":\"success\",\"result\":")
+      p7_push_json_str("Written to ${outfile}", mut out)
+      out.push_str("}\n")
