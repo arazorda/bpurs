@@ -779,6 +779,203 @@ async function main() {
     }
   });
 
+  // 10. Cross-module `--release` `Absent -> Present` negative-dep transition
+  await runCase("10. Cross-mod --release Absent->Present transition invalidates consumer & matches clean", async () => {
+    const root = makeTempDir("bpurs_xmod_abs_pres_");
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const outClean = path.join(root, "out_clean");
+
+      const makeProj = (inlineDirective, bonus) => ({
+        "src/Base.purs": [
+          "module Base (addInt, (+)) where",
+          "foreign import addInt :: Int -> Int -> Int",
+          "infixl 6 addInt as +",
+          "",
+        ].join("\n"),
+        "src/Base.js": "export const addInt = (a) => (b) => (a + b) | 0;\n",
+        "src/ModA.purs": [
+          "module ModA (calc) where",
+          "import Base ((+))",
+          inlineDirective,
+          "calc :: Int -> Int",
+          `calc x = x + ${bonus}`,
+          "",
+        ].join("\n"),
+        "src/ModB.purs": [
+          "module ModB (answer) where",
+          "import ModA (calc)",
+          "answer :: Int",
+          "answer = calc 10",
+          "",
+        ].join("\n"),
+      });
+
+      // Step 1: `ModA.calc` is `-- @inline never` (arity 1 -> absent opt fact -> ModB records Negative Absent dep!)
+      writeFiles(proj, makeProj("-- @inline never", 5));
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(r1.status, 0, `build 1 failed: ${r1.stdout} ${r1.stderr}`);
+      assertEq(r1.compiledModules.length, 3, "initial build compiles all 3 modules");
+      const jsB1 = fs.readFileSync(path.join(outIncr, "ModB", "index.js"), "utf8");
+      assertTrue(jsB1.includes("ModA.calc("), `expected un-inlined ModA.calc call in step 1:\n${jsB1}`);
+      assertEq(await importExportVal(outIncr, "ModB", "answer"), 15, "step 1 answer");
+
+      // Step 2: Make `ModA.calc` newly inlineable (`-- @inline always`, same type sig!) -> Absent -> Present!
+      writeFiles(proj, makeProj("-- @inline always", 5));
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(r2.status, 0, `build 2 failed: ${r2.stdout} ${r2.stderr}`);
+      assertTrue(r2.compiledModules.includes("ModA"), "ModA must recompile");
+      assertTrue(r2.compiledModules.includes("ModB"), `ModB MUST re-optimize on Absent->Present transition! compiled=[${r2.compiledModules.join(",")}]`);
+      assertTrue(!r2.compiledModules.includes("Base"), "Base should remain skipped");
+
+      const jsB2 = fs.readFileSync(path.join(outIncr, "ModB", "index.js"), "utf8");
+      assertTrue(!jsB2.includes("ModA.calc("), `expected ModA.calc to be inlined into ModB in step 2:\n${jsB2}`);
+
+      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(rc.status, 0, "clean --release build failed");
+      const nfiles = assertDirsByteEqual(outIncr, outClean, "xmod-absent-to-present");
+      assertEq(await importExportVal(outIncr, "ModB", "answer"), 15, "step 2 answer");
+      return `Absent->Present re-optimized [ModA,ModB], inlined ModA.calc, ${nfiles} files byte-identical`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 11. Cross-module `--release` body edit of inlined & workerized functions
+  await runCase("11. Cross-mod --release inlined & workerized body edit matches clean byte-for-byte", async () => {
+    const root = makeTempDir("bpurs_xmod_body_");
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const outClean1 = path.join(root, "out_clean_1");
+      const outClean2 = path.join(root, "out_clean_2");
+
+      const makeProj = (tinyBonus, heavyBonus) => ({
+        "src/Base.purs": [
+          "module Base (addInt, (+)) where",
+          "foreign import addInt :: Int -> Int -> Int",
+          "infixl 6 addInt as +",
+          "",
+        ].join("\n"),
+        "src/Base.js": "export const addInt = (a) => (b) => (a + b) | 0;\n",
+        "src/ModA.purs": [
+          "module ModA (tinyAdd, heavyPair) where",
+          "import Base ((+))",
+          "tinyAdd :: Int -> Int -> Int",
+          `tinyAdd a b = a + b + ${tinyBonus}`,
+          "-- @inline never",
+          "heavyPair :: Int -> Int -> Int",
+          `heavyPair a b = a + b + ${heavyBonus}`,
+          "",
+        ].join("\n"),
+        "src/ModB.purs": [
+          "module ModB (run) where",
+          "import ModA (tinyAdd, heavyPair)",
+          "run :: Int -> Int",
+          "run x = heavyPair (tinyAdd x 2) 3",
+          "",
+        ].join("\n"),
+      });
+
+      writeFiles(proj, makeProj(1, 10));
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(r1.status, 0, `build 1 failed: ${r1.stdout} ${r1.stderr}`);
+      const jsB1 = fs.readFileSync(path.join(outIncr, "ModB", "index.js"), "utf8");
+      assertTrue(!jsB1.includes("ModA.tinyAdd"), `tinyAdd should be inlined cross-module:\n${jsB1}`);
+      assertTrue(jsB1.includes("ModA.heavyPair$dollar2("), `heavyPair should use cross-module worker:\n${jsB1}`);
+
+      // Edit 11a: change body of inlined `ModA.tinyAdd` -> MUST invalidate & re-optimize `ModB`!
+      writeFiles(proj, makeProj(100, 10));
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(r2.status, 0, `build 2 failed: ${r2.stdout} ${r2.stderr}`);
+      assertTrue(r2.compiledModules.includes("ModA"), "ModA must recompile on tinyAdd edit");
+      assertTrue(r2.compiledModules.includes("ModB"), `ModB MUST re-optimize when inlined ModA.tinyAdd changes! compiled=[${r2.compiledModules.join(",")}]`);
+      const rc1 = runBpurs(proj, outClean1, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(rc1.status, 0, "clean build 11a failed");
+      assertDirsByteEqual(outIncr, outClean1, "xmod-inlined-body-edit");
+
+      // Verify runtime output for `run(5)` = (5 + 2 + 100) + 3 + 10 = 120
+      const evalRun = (dir, arg) => {
+        const url = pathToFileURL(path.join(dir, "ModB", "index.js")).href;
+        const res = spawnSync(process.execPath, ["-e", `import(${JSON.stringify(url)}).then(m => process.stdout.write(JSON.stringify(m.run(${arg}))))`], { encoding: "utf8" });
+        if (res.status !== 0) throw new Error(`run failed: ${res.stderr}`);
+        return JSON.parse(res.stdout);
+      };
+      assertEq(evalRun(outIncr, 5), 120, "11a runtime run(5)");
+
+      // Edit 11b: change body of non-inlined workerized `ModA.heavyPair` (same arity/effect!)
+      // -> `ModB` keeps calling `ModA.heavyPair$dollar2` (early cutoff!) AND matches clean byte-for-byte!
+      writeFiles(proj, makeProj(100, 500));
+      const r3 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(r3.status, 0, `build 3 failed: ${r3.stdout} ${r3.stderr}`);
+      assertEq(r3.compiledModules, ["ModA"], `ONLY ModA should recompile when @inline never worker body changes with same arity/effect! got=[${r3.compiledModules.join(",")}]`);
+      const rc2 = runBpurs(proj, outClean2, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(rc2.status, 0, "clean build 11b failed");
+      const nfiles = assertDirsByteEqual(outIncr, outClean2, "xmod-worker-body-edit");
+      assertEq(evalRun(outIncr, 5), 610, "11b runtime run(5)");
+      return `inlined edit re-optimized ModB (120), worker-only edit hit early cutoff (610), ${nfiles} files byte-identical`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 12. Cross-module `--release` un-inlined private body edit preserves early cutoff
+  await runCase("12. Cross-mod --release un-inlined private body edit preserves early cutoff", async () => {
+    const root = makeTempDir("bpurs_xmod_priv_cutoff_");
+    try {
+      const proj = path.join(root, "proj");
+      const outIncr = path.join(root, "out_incr");
+      const outClean = path.join(root, "out_clean");
+
+      const makeProj = (secretBonus) => ({
+        "src/Base.purs": [
+          "module Base (addInt, (+)) where",
+          "foreign import addInt :: Int -> Int -> Int",
+          "infixl 6 addInt as +",
+          "",
+        ].join("\n"),
+        "src/Base.js": "export const addInt = (a) => (b) => (a + b) | 0;\n",
+        "src/ModA.purs": [
+          "module ModA (publicApi) where",
+          "import Base ((+))",
+          "privateHelper :: Int -> Int",
+          `privateHelper n = n + ${secretBonus}`,
+          "-- @inline never",
+          "publicApi :: Int -> Int",
+          "publicApi x = privateHelper x + 1",
+          "",
+        ].join("\n"),
+        "src/ModB.purs": [
+          "module ModB (answer) where",
+          "import ModA (publicApi)",
+          "answer :: Int",
+          "answer = publicApi 40",
+          "",
+        ].join("\n"),
+      });
+
+      writeFiles(proj, makeProj(5));
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(r1.status, 0, `build 1 failed: ${r1.stdout} ${r1.stderr}`);
+      assertEq(await importExportVal(outIncr, "ModB", "answer"), 46, "step 1 answer");
+
+      // Edit private helper body in ModA (publicApi stays @inline never, arity 1) -> ModB MUST be skipped!
+      writeFiles(proj, makeProj(500));
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(r2.status, 0, `build 2 failed: ${r2.stdout} ${r2.stderr}`);
+      assertEq(r2.compiledModules, ["ModA"], `ONLY ModA should recompile under --release private body edit! got=[${r2.compiledModules.join(",")}]`);
+
+      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      assertEq(rc.status, 0, "clean --release build failed");
+      const nfiles = assertDirsByteEqual(outIncr, outClean, "xmod-private-body-cutoff");
+      assertEq(await importExportVal(outIncr, "ModB", "answer"), 541, "step 2 answer");
+      return `recompiled ONLY [ModA] under --release, ModB skipped via early cutoff, ${nfiles} files byte-identical, answer=541`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   const passed = results.filter((r) => r.ok).length;
   const total = results.length;
   if (opts.json) {

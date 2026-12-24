@@ -1,0 +1,1716 @@
+--- Cross-Module Stage-B Optimization Facts (`DepOptFacts`, `ImportedOptFact`) &
+--- Compact Deterministic `CoreExpr` Unfolding Codec (PLAN.md §4.1, §4.5, §6.4).
+---
+--- Encodes per-binding cross-module optimization payloads into compact deterministic
+--- bytes stored inside `bpurs_cache.OptBindingFact.unfolding_bytes` (zero process-local
+--- IDs — only de Bruijn local binder slots, canonical UTF-8 names, and LE scalars):
+--- - Worker ABI (`WorkerUncurried { worker_name, arity }` for direct `Mod.f$N(...)` calls)
+--- - Composable `EffectSummary`, `ReprKind`, `InlineDirective`, normalized `inline_cost`
+--- - Compact serialized `CoreExpr` unfolding (for small pure functions, `-- @inline always`
+---   / `export` / `arity=N` functions, pure dict constructors, and newtype wrappers)
+--- - Per-field concrete dictionary member unfoldings (`dict_fields`) for cross-module
+---   dictionary devirtualization (`Data.Semiring.semiringInt`, `Data.Eq.eqInt`, user dicts)
+---
+--- Soundness invariants:
+--- - Unfoldings referencing unexported local values, unexported foreigns, unexported
+---   constructors, lazy thunks, or Tier-2 closed-region representations (`EnumSmi`,
+---   `NullableUnboxed`, `ScalarReplaced`) are NEVER exported cross-module.
+--- - Non-inlineable workerized bindings normalize `inline_cost = 0` so body-only edits
+---   preserving arity/effect do not spuriously invalidate consumers (early cutoff!).
+--- - Non-inlineable, non-worker, non-dict bindings encode empty bytes so consumers record
+---   `OptReadAbsent` and trigger `Absent -> Present` invalidation if later made inlineable.
+module bpurs_core
+
+import bind (Pack)
+import std.bytes (Bytes)
+import bpurs_base (Span, PsStrId, PrimOp, InternalError)
+
+const XOPT_MAGIC_0 : u8 = 88u8 -- 'X'
+const XOPT_MAGIC_1 : u8 = 79u8 -- 'O'
+const XOPT_MAGIC_2 : u8 = 80u8 -- 'P'
+const XOPT_MAGIC_3 : u8 = 84u8 -- 'T'
+const XOPT_VERSION : u8 = 1u8
+
+const MAX_XOPT_EXPR_DEPTH : u32 = 48u32
+const MAX_XOPT_UNFOLD_COST : u16 = 60u16
+const MAX_XOPT_ALWAYS_COST : u16 = 250u16
+const MAX_XOPT_DICT_FIELD_COST : u16 = 60u16
+
+const XFLAG_IS_DICT : u8 = 1u8
+const XFLAG_IS_NEWTYPE_WRAP : u8 = 2u8
+const XFLAG_HAS_UNFOLDING : u8 = 4u8
+
+-- ============================================================================
+-- 1. Cross-Module Optimization Fact Data Types
+-- ============================================================================
+
+--- Cross-module uncurried worker calling convention.
+pub data WorkerAbi
+  = WorkerNone
+  | WorkerUncurried { worker_name : str, arity : u16 }
+  deriving Eq
+
+--- Serialized member expression of an exported concrete dictionary literal.
+pub record ImportedDictField
+  pub field_name       : str
+  pub value_expr_bytes : Vec u8
+  deriving Eq
+
+--- Decoded cross-module optimization summary for a single imported binding.
+pub record ImportedOptFact
+  pub module_name : str
+  pub symbol_name : str
+  pub fact_hash : [u8; 32]
+  pub arity : u16
+  pub worker_abi : WorkerAbi
+  pub effect : EffectSummary
+  pub repr : ReprKind
+  pub directive : InlineDirective
+  pub inline_cost : u16
+  pub is_dict : bool
+  pub is_newtype_wrap : bool
+  pub unfolding_bytes : Vec u8
+  pub dict_fields : Vec ImportedDictField
+  deriving Eq
+
+--- Table of ready dependency optimization facts passed into Stage-B `bpurs_opt`.
+pub record DepOptFacts
+  pub facts : Vec ImportedOptFact
+  deriving Eq
+
+pub def DepOptFacts.empty() -> DepOptFacts =
+  DepOptFacts { facts = Vec.new() }
+
+pub def DepOptFacts.is_empty(self : DepOptFacts) -> bool =
+  self.facts.is_empty()
+
+pub def DepOptFacts.len(self : DepOptFacts) -> u64 =
+  self.facts.len()
+
+pub def DepOptFacts.add_fact(mut self : DepOptFacts, move fact : ImportedOptFact) =
+  self.facts.push(move fact)
+
+--- Record a positive or negative cross-module optimization read on `reads` (deduplicated).
+pub def record_opt_dep_read(
+  mut reads : Vec CoreOptDepRead,
+  dep_module, dep_symbol : view str,
+  outcome : CoreOptReadOutcome
+) =
+  if dep_module.is_empty() or dep_module == "Prim" then return
+  if dep_module.len() > 5 and dep_module[0..5] == "Prim." then return
+  let i : u64 = 0
+  while i < reads.len()
+    if reads[i].dep_module == dep_module and reads[i].dep_symbol == dep_symbol then
+      -- Upgrade Absent -> Present if a later query found a fact (shouldn't happen in one run, but safe)
+      case reads[i].outcome of
+        .OptReadAbsent { .. } ->
+          case outcome of
+            .OptReadPresent { .. } -> reads[i].outcome = outcome
+            _ -> ()
+        _ -> ()
+      return
+    i += 1
+  reads.push(CoreOptDepRead {
+    dep_module = dep_module.to_owned(),
+    dep_symbol = dep_symbol.to_owned(),
+    outcome
+  })
+
+--- Query `(dep_module, dep_symbol)` in `dep_facts` and automatically record either
+--- `OptReadPresent { fact_hash }` or `OptReadAbsent { reason_tag = 1u8 }` in `reads`.
+pub def query_dep_opt_fact(
+  dep_facts : DepOptFacts,
+  dep_module, dep_symbol : view str,
+  mut reads : Vec CoreOptDepRead
+) -> Option u64 =
+  if dep_module.is_empty() or dep_module == "Prim" then return .None
+  if dep_module.len() > 5 and dep_module[0..5] == "Prim." then return .None
+  let i : u64 = 0
+  while i < dep_facts.facts.len()
+    let f = dep_facts.facts[i]
+    if f.module_name == dep_module and f.symbol_name == dep_symbol then
+      record_opt_dep_read(mut reads, dep_module, dep_symbol, .OptReadPresent { fact_hash = f.fact_hash })
+      return .Some(i)
+    i += 1
+  record_opt_dep_read(mut reads, dep_module, dep_symbol, .OptReadAbsent { reason_tag = 1u8 })
+  .None
+
+--- Query a cross-module worker symbol `(dep_module, worker_name)` (e.g. `apply$2`)
+--- in `dep_facts`, recording the dep read under the canonical `f.symbol_name` (`apply`).
+pub def query_dep_opt_fact_by_worker(
+  dep_facts : DepOptFacts,
+  dep_module, worker_name : view str,
+  mut reads : Vec CoreOptDepRead
+) -> Option u64 =
+  if dep_module.is_empty() or dep_module == "Prim" then return .None
+  if dep_module.len() > 5 and dep_module[0..5] == "Prim." then return .None
+  let i : u64 = 0
+  while i < dep_facts.facts.len()
+    let f = dep_facts.facts[i]
+    if f.module_name == dep_module then
+      case f.worker_abi of
+        .WorkerUncurried { worker_name = wn, arity = wa } ->
+          if wn == worker_name and wa >= 2u16 then
+            record_opt_dep_read(mut reads, dep_module, f.symbol_name, .OptReadPresent { fact_hash = f.fact_hash })
+            return .Some(i)
+        .WorkerNone -> ()
+    i += 1
+  .None
+
+--- Ensure `mod_tid` is listed in `m.imports` (if external and non-`Prim`) so `to_js.mbl`
+--- emits the corresponding ESM namespace import for any cross-module inlined references.
+pub def ensure_core_module_import(mut m : CoreModule, arena : CoreArena, mod_tid : CoreTextId) =
+  if mod_tid == INVALID_CORE_TEXT or mod_tid == m.name then return
+  let mname = arena.resolve_text(mod_tid)
+  if mname.is_empty() or mname == "Prim" then return
+  if mname.len() > 5 and mname[0..5] == "Prim." then return
+  let i : u64 = 0
+  while i < m.imports.len()
+    if m.imports[i].module_name == mod_tid then return
+    i += 1
+  m.imports.push(CoreImport { module_name = mod_tid, alias = INVALID_CORE_TEXT, span = NO_CORE_SPAN })
+
+-- ============================================================================
+-- 2. PrimOp / Repr / Directive Tag Conversions
+-- ============================================================================
+
+def prim_op_to_u8(op : PrimOp) -> u8 =
+  case op of
+    .IntAdd        -> 0u8
+    .IntSub        -> 1u8
+    .IntMul        -> 2u8
+    .IntDiv        -> 3u8
+    .IntMod        -> 4u8
+    .IntNeg        -> 5u8
+    .IntAnd        -> 6u8
+    .IntOr         -> 7u8
+    .IntXor        -> 8u8
+    .IntShl        -> 9u8
+    .IntShr        -> 10u8
+    .IntZshr       -> 11u8
+    .IntComplement -> 12u8
+    .IntEq         -> 13u8
+    .IntNotEq      -> 14u8
+    .IntLt         -> 15u8
+    .IntLte        -> 16u8
+    .IntGt         -> 17u8
+    .IntGte        -> 18u8
+    .NumAdd        -> 19u8
+    .NumSub        -> 20u8
+    .NumMul        -> 21u8
+    .NumDiv        -> 22u8
+    .NumNeg        -> 23u8
+    .NumEq         -> 24u8
+    .NumNotEq      -> 25u8
+    .NumLt         -> 26u8
+    .NumLte        -> 27u8
+    .NumGt         -> 28u8
+    .NumGte        -> 29u8
+    .BoolAnd       -> 30u8
+    .BoolOr        -> 31u8
+    .BoolNot       -> 32u8
+    .BoolEq        -> 33u8
+    .BoolNotEq     -> 34u8
+    .StrAppend     -> 35u8
+    .StrEq         -> 36u8
+    .StrNotEq      -> 37u8
+    .CharEq        -> 38u8
+    .CharNotEq     -> 39u8
+
+def prim_op_from_u8(b : u8) -> Option PrimOp =
+  case b of
+    0u8  -> .Some(.IntAdd)
+    1u8  -> .Some(.IntSub)
+    2u8  -> .Some(.IntMul)
+    3u8  -> .Some(.IntDiv)
+    4u8  -> .Some(.IntMod)
+    5u8  -> .Some(.IntNeg)
+    6u8  -> .Some(.IntAnd)
+    7u8  -> .Some(.IntOr)
+    8u8  -> .Some(.IntXor)
+    9u8  -> .Some(.IntShl)
+    10u8 -> .Some(.IntShr)
+    11u8 -> .Some(.IntZshr)
+    12u8 -> .Some(.IntComplement)
+    13u8 -> .Some(.IntEq)
+    14u8 -> .Some(.IntNotEq)
+    15u8 -> .Some(.IntLt)
+    16u8 -> .Some(.IntLte)
+    17u8 -> .Some(.IntGt)
+    18u8 -> .Some(.IntGte)
+    19u8 -> .Some(.NumAdd)
+    20u8 -> .Some(.NumSub)
+    21u8 -> .Some(.NumMul)
+    22u8 -> .Some(.NumDiv)
+    23u8 -> .Some(.NumNeg)
+    24u8 -> .Some(.NumEq)
+    25u8 -> .Some(.NumNotEq)
+    26u8 -> .Some(.NumLt)
+    27u8 -> .Some(.NumLte)
+    28u8 -> .Some(.NumGt)
+    29u8 -> .Some(.NumGte)
+    30u8 -> .Some(.BoolAnd)
+    31u8 -> .Some(.BoolOr)
+    32u8 -> .Some(.BoolNot)
+    33u8 -> .Some(.BoolEq)
+    34u8 -> .Some(.BoolNotEq)
+    35u8 -> .Some(.StrAppend)
+    36u8 -> .Some(.StrEq)
+    37u8 -> .Some(.StrNotEq)
+    38u8 -> .Some(.CharEq)
+    39u8 -> .Some(.CharNotEq)
+    _    -> .None
+
+def repr_is_cross_mod_safe(r : ReprKind) -> bool =
+  case r of
+    .Canonical -> true
+    .ErasedNewtype -> true
+    .TaggedStr -> true
+    .TaggedInt -> true
+    .UncurriedFn { .. } -> true
+    _ -> false
+
+def repr_from_tag_arity(tag : u8, arity : u16) -> ReprKind =
+  case tag of
+    1u8 -> .ErasedNewtype
+    2u8 -> .TaggedStr
+    3u8 -> .TaggedInt
+    4u8 -> .UncurriedFn { arity }
+    _   -> .Canonical
+
+def directive_from_tag_arity(tag : u8, arity : u16) -> InlineDirective =
+  case tag of
+    1u8 -> .Always
+    2u8 -> .Never
+    3u8 -> .Arity(arity)
+    4u8 -> .Export
+    _   -> .Default
+
+-- ============================================================================
+-- 3. Low-Level Binary Writer / Reader Helpers
+-- ============================================================================
+
+def xput_u16(mut out : Bytes, v : u16) =
+  out.push_u16_le(v)
+
+def xput_u32(mut out : Bytes, v : u32) =
+  out.push_u32_le(v)
+
+def xput_str(mut out : Bytes, s : view str) =
+  out.push_u32_le(s.len().to_u32())
+  out.push_str(s)
+
+def xput_f64(mut out : Bytes, v : f64) =
+  let b : buf u8 = std.buf.new @u8()
+  Pack.pack(v, mut b)
+  let bv = std.buf.view_of(b)
+  out.push_u32_le(bv.len().to_u32())
+  out.push_bytes(bv)
+
+def xput_effect(mut out : Bytes, eff : EffectSummary) =
+  xput_u16(mut out, eff.flags.bits())
+  out.push_byte(eff.provenance.to_u8())
+  out.push_byte(eff.latent.to_u8())
+
+def xput_repr(mut out : Bytes, r : ReprKind) =
+  out.push_byte(r.to_tag())
+  case r of
+    .UncurriedFn { arity } -> xput_u16(mut out, arity)
+    _ -> xput_u16(mut out, 0u16)
+
+record XReader
+  pos : u64
+  deriving Copy
+
+def xread_u8(bytes : [u8], mut r : XReader) -> Option u8 =
+  if r.pos + 1 > bytes.len then return .None
+  let v = bytes[r.pos]
+  r.pos += 1
+  .Some(v)
+
+def xread_u16(bytes : [u8], mut r : XReader) -> Option u16 =
+  if r.pos + 2 > bytes.len then return .None
+  let v = bytes[r.pos].to_u16() | (bytes[r.pos + 1].to_u16() << 8u16)
+  r.pos += 2
+  .Some(v)
+
+def xread_u32(bytes : [u8], mut r : XReader) -> Option u32 =
+  if r.pos + 4 > bytes.len then return .None
+  let v = bytes[r.pos].to_u32()
+    | (bytes[r.pos + 1].to_u32() << 8u32)
+    | (bytes[r.pos + 2].to_u32() << 16u32)
+    | (bytes[r.pos + 3].to_u32() << 24u32)
+  r.pos += 4
+  .Some(v)
+
+def xread_str(bytes : [u8], mut r : XReader) -> Option str =
+  let len = case xread_u32(bytes, mut r) of
+    .Some(n) -> n.to_u64()
+    .None    -> return .None
+  if r.pos + len > bytes.len then return .None
+  let b = Bytes.with_capacity(len)
+  b.push_bytes(bytes[r.pos..r.pos + len])
+  r.pos += len
+  .Some(b.into_str_lossy())
+
+def xread_f64(bytes : [u8], mut r : XReader) -> Option f64 =
+  let len = case xread_u32(bytes, mut r) of
+    .Some(n) -> n.to_u64()
+    .None    -> return .None
+  if r.pos + len > bytes.len then return .None
+  let slice = bytes[r.pos..r.pos + len]
+  r.pos += len
+  let br = case try bind.reader(slice) of
+    .Ok(rd) -> rd
+    .Err(_) -> return .None
+  case try Pack.unpack @f64(slice, mut br) of
+    .Ok(v)  -> .Some(v)
+    .Err(_) -> .None
+
+def xread_effect(bytes : [u8], mut r : XReader) -> Option EffectSummary =
+  let bits = case xread_u16(bytes, mut r) of
+    .Some(v) -> v
+    .None    -> return .None
+  let prov = case xread_u8(bytes, mut r) of
+    .Some(v) -> provenance_from_u8(v)
+    .None    -> return .None
+  let lat = case xread_u8(bytes, mut r) of
+    .Some(v) -> latent_effect_from_u8(v)
+    .None    -> return .None
+  .Some(EffectSummary { flags = EffectFlags.from_bits(bits), provenance = prov, latent = lat })
+
+def xread_repr(bytes : [u8], mut r : XReader) -> Option ReprKind =
+  let tag = case xread_u8(bytes, mut r) of
+    .Some(v) -> v
+    .None    -> return .None
+  let ar = case xread_u16(bytes, mut r) of
+    .Some(v) -> v
+    .None    -> return .None
+  .Some(repr_from_tag_arity(tag, ar))
+
+-- ============================================================================
+-- 4. Compact `CoreExpr` Unfolding Serializer (Producer Side)
+-- ============================================================================
+
+def is_ctor_exported_by_mod(cmod : CoreModule, ctor_tid : CoreTextId) -> bool =
+  let i : u64 = 0
+  while i < cmod.exports.len()
+    if cmod.exports[i].is_ctor and cmod.exports[i].name == ctor_tid then
+      return true
+    i += 1
+  false
+
+def is_value_exported_by_mod(cmod : CoreModule, vid : CoreVarId) -> bool =
+  let i : u64 = 0
+  while i < cmod.exports.len()
+    if not cmod.exports[i].is_ctor and cmod.exports[i].var_id == vid then
+      return true
+    i += 1
+  let wi : u64 = 0
+  while wi < cmod.worker_exports.len()
+    if cmod.worker_exports[wi].var_id == vid then
+      return true
+    wi += 1
+  false
+
+def lookup_local_slot(locals : Vec CoreVarId, vid : CoreVarId) -> Option u32 =
+  let i = locals.len()
+  while i > 0
+    i -= 1
+    if locals[i] == vid then return .Some(i.to_u32())
+  .None
+
+--- Encode a single `CoreExprId` into `out` using de Bruijn local binder slots and
+--- fully qualified exported module references. Returns `false` if the expression
+--- references any unexported local/foreign/ctor, `PsStrId`, lazy thunk, or Tier-2 repr.
+def encode_core_expr_rec(
+  core : CoreArena,
+  cmod : CoreModule,
+  eid : CoreExprId,
+  mut locals : Vec CoreVarId,
+  mut out : Bytes,
+  depth : u32
+) -> bool =
+  if depth > MAX_XOPT_EXPR_DEPTH then return false
+  let idx = eid.raw.to_u64()
+  if idx >= core.exprs.len() then return false
+  let node = core.exprs[idx]
+  if not repr_is_cross_mod_safe(node.repr) then return false
+
+  case node.tag of
+    0u8 -> -- CE_LIT_INT
+      out.push_byte(0u8)
+      xput_u32(mut out, node.a)
+      true
+    1u8 -> -- CE_LIT_NUM
+      if node.a.to_u64() >= core.f64s.len() then return false
+      out.push_byte(1u8)
+      xput_f64(mut out, core.f64s[node.a.to_u64()])
+      true
+    2u8 -> -- CE_LIT_CHAR
+      out.push_byte(2u8)
+      xput_u32(mut out, node.a)
+      true
+    4u8 -> -- CE_LIT_BOOL
+      out.push_byte(4u8)
+      out.push_byte(if node.a != 0u32 then 1u8 else 0u8)
+      true
+    5u8 -> -- CE_LIT_UNIT
+      out.push_byte(5u8)
+      true
+    6u8 -> -- CE_VAR
+      let vid = CoreVarId(node.a)
+      if vid.raw.to_u64() >= core.vars.len() then return false
+      case lookup_local_slot(locals, vid) of
+        .Some(slot) ->
+          out.push_byte(6u8)
+          out.push_byte(0u8) -- local slot
+          xput_u32(mut out, slot)
+          xput_repr(mut out, node.repr)
+          return true
+        .None -> ()
+      let v = core.vars[vid.raw.to_u64()]
+      if not repr_is_cross_mod_safe(v.repr) then return false
+      case v.kind of
+        .VarImported ->
+          let mname = if v.module_name != INVALID_CORE_TEXT then core.resolve_text(v.module_name) else core.resolve_text(cmod.name)
+          out.push_byte(6u8)
+          out.push_byte(1u8) -- imported value
+          xput_str(mut out, mname)
+          xput_str(mut out, core.resolve_text(v.name))
+          xput_u16(mut out, v.arity)
+          xput_repr(mut out, v.repr)
+          xput_effect(mut out, v.effect)
+          true
+        .VarTopLevel ->
+          if not v.is_exported and not is_value_exported_by_mod(cmod, vid) then
+            return false
+          out.push_byte(6u8)
+          out.push_byte(1u8) -- qualified export of producer module!
+          xput_str(mut out, core.resolve_text(cmod.name))
+          xput_str(mut out, core.resolve_text(v.name))
+          xput_u16(mut out, v.arity)
+          xput_repr(mut out, v.repr)
+          xput_effect(mut out, v.effect)
+          true
+        .VarForeign ->
+          if not is_value_exported_by_mod(cmod, vid) then
+            return false
+          out.push_byte(6u8)
+          out.push_byte(1u8) -- exported foreign re-exported by producer module!
+          xput_str(mut out, core.resolve_text(cmod.name))
+          xput_str(mut out, core.resolve_text(v.name))
+          xput_u16(mut out, v.arity)
+          xput_repr(mut out, v.repr)
+          xput_effect(mut out, v.effect)
+          true
+        .VarAdtCtor ->
+          let is_local_ctor = v.module_name == INVALID_CORE_TEXT or v.module_name == cmod.name
+          if is_local_ctor and not is_ctor_exported_by_mod(cmod, v.name) then return false
+          let mname = if is_local_ctor then core.resolve_text(cmod.name) else core.resolve_text(v.module_name)
+          out.push_byte(6u8)
+          out.push_byte(2u8) -- ADT ctor ref
+          xput_str(mut out, mname)
+          xput_str(mut out, core.resolve_text(v.name))
+          xput_u16(mut out, v.arity)
+          xput_repr(mut out, v.repr)
+          true
+        .VarNewtypeCtor ->
+          let is_local_ctor = v.module_name == INVALID_CORE_TEXT or v.module_name == cmod.name
+          if is_local_ctor and not is_ctor_exported_by_mod(cmod, v.name) then return false
+          let mname = if is_local_ctor then core.resolve_text(cmod.name) else core.resolve_text(v.module_name)
+          out.push_byte(6u8)
+          out.push_byte(3u8) -- Newtype ctor ref
+          xput_str(mut out, mname)
+          xput_str(mut out, core.resolve_text(v.name))
+          xput_u16(mut out, 1u16)
+          xput_repr(mut out, v.repr)
+          true
+        _ -> false
+    7u8 -> -- CE_PRIM_OP
+      let desc = core.prim_descs[node.a.to_u64()]
+      out.push_byte(7u8)
+      out.push_byte(prim_op_to_u8(desc.op))
+      out.push_byte(node.flags)
+      xput_effect(mut out, node.effect)
+      xput_repr(mut out, node.repr)
+      xput_u16(mut out, desc.args.len.to_u16())
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        if not encode_core_expr_rec(core, cmod, core.expr_lists[desc.args.start.to_u64() + i], mut locals, mut out, depth + 1u32) then
+          return false
+        i += 1
+      true
+    8u8 -> -- CE_APP
+      out.push_byte(8u8)
+      out.push_byte(node.flags & CEFLAG_PURE_ANNOT)
+      xput_effect(mut out, node.effect)
+      xput_repr(mut out, node.repr)
+      if not encode_core_expr_rec(core, cmod, CoreExprId(node.a), mut locals, mut out, depth + 1u32) then return false
+      encode_core_expr_rec(core, cmod, CoreExprId(node.b), mut locals, mut out, depth + 1u32)
+    9u8 -> -- CE_UNCURRIED_APP
+      out.push_byte(9u8)
+      out.push_byte(node.flags & CEFLAG_PURE_ANNOT)
+      xput_u16(mut out, node.aux)
+      xput_effect(mut out, node.effect)
+      xput_repr(mut out, node.repr)
+      if not encode_core_expr_rec(core, cmod, CoreExprId(node.a), mut locals, mut out, depth + 1u32) then return false
+      xput_u16(mut out, node.c.to_u16())
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        if not encode_core_expr_rec(core, cmod, core.expr_lists[node.b.to_u64() + i], mut locals, mut out, depth + 1u32) then
+          return false
+        i += 1
+      true
+    10u8 -> -- CE_LAM
+      let pv = CoreVarId(node.a)
+      let pinfo = core.vars[pv.raw.to_u64()]
+      if not repr_is_cross_mod_safe(pinfo.repr) then return false
+      out.push_byte(10u8)
+      xput_str(mut out, core.resolve_text(pinfo.name))
+      xput_repr(mut out, pinfo.repr)
+      out.push_byte(node.effect.latent.to_u8())
+      let mark = locals.len()
+      locals.push(pv)
+      let ok = encode_core_expr_rec(core, cmod, CoreExprId(node.b), mut locals, mut out, depth + 1u32)
+      locals.truncate(mark)
+      ok
+    11u8 -> -- CE_UNCURRIED_LAM
+      let plen = node.b.to_u64()
+      out.push_byte(11u8)
+      xput_u16(mut out, node.aux)
+      out.push_byte(node.effect.latent.to_u8())
+      xput_u16(mut out, plen.to_u16())
+      let mark = locals.len()
+      let i : u64 = 0
+      while i < plen
+        let pv = core.var_lists[node.a.to_u64() + i]
+        let pinfo = core.vars[pv.raw.to_u64()]
+        if not repr_is_cross_mod_safe(pinfo.repr) then
+          locals.truncate(mark)
+          return false
+        xput_str(mut out, core.resolve_text(pinfo.name))
+        xput_repr(mut out, pinfo.repr)
+        locals.push(pv)
+        i += 1
+      let ok = encode_core_expr_rec(core, cmod, CoreExprId(node.c), mut locals, mut out, depth + 1u32)
+      locals.truncate(mark)
+      ok
+    12u8 -> -- CE_LET
+      let b = core.binds[node.a.to_u64()]
+      if b.is_lazy then return false
+      let vinfo = core.vars[b.var_id.raw.to_u64()]
+      if not repr_is_cross_mod_safe(vinfo.repr) or not repr_is_cross_mod_safe(b.repr) then return false
+      out.push_byte(12u8)
+      xput_str(mut out, core.resolve_text(vinfo.name))
+      xput_repr(mut out, vinfo.repr)
+      if not encode_core_expr_rec(core, cmod, b.expr, mut locals, mut out, depth + 1u32) then return false
+      let mark = locals.len()
+      locals.push(b.var_id)
+      let ok = encode_core_expr_rec(core, cmod, CoreExprId(node.b), mut locals, mut out, depth + 1u32)
+      locals.truncate(mark)
+      ok
+    16u8 -> -- CE_CASE
+      let desc = core.case_descs[node.a.to_u64()]
+      out.push_byte(16u8)
+      out.push_byte(if desc.is_partial then 1u8 else 0u8)
+      xput_repr(mut out, node.repr)
+      if not encode_core_expr_rec(core, cmod, desc.scrutinee, mut locals, mut out, depth + 1u32) then return false
+      xput_u16(mut out, desc.alts.len.to_u16())
+      let ai : u64 = 0
+      while ai < desc.alts.len.to_u64()
+        let alt = core.alts[desc.alts.start.to_u64() + ai]
+        let mark = locals.len()
+        let pat_ok = case alt.pat of
+          .PatCtor { module_name, type_name, ctor_name, tag, arity, is_newtype, is_product, fields } ->
+            let is_loc = module_name == INVALID_CORE_TEXT or module_name == cmod.name
+            if is_loc and not is_newtype and not is_ctor_exported_by_mod(cmod, ctor_name) then
+              false
+            else
+              let mstr = if is_loc then core.resolve_text(cmod.name) else core.resolve_text(module_name)
+              out.push_byte(0u8)
+              xput_str(mut out, mstr)
+              if type_name != INVALID_CORE_TEXT then xput_str(mut out, core.resolve_text(type_name)) else xput_str(mut out, "")
+              xput_str(mut out, core.resolve_text(ctor_name))
+              xput_u32(mut out, tag)
+              xput_u32(mut out, arity)
+              out.push_byte((if is_newtype then 1u8 else 0u8) | (if is_product then 2u8 else 0u8))
+              xput_u16(mut out, fields.len.to_u16())
+              let all_f_ok = true
+              let fi : u64 = 0
+              while fi < fields.len.to_u64()
+                let fv = core.var_lists[fields.start.to_u64() + fi]
+                let finfo = core.vars[fv.raw.to_u64()]
+                if not repr_is_cross_mod_safe(finfo.repr) then
+                  all_f_ok = false
+                  break
+                xput_str(mut out, core.resolve_text(finfo.name))
+                xput_repr(mut out, finfo.repr)
+                locals.push(fv)
+                fi += 1
+              all_f_ok
+          .PatLitInt(v) ->
+            out.push_byte(1u8)
+            xput_u32(mut out, v.to_u32())
+            true
+          .PatLitNum(fidx) ->
+            if fidx.to_u64() >= core.f64s.len() then false
+            else
+              out.push_byte(2u8)
+              xput_f64(mut out, core.f64s[fidx.to_u64()])
+              true
+          .PatLitChar(cp) ->
+            out.push_byte(3u8)
+            xput_u32(mut out, cp)
+            true
+          .PatLitBool(bv) ->
+            out.push_byte(4u8)
+            out.push_byte(if bv then 1u8 else 0u8)
+            true
+          .PatArray { len, elems } ->
+            out.push_byte(5u8)
+            xput_u32(mut out, len)
+            xput_u16(mut out, elems.len.to_u16())
+            let all_e_ok = true
+            let ei : u64 = 0
+            while ei < elems.len.to_u64()
+              let ev = core.var_lists[elems.start.to_u64() + ei]
+              let einfo = core.vars[ev.raw.to_u64()]
+              if not repr_is_cross_mod_safe(einfo.repr) then
+                all_e_ok = false
+                break
+              xput_str(mut out, core.resolve_text(einfo.name))
+              xput_repr(mut out, einfo.repr)
+              locals.push(ev)
+              ei += 1
+            all_e_ok
+          .PatRecord { fields } ->
+            out.push_byte(6u8)
+            xput_u16(mut out, fields.len.to_u16())
+            let all_r_ok = true
+            let fi : u64 = 0
+            while fi < fields.len.to_u64()
+              let rf = core.record_pat_fields[fields.start.to_u64() + fi]
+              if rf.use_ps then
+                all_r_ok = false
+                break
+              let rinfo = core.vars[rf.var_id.raw.to_u64()]
+              if not repr_is_cross_mod_safe(rinfo.repr) then
+                all_r_ok = false
+                break
+              xput_str(mut out, core.resolve_text(rf.key_text))
+              xput_str(mut out, core.resolve_text(rinfo.name))
+              xput_repr(mut out, rinfo.repr)
+              locals.push(rf.var_id)
+              fi += 1
+            all_r_ok
+          .PatDefault ->
+            out.push_byte(7u8)
+            true
+          _ -> false
+        if not pat_ok then
+          locals.truncate(mark)
+          return false
+        let body_ok = encode_core_expr_rec(core, cmod, alt.branch.body, mut locals, mut out, depth + 1u32)
+        locals.truncate(mark)
+        if not body_ok then return false
+        ai += 1
+      if desc.default_branch != INVALID_CORE_EXPR then
+        out.push_byte(1u8)
+        encode_core_expr_rec(core, cmod, desc.default_branch, mut locals, mut out, depth + 1u32)
+      else
+        out.push_byte(0u8)
+        true
+    17u8 -> -- CE_CTOR_APP
+      let desc = core.ctor_descs[node.a.to_u64()]
+      let is_loc = desc.module_name == INVALID_CORE_TEXT or desc.module_name == cmod.name
+      if is_loc and not desc.is_newtype and not is_ctor_exported_by_mod(cmod, desc.ctor_name) then
+        return false
+      let mstr = if is_loc then core.resolve_text(cmod.name) else core.resolve_text(desc.module_name)
+      out.push_byte(17u8)
+      xput_str(mut out, mstr)
+      if desc.type_name != INVALID_CORE_TEXT then xput_str(mut out, core.resolve_text(desc.type_name)) else xput_str(mut out, "")
+      xput_str(mut out, core.resolve_text(desc.ctor_name))
+      xput_u32(mut out, desc.tag)
+      xput_u32(mut out, desc.arity)
+      out.push_byte((if desc.is_newtype then 1u8 else 0u8) | (if desc.is_product then 2u8 else 0u8))
+      xput_repr(mut out, node.repr)
+      xput_u16(mut out, desc.args.len.to_u16())
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        if not encode_core_expr_rec(core, cmod, core.expr_lists[desc.args.start.to_u64() + i], mut locals, mut out, depth + 1u32) then
+          return false
+        i += 1
+      true
+    18u8 -> -- CE_ARRAY_LIT
+      out.push_byte(18u8)
+      xput_u16(mut out, node.b.to_u16())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        if not encode_core_expr_rec(core, cmod, core.expr_lists[node.a.to_u64() + i], mut locals, mut out, depth + 1u32) then
+          return false
+        i += 1
+      true
+    19u8 -> -- CE_RECORD_LIT
+      out.push_byte(19u8)
+      xput_repr(mut out, node.repr)
+      xput_u16(mut out, node.b.to_u16())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = core.field_lists[node.a.to_u64() + i]
+        if fe.use_ps then return false
+        xput_str(mut out, core.resolve_text(fe.key_text))
+        if not encode_core_expr_rec(core, cmod, fe.value, mut locals, mut out, depth + 1u32) then
+          return false
+        i += 1
+      true
+    20u8 -> -- CE_RECORD_PROJ
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then return false
+      out.push_byte(20u8)
+      xput_str(mut out, core.resolve_text(CoreTextId(node.b)))
+      xput_repr(mut out, node.repr)
+      encode_core_expr_rec(core, cmod, CoreExprId(node.a), mut locals, mut out, depth + 1u32)
+    21u8 -> -- CE_RECORD_UPDATE_CLOSED
+      let desc = core.update_descs[node.a.to_u64()]
+      out.push_byte(21u8)
+      xput_repr(mut out, node.repr)
+      if not encode_core_expr_rec(core, cmod, desc.target, mut locals, mut out, depth + 1u32) then return false
+      xput_u16(mut out, desc.copy_fields.len.to_u16())
+      let ci : u64 = 0
+      while ci < desc.copy_fields.len.to_u64()
+        let lbl = core.label_lists[desc.copy_fields.start.to_u64() + ci]
+        if lbl.use_ps then return false
+        xput_str(mut out, core.resolve_text(lbl.key_text))
+        ci += 1
+      xput_u16(mut out, desc.updates.len.to_u16())
+      let ui : u64 = 0
+      while ui < desc.updates.len.to_u64()
+        let fe = core.field_lists[desc.updates.start.to_u64() + ui]
+        if fe.use_ps then return false
+        xput_str(mut out, core.resolve_text(fe.key_text))
+        if not encode_core_expr_rec(core, cmod, fe.value, mut locals, mut out, depth + 1u32) then return false
+        ui += 1
+      true
+    22u8 -> -- CE_RECORD_UPDATE_OPEN
+      let desc = core.update_descs[node.a.to_u64()]
+      out.push_byte(22u8)
+      xput_repr(mut out, node.repr)
+      if not encode_core_expr_rec(core, cmod, desc.target, mut locals, mut out, depth + 1u32) then return false
+      xput_u16(mut out, desc.updates.len.to_u16())
+      let ui : u64 = 0
+      while ui < desc.updates.len.to_u64()
+        let fe = core.field_lists[desc.updates.start.to_u64() + ui]
+        if fe.use_ps then return false
+        xput_str(mut out, core.resolve_text(fe.key_text))
+        if not encode_core_expr_rec(core, cmod, fe.value, mut locals, mut out, depth + 1u32) then return false
+        ui += 1
+      true
+    23u8 -> -- CE_DICT_LIT
+      let desc = core.dict_descs[node.a.to_u64()]
+      let cm = if desc.class_module == INVALID_CORE_TEXT or desc.class_module == cmod.name then core.resolve_text(cmod.name) else core.resolve_text(desc.class_module)
+      out.push_byte(23u8)
+      xput_str(mut out, cm)
+      xput_str(mut out, core.resolve_text(desc.class_name))
+      xput_u16(mut out, desc.dict_params.len.to_u16())
+      let mark = locals.len()
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        let pv = core.var_lists[desc.dict_params.start.to_u64() + pi]
+        let pinfo = core.vars[pv.raw.to_u64()]
+        xput_str(mut out, core.resolve_text(pinfo.name))
+        locals.push(pv)
+        pi += 1
+      xput_u16(mut out, desc.members.len.to_u16())
+      let mi : u64 = 0
+      while mi < desc.members.len.to_u64()
+        let fe = core.field_lists[desc.members.start.to_u64() + mi]
+        if fe.use_ps then
+          locals.truncate(mark)
+          return false
+        xput_str(mut out, core.resolve_text(fe.key_text))
+        if not encode_core_expr_rec(core, cmod, fe.value, mut locals, mut out, depth + 1u32) then
+          locals.truncate(mark)
+          return false
+        mi += 1
+      locals.truncate(mark)
+      true
+    24u8 -> -- CE_DICT_PROJ
+      out.push_byte(24u8)
+      out.push_byte(if (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8 then 1u8 else 0u8)
+      xput_str(mut out, core.resolve_text(CoreTextId(node.b)))
+      xput_repr(mut out, node.repr)
+      encode_core_expr_rec(core, cmod, CoreExprId(node.a), mut locals, mut out, depth + 1u32)
+    29u8 -> -- CE_FAIL
+      out.push_byte(29u8)
+      xput_str(mut out, core.resolve_text(CoreTextId(node.a)))
+      xput_repr(mut out, node.repr)
+      true
+    _ -> false
+
+def try_encode_core_expr(core : CoreArena, cmod : CoreModule, eid : CoreExprId) -> Option Bytes =
+  let buf = Bytes.with_capacity(64)
+  let locals : Vec CoreVarId = Vec.new()
+  if encode_core_expr_rec(core, cmod, eid, mut locals, mut buf, 0u32) then
+    .Some(move buf)
+  else
+    .None
+
+def is_identity_newtype_wrapper(core : CoreArena, eid : CoreExprId) -> bool =
+  let node = core.exprs[eid.raw.to_u64()]
+  if node.tag == CE_LAM then
+    let pv = CoreVarId(node.a)
+    let bnode = core.exprs[node.b.to_u64()]
+    return bnode.tag == CE_VAR and CoreVarId(bnode.a) == pv
+  false
+
+--- Encode a finalized exported `OptFactSummary` into compact cross-module payload bytes
+--- (`"XOPT"` v1) for `bpurs_cache.OptBindingFact.unfolding_bytes`.
+---
+--- Returns empty `Bytes` if the binding is not exported OR has NO exported worker,
+--- NO serializable unfolding, and NO serializable dictionary fields (preserving clean
+--- `Absent` negative-dep tracking!).
+pub def encode_cross_module_opt_fact(
+  core : CoreArena,
+  cmod : CoreModule,
+  fact : OptFactSummary
+) -> Bytes =
+  if not fact.is_exported then return Bytes.new()
+
+  let has_worker = fact.worker_name != INVALID_CORE_TEXT and fact.worker_arity >= 2u16
+
+  -- 1. Try serializing compact CoreExpr unfolding (when eligible & within cost cap)
+  let cost_cap = if fact.directive == .Always or fact.directive == .Export then MAX_XOPT_ALWAYS_COST else MAX_XOPT_UNFOLD_COST
+  let unfolding_buf : Option Bytes = .None
+  let is_nt_wrap = false
+  case fact.unfolding_candidate of
+    .Some(ue) ->
+      is_nt_wrap = is_identity_newtype_wrapper(core, ue)
+      if fact.directive != .Never and fact.inline_cost <= cost_cap then
+        unfolding_buf = try_encode_core_expr(core, cmod, ue)
+    .None -> ()
+
+  -- 2. For concrete `CE_DICT_LIT` bindings, also serialize individual member expressions
+  --    so cross-module dictionary devirtualization works even when one sibling member
+  --    references an unexported foreign (e.g. `semiringInt.zero`, `semiringInt.one`, `ordInt.Eq0`)!
+  let dict_field_names : Vec str = Vec.new()
+  let dict_field_blobs : Vec Bytes = Vec.new()
+  let is_concrete_dict = false
+  case fact.unfolding_candidate of
+    .Some(ue) ->
+      let unode = core.exprs[ue.raw.to_u64()]
+      if unode.tag == CE_DICT_LIT then
+        let desc = core.dict_descs[unode.a.to_u64()]
+        if desc.dict_params.is_empty() then
+          is_concrete_dict = true
+          let ms = desc.members.start.to_u64()
+          let mlen = desc.members.len.to_u64()
+          let mi : u64 = 0
+          while mi < mlen
+            let fe = core.field_lists[ms + mi]
+            if not fe.use_ps then
+              let fcost = compute_expr_cost(core, fe.value, MAX_XOPT_DICT_FIELD_COST + 1u16)
+              if fcost <= MAX_XOPT_DICT_FIELD_COST then
+                case try_encode_core_expr(core, cmod, fe.value) of
+                  .Some(fbytes) ->
+                    dict_field_names.push(core.resolve_text(fe.key_text).to_owned())
+                    dict_field_blobs.push(move fbytes)
+                  .None -> ()
+            mi += 1
+    .None -> ()
+
+  let has_unfolding = unfolding_buf is .Some(_)
+  let has_dict_fields = not dict_field_names.is_empty()
+  if not has_worker and not has_unfolding and not has_dict_fields then
+    return Bytes.new()
+
+  let out = Bytes.with_capacity(96)
+  out.push_byte(XOPT_MAGIC_0)
+  out.push_byte(XOPT_MAGIC_1)
+  out.push_byte(XOPT_MAGIC_2)
+  out.push_byte(XOPT_MAGIC_3)
+  out.push_byte(XOPT_VERSION)
+
+  -- Worker ABI
+  if has_worker then
+    out.push_byte(1u8)
+    xput_str(mut out, core.resolve_text(fact.worker_name))
+    xput_u16(mut out, fact.worker_arity)
+  else
+    out.push_byte(0u8)
+
+  -- Effect, Repr, Directive, Normalized Cost
+  xput_effect(mut out, fact.effect)
+  xput_repr(mut out, fact.repr)
+  out.push_byte(fact.directive.to_tag())
+  case fact.directive of
+    .Arity(n) -> xput_u16(mut out, n)
+    _         -> xput_u16(mut out, 0u16)
+  -- Normalize cost to 0 when `not has_unfolding` so body-only edits to non-inlineable
+  -- workerized functions keep identical `fact_hash` (preserving early cutoff!).
+  xput_u16(mut out, if has_unfolding then fact.inline_cost else 0u16)
+
+  -- Flags byte
+  let xflags : u8 = (if fact.is_dict or is_concrete_dict then XFLAG_IS_DICT else 0u8)
+    | (if is_nt_wrap then XFLAG_IS_NEWTYPE_WRAP else 0u8)
+    | (if has_unfolding then XFLAG_HAS_UNFOLDING else 0u8)
+  out.push_byte(xflags)
+
+  -- Optional unfolding expression bytes
+  case unfolding_buf of
+    .Some(ub) ->
+      let uv = ub.view_of()
+      xput_u32(mut out, uv.len.to_u32())
+      out.push_bytes(uv)
+    .None -> ()
+
+  -- Dictionary member unfoldings
+  xput_u16(mut out, dict_field_names.len().to_u16())
+  let di : u64 = 0
+  while di < dict_field_names.len()
+    xput_str(mut out, dict_field_names[di])
+    let dv = dict_field_blobs[di].view_of()
+    xput_u32(mut out, dv.len.to_u32())
+    out.push_bytes(dv)
+    di += 1
+
+  out
+
+-- ============================================================================
+-- 5. Cross-Module Payload & `CoreExpr` Deserializer (Consumer Side)
+-- ============================================================================
+
+--- Decode a compact `"XOPT"` payload from `bpurs_cache.OptBindingFact.unfolding_bytes`
+--- into an `ImportedOptFact`. Returns `.None` on empty, legacy, or malformed bytes.
+pub def decode_imported_opt_fact(
+  module_name, symbol_name : view str,
+  arity_hint : u16,
+  fact_hash : [u8; 32],
+  bytes : [u8]
+) -> Option ImportedOptFact =
+  if bytes.len < 6 then return .None
+  if bytes[0] != XOPT_MAGIC_0 or bytes[1] != XOPT_MAGIC_1 or bytes[2] != XOPT_MAGIC_2 or bytes[3] != XOPT_MAGIC_3 then
+    return .None
+  if bytes[4] != XOPT_VERSION then return .None
+  let r = XReader { pos = 5 }
+
+  let wtag = case xread_u8(bytes, mut r) of
+    .Some(v) -> v
+    .None    -> return .None
+  let worker_abi : WorkerAbi = if wtag == 1u8 then
+    let wname = case xread_str(bytes, mut r) of
+      .Some(s) -> move s
+      .None    -> return .None
+    let war = case xread_u16(bytes, mut r) of
+      .Some(a) -> a
+      .None    -> return .None
+    .WorkerUncurried { worker_name = move wname, arity = war }
+  else
+    .WorkerNone
+
+  let effect = case xread_effect(bytes, mut r) of
+    .Some(e) -> e
+    .None    -> return .None
+  let repr = case xread_repr(bytes, mut r) of
+    .Some(rp) -> rp
+    .None     -> return .None
+  let dtag = case xread_u8(bytes, mut r) of
+    .Some(v) -> v
+    .None    -> return .None
+  let dar = case xread_u16(bytes, mut r) of
+    .Some(v) -> v
+    .None    -> return .None
+  let directive = directive_from_tag_arity(dtag, dar)
+  let inline_cost = case xread_u16(bytes, mut r) of
+    .Some(v) -> v
+    .None    -> return .None
+  let xflags = case xread_u8(bytes, mut r) of
+    .Some(v) -> v
+    .None    -> return .None
+
+  let is_dict = (xflags & XFLAG_IS_DICT) != 0u8
+  let is_newtype_wrap = (xflags & XFLAG_IS_NEWTYPE_WRAP) != 0u8
+  let has_unfolding = (xflags & XFLAG_HAS_UNFOLDING) != 0u8
+
+  let unfolding_bytes : Vec u8 = Vec.new()
+  if has_unfolding then
+    let ulen = case xread_u32(bytes, mut r) of
+      .Some(n) -> n.to_u64()
+      .None    -> return .None
+    if r.pos + ulen > bytes.len then return .None
+    let ui : u64 = 0
+    while ui < ulen
+      unfolding_bytes.push(bytes[r.pos + ui])
+      ui += 1
+    r.pos += ulen
+
+  let df_count = case xread_u16(bytes, mut r) of
+    .Some(n) -> n.to_u64()
+    .None    -> return .None
+  let dict_fields : Vec ImportedDictField = Vec.with_capacity(df_count)
+  let di : u64 = 0
+  while di < df_count
+    let fname = case xread_str(bytes, mut r) of
+      .Some(s) -> move s
+      .None    -> return .None
+    let flen = case xread_u32(bytes, mut r) of
+      .Some(n) -> n.to_u64()
+      .None    -> return .None
+    if r.pos + flen > bytes.len then return .None
+    let fbytes : Vec u8 = Vec.with_capacity(flen)
+    let fi : u64 = 0
+    while fi < flen
+      fbytes.push(bytes[r.pos + fi])
+      fi += 1
+    r.pos += flen
+    dict_fields.push(ImportedDictField { field_name = move fname, value_expr_bytes = move fbytes })
+    di += 1
+
+  let eff_arity = case worker_abi of
+    .WorkerUncurried { arity, .. } -> arity
+    .WorkerNone -> arity_hint
+
+  .Some(ImportedOptFact {
+    module_name = module_name.to_owned(),
+    symbol_name = symbol_name.to_owned(),
+    fact_hash,
+    arity = eff_arity,
+    worker_abi = move worker_abi,
+    effect,
+    repr,
+    directive,
+    inline_cost,
+    is_dict,
+    is_newtype_wrap,
+    unfolding_bytes = move unfolding_bytes,
+    dict_fields = move dict_fields
+  })
+
+--- Materialize a serialized cross-module `CoreExpr` unfolding directly into `arena` / `m`,
+--- allocating fresh unique SSA `CoreVarId`s for every internal binder and adding any
+--- referenced external modules to `m.imports`!
+pub def materialize_unfolding_expr(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  bytes : [u8],
+  span : Span
+) -> Option CoreExprId
+  fails InternalError =
+  if bytes.len == 0 then return .None
+  let r = XReader { pos = 0 }
+  let locals : Vec CoreVarId = Vec.new()
+  let res = decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, 0u32)?
+  case res of
+    .Some(eid) ->
+      if r.pos == bytes.len then .Some(eid) else .None
+    .None -> .None
+
+def decode_core_expr_rec(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  bytes : [u8],
+  mut r : XReader,
+  mut locals : Vec CoreVarId,
+  span : Span,
+  depth : u32
+) -> Option CoreExprId
+  fails InternalError =
+  if depth > MAX_XOPT_EXPR_DEPTH then return .None
+  let tag = case xread_u8(bytes, mut r) of
+    .Some(t) -> t
+    .None    -> return .None
+
+  case tag of
+    0u8 -> -- CE_LIT_INT
+      let v = case xread_u32(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      .Some(arena.expr_int(v.to_i32(), PUBLIC_REGION, span)?)
+    1u8 -> -- CE_LIT_NUM
+      let v = case xread_f64(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      .Some(arena.expr_num(v, PUBLIC_REGION, span)?)
+    2u8 -> -- CE_LIT_CHAR
+      let v = case xread_u32(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      .Some(arena.expr_char(v, PUBLIC_REGION, span)?)
+    4u8 -> -- CE_LIT_BOOL
+      let v = case xread_u8(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      .Some(arena.expr_bool(v != 0u8, PUBLIC_REGION, span)?)
+    5u8 -> -- CE_LIT_UNIT
+      .Some(arena.expr_unit(PUBLIC_REGION, span)?)
+    6u8 -> -- CE_VAR
+      let vkind = case xread_u8(bytes, mut r) of
+        .Some(k) -> k
+        .None    -> return .None
+      if vkind == 0u8 then
+        let slot = case xread_u32(bytes, mut r) of
+          .Some(s) -> s.to_u64()
+          .None    -> return .None
+        let _repr = case xread_repr(bytes, mut r) of
+          .Some(rp) -> rp
+          .None     -> return .None
+        if slot >= locals.len() then return .None
+        return .Some(arena.expr_var(locals[slot], span)?)
+      let mname = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let sname = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let ar = case xread_u16(bytes, mut r) of
+        .Some(a) -> a
+        .None    -> return .None
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let eff = if vkind == 1u8 then
+        case xread_effect(bytes, mut r) of
+          .Some(e) -> e
+          .None    -> return .None
+      else EffectSummary.pure()
+      let mtid = arena.intern_text(mname)?
+      let stid = arena.intern_text(sname)?
+      ensure_core_module_import(mut m, arena, mtid)
+      let ck : CoreVarKind = if vkind == 2u8 then .VarAdtCtor
+      else if vkind == 3u8 then .VarNewtypeCtor
+      else .VarImported
+      let vid = arena.alloc_var(stid, ck, mtid, rp, PUBLIC_REGION, eff, ar, CoreVarFlags.default(), span)?
+      .Some(arena.expr_var(vid, span)?)
+    7u8 -> -- CE_PRIM_OP
+      let op_b = case xread_u8(bytes, mut r) of
+        .Some(b) -> b
+        .None    -> return .None
+      let op = case prim_op_from_u8(op_b) of
+        .Some(o) -> o
+        .None    -> return .None
+      let flags = case xread_u8(bytes, mut r) of
+        .Some(f) -> f
+        .None    -> return .None
+      let eff = case xread_effect(bytes, mut r) of
+        .Some(e) -> e
+        .None    -> return .None
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let argc = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let args : Vec CoreExprId = Vec.with_capacity(argc)
+      let i : u64 = 0
+      while i < argc
+        case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+          .Some(ae) -> args.push(ae)
+          .None     -> return .None
+        i += 1
+      let eid = arena.expr_prim_op(op, args.view_of(), eff, rp, PUBLIC_REGION, span)?
+      if (flags & CEFLAG_NO_INT32_OR_ZERO) != 0u8 then
+        arena.exprs[eid.raw.to_u64()].flags = arena.exprs[eid.raw.to_u64()].flags | CEFLAG_NO_INT32_OR_ZERO
+      .Some(eid)
+    8u8 -> -- CE_APP
+      let fl = case xread_u8(bytes, mut r) of
+        .Some(f) -> f
+        .None    -> return .None
+      let eff = case xread_effect(bytes, mut r) of
+        .Some(e) -> e
+        .None    -> return .None
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let fn_e = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+        .Some(e) -> e
+        .None    -> return .None
+      let arg_e = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+        .Some(e) -> e
+        .None    -> return .None
+      .Some(arena.expr_app(fn_e, arg_e, eff, rp, PUBLIC_REGION, (fl & CEFLAG_PURE_ANNOT) != 0u8, span)?)
+    9u8 -> -- CE_UNCURRIED_APP
+      let fl = case xread_u8(bytes, mut r) of
+        .Some(f) -> f
+        .None    -> return .None
+      let ar = case xread_u16(bytes, mut r) of
+        .Some(a) -> a
+        .None    -> return .None
+      let eff = case xread_effect(bytes, mut r) of
+        .Some(e) -> e
+        .None    -> return .None
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let fn_e = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+        .Some(e) -> e
+        .None    -> return .None
+      let argc = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let args : Vec CoreExprId = Vec.with_capacity(argc)
+      let i : u64 = 0
+      while i < argc
+        case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+          .Some(ae) -> args.push(ae)
+          .None     -> return .None
+        i += 1
+      .Some(arena.expr_uncurried_app(fn_e, args.view_of(), ar, eff, rp, PUBLIC_REGION, (fl & CEFLAG_PURE_ANNOT) != 0u8, span)?)
+    10u8 -> -- CE_LAM
+      let pname = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let prepr = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let lat_b = case xread_u8(bytes, mut r) of
+        .Some(b) -> b
+        .None    -> return .None
+      let pv = arena.alloc_param_var(pname, prepr, PUBLIC_REGION, span)?
+      let mark = locals.len()
+      locals.push(pv)
+      let body_opt = decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)?
+      locals.truncate(mark)
+      case body_opt of
+        .Some(body) -> .Some(arena.expr_lam(pv, body, latent_effect_from_u8(lat_b), PUBLIC_REGION, span)?)
+        .None       -> .None
+    11u8 -> -- CE_UNCURRIED_LAM
+      let ar = case xread_u16(bytes, mut r) of
+        .Some(a) -> a
+        .None    -> return .None
+      let lat_b = case xread_u8(bytes, mut r) of
+        .Some(b) -> b
+        .None    -> return .None
+      let plen = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let mark = locals.len()
+      let params : Vec CoreVarId = Vec.with_capacity(plen)
+      let i : u64 = 0
+      while i < plen
+        let pname = case xread_str(bytes, mut r) of
+          .Some(s) -> move s
+          .None ->
+            locals.truncate(mark)
+            return .None
+        let prepr = case xread_repr(bytes, mut r) of
+          .Some(x) -> x
+          .None ->
+            locals.truncate(mark)
+            return .None
+        let pv = arena.alloc_param_var(pname, prepr, PUBLIC_REGION, span)?
+        params.push(pv)
+        locals.push(pv)
+        i += 1
+      let body_opt = decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)?
+      locals.truncate(mark)
+      case body_opt of
+        .Some(body) -> .Some(arena.expr_uncurried_lam(params.view_of(), body, ar, latent_effect_from_u8(lat_b), PUBLIC_REGION, span)?)
+        .None       -> .None
+    12u8 -> -- CE_LET
+      let vname = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let vrepr = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let rhs = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+        .Some(e) -> e
+        .None    -> return .None
+      let rnode = arena.exprs[rhs.raw.to_u64()]
+      let _ = vrepr
+      let vid = arena.alloc_local_var(vname, rnode.repr, PUBLIC_REGION, span)?
+      let mark = locals.len()
+      locals.push(vid)
+      let body_opt = decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)?
+      locals.truncate(mark)
+      case body_opt of
+        .Some(body) ->
+          .Some(arena.expr_let(CoreBind {
+            var_id = vid,
+            expr = rhs,
+            effect = rnode.effect,
+            repr = rnode.repr,
+            region = PUBLIC_REGION,
+            directive = .Default,
+            is_dict = false,
+            is_ctor = false,
+            is_exported = false,
+            is_lazy = false,
+            span
+          }, body, span)?)
+        .None -> .None
+    16u8 -> -- CE_CASE
+      let is_part_b = case xread_u8(bytes, mut r) of
+        .Some(b) -> b
+        .None    -> return .None
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let scrut = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+        .Some(e) -> e
+        .None    -> return .None
+      let acount = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let alts : Vec CoreAlt = Vec.with_capacity(acount)
+      let ai : u64 = 0
+      while ai < acount
+        let ptag = case xread_u8(bytes, mut r) of
+          .Some(t) -> t
+          .None    -> return .None
+        let mark = locals.len()
+        let pat : CoreAltPat = case ptag of
+          0u8 -> -- PatCtor
+            let mstr = case xread_str(bytes, mut r) of
+              .Some(s) -> move s
+              .None    -> return .None
+            let tstr = case xread_str(bytes, mut r) of
+              .Some(s) -> move s
+              .None    -> return .None
+            let cstr = case xread_str(bytes, mut r) of
+              .Some(s) -> move s
+              .None    -> return .None
+            let ctag = case xread_u32(bytes, mut r) of
+              .Some(v) -> v
+              .None    -> return .None
+            let car = case xread_u32(bytes, mut r) of
+              .Some(v) -> v
+              .None    -> return .None
+            let cfl = case xread_u8(bytes, mut r) of
+              .Some(v) -> v
+              .None    -> return .None
+            let flen = case xread_u16(bytes, mut r) of
+              .Some(n) -> n.to_u64()
+              .None    -> return .None
+            let fvars : Vec CoreVarId = Vec.with_capacity(flen)
+            let fi : u64 = 0
+            while fi < flen
+              let fnm = case xread_str(bytes, mut r) of
+                .Some(s) -> move s
+                .None ->
+                  locals.truncate(mark)
+                  return .None
+              let frp = case xread_repr(bytes, mut r) of
+                .Some(x) -> x
+                .None ->
+                  locals.truncate(mark)
+                  return .None
+              let fv = arena.alloc_local_var(fnm, frp, PUBLIC_REGION, span)?
+              fvars.push(fv)
+              locals.push(fv)
+              fi += 1
+            let mtid = arena.intern_text(mstr)?
+            let ttid = if tstr.is_empty() then INVALID_CORE_TEXT else arena.intern_text(tstr)?
+            let ctid = arena.intern_text(cstr)?
+            ensure_core_module_import(mut m, arena, mtid)
+            let fr = arena.push_var_list(fvars.view_of())?
+            .PatCtor {
+              module_name = mtid,
+              type_name = ttid,
+              ctor_name = ctid,
+              tag = ctag,
+              arity = car,
+              is_newtype = (cfl & 1u8) != 0u8,
+              is_product = (cfl & 2u8) != 0u8,
+              fields = fr
+            }
+          1u8 ->
+            let v = case xread_u32(bytes, mut r) of
+              .Some(x) -> x
+              .None    -> return .None
+            .PatLitInt(v.to_i32())
+          2u8 ->
+            let v = case xread_f64(bytes, mut r) of
+              .Some(x) -> x
+              .None    -> return .None
+            let fidx = arena.f64s.len().to_u32()
+            arena.f64s.push(v)
+            .PatLitNum(fidx)
+          3u8 ->
+            let v = case xread_u32(bytes, mut r) of
+              .Some(x) -> x
+              .None    -> return .None
+            .PatLitChar(v)
+          4u8 ->
+            let v = case xread_u8(bytes, mut r) of
+              .Some(x) -> x
+              .None    -> return .None
+            .PatLitBool(v != 0u8)
+          5u8 ->
+            let alen = case xread_u32(bytes, mut r) of
+              .Some(v) -> v
+              .None    -> return .None
+            let elen = case xread_u16(bytes, mut r) of
+              .Some(n) -> n.to_u64()
+              .None    -> return .None
+            let evars : Vec CoreVarId = Vec.with_capacity(elen)
+            let ei : u64 = 0
+            while ei < elen
+              let enm = case xread_str(bytes, mut r) of
+                .Some(s) -> move s
+                .None ->
+                  locals.truncate(mark)
+                  return .None
+              let erp = case xread_repr(bytes, mut r) of
+                .Some(x) -> x
+                .None ->
+                  locals.truncate(mark)
+                  return .None
+              let ev = arena.alloc_local_var(enm, erp, PUBLIC_REGION, span)?
+              evars.push(ev)
+              locals.push(ev)
+              ei += 1
+            .PatArray { len = alen, elems = arena.push_var_list(evars.view_of())? }
+          6u8 ->
+            let flen = case xread_u16(bytes, mut r) of
+              .Some(n) -> n.to_u64()
+              .None    -> return .None
+            let rfs : Vec CoreRecordPatField = Vec.with_capacity(flen)
+            let fi : u64 = 0
+            while fi < flen
+              let kstr = case xread_str(bytes, mut r) of
+                .Some(s) -> move s
+                .None ->
+                  locals.truncate(mark)
+                  return .None
+              let vnm = case xread_str(bytes, mut r) of
+                .Some(s) -> move s
+                .None ->
+                  locals.truncate(mark)
+                  return .None
+              let vrp = case xread_repr(bytes, mut r) of
+                .Some(x) -> x
+                .None ->
+                  locals.truncate(mark)
+                  return .None
+              let fv = arena.alloc_local_var(vnm, vrp, PUBLIC_REGION, span)?
+              rfs.push(CoreRecordPatField { key_text = arena.intern_text(kstr)?, key_ps = PsStrId(0u32), var_id = fv, use_ps = false })
+              locals.push(fv)
+              fi += 1
+            .PatRecord { fields = arena.push_record_pat_fields(rfs.view_of())? }
+          7u8 -> .PatDefault
+          _   -> return .None
+        let b_opt = decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)?
+        locals.truncate(mark)
+        let body = case b_opt of
+          .Some(e) -> e
+          .None    -> return .None
+        let bn = arena.exprs[body.raw.to_u64()]
+        alts.push(CoreAlt {
+          pat,
+          branch = CoreBranch { body, repr = bn.repr, effect = bn.effect, span }
+        })
+        ai += 1
+      let has_def = case xread_u8(bytes, mut r) of
+        .Some(b) -> b
+        .None    -> return .None
+      let def_b = if has_def != 0u8 then
+        case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+          .Some(e) -> e
+          .None    -> return .None
+      else INVALID_CORE_EXPR
+      .Some(arena.expr_case(scrut, alts.view_of(), def_b, is_part_b != 0u8, rp, PUBLIC_REGION, span)?)
+    17u8 -> -- CE_CTOR_APP
+      let mstr = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let tstr = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let cstr = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let ctag = case xread_u32(bytes, mut r) of
+        .Some(v) -> v
+        .None    -> return .None
+      let car = case xread_u32(bytes, mut r) of
+        .Some(v) -> v
+        .None    -> return .None
+      let cfl = case xread_u8(bytes, mut r) of
+        .Some(v) -> v
+        .None    -> return .None
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let argc = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let args : Vec CoreExprId = Vec.with_capacity(argc)
+      let i : u64 = 0
+      while i < argc
+        case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+          .Some(ae) -> args.push(ae)
+          .None     -> return .None
+        i += 1
+      let mtid = arena.intern_text(mstr)?
+      let ttid = if tstr.is_empty() then INVALID_CORE_TEXT else arena.intern_text(tstr)?
+      let ctid = arena.intern_text(cstr)?
+      ensure_core_module_import(mut m, arena, mtid)
+      let shape : CoreCtorShape = if (cfl & 1u8) != 0u8 then .CoreCtorNewtype
+      else if (cfl & 2u8) != 0u8 then .CoreCtorProduct
+      else .CoreCtorSum
+      .Some(arena.expr_ctor_app(mtid, ttid, ctid, ctag, car, shape, args.view_of(), rp, PUBLIC_REGION, span)?)
+    18u8 -> -- CE_ARRAY_LIT
+      let elen = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let elems : Vec CoreExprId = Vec.with_capacity(elen)
+      let i : u64 = 0
+      while i < elen
+        case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+          .Some(ee) -> elems.push(ee)
+          .None     -> return .None
+        i += 1
+      .Some(arena.expr_array_lit(elems.view_of(), PUBLIC_REGION, span)?)
+    19u8 -> -- CE_RECORD_LIT
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let flen = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(flen)
+      let i : u64 = 0
+      while i < flen
+        let kstr = case xread_str(bytes, mut r) of
+          .Some(s) -> move s
+          .None    -> return .None
+        let ve = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+          .Some(e) -> e
+          .None    -> return .None
+        fields.push(CoreFieldEntry { key_text = arena.intern_text(kstr)?, key_ps = PsStrId(0u32), value = ve, use_ps = false })
+        i += 1
+      .Some(arena.expr_record_lit(fields.view_of(), rp, PUBLIC_REGION, span)?)
+    20u8 -> -- CE_RECORD_PROJ
+      let kstr = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let tgt = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+        .Some(e) -> e
+        .None    -> return .None
+      .Some(arena.expr_record_proj_utf8(tgt, arena.intern_text(kstr)?, rp, PUBLIC_REGION, span)?)
+    21u8 -> -- CE_RECORD_UPDATE_CLOSED
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let tgt = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+        .Some(e) -> e
+        .None    -> return .None
+      let clen = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let copies : Vec CoreLabel = Vec.with_capacity(clen)
+      let ci : u64 = 0
+      while ci < clen
+        let kstr = case xread_str(bytes, mut r) of
+          .Some(s) -> move s
+          .None    -> return .None
+        copies.push(CoreLabel { key_text = arena.intern_text(kstr)?, key_ps = PsStrId(0u32), use_ps = false })
+        ci += 1
+      let ulen = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(ulen)
+      let ui : u64 = 0
+      while ui < ulen
+        let kstr = case xread_str(bytes, mut r) of
+          .Some(s) -> move s
+          .None    -> return .None
+        let ve = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+          .Some(e) -> e
+          .None    -> return .None
+        updates.push(CoreFieldEntry { key_text = arena.intern_text(kstr)?, key_ps = PsStrId(0u32), value = ve, use_ps = false })
+        ui += 1
+      .Some(arena.expr_record_update_closed(tgt, copies.view_of(), updates.view_of(), rp, PUBLIC_REGION, span)?)
+    22u8 -> -- CE_RECORD_UPDATE_OPEN
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let tgt = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+        .Some(e) -> e
+        .None    -> return .None
+      let ulen = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(ulen)
+      let ui : u64 = 0
+      while ui < ulen
+        let kstr = case xread_str(bytes, mut r) of
+          .Some(s) -> move s
+          .None    -> return .None
+        let ve = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+          .Some(e) -> e
+          .None    -> return .None
+        updates.push(CoreFieldEntry { key_text = arena.intern_text(kstr)?, key_ps = PsStrId(0u32), value = ve, use_ps = false })
+        ui += 1
+      .Some(arena.expr_record_update_open(tgt, updates.view_of(), rp, PUBLIC_REGION, span)?)
+    23u8 -> -- CE_DICT_LIT
+      let cm = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let cn = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let plen = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None    -> return .None
+      let mark = locals.len()
+      let params : Vec CoreVarId = Vec.with_capacity(plen)
+      let pi : u64 = 0
+      while pi < plen
+        let pnm = case xread_str(bytes, mut r) of
+          .Some(s) -> move s
+          .None ->
+            locals.truncate(mark)
+            return .None
+        let pv = arena.alloc_param_var(pnm, .Canonical, PUBLIC_REGION, span)?
+        params.push(pv)
+        locals.push(pv)
+        pi += 1
+      let mlen = case xread_u16(bytes, mut r) of
+        .Some(n) -> n.to_u64()
+        .None ->
+          locals.truncate(mark)
+          return .None
+      let members : Vec CoreFieldEntry = Vec.with_capacity(mlen)
+      let mi : u64 = 0
+      while mi < mlen
+        let kstr = case xread_str(bytes, mut r) of
+          .Some(s) -> move s
+          .None ->
+            locals.truncate(mark)
+            return .None
+        let ve = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+          .Some(e) -> e
+          .None ->
+            locals.truncate(mark)
+            return .None
+        members.push(CoreFieldEntry { key_text = arena.intern_text(kstr)?, key_ps = PsStrId(0u32), value = ve, use_ps = false })
+        mi += 1
+      locals.truncate(mark)
+      .Some(arena.expr_dict_lit(arena.intern_text(cm)?, arena.intern_text(cn)?, params.view_of(), members.view_of(), PUBLIC_REGION, span)?)
+    24u8 -> -- CE_DICT_PROJ
+      let is_sup_b = case xread_u8(bytes, mut r) of
+        .Some(b) -> b
+        .None    -> return .None
+      let mstr = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      let de = case decode_core_expr_rec(mut arena, mut m, bytes, mut r, mut locals, span, depth + 1u32)? of
+        .Some(e) -> e
+        .None    -> return .None
+      .Some(arena.expr_dict_proj(de, arena.intern_text(mstr)?, is_sup_b != 0u8, rp, PUBLIC_REGION, span)?)
+    29u8 -> -- CE_FAIL
+      let msg = case xread_str(bytes, mut r) of
+        .Some(s) -> move s
+        .None    -> return .None
+      let rp = case xread_repr(bytes, mut r) of
+        .Some(x) -> x
+        .None    -> return .None
+      .Some(arena.expr_pattern_failure(arena.intern_text(msg)?, rp, PUBLIC_REGION, span)?)
+    _ -> .None

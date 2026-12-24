@@ -13,16 +13,17 @@
 ---    arguments in `f(a)(g())` are NEVER reordered or miscompiled!
 module bpurs_opt
 
-import bpurs_base (InternalError)
+import bpurs_base (Span, InternalError)
 
 import bpurs_core (
   CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
   CoreBind, CoreBindGroup, CoreFieldEntry, CoreAlt, CoreBranch, CoreVarFlags,
+  CoreWorkerExport, DepOptFacts,
   EffectSummary, ReprKind, RegionId,
-  PUBLIC_REGION, INVALID_CORE_EXPR, INVALID_CORE_TEXT,
+  PUBLIC_REGION, INVALID_CORE_EXPR, INVALID_CORE_VAR, INVALID_CORE_TEXT,
   CE_VAR, CE_APP, CE_MATERIALIZE,
   CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY,
-  can_uncurry_app
+  can_uncurry_app, query_dep_opt_fact, ensure_core_module_import
 )
 
 -- ============================================================================
@@ -30,15 +31,17 @@ import bpurs_core (
 -- ============================================================================
 
 pub record UncurryStats
-  pub workers_created       : u32 = 0u32
-  pub calls_uncurried       : u32 = 0u32
-  pub calls_rejected_effect : u32 = 0u32
+  pub workers_created           : u32 = 0u32
+  pub calls_uncurried           : u32 = 0u32
+  pub cross_mod_calls_uncurried : u32 = 0u32
+  pub calls_rejected_effect     : u32 = 0u32
   deriving Copy, Eq
 
 record WorkerEntry
-  orig_var   : CoreVarId
-  worker_var : CoreVarId
-  arity      : u16
+  orig_var     : CoreVarId
+  worker_var   : CoreVarId
+  arity        : u16
+  is_cross_mod : bool = false
   deriving Copy, Eq
 
 def lookup_worker(workers : Vec WorkerEntry, vid : CoreVarId) -> Option WorkerEntry =
@@ -48,16 +51,79 @@ def lookup_worker(workers : Vec WorkerEntry, vid : CoreVarId) -> Option WorkerEn
     i += 1
   .None
 
+def lookup_or_resolve_worker(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  mut workers : Vec WorkerEntry,
+  dep_facts : DepOptFacts,
+  vid : CoreVarId,
+  sp : Span
+) -> Option WorkerEntry
+  fails InternalError =
+  case lookup_worker(workers, vid) of
+    .Some(w) -> return .Some(w)
+    .None    -> ()
+  let v = arena.vars[vid.raw.to_u64()]
+  if v.kind == .VarImported and v.module_name != INVALID_CORE_TEXT and v.module_name != m.name then
+    let dmod = arena.resolve_text(v.module_name).to_owned()
+    let dsym = arena.resolve_text(v.name).to_owned()
+    case query_dep_opt_fact(dep_facts, dmod, dsym, mut m.opt_dep_reads) of
+      .Some(fidx) ->
+        let fact = dep_facts.facts[fidx]
+        case fact.worker_abi of
+          .WorkerUncurried { worker_name, arity } ->
+            if arity >= 2u16 then
+              let wtid = arena.intern_text(worker_name)?
+              ensure_core_module_import(mut m, arena, v.module_name)
+              let wvid = arena.alloc_var(
+                wtid,
+                .VarImported,
+                v.module_name,
+                .UncurriedFn { arity },
+                PUBLIC_REGION,
+                fact.effect,
+                arity,
+                CoreVarFlags.default(),
+                sp
+              )?
+              let entry = WorkerEntry { orig_var = vid, worker_var = wvid, arity, is_cross_mod = true }
+              workers.push(entry)
+              return .Some(entry)
+          .WorkerNone -> ()
+      .None -> ()
+  .None
+
+--- Match `Data.Function.Uncurried.runFn1`..`runFn10` returning arity `1..10`.
+def match_run_fn_arity(arena : CoreArena, vid : CoreVarId) -> Option u16 =
+  let v = arena.vars[vid.raw.to_u64()]
+  if v.kind != .VarImported or v.module_name == INVALID_CORE_TEXT then return .None
+  if arena.resolve_text(v.module_name) != "Data.Function.Uncurried" then return .None
+  let name = arena.resolve_text(v.name)
+  if name == "runFn2" then return .Some(2u16)
+  if name == "runFn3" then return .Some(3u16)
+  if name == "runFn4" then return .Some(4u16)
+  if name == "runFn5" then return .Some(5u16)
+  if name == "runFn6" then return .Some(6u16)
+  if name == "runFn7" then return .Some(7u16)
+  if name == "runFn8" then return .Some(8u16)
+  if name == "runFn9" then return .Some(9u16)
+  if name == "runFn10" then return .Some(10u16)
+  if name == "runFn1" then return .Some(1u16)
+  .None
+
 --- Track ANF intermediate partial-application bindings `let t = f(a0)...(a_k)` so
 --- ANF-split curried calls `let t = f(a) in let b = g() in t(b)` can be uncurried
 --- when `can_uncurry_app` proves it sound!
+--- Also tracks `Data.Function.Uncurried.runFnN(fn_atom)(a0)...(a_{N-1})` -> `fn_atom(a0, ..., a_{N-1})`!
 record PartialAppInfo
-  var_id     : CoreVarId
-  orig_fn    : CoreVarId
-  worker_var : CoreVarId
-  arity      : u16
-  args       : Vec CoreExprId
-  inter_eff  : EffectSummary
+  var_id       : CoreVarId
+  orig_fn      : CoreVarId
+  worker_var   : CoreVarId
+  worker_expr  : CoreExprId
+  arity        : u16
+  is_cross_mod : bool
+  args         : Vec CoreExprId
+  inter_eff    : EffectSummary
 
 def lookup_partial_app(partials : Vec PartialAppInfo, vid : CoreVarId) -> Option u64 =
   let i = partials.len()
@@ -88,8 +154,10 @@ def effective_partial_app_effect(
 
 def rewrite_uncurry_expr(
   mut arena : CoreArena,
+  mut m : CoreModule,
   eid : CoreExprId,
-  workers : Vec WorkerEntry,
+  mut workers : Vec WorkerEntry,
+  dep_facts : DepOptFacts,
   mut partials : Vec PartialAppInfo,
   use_stats : VarUseStats,
   cfg : OptConfig,
@@ -110,7 +178,7 @@ def rewrite_uncurry_expr(
       let i : u64 = 0
       while i < desc.args.len.to_u64()
         let oa = arena.expr_lists[desc.args.start.to_u64() + i]
-        let na = rewrite_uncurry_expr(mut arena, oa, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let na = rewrite_uncurry_expr(mut arena, mut m, oa, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if na != oa then changed = true
         new_args.push(na)
         i += 1
@@ -120,7 +188,7 @@ def rewrite_uncurry_expr(
       -- Check if this is the final step of an ANF `PartialAppInfo` chain (`t(last_arg)`)!
       let fn_e0 = CoreExprId(node.a)
       let arg_e0 = CoreExprId(node.b)
-      let narg0 = rewrite_uncurry_expr(mut arena, arg_e0, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let narg0 = rewrite_uncurry_expr(mut arena, mut m, arg_e0, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       let fn0_node = arena.exprs[fn_e0.raw.to_u64()]
       if fn0_node.tag == CE_VAR then
         case lookup_partial_app(partials, CoreVarId(fn0_node.a)) of
@@ -132,30 +200,73 @@ def rewrite_uncurry_expr(
             else if pinfo.args.len() + 1 == pinfo.arity.to_u64() and fuel.consume() then
               let call_args = pinfo.args.clone()
               call_args.push(narg0)
-              let wvar_e = arena.expr_var(pinfo.worker_var, sp)?
+              let wvar_e = if pinfo.worker_expr != INVALID_CORE_EXPR then pinfo.worker_expr
+              else arena.expr_var(pinfo.worker_var, sp)?
               let pure_a = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
               stats.calls_uncurried += 1u32
+              if pinfo.is_cross_mod then stats.cross_mod_calls_uncurried += 1u32
+              if pinfo.arity == 1u16 then
+                return arena.expr_app(wvar_e, call_args[0], node.effect, node.repr, node.region, pure_a, sp)?
               return arena.expr_uncurried_app(wvar_e, call_args.view_of(), pinfo.arity, node.effect, node.repr, node.region, pure_a, sp)?
           .None -> ()
 
       -- Otherwise unwind direct nested `CE_APP` spine `f(a0)(a1)...(a_{k-1})`
       let (head, raw_args, app_nodes) = collect_core_app_spine(arena, eid)
-      let nhead = rewrite_uncurry_expr(mut arena, head, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nhead = rewrite_uncurry_expr(mut arena, mut m, head, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       let nargs : Vec CoreExprId = Vec.with_capacity(raw_args.len())
       let sub_ch = nhead != head
       let i : u64 = 0
       while i < raw_args.len()
-        let na = rewrite_uncurry_expr(mut arena, raw_args[i], workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let na = rewrite_uncurry_expr(mut arena, mut m, raw_args[i], mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if na != raw_args[i] then sub_ch = true
         nargs.push(na)
         i += 1
 
-      -- Check if `nhead` is a known worker OR has a multi-arg curried spine to validate effects
+      -- Check if `nhead` is `Data.Function.Uncurried.runFnN` applied directly in nested `CE_APP` spine
       if nargs.len() >= 2 then
         let hnode = arena.exprs[nhead.raw.to_u64()]
         if hnode.tag == CE_VAR then
           let hvid = CoreVarId(hnode.a)
-          case lookup_worker(workers, hvid) of
+          case match_run_fn_arity(arena, hvid) of
+            .Some(rf_arity) ->
+              let needed = rf_arity.to_u64() + 1
+              if nargs.len() >= needed and arena.is_atom(nargs[0]) then
+                let all_legal = true
+                let k : u64 = 0
+                while k + 1 < needed
+                  let app_eff = arena.exprs[app_nodes[k].raw.to_u64()].effect
+                  let arg_k_eff = arena.exprs[nargs[k].raw.to_u64()].effect
+                  let inter_eff = effective_partial_app_effect(true, app_eff, arg_k_eff)
+                  let next_eff = arena.exprs[nargs[k + 1].raw.to_u64()].effect
+                  if not can_uncurry_app(inter_eff, next_eff, cfg.fast_and_loose) then
+                    all_legal = false
+                    break
+                  k += 1
+                if not all_legal then
+                  stats.calls_rejected_effect += 1u32
+                else if fuel.consume() then
+                  let fn_atom = nargs[0]
+                  let last_sat_node = arena.exprs[app_nodes[needed - 1].raw.to_u64()]
+                  let pure_a = (last_sat_node.flags & CEFLAG_PURE_ANNOT) != 0u8
+                  let cur = if rf_arity == 1u16 then
+                    arena.expr_app(fn_atom, nargs[1], last_sat_node.effect, last_sat_node.repr, last_sat_node.region, pure_a, sp)?
+                  else
+                    let rf_args : Vec CoreExprId = Vec.with_capacity(rf_arity.to_u64())
+                    let ai : u64 = 1
+                    while ai < needed
+                      rf_args.push(nargs[ai])
+                      ai += 1
+                    arena.expr_uncurried_app(fn_atom, rf_args.view_of(), rf_arity, last_sat_node.effect, last_sat_node.repr, last_sat_node.region, pure_a, sp)?
+                  let rem = needed
+                  while rem < nargs.len()
+                    let an = arena.exprs[app_nodes[rem].raw.to_u64()]
+                    let pa = (an.flags & CEFLAG_PURE_ANNOT) != 0u8
+                    cur = arena.expr_app(cur, nargs[rem], an.effect, an.repr, an.region, pa, an.span)?
+                    rem += 1
+                  stats.calls_uncurried += 1u32
+                  return cur
+            .None -> ()
+          case lookup_or_resolve_worker(mut arena, mut m, mut workers, dep_facts, hvid, sp)? of
             .Some(w) ->
               let arity_u64 = w.arity.to_u64()
               if nargs.len() >= arity_u64 then
@@ -191,6 +302,7 @@ def rewrite_uncurry_expr(
                     cur = arena.expr_app(cur, nargs[rem], an.effect, an.repr, an.region, pa, an.span)?
                     rem += 1
                   stats.calls_uncurried += 1u32
+                  if w.is_cross_mod then stats.cross_mod_calls_uncurried += 1u32
                   return cur
             .None ->
               -- Unknown/non-worker multi-arg curried spine: record effect rejection if illegal
@@ -210,13 +322,13 @@ def rewrite_uncurry_expr(
       cur
     9u8 -> -- CE_UNCURRIED_APP
       let ofn = CoreExprId(node.a)
-      let nfn = rewrite_uncurry_expr(mut arena, ofn, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nfn = rewrite_uncurry_expr(mut arena, mut m, ofn, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       let new_args : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
       let changed = nfn != ofn
       let i : u64 = 0
       while i < node.c.to_u64()
         let oa = arena.expr_lists[node.b.to_u64() + i]
-        let na = rewrite_uncurry_expr(mut arena, oa, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let na = rewrite_uncurry_expr(mut arena, mut m, oa, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if na != oa then changed = true
         new_args.push(na)
         i += 1
@@ -226,13 +338,13 @@ def rewrite_uncurry_expr(
     10u8 -> -- CE_LAM: fresh partial-app table inside closure
       let ob = CoreExprId(node.b)
       let sub_partials : Vec PartialAppInfo = Vec.new()
-      let nb = rewrite_uncurry_expr(mut arena, ob, workers, mut sub_partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nb = rewrite_uncurry_expr(mut arena, mut m, ob, mut workers, dep_facts, mut sub_partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       if nb == ob then return eid
       arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
     11u8 -> -- CE_UNCURRIED_LAM
       let ob = CoreExprId(node.c)
       let sub_partials : Vec PartialAppInfo = Vec.new()
-      let nb = rewrite_uncurry_expr(mut arena, ob, workers, mut sub_partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nb = rewrite_uncurry_expr(mut arena, mut m, ob, mut workers, dep_facts, mut sub_partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       if nb == ob then return eid
       let params : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
       let i : u64 = 0
@@ -242,7 +354,7 @@ def rewrite_uncurry_expr(
       arena.expr_uncurried_lam(params.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
     12u8 -> -- CE_LET: track single-use partial applications across ANF lets with effect gating!
       let b = arena.binds[node.a.to_u64()]
-      let nrhs = rewrite_uncurry_expr(mut arena, b.expr, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nrhs = rewrite_uncurry_expr(mut arena, mut m, b.expr, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       let rnode = arena.exprs[nrhs.raw.to_u64()]
 
       -- Any intervening `Let` binding's effect invalidates earlier partial apps if
@@ -258,7 +370,7 @@ def rewrite_uncurry_expr(
         pi += 1
       partials = move kept
 
-      -- If `nrhs` is a single-use partial application of a known worker, record it!
+      -- If `nrhs` is a single-use partial application of a known local or cross-module worker, record it!
       let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() then use_stats.counts[b.var_id.raw.to_u64()] else 2u32
       let ul = b.var_id.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[b.var_id.raw.to_u64()]
       let recorded_partial = false
@@ -269,45 +381,66 @@ def rewrite_uncurry_expr(
         let arg_node = arena.exprs[arg_e.raw.to_u64()]
         if fn_node.tag == CE_VAR and arena.is_atom(arg_e) then
           let fvid = CoreVarId(fn_node.a)
+          -- Case 0: `let t0 = Data_Function_Uncurried.runFnN(fn_atom)` -> direct native `fn_atom(a0, ..., a_{N-1})`!
+          case match_run_fn_arity(arena, fvid) of
+            .Some(rf_arity) ->
+              let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
+              partials.push(PartialAppInfo {
+                var_id = b.var_id,
+                orig_fn = fvid,
+                worker_var = INVALID_CORE_VAR,
+                worker_expr = arg_e,
+                arity = rf_arity,
+                is_cross_mod = false,
+                args = Vec.with_capacity(rf_arity.to_u64()),
+                inter_eff = ieff
+              })
+              recorded_partial = true
+            .None -> ()
           -- Case A: first partial arg `let t0 = f(a0)`
-          case lookup_worker(workers, fvid) of
-            .Some(w) ->
-              if w.arity >= 2u16 then
-                let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
-                partials.push(PartialAppInfo {
-                  var_id = b.var_id,
-                  orig_fn = fvid,
-                  worker_var = w.worker_var,
-                  arity = w.arity,
-                  args = [arg_e],
-                  inter_eff = ieff
-                })
-                recorded_partial = true
-            .None ->
-              -- Case B: extending an earlier ANF partial app `let t1 = t0(a1)`
-              case lookup_partial_app(partials, fvid) of
-                .Some(prev_idx) ->
-                  let prev = partials[prev_idx].clone()
-                  if prev.args.len() + 1 < prev.arity.to_u64() then
-                    if can_uncurry_app(prev.inter_eff, arg_node.effect, cfg.fast_and_loose) then
-                      let ext_args = prev.args.clone()
-                      ext_args.push(arg_e)
-                      let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
-                      partials.push(PartialAppInfo {
-                        var_id = b.var_id,
-                        orig_fn = prev.orig_fn,
-                        worker_var = prev.worker_var,
-                        arity = prev.arity,
-                        args = move ext_args,
-                        inter_eff = EffectSummary.seq(prev.inter_eff, ieff)
-                      })
-                      recorded_partial = true
-                    else
-                      stats.calls_rejected_effect += 1u32
-                .None -> ()
+          if not recorded_partial then
+            case lookup_or_resolve_worker(mut arena, mut m, mut workers, dep_facts, fvid, sp)? of
+              .Some(w) ->
+                if w.arity >= 2u16 then
+                  let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
+                  partials.push(PartialAppInfo {
+                    var_id = b.var_id,
+                    orig_fn = fvid,
+                    worker_var = w.worker_var,
+                    worker_expr = INVALID_CORE_EXPR,
+                    arity = w.arity,
+                    is_cross_mod = w.is_cross_mod,
+                    args = [arg_e],
+                    inter_eff = ieff
+                  })
+                  recorded_partial = true
+              .None ->
+                -- Case B: extending an earlier ANF partial app `let t1 = t0(a1)`
+                case lookup_partial_app(partials, fvid) of
+                  .Some(prev_idx) ->
+                    let prev = partials[prev_idx].clone()
+                    if prev.args.len() + 1 < prev.arity.to_u64() then
+                      if can_uncurry_app(prev.inter_eff, arg_node.effect, cfg.fast_and_loose) then
+                        let ext_args = prev.args.clone()
+                        ext_args.push(arg_e)
+                        let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
+                        partials.push(PartialAppInfo {
+                          var_id = b.var_id,
+                          orig_fn = prev.orig_fn,
+                          worker_var = prev.worker_var,
+                          worker_expr = prev.worker_expr,
+                          arity = prev.arity,
+                          is_cross_mod = prev.is_cross_mod,
+                          args = move ext_args,
+                          inter_eff = EffectSummary.seq(prev.inter_eff, ieff)
+                        })
+                        recorded_partial = true
+                      else
+                        stats.calls_rejected_effect += 1u32
+                  .None -> ()
 
       let obody = CoreExprId(node.b)
-      let nbody = rewrite_uncurry_expr(mut arena, obody, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nbody = rewrite_uncurry_expr(mut arena, mut m, obody, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       partials = move saved_partials
 
       -- If `recorded_partial` was consumed inside `nbody` (0 remaining uses of `b.var_id`),
@@ -341,7 +474,7 @@ def rewrite_uncurry_expr(
       while i < blen
         let b = arena.binds[bs + i]
         let sub_p : Vec PartialAppInfo = Vec.new()
-        let nrhs = rewrite_uncurry_expr(mut arena, b.expr, workers, mut sub_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let nrhs = rewrite_uncurry_expr(mut arena, mut m, b.expr, mut workers, dep_facts, mut sub_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         let rnode = arena.exprs[nrhs.raw.to_u64()]
         if nrhs != b.expr then changed = true
         new_binds.push(CoreBind {
@@ -359,16 +492,16 @@ def rewrite_uncurry_expr(
         })
         i += 1
       let obody = CoreExprId(node.c)
-      let nbody = rewrite_uncurry_expr(mut arena, obody, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nbody = rewrite_uncurry_expr(mut arena, mut m, obody, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       if not changed and nbody == obody then return eid
       arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
     14u8 -> -- CE_JOIN
       let jid = CoreJoinId(node.a)
       let jinfo = arena.joins[jid.raw.to_u64()]
       let ocont = CoreExprId(node.b)
-      let ncont = rewrite_uncurry_expr(mut arena, ocont, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let ncont = rewrite_uncurry_expr(mut arena, mut m, ocont, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       let sub_p : Vec PartialAppInfo = Vec.new()
-      let njbody = rewrite_uncurry_expr(mut arena, jinfo.body, workers, mut sub_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let njbody = rewrite_uncurry_expr(mut arena, mut m, jinfo.body, mut workers, dep_facts, mut sub_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       arena.set_join_body(jid, njbody)
       if ncont == ocont then return eid
       arena.expr_join(jid, ncont, sp)?
@@ -378,7 +511,7 @@ def rewrite_uncurry_expr(
       let i : u64 = 0
       while i < node.c.to_u64()
         let oa = arena.expr_lists[node.b.to_u64() + i]
-        let na = rewrite_uncurry_expr(mut arena, oa, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let na = rewrite_uncurry_expr(mut arena, mut m, oa, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if na != oa then changed = true
         new_args.push(na)
         i += 1
@@ -386,14 +519,14 @@ def rewrite_uncurry_expr(
       arena.expr_jump(CoreJoinId(node.a), new_args.view_of(), node.repr, node.region, sp)?
     16u8 -> -- CE_CASE
       let desc = arena.case_descs[node.a.to_u64()]
-      let nscrut = rewrite_uncurry_expr(mut arena, desc.scrutinee, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nscrut = rewrite_uncurry_expr(mut arena, mut m, desc.scrutinee, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       let new_alts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
       let changed = nscrut != desc.scrutinee
       let i : u64 = 0
       while i < desc.alts.len.to_u64()
         let alt = arena.alts[desc.alts.start.to_u64() + i]
         let branch_p = partials.clone()
-        let nb = rewrite_uncurry_expr(mut arena, alt.branch.body, workers, mut branch_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let nb = rewrite_uncurry_expr(mut arena, mut m, alt.branch.body, mut workers, dep_facts, mut branch_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if nb != alt.branch.body then changed = true
         let bn = arena.exprs[nb.raw.to_u64()]
         new_alts.push(CoreAlt {
@@ -403,7 +536,7 @@ def rewrite_uncurry_expr(
         i += 1
       let ndef = if desc.default_branch != INVALID_CORE_EXPR then
         let def_p = partials.clone()
-        let d = rewrite_uncurry_expr(mut arena, desc.default_branch, workers, mut def_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let d = rewrite_uncurry_expr(mut arena, mut m, desc.default_branch, mut workers, dep_facts, mut def_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if d != desc.default_branch then changed = true
         d
       else INVALID_CORE_EXPR
@@ -416,7 +549,7 @@ def rewrite_uncurry_expr(
       let i : u64 = 0
       while i < desc.args.len.to_u64()
         let oa = arena.expr_lists[desc.args.start.to_u64() + i]
-        let na = rewrite_uncurry_expr(mut arena, oa, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let na = rewrite_uncurry_expr(mut arena, mut m, oa, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if na != oa then changed = true
         new_args.push(na)
         i += 1
@@ -431,7 +564,7 @@ def rewrite_uncurry_expr(
       let i : u64 = 0
       while i < node.b.to_u64()
         let oe = arena.expr_lists[node.a.to_u64() + i]
-        let ne = rewrite_uncurry_expr(mut arena, oe, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let ne = rewrite_uncurry_expr(mut arena, mut m, oe, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if ne != oe then changed = true
         elems.push(ne)
         i += 1
@@ -443,7 +576,7 @@ def rewrite_uncurry_expr(
       let i : u64 = 0
       while i < node.b.to_u64()
         let fe = arena.field_lists[node.a.to_u64() + i]
-        let nv = rewrite_uncurry_expr(mut arena, fe.value, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let nv = rewrite_uncurry_expr(mut arena, mut m, fe.value, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if nv != fe.value then changed = true
         fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
         i += 1
@@ -451,7 +584,7 @@ def rewrite_uncurry_expr(
       arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
     20u8 -> -- CE_RECORD_PROJ
       let ot = CoreExprId(node.a)
-      let nt = rewrite_uncurry_expr(mut arena, ot, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nt = rewrite_uncurry_expr(mut arena, mut m, ot, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       if nt == ot then return eid
       if (node.flags & CEFLAG_PS_KEY) != 0u8 then
         arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
@@ -459,13 +592,13 @@ def rewrite_uncurry_expr(
         arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
     21u8 -> -- CE_RECORD_UPDATE_CLOSED
       let desc = arena.update_descs[node.a.to_u64()]
-      let nt = rewrite_uncurry_expr(mut arena, desc.target, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nt = rewrite_uncurry_expr(mut arena, mut m, desc.target, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
       let changed = nt != desc.target
       let i : u64 = 0
       while i < desc.updates.len.to_u64()
         let fe = arena.field_lists[desc.updates.start.to_u64() + i]
-        let nv = rewrite_uncurry_expr(mut arena, fe.value, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let nv = rewrite_uncurry_expr(mut arena, mut m, fe.value, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if nv != fe.value then changed = true
         updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
         i += 1
@@ -474,13 +607,13 @@ def rewrite_uncurry_expr(
       arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
     22u8 -> -- CE_RECORD_UPDATE_OPEN
       let desc = arena.update_descs[node.a.to_u64()]
-      let nt = rewrite_uncurry_expr(mut arena, desc.target, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nt = rewrite_uncurry_expr(mut arena, mut m, desc.target, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
       let changed = nt != desc.target
       let i : u64 = 0
       while i < desc.updates.len.to_u64()
         let fe = arena.field_lists[desc.updates.start.to_u64() + i]
-        let nv = rewrite_uncurry_expr(mut arena, fe.value, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let nv = rewrite_uncurry_expr(mut arena, mut m, fe.value, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if nv != fe.value then changed = true
         updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
         i += 1
@@ -494,7 +627,7 @@ def rewrite_uncurry_expr(
       while i < desc.members.len.to_u64()
         let fe = arena.field_lists[desc.members.start.to_u64() + i]
         let sub_p : Vec PartialAppInfo = Vec.new()
-        let nv = rewrite_uncurry_expr(mut arena, fe.value, workers, mut sub_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let nv = rewrite_uncurry_expr(mut arena, mut m, fe.value, mut workers, dep_facts, mut sub_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if nv != fe.value then changed = true
         members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
         i += 1
@@ -507,24 +640,24 @@ def rewrite_uncurry_expr(
       arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
     24u8 -> -- CE_DICT_PROJ
       let od = CoreExprId(node.a)
-      let nd = rewrite_uncurry_expr(mut arena, od, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let nd = rewrite_uncurry_expr(mut arena, mut m, od, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       if nd == od then return eid
       let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
       arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
     25u8 -> -- CE_COERCE
       let desc = arena.coerce_descs[node.a.to_u64()]
-      let ni = rewrite_uncurry_expr(mut arena, desc.expr, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let ni = rewrite_uncurry_expr(mut arena, mut m, desc.expr, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       if ni == desc.expr then return eid
       arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region, sp)?
     26u8 -> -- CE_MATERIALIZE
       let desc = arena.mat_descs[node.a.to_u64()]
-      let ni = rewrite_uncurry_expr(mut arena, desc.expr, workers, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let ni = rewrite_uncurry_expr(mut arena, mut m, desc.expr, mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       if ni == desc.expr then return eid
       arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
     27u8 -> -- CE_LAZY_THUNK
       let desc = arena.lazy_descs[node.a.to_u64()]
       let sub_p : Vec PartialAppInfo = Vec.new()
-      let ni = rewrite_uncurry_expr(mut arena, desc.init_expr, workers, mut sub_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+      let ni = rewrite_uncurry_expr(mut arena, mut m, desc.init_expr, mut workers, dep_facts, mut sub_p, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
       if ni == desc.init_expr then return eid
       arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
     _ -> eid
@@ -533,11 +666,28 @@ def rewrite_uncurry_expr(
 -- 3. Pass Entry Point (Worker/Wrapper Split + Effect-Gated Call Uncurrying)
 -- ============================================================================
 
+def is_bind_exported_in_mod(m : CoreModule, vid : CoreVarId) -> bool =
+  let i : u64 = 0
+  while i < m.exports.len()
+    if m.exports[i].var_id == vid then return true
+    i += 1
+  false
+
+def add_worker_export_unique(mut m : CoreModule, orig_name, worker_name : CoreTextId, var_id : CoreVarId, arity : u16) =
+  let i : u64 = 0
+  while i < m.worker_exports.len()
+    if m.worker_exports[i].orig_name == orig_name then
+      m.worker_exports[i] = CoreWorkerExport { orig_name, worker_name, var_id, arity }
+      return
+    i += 1
+  m.worker_exports.push(CoreWorkerExport { orig_name, worker_name, var_id, arity })
+
 pub def run_uncurry_pass(
   mut arena : CoreArena,
   mut m : CoreModule,
   config : OptConfig,
-  mut fuel : OptFuel
+  mut fuel : OptFuel,
+  dep_facts : DepOptFacts = DepOptFacts.empty()
 ) -> UncurryStats
   fails InternalError =
   let stats = UncurryStats {}
@@ -567,7 +717,8 @@ pub def run_uncurry_pass(
             worker_reg = .Some(r)
             r
         let arity = params.len().to_u16()
-        let orig_name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
+        let orig_tid = arena.vars[b.var_id.raw.to_u64()].name
+        let orig_name = arena.resolve_text(orig_tid).to_owned()
         let dollar = r"$"
         let worker_name = "${orig_name}${dollar}${arity}"
         let worker_tid = arena.intern_text(worker_name)?
@@ -610,6 +761,10 @@ pub def run_uncurry_pass(
           span = b.span
         })
 
+        -- Export worker `f$N` alongside canonical wrapper `f` whenever `f` is exported!
+        if b.is_exported or is_bind_exported_in_mod(m, b.var_id) then
+          add_worker_export_unique(mut m, orig_tid, worker_tid, worker_vid, arity)
+
         -- Canonical curried wrapper: `f = Materialize(f$N, UncurriedFn(N) -> Canonical)`
         let wref = arena.expr_var(worker_vid, b.span)?
         let mat = arena.expr_materialize(wref, worker_repr, .Canonical, .PublicExport, PUBLIC_REGION, b.span)?
@@ -630,7 +785,7 @@ pub def run_uncurry_pass(
           is_lazy = b.is_lazy,
           span = b.span
         })
-        workers.push(WorkerEntry { orig_var = b.var_id, worker_var = worker_vid, arity })
+        workers.push(WorkerEntry { orig_var = b.var_id, worker_var = worker_vid, arity, is_cross_mod = false })
         stats.workers_created += 1u32
       else
         group_origs.push(b)
@@ -655,7 +810,7 @@ pub def run_uncurry_pass(
 
   m.bind_groups = move new_groups
 
-  -- Phase B: Rewrite saturated curried calls across the entire module (strictly effect-gated!)
+  -- Phase B: Rewrite saturated curried calls across the entire module (local + cross-module, effect-gated!)
   let use_stats = count_module_uses(arena, m)
   let gi2 : u64 = 0
   while gi2 < m.bind_groups.len() and not fuel.exhausted
@@ -669,7 +824,7 @@ pub def run_uncurry_pass(
       let r0 = arena.exprs[b.expr.raw.to_u64()]
       if r0.tag != CE_MATERIALIZE then
         let partials : Vec PartialAppInfo = Vec.new()
-        let nrhs = rewrite_uncurry_expr(mut arena, b.expr, workers, mut partials, use_stats, config, mut fuel, mut stats, 0u32)?
+        let nrhs = rewrite_uncurry_expr(mut arena, mut m, b.expr, mut workers, dep_facts, mut partials, use_stats, config, mut fuel, mut stats, 0u32)?
         let rnode = arena.exprs[nrhs.raw.to_u64()]
         arena.binds[bs + bi2].expr = nrhs
         arena.binds[bs + bi2].effect = rnode.effect

@@ -60,6 +60,7 @@ priv struct CoreJsCtx {
     priv var_js_names: Vec<str>
     priv join_targets: Vec<JoinEmitTarget>
     priv fresh_counter: u32
+    priv needs_euclidean_ring_imp: bool
 }
 
 priv fn CoreJsCtx.fresh_ident(mut r#self: CoreJsCtx, prefix: view str) -> str {
@@ -181,12 +182,165 @@ priv fn is_stmt_form_tag(tag: u8) -> bool {
     tag == CE_LET || tag == CE_LET_REC || tag == CE_JOIN || tag == CE_JUMP || tag == CE_CASE || tag == CE_FAIL
 }
 
+/// Check if `callee_eid` is `Data.Function.Uncurried.mkFn1..mkFn10`, returning `1..10`.
+priv fn match_mk_fn_arity(core: CoreArena, callee_eid: CoreExprId) -> u64 {
+    let fn_cnode = core.exprs[callee_eid.raw.to_u64()]
+    if fn_cnode.tag != CE_VAR { return 0 }
+    let fv = core.vars[fn_cnode.a.to_u64()]
+    if fv.kind != .VarImported || fv.module_name == INVALID_CORE_TEXT { return 0 }
+    if core.resolve_text(fv.module_name) != "Data.Function.Uncurried" { return 0 }
+    let fname = core.resolve_text(fv.name)
+    if fname == "mkFn2" { 2 } else if fname == "mkFn3" { 3 } else if fname == "mkFn4" { 4 } else if fname == "mkFn5" { 5 } else if fname == "mkFn6" { 6 } else if fname == "mkFn7" { 7 } else if fname == "mkFn8" { 8 } else if fname == "mkFn9" { 9 } else if fname == "mkFn10" { 10 } else if fname == "mkFn1" { 1 } else { 0 }
+}
+
+/// Emit a `CE_LAM` spine of length `mk_ar` as a direct native JS multi-arg function
+/// `function (p0, ..., p_{N-1}) { ... }` (matching stock `purs 0.15.17`'s `mkFnN` lowering!).
+priv fn try_emit_mk_fn_native(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStrInterner, mut js: bpurs_js.JsArena, lam_eid: CoreExprId, mk_ar: u64, sp: bpurs_base.Span, mut ctx: CoreJsCtx) -> Option<bpurs_js.JsExprId> fails { bpurs_base.InternalError } {
+    if mk_ar < 1 { return .None }
+    let pids: Vec<bpurs_js.JsTextId> = Vec.with_capacity(mk_ar)
+    let cur_e = lam_eid
+    let pi: u64 = 0
+    while pi < mk_ar {
+        let cn = core.exprs[cur_e.raw.to_u64()]
+        if cn.tag == CE_LAM {
+            let pv = CoreVarId { raw: cn.a }
+            pids.push(js.intern_text(ctx.var_js_names[pv.raw.to_u64()])?)
+            cur_e = CoreExprId { raw: cn.b }
+        } else {
+            return .None
+        }
+        pi += 1
+    }
+    let saved_joins = std.mem.take(mut ctx.join_targets)
+    let body_stmts: Vec<bpurs_js.JsStmtId> = Vec.new()
+    emit_core_return_stmts(core, core_mod, ps, mut js, cur_e, mut ctx, mut body_stmts)?
+    ctx.join_targets = move saved_joins;
+    .Some(js.expr_fn(.None, pids.view_of(), body_stmts.view_of(), sp)?)
+}
+
+/// Conservative check whether `vid` is mentioned anywhere inside `eid` (for safe ANF `mkFnN` fusion).
+priv fn core_expr_uses_var(core: CoreArena, eid: CoreExprId, target: CoreVarId, depth: u32) -> bool {
+    if depth > 64u32 || eid == INVALID_CORE_EXPR { return true }
+    let node = core.exprs[eid.raw.to_u64()]
+    match node.tag {
+        6u8 => CoreVarId { raw: node.a } == target,
+        7u8 => {
+            let d = core.prim_descs[node.a.to_u64()]
+            let i: u64 = 0
+            while i < d.args.len.to_u64() {
+                if core_expr_uses_var(core, core.expr_lists[d.args.start.to_u64() + i], target, depth + 1u32) { return true }
+                i += 1
+            }
+            false
+        }
+        8u8 => {
+            core_expr_uses_var(core, CoreExprId { raw: node.a }, target, depth + 1u32) || core_expr_uses_var(core, CoreExprId { raw: node.b }, target, depth + 1u32)
+        }
+        9u8 => {
+            if (core_expr_uses_var(core, CoreExprId { raw: node.a }, target, depth + 1u32)) { return true }
+            let i: u64 = 0
+            while i < node.c.to_u64() {
+                if core_expr_uses_var(core, core.expr_lists[node.b.to_u64() + i], target, depth + 1u32) { return true }
+                i += 1
+            }
+            false
+        }
+        10u8 => core_expr_uses_var(core, CoreExprId { raw: node.b }, target, depth + 1u32),
+        11u8 => core_expr_uses_var(core, CoreExprId { raw: node.c }, target, depth + 1u32),
+        12u8 => {
+            let b = core.binds[node.a.to_u64()]
+            core_expr_uses_var(core, b.expr, target, depth + 1u32) || core_expr_uses_var(core, CoreExprId { raw: node.b }, target, depth + 1u32)
+        }
+        13u8 => {
+            let bs = node.a.to_u64()
+            let blen = node.b.to_u64()
+            let i: u64 = 0
+            while i < blen {
+                if core_expr_uses_var(core, core.binds[bs + i].expr, target, depth + 1u32) { return true }
+                i += 1
+            }
+            core_expr_uses_var(core, CoreExprId { raw: node.c }, target, depth + 1u32)
+        }
+        14u8 => {
+            let j = core.joins[node.a.to_u64()]
+            core_expr_uses_var(core, CoreExprId { raw: node.b }, target, depth + 1u32) || j.body != INVALID_CORE_EXPR && core_expr_uses_var(core, j.body, target, depth + 1u32)
+        }
+        15u8 => {
+            let i: u64 = 0
+            while i < node.c.to_u64() {
+                if core_expr_uses_var(core, core.expr_lists[node.b.to_u64() + i], target, depth + 1u32) { return true }
+                i += 1
+            }
+            false
+        }
+        16u8 => {
+            let d = core.case_descs[node.a.to_u64()]
+            if core_expr_uses_var(core, d.scrutinee, target, depth + 1u32) { return true }
+            let i: u64 = 0
+            while i < d.alts.len.to_u64() {
+                if core_expr_uses_var(core, core.alts[d.alts.start.to_u64() + i].branch.body, target, depth + 1u32) { return true }
+                i += 1
+            }
+            d.default_branch != INVALID_CORE_EXPR && core_expr_uses_var(core, d.default_branch, target, depth + 1u32)
+        }
+        17u8 => {
+            let d = core.ctor_descs[node.a.to_u64()]
+            let i: u64 = 0
+            while i < d.args.len.to_u64() {
+                if core_expr_uses_var(core, core.expr_lists[d.args.start.to_u64() + i], target, depth + 1u32) { return true }
+                i += 1
+            }
+            false
+        }
+        18u8 => {
+            let i: u64 = 0
+            while i < node.b.to_u64() {
+                if core_expr_uses_var(core, core.expr_lists[node.a.to_u64() + i], target, depth + 1u32) { return true }
+                i += 1
+            }
+            false
+        }
+        19u8 => {
+            let i: u64 = 0
+            while i < node.b.to_u64() {
+                if core_expr_uses_var(core, core.field_lists[node.a.to_u64() + i].value, target, depth + 1u32) { return true }
+                i += 1
+            }
+            false
+        }
+        20u8 => core_expr_uses_var(core, CoreExprId { raw: node.a }, target, depth + 1u32),
+        21u8 => true,
+        22u8 => true,
+        23u8 => true,
+        24u8 => core_expr_uses_var(core, CoreExprId { raw: node.a }, target, depth + 1u32),
+        25u8 => core_expr_uses_var(core, core.coerce_descs[node.a.to_u64()].expr, target, depth + 1u32),
+        26u8 => core_expr_uses_var(core, core.mat_descs[node.a.to_u64()].expr, target, depth + 1u32),
+        27u8 => core_expr_uses_var(core, core.lazy_descs[node.a.to_u64()].init_expr, target, depth + 1u32),
+        28u8 => core.lazy_descs[node.a.to_u64()].var_id == target,
+        _ => false,
+    }
+}
+
 /// Emit a Core expression in JS expression position (wraps statement-oriented forms
 /// like `Let`, `Join`, `Case` in an IIFE if encountered outside return position).
 priv fn emit_core_expr(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStrInterner, mut js: bpurs_js.JsArena, eid: CoreExprId, allow_pure: bool, mut ctx: CoreJsCtx) -> bpurs_js.JsExprId fails { bpurs_base.InternalError } {
     let node = core.exprs[eid.raw.to_u64()]
     let sp = core_span_to_js(node.span)
     let mark_pure = allow_pure && node.effect.flags.is_pure()
+    if node.tag == 12u8 {
+        let b = core.binds[node.a.to_u64()]
+        let body_n = core.exprs[node.b.to_u64()]
+        if core.exprs[b.expr.raw.to_u64()].tag == CE_LAM && body_n.tag == CE_APP {
+            let mk_ar = match_mk_fn_arity(core, CoreExprId { raw: body_n.a })
+            let arg_n = core.exprs[body_n.b.to_u64()]
+            if (mk_ar >= 1 && arg_n.tag == CE_VAR && CoreVarId { raw: arg_n.a } == b.var_id) {
+                match try_emit_mk_fn_native(core, core_mod, ps, mut js, b.expr, mk_ar, sp, mut ctx)? {
+                    .Some(native_fn) => return native_fn,
+                    .None => (),
+                }
+            }
+        }
+    }
     if is_stmt_form_tag(node.tag) {
         let stmts: Vec<bpurs_js.JsStmtId> = Vec.new()
         emit_core_return_stmts(core, core_mod, ps, mut js, eid, mut ctx, mut stmts)?
@@ -224,12 +378,67 @@ priv fn emit_core_expr(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsS
                     _ => (),
                 }
             }
+            if desc.op == .IntDiv && jargs.len() >= 2 {
+                let dict_e = if ctx.current_mod_str == "Data.EuclideanRing" {
+                    js.expr_ident("euclideanRingInt", sp)?
+                } else {
+                    ctx.needs_euclidean_ring_imp = true
+                    let mod_e = js.expr_ident("Data_EuclideanRing", sp)?
+                    js.expr_member(mod_e, "euclideanRingInt", sp)?
+                }
+                let fn_e = js.expr_member(dict_e, "div", sp)?
+                let c1 = js.expr_call(fn_e, [jargs[0]], false, sp)?
+                return js.expr_call(c1, [jargs[1]], false, sp)?
+            }
+            if desc.op == .IntMod && jargs.len() >= 2 {
+                let dict_e = if ctx.current_mod_str == "Data.EuclideanRing" {
+                    js.expr_ident("euclideanRingInt", sp)?
+                } else {
+                    ctx.needs_euclidean_ring_imp = true
+                    let mod_e = js.expr_ident("Data_EuclideanRing", sp)?
+                    js.expr_member(mod_e, "euclideanRingInt", sp)?
+                }
+                let fn_e = js.expr_member(dict_e, "mod", sp)?
+                let c1 = js.expr_call(fn_e, [jargs[0]], false, sp)?
+                return js.expr_call(c1, [jargs[1]], false, sp)?
+            }
             let lowering = core_prim_op_to_js_lowering(desc.op)
             bpurs_js.build_prim_lowering_expr(mut js, lowering, jargs.view_of(), sp)?
         }
         8u8 => {
-            let fn_e = emit_core_expr(core, core_mod, ps, mut js, CoreExprId { raw: node.a }, false, mut ctx)?
-            let arg_e = emit_core_expr(core, core_mod, ps, mut js, CoreExprId { raw: node.b }, false, mut ctx)?
+            let fn_cid = CoreExprId { raw: node.a }
+            let arg_cid = CoreExprId { raw: node.b }
+            let mk_ar = match_mk_fn_arity(core, fn_cid)
+            if mk_ar >= 1 {
+                let target_lam = arg_cid
+                let tn = core.exprs[target_lam.raw.to_u64()]
+                if tn.tag == CE_VAR {
+                    let tv = core.vars[tn.a.to_u64()]
+                    if tv.kind == .VarTopLevel && !tv.is_exported {
+                        let gi: u64 = 0
+                        while gi < core_mod.bind_groups.len() {
+                            let grp = core_mod.bind_groups[gi]
+                            let bi: u64 = 0
+                            while bi < grp.binds.len.to_u64() {
+                                let b = core.binds[grp.binds.start.to_u64() + bi]
+                                if (b.var_id == CoreVarId { raw: tn.a }) {
+                                    target_lam = b.expr
+                                    gi = core_mod.bind_groups.len()
+                                    break
+                                }
+                                bi += 1
+                            }
+                            gi += 1
+                        }
+                    }
+                }
+                match try_emit_mk_fn_native(core, core_mod, ps, mut js, target_lam, mk_ar, sp, mut ctx)? {
+                    .Some(native_fn) => return native_fn,
+                    .None => (),
+                }
+            }
+            let fn_e = emit_core_expr(core, core_mod, ps, mut js, fn_cid, false, mut ctx)?
+            let arg_e = emit_core_expr(core, core_mod, ps, mut js, arg_cid, false, mut ctx)?
             let is_p = mark_pure || (node.flags & CEFLAG_PURE_ANNOT) != 0u8 && allow_pure
             js.expr_call(fn_e, [arg_e], is_p, sp)?
         }
@@ -700,17 +909,146 @@ priv fn emit_materialize_expr(core: CoreArena, core_mod: CoreModule, mut js: bpu
     inner
 }
 
+/// Flatten nested `CE_LET` chains into the enclosing statement list `out` instead of
+/// wrapping every ANF let-expression in a throwaway `(function () { ... })()` IIFE!
+/// Safe because every `CoreVarId` has a globally unique `ctx.var_js_names[vid]` and
+/// evaluation order stays strictly left-to-right.
+priv fn emit_core_let_rhs(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStrInterner, mut js: bpurs_js.JsArena, eid: CoreExprId, mut ctx: CoreJsCtx, mut out: Vec<bpurs_js.JsStmtId>) -> bpurs_js.JsExprId fails { bpurs_base.InternalError } {
+    let cur = eid
+    loop {
+        let lnode = core.exprs[cur.raw.to_u64()]
+        if lnode.tag == 12u8 {
+            let b = core.binds[lnode.a.to_u64()]
+            let body_e = CoreExprId { raw: lnode.b }
+            let body_n = core.exprs[body_e.raw.to_u64()]
+            if core.exprs[b.expr.raw.to_u64()].tag == CE_LAM {
+                if body_n.tag == CE_APP {
+                    let mk_ar = match_mk_fn_arity(core, CoreExprId { raw: body_n.a })
+                    let arg_n = core.exprs[body_n.b.to_u64()]
+                    if (mk_ar >= 1 && arg_n.tag == CE_VAR && CoreVarId { raw: arg_n.a } == b.var_id) {
+                        match try_emit_mk_fn_native(core, core_mod, ps, mut js, b.expr, mk_ar, core_span_to_js(body_n.span), mut ctx)? {
+                            .Some(native_fn) => return native_fn,
+                            .None => (),
+                        }
+                    }
+                } else if body_n.tag == 12u8 {
+                    let b2 = core.binds[body_n.a.to_u64()]
+                    let b2_rhs = core.exprs[b2.expr.raw.to_u64()]
+                    let rest_e = CoreExprId { raw: body_n.b }
+                    if b2_rhs.tag == CE_APP {
+                        let mk_ar = match_mk_fn_arity(core, CoreExprId { raw: b2_rhs.a })
+                        let arg_n = core.exprs[b2_rhs.b.to_u64()]
+                        if (mk_ar >= 1 && arg_n.tag == CE_VAR && CoreVarId { raw: arg_n.a } == b.var_id && !core_expr_uses_var(core, rest_e, b.var_id, 0u32)) {
+                            match try_emit_mk_fn_native(core, core_mod, ps, mut js, b.expr, mk_ar, core_span_to_js(b2.span), mut ctx)? {
+                                .Some(native_fn) => {
+                                    let vname2 = ctx.var_js_names[b2.var_id.raw.to_u64()]
+                                    out.push(js.stmt_var(vname2, native_fn, core_span_to_js(b2.span))?)
+                                    cur = rest_e
+                                    continue
+                                }
+                                .None => (),
+                            }
+                        }
+                    }
+                }
+            }
+            let rhs = emit_core_let_rhs(core, core_mod, ps, mut js, b.expr, mut ctx, mut out)?
+            let vname = ctx.var_js_names[b.var_id.raw.to_u64()]
+            out.push(js.stmt_var(vname, rhs, core_span_to_js(b.span))?)
+            cur = body_e
+        } else {
+            break
+        }
+    }
+    emit_core_expr(core, core_mod, ps, mut js, cur, false, mut ctx)?
+}
+
 /// Emit a Core expression in tail/return position, appending JS statements to `out`.
+/// Check whether `eid` contains any `CE_JUMP` targeting `jid` (used to elide redundant
+/// labeled blocks `j<id>: { if (...) { return ...; }; break j<id>; };` in pattern matches!).
+priv fn core_expr_jumps_to_join(core: CoreArena, eid: CoreExprId, jid: CoreJoinId, depth: u32) -> bool {
+    if depth > 64u32 || eid == INVALID_CORE_EXPR { return true }
+    let node = core.exprs[eid.raw.to_u64()]
+    match node.tag {
+        12u8 => {
+            let b = core.binds[node.a.to_u64()]
+            core_expr_jumps_to_join(core, b.expr, jid, depth + 1u32) || core_expr_jumps_to_join(core, CoreExprId { raw: node.b }, jid, depth + 1u32)
+        }
+        13u8 => {
+            let bs = node.a.to_u64()
+            let blen = node.b.to_u64()
+            let i: u64 = 0
+            while i < blen {
+                if core_expr_jumps_to_join(core, core.binds[bs + i].expr, jid, depth + 1u32) { return true }
+                i += 1
+            }
+            core_expr_jumps_to_join(core, CoreExprId { raw: node.c }, jid, depth + 1u32)
+        }
+        14u8 => {
+            let inner = core.joins[node.a.to_u64()]
+            core_expr_jumps_to_join(core, CoreExprId { raw: node.b }, jid, depth + 1u32) || inner.body != INVALID_CORE_EXPR && core_expr_jumps_to_join(core, inner.body, jid, depth + 1u32)
+        }
+        15u8 => CoreJoinId { raw: node.a } == jid,
+        16u8 => {
+            let desc = core.case_descs[node.a.to_u64()]
+            if core_expr_jumps_to_join(core, desc.scrutinee, jid, depth + 1u32) { return true }
+            let i: u64 = 0
+            while i < desc.alts.len.to_u64() {
+                if core_expr_jumps_to_join(core, core.alts[desc.alts.start.to_u64() + i].branch.body, jid, depth + 1u32) { return true }
+                i += 1
+            }
+            desc.default_branch != INVALID_CORE_EXPR && core_expr_jumps_to_join(core, desc.default_branch, jid, depth + 1u32)
+        }
+        _ => false,
+    }
+}
+
 priv fn emit_core_return_stmts(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStrInterner, mut js: bpurs_js.JsArena, eid: CoreExprId, mut ctx: CoreJsCtx, mut out: Vec<bpurs_js.JsStmtId>) fails { bpurs_base.InternalError } {
     let cur = eid
     loop {
         let lnode = core.exprs[cur.raw.to_u64()]
         if lnode.tag == 12u8 {
             let b = core.binds[lnode.a.to_u64()]
-            let rhs = emit_core_expr(core, core_mod, ps, mut js, b.expr, false, mut ctx)?
+            let body_e = CoreExprId { raw: lnode.b }
+            let body_n = core.exprs[body_e.raw.to_u64()]
+            if core.exprs[b.expr.raw.to_u64()].tag == CE_LAM {
+                if body_n.tag == CE_APP {
+                    let mk_ar = match_mk_fn_arity(core, CoreExprId { raw: body_n.a })
+                    let arg_n = core.exprs[body_n.b.to_u64()]
+                    if (mk_ar >= 1 && arg_n.tag == CE_VAR && CoreVarId { raw: arg_n.a } == b.var_id) {
+                        match try_emit_mk_fn_native(core, core_mod, ps, mut js, b.expr, mk_ar, core_span_to_js(body_n.span), mut ctx)? {
+                            .Some(native_fn) => {
+                                out.push(js.stmt_return(native_fn, core_span_to_js(body_n.span))?)
+                                return
+                            }
+                            .None => (),
+                        }
+                    }
+                } else if body_n.tag == 12u8 {
+                    let b2 = core.binds[body_n.a.to_u64()]
+                    let b2_rhs = core.exprs[b2.expr.raw.to_u64()]
+                    let rest_e = CoreExprId { raw: body_n.b }
+                    if b2_rhs.tag == CE_APP {
+                        let mk_ar = match_mk_fn_arity(core, CoreExprId { raw: b2_rhs.a })
+                        let arg_n = core.exprs[b2_rhs.b.to_u64()]
+                        if (mk_ar >= 1 && arg_n.tag == CE_VAR && CoreVarId { raw: arg_n.a } == b.var_id && !core_expr_uses_var(core, rest_e, b.var_id, 0u32)) {
+                            match try_emit_mk_fn_native(core, core_mod, ps, mut js, b.expr, mk_ar, core_span_to_js(b2.span), mut ctx)? {
+                                .Some(native_fn) => {
+                                    let vname2 = ctx.var_js_names[b2.var_id.raw.to_u64()]
+                                    out.push(js.stmt_var(vname2, native_fn, core_span_to_js(b2.span))?)
+                                    cur = rest_e
+                                    continue
+                                }
+                                .None => (),
+                            }
+                        }
+                    }
+                }
+            }
+            let rhs = emit_core_let_rhs(core, core_mod, ps, mut js, b.expr, mut ctx, mut out)?
             let vname = ctx.var_js_names[b.var_id.raw.to_u64()]
             out.push(js.stmt_var(vname, rhs, core_span_to_js(b.span))?)
-            cur = CoreExprId { raw: lnode.b }
+            cur = body_e
         } else if lnode.tag == 13u8 {
             let bs = lnode.a.to_u64()
             let blen = lnode.b.to_u64()
@@ -724,7 +1062,7 @@ priv fn emit_core_return_stmts(core: CoreArena, core_mod: CoreModule, ps: bpurs_
                     let orig = core.resolve_text(ldesc.orig_name).to_owned()
                     out.push(bpurs_js.build_lazy_thunk_stmt(mut js, orig, ctx.current_mod_str, init_e, core_span_to_js(b.span))?)
                 } else {
-                    let rhs = emit_core_expr(core, core_mod, ps, mut js, b.expr, false, mut ctx)?
+                    let rhs = emit_core_let_rhs(core, core_mod, ps, mut js, b.expr, mut ctx, mut out)?
                     let vname = ctx.var_js_names[b.var_id.raw.to_u64()]
                     out.push(js.stmt_var(vname, rhs, core_span_to_js(b.span))?)
                 }
@@ -766,23 +1104,60 @@ priv fn emit_core_return_stmts(core: CoreArena, core_mod: CoreModule, ps: bpurs_
                 pi += 1
             }
             if !jinfo.is_recursive {
-                let lbl = "j${jid.raw}"
-                let lbl_id = js.intern_text(lbl)?
-                ctx.join_targets.push(JoinEmitTarget { join_id: jid, label: lbl.clone(), is_continue: false, slot_names: slot_names.clone() })
-                let cont_stmts: Vec<bpurs_js.JsStmtId> = Vec.new()
-                emit_core_return_stmts(core, core_mod, ps, mut js, cont, mut ctx, mut cont_stmts)?
-                let _ = ctx.join_targets.try_pop()
-                let blk = js.stmt_block(cont_stmts.view_of(), sp)?
-                out.push(js.stmt_labeled(lbl_id, blk, sp)?)
-                let k: u64 = 0
-                while k < plen {
-                    let pvar = core.var_lists[ps_ + k]
-                    let pjs = ctx.var_js_names[pvar.raw.to_u64()]
-                    let slot_e = js.expr_ident(slot_names[k], sp)?
-                    out.push(js.stmt_let(pjs, slot_e, sp)?)
-                    k += 1
+                let cont_n = core.exprs[cont.raw.to_u64()]
+                let flat_case_ok = false
+                if plen == 0 && cont_n.tag == 16u8 {
+                    let cdesc = core.case_descs[cont_n.a.to_u64()]
+                    if cdesc.default_branch != INVALID_CORE_EXPR {
+                        let dn = core.exprs[cdesc.default_branch.raw.to_u64()]
+                        if (dn.tag == CE_JUMP && CoreJoinId { raw: dn.a } == jid && dn.c == 0u32) {
+                            if !core_expr_jumps_to_join(core, cdesc.scrutinee, jid, 0u32) {
+                                let any_alt_jump = false
+                                let ai: u64 = 0
+                                while ai < cdesc.alts.len.to_u64() {
+                                    if core_expr_jumps_to_join(core, core.alts[cdesc.alts.start.to_u64() + ai].branch.body, jid, 0u32) {
+                                        any_alt_jump = true
+                                        break
+                                    }
+                                    ai += 1
+                                }
+                                if !any_alt_jump { flat_case_ok = true }
+                            }
+                        }
+                    }
                 }
-                emit_core_return_stmts(core, core_mod, ps, mut js, jinfo.body, mut ctx, mut out)?
+                if flat_case_ok {
+                    let cdesc = core.case_descs[cont_n.a.to_u64()]
+                    let scrut_e = emit_core_let_rhs(core, core_mod, ps, mut js, cdesc.scrutinee, mut ctx, mut out)?
+                    let scrut_repr = core.exprs[cdesc.scrutinee.raw.to_u64()].repr
+                    let as_ = cdesc.alts.start.to_u64()
+                    let alen = cdesc.alts.len.to_u64()
+                    let ai: u64 = 0
+                    while ai < alen {
+                        let alt = core.alts[as_ + ai]
+                        emit_case_alt_stmt(core, core_mod, ps, mut js, scrut_e, scrut_repr, alt, mut ctx, mut out)?
+                        ai += 1
+                    }
+                    emit_core_return_stmts(core, core_mod, ps, mut js, jinfo.body, mut ctx, mut out)?
+                } else {
+                    let lbl = "j${jid.raw}"
+                    let lbl_id = js.intern_text(lbl)?
+                    ctx.join_targets.push(JoinEmitTarget { join_id: jid, label: lbl.clone(), is_continue: false, slot_names: slot_names.clone() })
+                    let cont_stmts: Vec<bpurs_js.JsStmtId> = Vec.new()
+                    emit_core_return_stmts(core, core_mod, ps, mut js, cont, mut ctx, mut cont_stmts)?
+                    let _ = ctx.join_targets.try_pop()
+                    let blk = js.stmt_block(cont_stmts.view_of(), sp)?
+                    out.push(js.stmt_labeled(lbl_id, blk, sp)?)
+                    let k: u64 = 0
+                    while k < plen {
+                        let pvar = core.var_lists[ps_ + k]
+                        let pjs = ctx.var_js_names[pvar.raw.to_u64()]
+                        let slot_e = js.expr_ident(slot_names[k], sp)?
+                        out.push(js.stmt_let(pjs, slot_e, sp)?)
+                        k += 1
+                    }
+                    emit_core_return_stmts(core, core_mod, ps, mut js, jinfo.body, mut ctx, mut out)?
+                }
             } else {
                 let cont_node = core.exprs[cont.raw.to_u64()]
                 if (cont_node.tag == CE_JUMP && CoreJoinId { raw: cont_node.a } == jid) {
@@ -854,7 +1229,7 @@ priv fn emit_core_return_stmts(core: CoreArena, core_mod: CoreModule, ps: bpurs_
         }
         16u8 => {
             let desc = core.case_descs[node.a.to_u64()]
-            let scrut_e = emit_core_expr(core, core_mod, ps, mut js, desc.scrutinee, false, mut ctx)?
+            let scrut_e = emit_core_let_rhs(core, core_mod, ps, mut js, desc.scrutinee, mut ctx, mut out)?
             let scrut_repr = core.exprs[desc.scrutinee.raw.to_u64()].repr
             let as_ = desc.alts.start.to_u64()
             let alen = desc.alts.len.to_u64()
@@ -1056,16 +1431,18 @@ pub fn lower_core_to_js_module(core_arena: CoreArena, core_mod: CoreModule, ps: 
     let mod_str = core_arena.resolve_text(core_mod.name).to_owned()
     let mod_tid = js.intern_text(mod_str)?
     let jmod = bpurs_js.JsModule.new(mod_tid)
-    let ctx = CoreJsCtx { current_mod: core_mod.name, current_mod_str: mod_str.clone(), abi_mode: core_mod.abi_mode, var_js_names: build_var_js_names(core_arena), join_targets: Vec.with_capacity(8), fresh_counter: 0u32 }
+    let ctx = CoreJsCtx { current_mod: core_mod.name, current_mod_str: mod_str.clone(), abi_mode: core_mod.abi_mode, var_js_names: build_var_js_names(core_arena), join_targets: Vec.with_capacity(8), fresh_counter: 0u32, needs_euclidean_ring_imp: false }
     if !core_mod.foreigns.is_empty() {
         let falias = js.intern_text(r"$foreign")?
         let fpath = js.intern_text("./foreign.js")?
         jmod.add_namespace_import(falias, fpath)
     }
+    let has_euclidean_ring_imp = false
     let ii: u64 = 0
     while ii < core_mod.imports.len() {
         let imp = core_mod.imports[ii]
         let mname = core_arena.resolve_text(imp.module_name)
+        if mname == "Data.EuclideanRing" { has_euclidean_ring_imp = true }
         if imp.module_name != core_mod.name && !is_prim_mod_name(mname) {
             let alias_s = if imp.alias != INVALID_CORE_TEXT { core_arena.resolve_text(imp.alias).to_owned() } else { bpurs_js.module_name_to_js(mname) }
             let alias_id = js.intern_text(alias_s)?
@@ -1142,6 +1519,11 @@ pub fn lower_core_to_js_module(core_arena: CoreArena, core_mod: CoreModule, ps: 
         }
         gi += 1
     }
+    if ctx.needs_euclidean_ring_imp && !has_euclidean_ring_imp && mod_str != "Data.EuclideanRing" {
+        let alias_id = js.intern_text("Data_EuclideanRing")?
+        let path_id = js.intern_text(bpurs_js.module_import_path("Data.EuclideanRing"))?
+        jmod.add_namespace_import(alias_id, path_id)
+    }
     let local_specs: Vec<bpurs_js.JsExportSpec> = Vec.new()
     let foreign_specs: Vec<bpurs_js.JsExportSpec> = Vec.new()
     let ei: u64 = 0
@@ -1163,6 +1545,30 @@ pub fn lower_core_to_js_module(core_arena: CoreArena, core_mod: CoreModule, ps: 
     if !foreign_specs.is_empty() {
         let fr = js.push_spec_list(foreign_specs.view_of())?
         jmod.add_foreign_reexports(fr)
+    }
+    let wei: u64 = 0
+    while wei < core_mod.worker_exports.len() {
+        let we = core_mod.worker_exports[wei]
+        if we.var_id != INVALID_CORE_VAR && we.var_id.raw.to_u64() < ctx.var_js_names.len() {
+            let wname_s = core_arena.resolve_text(we.worker_name)
+            let loc_s = ctx.var_js_names[we.var_id.raw.to_u64()]
+            let exp_s = bpurs_js.export_name_for_ps(wname_s)
+            let loc_id = js.intern_text(loc_s)?
+            let exp_id = js.intern_text(exp_s)?
+            let dup = false
+            let li: u64 = 0
+            while li < local_specs.len() {
+                if local_specs[li].exported == exp_id {
+                    dup = true
+                    break
+                }
+                li += 1
+            }
+            if !dup {
+                local_specs.push(bpurs_js.JsExportSpec { local: loc_id, exported: exp_id })
+            }
+        }
+        wei += 1
     }
     if !local_specs.is_empty() {
         let lr = js.push_spec_list(local_specs.view_of())?

@@ -88,10 +88,11 @@ import bpurs_core (
   CoreAbiMode,
   CoreArena,
   CoreModule,
+  DepOptFacts,
   FastAndLooseMode,
   INVALID_CORE_TEXT,
-  encode_opt_fact_summary_bytes,
-  opt_fact_digest32
+  decode_imported_opt_fact,
+  encode_cross_module_opt_fact
 )
 
 import bpurs_cache (
@@ -108,6 +109,7 @@ import bpurs_cache (
   Digest32,
   Fingerprints6,
   FrontendFlags,
+  NegativeDepReason,
   OptBindingFact,
   OptDepRead,
   OptFactsSection,
@@ -2425,8 +2427,41 @@ def dep_reads_contains(reads : Vec OptDepRead, dep_mod, dep_sym : view str) -> b
     i += 1
   false
 
+def negative_dep_reason_from_tag(tag : u8) -> NegativeDepReason =
+  case tag of
+    0u8 -> .MissingUnfolding
+    1u8 -> .OverInlineThreshold
+    2u8 -> .OpaqueForeign
+    3u8 -> .RecursiveNotInlineable
+    4u8 -> .PrivateHidden
+    _   -> .OverInlineThreshold
+
+--- Decode ready dependencies' `.psmi` `OptFactsSection`s into a `bpurs_core.DepOptFacts`
+--- table consumed directly by `bpurs_opt` during Stage B (`--release`).
+pub def decode_dep_opt_facts(dep_opt_facts : Vec (str, OptFactsSection)) -> DepOptFacts =
+  let out = DepOptFacts.empty()
+  let i : u64 = 0
+  while i < dep_opt_facts.len()
+    let mod_name = dep_opt_facts[i].0
+    let sec = dep_opt_facts[i].1
+    let j : u64 = 0
+    while j < sec.bindings.len()
+      let b = sec.bindings[j]
+      if not b.unfolding_bytes.is_empty() then
+        case decode_imported_opt_fact(mod_name, b.name, b.arity.to_u16(), b.fact_hash.bytes, b.unfolding_bytes.view_of()) of
+          .Some(fact) -> out.add_fact(move fact)
+          .None       -> ()
+      j += 1
+    i += 1
+  out
+
 --- Build finalized Stage-B `OptFactsSection` from post-optimization `CoreModule.opt_facts`
---- (per-binding `OptFactSummary` digests + positive AND negative dependency read records).
+--- and `CoreModule.opt_dep_reads`:
+--- - Emits compact `"XOPT"` cross-module payloads ONLY for exported bindings (so private
+---   helper edits that are not inlined into exported unfoldings never perturb `opt_facts`!).
+--- - Records BOTH positive (`Present { fact_hash }`) AND negative (`Absent { reason }`)
+---   cross-module opt reads so `Absent -> Present` transitions invalidate consumers while
+---   un-inlined private body edits preserve early cutoff!
 pub def build_stage_b_opt_facts_section(
   core : CoreArena,
   cmod : CoreModule,
@@ -2436,32 +2471,53 @@ pub def build_stage_b_opt_facts_section(
   let fi : u64 = 0
   while fi < cmod.opt_facts.len()
     let fact = cmod.opt_facts[fi]
-    let bname = core.resolve_text(fact.name).to_owned()
-    let arity : u8 = if fact.arity > 255u16 then 255u8 else fact.arity.to_u8()
-    let effect_flags = fact.effect.flags.bits()
-    let rep_tag = fact.repr.to_tag()
-    let inline_cost = fact.inline_cost
-    let fact_hash = Digest32.from_bytes(opt_fact_digest32(core, fact))
-    let unfolding_bytes : Vec u8 = Vec.new()
-    if fact.unfolding_candidate is .Some(_) then
-      let enc = encode_opt_fact_summary_bytes(core, fact)
-      let ev = enc.view_of()
-      let ei : u64 = 0
-      while ei < ev.len
-        unfolding_bytes.push(ev[ei])
-        ei += 1
-    bindings.push(OptBindingFact {
-      name = move bname,
-      arity,
-      effect_flags,
-      rep_tag,
-      inline_cost,
-      fact_hash,
-      unfolding_bytes = move unfolding_bytes
-    })
+    if fact.is_exported then
+      let bname = core.resolve_text(fact.name).to_owned()
+      let payload = encode_cross_module_opt_fact(core, cmod, fact)
+      let pv = payload.view_of()
+      let has_payload = pv.len > 0
+      let unfolding_bytes : Vec u8 = Vec.with_capacity(pv.len)
+      let pi : u64 = 0
+      while pi < pv.len
+        unfolding_bytes.push(pv[pi])
+        pi += 1
+      let fact_hash = if has_payload then Digest32.hash_bytes(pv) else Digest32.zero()
+      let eff_arity : u8 = if fact.worker_arity >= 2u16 then
+        if fact.worker_arity > 255u16 then 255u8 else fact.worker_arity.to_u8()
+      else if has_payload then
+        if fact.arity > 255u16 then 255u8 else fact.arity.to_u8()
+      else 0u8
+      let eff_cost : u16 = if has_payload then fact.inline_cost else 0u16
+      let eff_flags : u16 = if has_payload then fact.effect.flags.bits() else 0u16
+      let eff_rep : u8 = if has_payload then fact.repr.to_tag() else 0u8
+      bindings.push(OptBindingFact {
+        name = move bname,
+        arity = eff_arity,
+        effect_flags = eff_flags,
+        rep_tag = eff_rep,
+        inline_cost = eff_cost,
+        fact_hash,
+        unfolding_bytes = move unfolding_bytes
+      })
     fi += 1
 
-  let dep_reads : Vec OptDepRead = Vec.new()
+  let dep_reads : Vec OptDepRead = Vec.with_capacity(cmod.opt_dep_reads.len() + 8)
+  -- 1. First persist all explicit positive + negative reads recorded by `bpurs_opt`
+  let ri : u64 = 0
+  while ri < cmod.opt_dep_reads.len()
+    let r = cmod.opt_dep_reads[ri]
+    if not is_prim_dep_mod(r.dep_module) and not dep_reads_contains(dep_reads, r.dep_module, r.dep_symbol) then
+      let outcome : OptReadOutcome = case r.outcome of
+        .OptReadPresent { fact_hash } -> .Present { fact_hash = Digest32.from_bytes(fact_hash) }
+        .OptReadAbsent { reason_tag } -> .Absent { reason = negative_dep_reason_from_tag(reason_tag) }
+      dep_reads.push(OptDepRead {
+        dep_module = r.dep_module.clone(),
+        dep_symbol = r.dep_symbol.clone(),
+        outcome
+      })
+    ri += 1
+
+  -- 2. Also cover any remaining referenced `VarImported` symbols (e.g. if fuel exhausted)
   let vi : u64 = 0
   while vi < core.vars.len()
     let v = core.vars[vi]
@@ -2505,9 +2561,11 @@ pub def finalize_psmi_stage_b(
       let pname = updated.runtime_abi.js_exports[ei].ps_name
       let fi : u64 = 0
       while fi < cmod.opt_facts.len()
-        if core.resolve_text(cmod.opt_facts[fi].name) == pname then
-          let ar = cmod.opt_facts[fi].arity
-          updated.runtime_abi.js_exports[ei].worker_arity = if ar > 255u16 then 255u8 else ar.to_u8()
+        if cmod.opt_facts[fi].is_exported and core.resolve_text(cmod.opt_facts[fi].name) == pname then
+          let war = cmod.opt_facts[fi].worker_arity
+          updated.runtime_abi.js_exports[ei].worker_arity = if war >= 2u16 then
+            if war > 255u16 then 255u8 else war.to_u8()
+          else 0u8
           break
         fi += 1
     ei += 1
