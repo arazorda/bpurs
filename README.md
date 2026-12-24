@@ -2,6 +2,10 @@
 
 A clean-room, ultra-fast, low-memory, single-binary **PureScript `0.15.17`** compiler written in **blood-ml** targeting stock **Blood `0.0.22+`**.
 
+<p align="center">
+  <img src="docs/assets/bpurs-benchmarks.png" alt="bpurs verified benchmark and compatibility scorecard" width="100%">
+</p>
+
 - **PureScript compatibility** — All 825 official tests passed in dev. All 367 passing programs also compiled and ran in release and tier 2. The four Spago workspaces passed all 16 build configurations, and Node loaded all 1,030 Spago modules in each of the three compiler modes.
 - **Spago `1.0.6` drop-in**: implements PureScript `0.15.17` CLI & JSON diagnostic stream semantics (`--version`, `compile`, `graph`, `--codegen corefn,docs,js,sourcemaps`, `--json-errors`, `--strict`, `+RTS ... -RTS` compatibility, `pursArgs` forwarding).
 - **Native Tier-1 & Tier-2 cross-module JS optimizer**: eliminates the separate Node.js/V8 `purs-backend-es` pass with an in-compiler Typed Core IR (`bpurs_core`), per-pass structural IR verifier (`--verify-ir`), Canonical JS ABI preservation by default, and opt-in `--fast-and-loose --abi=tagged-int|tagged-str` and `--tier2` passes.
