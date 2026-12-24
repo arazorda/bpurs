@@ -25,7 +25,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
+export BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
 if [[ ! -x "$BLOOD" ]] && command -v blood >/dev/null 2>&1; then
   BLOOD="$(command -v blood)"
 fi

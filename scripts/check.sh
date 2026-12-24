@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BLOOD_ML="${BLOOD_ML:-/Users/givigelashvili/Development/mlblood/blood-ml}"
-BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
+export BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
 
 cd "$ROOT_DIR"
 

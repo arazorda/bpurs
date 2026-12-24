@@ -19,7 +19,7 @@ BLOOD_ML="${BLOOD_ML:-/Users/givigelashvili/Development/mlblood/blood-ml}"
 if [[ ! -x "$BLOOD_ML" ]] && command -v blood-ml >/dev/null 2>&1; then
   BLOOD_ML="$(command -v blood-ml)"
 fi
-BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
+export BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
 if [[ ! -x "$BLOOD" ]] && command -v blood >/dev/null 2>&1; then
   BLOOD="$(command -v blood)"
 fi
