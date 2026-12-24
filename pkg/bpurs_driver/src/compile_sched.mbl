@@ -5,9 +5,8 @@
 ---    returning results.
 --- 2. Stage B earliest-admission deadlock freedom: always admits the topologically earliest
 ---    pending Stage B job (`active_stage_b == 0`) regardless of `max_active_bytes`.
---- 3. Dynamic early cutoff: when a module finishes Stage A and its canonical `semantic_fp`
----    and `runtime_abi_fp` match its previous manifest entry, unchanged downstream dependents
----    evaluate to `RebuildLevel.Skip` and are NEVER compiled!
+--- 3. Dynamic early cutoff: a consumer can skip only after its recorded
+---    semantic, ABI and optimization inputs match the finalized producers.
 --- 4. Lazy Stage A `.psmi` loading: cached `.Skip` modules are ONLY decoded via
 ---    `load_cached_stage_a_iface` (`decode_semantic_only`) if a downstream module actually
 ---    needs to compile.
@@ -16,7 +15,7 @@
 ---    artifacts (`index.js`, `index.js.map`, `corefn.json`, `docs.json`, `module.psmi`) and
 ---    diagnostics are byte-identical regardless of worker count.
 --- 6. Partial-success commit: collects `ManifestModuleEntry` for EVERY module that succeeded
----    (even when another module fails and triggers fail-fast cancellation).
+---    even when another branch fails. Only its descendants are blocked.
 module bpurs_driver
 
 import std.bytes (Bytes)
@@ -57,7 +56,8 @@ import bpurs_elab (
 import bpurs_core (
   emit_core_to_js,
   emit_core_to_js_with_sourcemap,
-  lower_elab_to_core
+  lower_elab_to_core,
+  verify_core_module
 )
 
 import bpurs_opt (
@@ -79,7 +79,7 @@ import bpurs_cache (
   ArtifactRecord,
   BuildProfile,
   CodegenTargets as CacheCodegenTargets,
-  CurrentOptFact,
+  DependencyFingerprint,
   DepFingerprintChange,
   DepSemanticHash,
   Digest32,
@@ -87,12 +87,12 @@ import bpurs_cache (
   EvalInput,
   Fingerprints6,
   ManifestModuleEntry,
-  OptDepRead,
   OptFactsSection,
   PsmiModule,
   RebuildLevel,
   encode_psmi,
-  evaluate_module_invalidation
+  evaluate_module_invalidation,
+  fingerprint_opt_facts
 )
 
 const COMPILE_NO_SLOT : u64 = 18446744073709551615
@@ -149,6 +149,7 @@ pub record CompileDagOutput
   pub compiled_order : Vec u64 -- module indices actually compiled (sorted in deterministic topo order)
   pub skipped_count : u64
   pub succeeded_entries : Vec ManifestModuleEntry
+  pub unfinished_modules : Vec str = Vec.new()
   pub errors : Vec CompileResolvedDiag
   pub warnings : Vec CompileResolvedDiag
   pub has_errors : bool
@@ -698,6 +699,7 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
     sourcemap_url = if codegen.sourcemaps then .Some("index.js.map") else .None
   }
 
+  let use_baseline = profile != .Release
   if profile == .Release then
     -- Phase 5 / Phase 6 Stage-B Optimizer Pipeline (`Elaborated IR -> Typed Core -> bpurs_opt -> JS`).
     let directives = parse_inline_directives_from_source(bundle.src_text)
@@ -739,7 +741,30 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
                   .Some(module_name.clone()),
                   .Some(bundle.src_rel.clone())
                 ))
-            else
+            else if not verify_ir and not verify_core_module(core, cmod).ok then
+              -- The optimized arena is untrusted. Use the original elaboration
+              -- and publish only its baseline ABI and empty unfolding summaries.
+              if abi_mode == .Canonical then
+                use_baseline = true
+              else
+                -- The elaboration emitter only implements the canonical ABI.
+                -- Re-lower without optimization to preserve tagged boundaries.
+                case try lower_elab_to_core(bundle.elab.arena, bundle.elab.module_, core_abi, core_fnl) of
+                  .Err(ie) -> diags.push_internal(ie)
+                  .Ok((fresh, original)) ->
+                    if verify_core_module(fresh, original).ok then
+                      core = move fresh
+                      cmod = move original
+                    else
+                      diags.push(Diagnostic.error(.InternalCompilerError, .None, "  Invalid unoptimized Core in ${module_name}.\n"))
+              diags.push(Diagnostic.warning(
+                .Custom("OptimizerFallback"),
+                .None,
+                "  Core IR verification failed for ${module_name}. Emitting unoptimized JavaScript.\n",
+                .Some(module_name.clone()),
+                .Some(bundle.src_rel.clone())
+              ))
+            if not use_baseline and not diags.has_errors() then
               if codegen.sourcemaps then
                 case try emit_core_to_js_with_sourcemap(
                   core,
@@ -796,7 +821,19 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
                           .Some(bundle.src_rel.clone())
                         ))
                   .None -> ()
-  else
+  if use_baseline then
+    case bundle.psmi of
+      .Some(base) ->
+        case try encode_psmi(base) of
+          .Ok(pbytes) ->
+            case write_file_record(output_dir, "${module_name}/module.psmi", .ModulePsmi, pbytes.view_of(), module_name, mut diags) of
+              .Some(rec) -> artifacts.push(move rec)
+              .None      -> ()
+            final_fps_opt = .Some(base.fingerprints.clone())
+            opt_facts_opt = .Some(base.opt_facts.clone())
+          .Err(_) ->
+            diags.push(Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode baseline interface for ${module_name}.\n"))
+      .None -> ()
     let js_res = try lower_module_to_js(
       bundle.elab.arena,
       bundle.strs,
@@ -951,12 +988,21 @@ def sched_min_rank_idx(ready : Vec u64, nodes : Vec CompileModuleNode) -> u64 =
 def eval_node_invalidation(
   node : CompileModuleNode,
   cfg : CompileSchedConfig,
-  sem_changed : bool,
-  abi_changed : bool,
-  move recorded_opt_reads : Vec OptDepRead = Vec.new(),
-  move current_opt_facts : Vec CurrentOptFact = Vec.new()
+  by_name : Map str u64,
+  final_fps : Vec (Option Fingerprints6),
+  finalized : bool
 ) -> RebuildLevel =
   if node.force_recheck then return .RecheckStageA
+  case node.prev_entry of
+    .Some(pe) ->
+      for dep in pe.dependencies
+        let i = by_name.lookup(dep.module_name) ?? return .RecheckStageA
+        case final_fps[i] of
+          .None -> return .RecheckStageA
+          .Some(fp) ->
+            if fp.semantic != dep.semantic then return .RecheckStageA
+            if finalized and not dep.matches(fp) then return .ReoptStageB
+    .None -> return .RecheckStageA
   let dec = evaluate_module_invalidation(EvalInput {
     cached_entry = node.prev_entry.clone(),
     current_source_fp = node.source_fp,
@@ -967,12 +1013,9 @@ def eval_node_invalidation(
     current_fast_and_loose = cfg.fast_and_loose,
     requested_targets = cfg.cache_codegen,
     current_has_foreign = node.has_foreign,
-    dep_changes = DepFingerprintChange {
-      semantic_changed = sem_changed,
-      runtime_abi_changed = abi_changed
-    },
-    recorded_opt_reads = move recorded_opt_reads,
-    current_opt_facts = move current_opt_facts,
+    dep_changes = DepFingerprintChange {},
+    recorded_opt_reads = Vec.new(),
+    current_opt_facts = Vec.new(),
     disk_status = node.disk_status.clone()
   })
   dec.level
@@ -996,14 +1039,53 @@ def collect_stage_b_needed_mod_names(bundle : StageBElabBundle, direct_names : V
     ii += 1
   out
 
-def collect_read_mod_names(reads : Vec OptDepRead) -> Vec str =
-  let out : Vec str = Vec.with_capacity(reads.len())
-  let i : u64 = 0
-  while i < reads.len()
-    if not str_vec_contains(out, reads[i].dep_module) then
-      out.push(reads[i].dep_module.clone())
-    i += 1
-  out
+--- Capture direct inputs and modules reached indirectly by positive or negative
+--- optimization reads. The coordinator has finalized all ancestors at this point.
+def capture_dependencies(
+  node : CompileModuleNode,
+  by_name : Map str u64,
+  final_fps : Vec (Option Fingerprints6),
+  facts : Option OptFactsSection
+) -> Vec DependencyFingerprint =
+  let names = node.direct_names.clone()
+  case facts of
+    .Some(sec) ->
+      for read in sec.dep_reads
+        if not str_vec_contains(names, read.dep_module) then
+          case by_name.lookup(read.dep_module) of
+            .Some(i) ->
+              if node.trans_deps.contains(i) then names.push(read.dep_module.clone())
+            .None -> ()
+    .None -> ()
+  let snapshots : Vec DependencyFingerprint = Vec.with_capacity(names.len())
+  for name in names
+    let assert .Some(i) = by_name.lookup(name)
+    let assert .Some(fp) = final_fps[i]
+    snapshots.push(DependencyFingerprint.capture(name, fp))
+  snapshots
+
+def completed_entry(
+  node : CompileModuleNode,
+  cfg : CompileSchedConfig,
+  by_name : Map str u64,
+  final_fps : Vec (Option Fingerprints6),
+  facts : Option OptFactsSection,
+  move fingerprints : Fingerprints6,
+  move artifacts : Vec ArtifactRecord
+) -> ManifestModuleEntry =
+  ManifestModuleEntry {
+    module_name = node.module_name.clone(),
+    source_path = node.abs_path.clone(),
+    fingerprints = move fingerprints,
+    direct_deps = node.direct_names.clone(),
+    dependencies = capture_dependencies(node, by_name, final_fps, facts),
+    produced_targets = cfg.cache_codegen,
+    produced_profile = cfg.profile,
+    produced_abi_mode = cfg.abi_mode,
+    produced_fast_and_loose = cfg.fast_and_loose,
+    has_foreign = node.has_foreign,
+    artifacts = move artifacts
+  }
 
 def gather_filtered_dep_opt_facts(
   candidate_deps : Vec u64,
@@ -1025,8 +1107,14 @@ def gather_filtered_dep_opt_facts(
         let wk = warm_cache_key(output_dir, nodes[dep].module_name)
         case warm_opt_facts.lookup(wk) of
           .Some(sec) ->
-            mod_opt_facts[dep] = .Some(move sec)
-            hit_warm = true
+            -- A fresh CLI process may have committed a newer producer since
+            -- the daemon populated this slot.
+            case nodes[dep].prev_entry of
+              .Some(pe) ->
+                if fingerprint_opt_facts(sec) == pe.fingerprints.opt_facts then
+                  mod_opt_facts[dep] = .Some(move sec)
+                  hit_warm = true
+              .None -> ()
           .None -> ()
       if not hit_warm then
         case load_cached_opt_facts(output_dir, nodes[dep].module_name) of
@@ -1037,24 +1125,28 @@ def gather_filtered_dep_opt_facts(
       .None      -> ()
   out
 
-def mark_transitive_descendants_stage_b(
-  start_mod : u64,
+--- A failed Stage B may already have Stage A descendants in flight. Drop
+--- retained bundles now, but leave worker credits to the normal receive path.
+def block_compile_branch(
+  failed : u64,
   dependents : Vec (Vec u64),
-  mut dep_ran_stage_b : Vec bool
+  mut blocked : Vec bool,
+  mut held : Vec (Option StageBElabBundle),
+  mut reservations : Vec u64,
+  mut reserved_bytes : u64,
+  mut remaining : u64
 ) =
-  let work : Vec u64 = Vec.new()
-  for kid in dependents[start_mod]
-    if not dep_ran_stage_b[kid] then
-      dep_ran_stage_b[kid] = true
-      work.push(kid)
+  let work : Vec u64 = [failed]
   while not work.is_empty()
-    case work.try_pop() of
-      .None -> break
-      .Some(u) ->
-        for nxt in dependents[u]
-          if not dep_ran_stage_b[nxt] then
-            dep_ran_stage_b[nxt] = true
-            work.push(nxt)
+    let assert .Some(m) = work.try_pop()
+    if blocked[m] then continue
+    blocked[m] = true
+    remaining -= 1
+    reserved_bytes -= reservations[m]
+    reservations[m] = 0
+    held[m] = .None
+    for kid in dependents[m]
+      if not blocked[kid] then work.push(kid)
 
 --- Execute the incremental parallel two-stage compilation DAG (PLAN.md §4.1, §4.2, §4.5).
 pub def run_compile_dag_scheduler(
@@ -1094,13 +1186,10 @@ pub def run_compile_dag_scheduler_with_warm(
   let dependents : Vec (Vec u64) = Vec.with_capacity(n)
   let stage_a_rem : Vec u32 = Vec.with_capacity(n)
   let stage_b_rem : Vec u32 = Vec.with_capacity(n)
-  let dep_sem_changed : Vec bool = Vec.with_capacity(n)
-  let dep_abi_changed : Vec bool = Vec.with_capacity(n)
-  let dep_ran_stage_b : Vec bool = Vec.with_capacity(n)
-  let deferred_release_eval : Vec bool = Vec.with_capacity(n)
+  let by_name : Map str u64 = Map.new()
+  let blocked : Vec bool = Vec.with_capacity(n)
+  let deferred_eval : Vec bool = Vec.with_capacity(n)
   let is_skipped : Vec bool = Vec.with_capacity(n)
-  let stage_a_done : Vec bool = Vec.with_capacity(n)
-  let stage_b_done : Vec bool = Vec.with_capacity(n)
   let waiting_b : Vec bool = Vec.with_capacity(n)
   let was_compiled : Vec bool = Vec.with_capacity(n)
   let iface_slot : Vec u64 = Vec.with_capacity(n)
@@ -1119,13 +1208,10 @@ pub def run_compile_dag_scheduler_with_warm(
     let dlen = nodes[i].direct_deps.len().to_u32()
     stage_a_rem.push(dlen)
     stage_b_rem.push(if needs_stage_b then dlen else 0u32)
-    dep_sem_changed.push(false)
-    dep_abi_changed.push(false)
-    dep_ran_stage_b.push(false)
-    deferred_release_eval.push(false)
+    by_name.insert(nodes[i].module_name.clone(), i)
+    blocked.push(false)
+    deferred_eval.push(false)
     is_skipped.push(false)
-    stage_a_done.push(false)
-    stage_b_done.push(false)
     waiting_b.push(false)
     was_compiled.push(false)
     iface_slot.push(COMPILE_NO_SLOT)
@@ -1162,17 +1248,14 @@ pub def run_compile_dag_scheduler_with_warm(
 
   -- Helper closure logic implemented as iterative drain of `eval_queue` (handles cascading
   -- dynamic early-cutoff skips without recursion!).
-  let drain_eval_queue_init = true
-  while drain_eval_queue_init
+  do
     let qi : u64 = 0
     while qi < eval_queue.len()
       let m = eval_queue[qi]
       qi += 1
-      let lvl = eval_node_invalidation(nodes[m], cfg, dep_sem_changed[m], dep_abi_changed[m])
+      let lvl = eval_node_invalidation(nodes[m], cfg, by_name, final_fps, true)
       if lvl == .Skip then
         is_skipped[m] = true
-        stage_a_done[m] = true
-        stage_b_done[m] = true
         skipped_count += 1
         remaining_mods -= 1
         case nodes[m].prev_entry of
@@ -1187,7 +1270,6 @@ pub def run_compile_dag_scheduler_with_warm(
       else
         ready_a.push(m)
     eval_queue.clear()
-    drain_eval_queue_init = false
 
   if remaining_mods == 0 then
     release_module_ifaces(move sem_ifaces)
@@ -1219,7 +1301,7 @@ pub def run_compile_dag_scheduler_with_warm(
       Vec.push_linear(mut worker_handles, move h)
       wi += 1
 
-    while remaining_mods > 0 and not aborting
+    while (remaining_mods > 0 or in_flight > 0) and not aborting
       -- 1. Dispatch phase: strictly uphold credit invariant `in_flight < cap`.
       while in_flight < cap and not aborting
         let dispatched = false
@@ -1282,6 +1364,9 @@ pub def run_compile_dag_scheduler_with_warm(
         if not dispatched and not ready_a.is_empty() then
           let best_ai = sched_min_rank_idx(ready_a, nodes)
           let m = ready_a[best_ai]
+          if blocked[m] then
+            let _ = sched_swap_remove_u64(mut ready_a, best_ai)
+            continue
           let a_bytes = nodes[m].src_text.len() * 4 + 8192
           let can_admit_a = (reserved_bytes + a_bytes <= cfg.max_active_bytes)
             or (ready_b.is_empty() and active_stage_b == 0 and in_flight == 0)
@@ -1342,8 +1427,8 @@ pub def run_compile_dag_scheduler_with_warm(
             else true
 
             if not load_ok then
-              aborting = true
-              break
+              block_compile_branch(m, dependents, mut blocked, mut held_b_bundles, mut b_reserved, mut reserved_bytes, mut remaining_mods)
+              continue
 
             -- Gather canonical `dep_exports` (direct deps in canonical order) and
             -- `dep_ifaces` (transitive deps in canonical `topo_order` — guarantees -j 1 == -j N!).
@@ -1404,6 +1489,7 @@ pub def run_compile_dag_scheduler_with_warm(
         if not dispatched then break
 
       if in_flight == 0 then
+        if remaining_mods == 0 then break
         aborting = true
         break
 
@@ -1413,9 +1499,12 @@ pub def run_compile_dag_scheduler_with_warm(
           aborting = true
         .Ok(res) ->
           in_flight -= 1
-          let CompileJobResult { mod_idx = m, is_stage_b, reserved_bytes = rbytes, outcome } = move res
-          reserved_bytes -= rbytes
-          if is_stage_b then active_stage_b -= 1
+          reserved_bytes -= res.reserved_bytes
+          if res.is_stage_b then active_stage_b -= 1
+          if blocked[res.mod_idx] then
+            dispose_compile_result(move res)
+            continue
+          let CompileJobResult { mod_idx = m, outcome, .. } = move res
           case move outcome of
             .StageAOk { iface, exports, fingerprints, artifacts, stage_b, warnings } ->
               for w in warnings
@@ -1427,22 +1516,8 @@ pub def run_compile_dag_scheduler_with_warm(
               iface_slot[m] = slot
               mod_exports[m] = .Some(move exports)
 
-              -- Early-cutoff check against previous manifest entry!
-              -- Note: in `--release` with JS codegen, `runtime_abi` is finalized in Stage B,
-              -- so Stage B (not Stage A) checks `runtime_abi` change!
-              let sem_changed = case nodes[m].prev_entry of
-                .Some(pe) -> fingerprints.semantic != pe.fingerprints.semantic
-                .None     -> true
-              let abi_changed = if cfg.profile == .Release and needs_stage_b then
-                false
-              else
-                case nodes[m].prev_entry of
-                  .Some(pe) -> fingerprints.runtime_abi != pe.fingerprints.runtime_abi
-                  .None     -> true
-
               final_fps[m] = .Some(fingerprints.clone())
               stage_a_arts[m] = move artifacts
-              stage_a_done[m] = true
 
               -- Enqueue Stage B or commit immediately when `not needs_stage_b`.
               if needs_stage_b then
@@ -1456,81 +1531,21 @@ pub def run_compile_dag_scheduler_with_warm(
                     if stage_b_rem[m] == 0u32 then
                       ready_b.push(m)
                   .None ->
-                    stage_b_done[m] = true
                     remaining_mods -= 1
               else
-                stage_b_done[m] = true
                 remaining_mods -= 1
-                succeeded_entries.push(ManifestModuleEntry {
-                  module_name = nodes[m].module_name.clone(),
-                  source_path = nodes[m].abs_path.clone(),
-                  fingerprints = move fingerprints,
-                  direct_deps = nodes[m].direct_names.clone(),
-                  produced_targets = cfg.cache_codegen,
-                  produced_profile = cfg.profile,
-                  produced_abi_mode = cfg.abi_mode,
-                  produced_fast_and_loose = cfg.fast_and_loose,
-                  has_foreign = nodes[m].has_foreign,
-                  artifacts = stage_a_arts[m].clone()
-                })
+                succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fingerprints, stage_a_arts[m].clone()))
 
               -- Unlock Stage A dependents and propagate dynamic early-cutoff skips!
               for kid in dependents[m]
-                if sem_changed then dep_sem_changed[kid] = true
-                if abi_changed then dep_abi_changed[kid] = true
+                if blocked[kid] then continue
                 stage_a_rem[kid] -= 1u32
                 if stage_a_rem[kid] == 0u32 then
                   eval_queue.push(kid)
 
-              let qi : u64 = 0
-              while qi < eval_queue.len()
-                let dm = eval_queue[qi]
-                qi += 1
-                let lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm])
-                if lvl == .Skip and cfg.profile == .Release and needs_stage_b then
-                  if stage_b_rem[dm] > 0u32 then
-                    deferred_release_eval[dm] = true
-                    continue
-                  else if dep_ran_stage_b[dm] then
-                    let rec_reads : Option (Vec OptDepRead) = case load_cached_opt_facts(cfg.output_dir, nodes[dm].module_name) of
-                      .Some(sec) -> .Some(move sec.dep_reads)
-                      .None      -> .None
-                    case move rec_reads of
-                      .None -> lvl = .ReoptStageB
-                      .Some(reads) ->
-                        let read_mods = collect_read_mod_names(reads)
-                        let dep_facts = gather_filtered_dep_opt_facts(nodes[dm].trans_deps, read_mods, nodes, cfg.output_dir, mut mod_opt_facts, warm.opt_facts, use_warm)
-                        let cur_facts = collect_current_opt_facts(dep_facts)
-                        lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm], move reads, move cur_facts)
-                if lvl == .Skip then
-                  is_skipped[dm] = true
-                  stage_a_done[dm] = true
-                  stage_b_done[dm] = true
-                  skipped_count += 1
-                  remaining_mods -= 1
-                  case nodes[dm].prev_entry of
-                    .Some(pe) -> final_fps[dm] = .Some(pe.fingerprints.clone())
-                    .None     -> ()
-                  for gk in dependents[dm]
-                    stage_a_rem[gk] -= 1u32
-                    if needs_stage_b and stage_b_rem[gk] > 0u32 then
-                      stage_b_rem[gk] -= 1u32
-                      if stage_b_rem[gk] == 0u32 then
-                        if waiting_b[gk] then
-                          ready_b.push(gk)
-                        else if deferred_release_eval[gk] then
-                          deferred_release_eval[gk] = false
-                          eval_queue.push(gk)
-                    if stage_a_rem[gk] == 0u32 then
-                      eval_queue.push(gk)
-                else
-                  ready_a.push(dm)
-              eval_queue.clear()
-
             .StageBOk { artifacts, final_fps = b_fps, opt_facts = b_opt, warnings } ->
               for w in warnings
                 mod_warnings[m].push(w.clone())
-              stage_b_done[m] = true
               remaining_mods -= 1
               case move b_opt of
                 .Some(opt_sec) ->
@@ -1538,101 +1553,62 @@ pub def run_compile_dag_scheduler_with_warm(
                     warm.put_opt_facts(cfg.output_dir, nodes[m].module_name, opt_sec.clone())
                   mod_opt_facts[m] = .Some(move opt_sec)
                 .None -> ()
-              let b_abi_changed = false
-              let b_opt_changed = false
               case move b_fps of
-                .Some(ff) ->
-                  b_abi_changed = case nodes[m].prev_entry of
-                    .Some(pe) -> ff.runtime_abi != pe.fingerprints.runtime_abi
-                    .None     -> true
-                  b_opt_changed = case nodes[m].prev_entry of
-                    .Some(pe) -> ff.opt_facts != pe.fingerprints.opt_facts
-                    .None     -> true
-                  final_fps[m] = .Some(move ff)
-                .None -> ()
+                .Some(ff) -> final_fps[m] = .Some(move ff)
+                .None     -> ()
               let all_arts = stage_a_arts[m].clone()
               for a in artifacts
                 all_arts.push(a.clone())
               let fps = case final_fps[m] of
                 .Some(f) -> f.clone()
                 .None    -> Fingerprints6.zero()
-              succeeded_entries.push(ManifestModuleEntry {
-                module_name = nodes[m].module_name.clone(),
-                source_path = nodes[m].abs_path.clone(),
-                fingerprints = move fps,
-                direct_deps = nodes[m].direct_names.clone(),
-                produced_targets = cfg.cache_codegen,
-                produced_profile = cfg.profile,
-                produced_abi_mode = cfg.abi_mode,
-                produced_fast_and_loose = cfg.fast_and_loose,
-                has_foreign = nodes[m].has_foreign,
-                artifacts = move all_arts
-              })
-              if b_opt_changed or b_abi_changed then
-                mark_transitive_descendants_stage_b(m, dependents, mut dep_ran_stage_b)
+              succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fps, move all_arts))
               for kid in dependents[m]
-                if b_abi_changed then dep_abi_changed[kid] = true
+                if blocked[kid] then continue
                 if stage_b_rem[kid] > 0u32 then
                   stage_b_rem[kid] -= 1u32
                   if stage_b_rem[kid] == 0u32 then
                     if waiting_b[kid] then
                       ready_b.push(kid)
-                    else if deferred_release_eval[kid] then
-                      deferred_release_eval[kid] = false
+                    else if deferred_eval[kid] then
+                      deferred_eval[kid] = false
                       eval_queue.push(kid)
-              let qi2 : u64 = 0
-              while qi2 < eval_queue.len()
-                let dm = eval_queue[qi2]
-                qi2 += 1
-                let lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm])
-                if lvl == .Skip and cfg.profile == .Release and needs_stage_b then
-                  if stage_b_rem[dm] > 0u32 then
-                    deferred_release_eval[dm] = true
-                    continue
-                  else if dep_ran_stage_b[dm] then
-                    let rec_reads : Option (Vec OptDepRead) = case load_cached_opt_facts(cfg.output_dir, nodes[dm].module_name) of
-                      .Some(sec) -> .Some(move sec.dep_reads)
-                      .None      -> .None
-                    case move rec_reads of
-                      .None -> lvl = .ReoptStageB
-                      .Some(reads) ->
-                        let read_mods = collect_read_mod_names(reads)
-                        let dep_facts = gather_filtered_dep_opt_facts(nodes[dm].trans_deps, read_mods, nodes, cfg.output_dir, mut mod_opt_facts, warm.opt_facts, use_warm)
-                        let cur_facts = collect_current_opt_facts(dep_facts)
-                        lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm], move reads, move cur_facts)
-                if lvl == .Skip then
-                  is_skipped[dm] = true
-                  stage_a_done[dm] = true
-                  stage_b_done[dm] = true
-                  skipped_count += 1
-                  remaining_mods -= 1
-                  case nodes[dm].prev_entry of
-                    .Some(pe) -> final_fps[dm] = .Some(pe.fingerprints.clone())
-                    .None     -> ()
-                  for gk in dependents[dm]
-                    stage_a_rem[gk] -= 1u32
-                    if needs_stage_b and stage_b_rem[gk] > 0u32 then
-                      stage_b_rem[gk] -= 1u32
-                      if stage_b_rem[gk] == 0u32 then
-                        if waiting_b[gk] then
-                          ready_b.push(gk)
-                        else if deferred_release_eval[gk] then
-                          deferred_release_eval[gk] = false
-                          eval_queue.push(gk)
-                    if stage_a_rem[gk] == 0u32 then
-                      eval_queue.push(gk)
-                else
-                  ready_a.push(dm)
-              eval_queue.clear()
-
             .StageFailed { errors, warnings } ->
               for w in warnings
                 mod_warnings[m].push(w.clone())
               for e in errors
                 mod_errors[m].push(e.clone())
-              aborting = true
+              block_compile_branch(m, dependents, mut blocked, mut held_b_bundles, mut b_reserved, mut reserved_bytes, mut remaining_mods)
 
-            .StageCancelled -> ()
+            .StageCancelled -> aborting = true
+
+          -- Both completion paths feed the same queue. A changed source or
+          -- semantic interface can start Stage A immediately. A skip must wait
+          -- for the final ABI and optimization snapshots, even across builds.
+          let qi : u64 = 0
+          while qi < eval_queue.len()
+            let dm = eval_queue[qi]
+            qi += 1
+            if blocked[dm] then continue
+            let lvl = eval_node_invalidation(nodes[dm], cfg, by_name, final_fps, stage_b_rem[dm] == 0u32)
+            if lvl == .Skip and stage_b_rem[dm] > 0u32 then
+              deferred_eval[dm] = true
+              continue
+            if lvl != .Skip then
+              ready_a.push(dm)
+              continue
+            is_skipped[dm] = true
+            skipped_count += 1
+            remaining_mods -= 1
+            case nodes[dm].prev_entry of
+              .Some(pe) -> final_fps[dm] = .Some(pe.fingerprints.clone())
+              .None     -> ()
+            for kid in dependents[dm]
+              if blocked[kid] then continue
+              stage_a_rem[kid] -= 1u32
+              if needs_stage_b then stage_b_rem[kid] -= 1u32
+              if stage_a_rem[kid] == 0u32 then eval_queue.push(kid)
+          eval_queue.clear()
 
     -- 3. Clean shutdown & drain protocol (PLAN.md §4.2): cancel, close work, drain all in-flight,
     --    still collecting any already-succeeded modules for partial-success manifest commit!
@@ -1671,19 +1647,9 @@ pub def run_compile_dag_scheduler_with_warm(
               for w in warnings
                 mod_warnings[m].push(w.clone())
               if not needs_stage_b then
-                succeeded_entries.push(ManifestModuleEntry {
-                  module_name = nodes[m].module_name.clone(),
-                  source_path = nodes[m].abs_path.clone(),
-                  fingerprints = move fingerprints,
-                  direct_deps = nodes[m].direct_names.clone(),
-                  produced_targets = cfg.cache_codegen,
-                  produced_profile = cfg.profile,
-                  produced_abi_mode = cfg.abi_mode,
-                  produced_fast_and_loose = cfg.fast_and_loose,
-                  has_foreign = nodes[m].has_foreign,
-                  artifacts = move artifacts
-                })
-            .StageBOk { artifacts, final_fps = b_fps, warnings, .. } ->
+                succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fingerprints, move artifacts))
+            .StageBOk { artifacts, final_fps = b_fps, opt_facts, warnings } ->
+              mod_opt_facts[m] = move opt_facts
               for w in warnings
                 mod_warnings[m].push(w.clone())
               case move b_fps of
@@ -1695,18 +1661,7 @@ pub def run_compile_dag_scheduler_with_warm(
               let fps = case final_fps[m] of
                 .Some(f) -> f.clone()
                 .None    -> Fingerprints6.zero()
-              succeeded_entries.push(ManifestModuleEntry {
-                module_name = nodes[m].module_name.clone(),
-                source_path = nodes[m].abs_path.clone(),
-                fingerprints = move fps,
-                direct_deps = nodes[m].direct_names.clone(),
-                produced_targets = cfg.cache_codegen,
-                produced_profile = cfg.profile,
-                produced_abi_mode = cfg.abi_mode,
-                produced_fast_and_loose = cfg.fast_and_loose,
-                has_foreign = nodes[m].has_foreign,
-                artifacts = move all_arts
-              })
+              succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fps, move all_arts))
             .StageFailed { errors, warnings } ->
               for w in warnings
                 mod_warnings[m].push(w.clone())
@@ -1734,6 +1689,9 @@ pub def run_compile_dag_scheduler_with_warm(
   let all_errors : Vec CompileResolvedDiag = Vec.new()
   let all_warnings : Vec CompileResolvedDiag = Vec.new()
   for m in rank_order
+    -- A descendant may have finished Stage A just before an ancestor's
+    -- Stage B failed. Suppress its speculative diagnostics in either order.
+    if nodes[m].direct_deps.any(\dep -> blocked[dep]) then continue
     if was_compiled[m] then
       compiled_order.push(m)
     for w in mod_warnings[m]
@@ -1741,11 +1699,16 @@ pub def run_compile_dag_scheduler_with_warm(
     for e in mod_errors[m]
       all_errors.push(e.clone())
 
-  let has_errors = not all_errors.is_empty()
+  let unfinished_modules : Vec str = Vec.new()
+  for m in rank_order
+    if blocked[m] or (aborting and not is_skipped[m]) then
+      unfinished_modules.push(nodes[m].module_name.clone())
+  let has_errors = aborting or not all_errors.is_empty() or not unfinished_modules.is_empty()
   CompileDagOutput {
     compiled_order = move compiled_order,
     skipped_count,
     succeeded_entries = move succeeded_entries,
+    unfinished_modules = move unfinished_modules,
     errors = move all_errors,
     warnings = move all_warnings,
     has_errors

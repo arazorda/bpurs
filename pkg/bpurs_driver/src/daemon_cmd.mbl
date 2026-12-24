@@ -22,13 +22,14 @@ import std.json (Value)
 import std.path (host_flavor, join_in)
 
 import std.sys (
+  AtomicFile,
   Clock,
   Fs,
   IoError,
-  Ipv4Addr,
   ListenOptions,
   Net,
   Process,
+  Random,
   SocketAddr,
   Stdio
 )
@@ -73,10 +74,16 @@ const DAEMON_USAGE : str = """
 bpurs daemon — persistent PureScript 0.15.17 build daemon
 
 Usage:
-  bpurs daemon start   [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+  bpurs daemon start   [--port PORT] [--addr HOST:PORT] [--port-file FILE] [--allow-output-root DIR]
   bpurs daemon compile [--port PORT] [--addr HOST:PORT] [--port-file FILE] [--cwd DIR] [COMPILE_FLAGS...] [GLOBS...]
   bpurs daemon status  [--port PORT] [--addr HOST:PORT] [--port-file FILE]
   bpurs daemon stop    [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+
+Use --allow-remote on both ends for non-loopback IPv4 addresses. Use only
+trusted networks or an encrypted tunnel. The protocol sends a bearer token.
+Clients read FILE.token beside --port-file, or .bpurs-daemon-PORT.token in
+the working directory. Outputs must be inside the server working directory
+or the additional --allow-output-root directory.
 """
 
 -- =============================================================================
@@ -128,11 +135,13 @@ record DaemonWorkspace
 
 --- Full daemon server state (linear because it owns `WarmIfaceCache` holding `Shared<ModuleInterface>`s).
 pub linear record DaemonState
-  pub workspaces      : Map str DaemonWorkspace
-  pub warm_ifaces     : WarmIfaceCache
+  pub workspaces : Map str DaemonWorkspace
+  pub warm_ifaces : WarmIfaceCache
   pub requests_served : u64
-  pub start_timer     : Timer
-  pub bound_port      : u16
+  pub start_timer : Timer
+  pub bound_port : u16
+  token : str = ""
+  extra_root : str = ""
 
 pub def DaemonState.new(port : u16) -> DaemonState
   needs Clock =
@@ -318,6 +327,35 @@ def daemon_scan_single_file(
     line_index = move li
   }), move errs)
 
+--- The warm fast path can skip hashing, but cannot assume outputs still
+--- exist just because the manifest itself has not changed.
+def daemon_outputs_present(output_dir : str, manifest : BuildManifest) -> bool
+  needs Fs =
+  case try Fs.stat(join_in(host_flavor(), output_dir, "package.json")) of
+    .Ok(st) -> if st.kind != .File then return false
+    .Err(_) -> return false
+  for entry in manifest.modules
+    for artifact in entry.artifacts
+      case try Fs.stat(join_in(host_flavor(), output_dir, artifact.relative_path)) of
+        .Ok(st) -> if st.kind != .File or st.len != artifact.byte_len then return false
+        .Err(_) -> return false
+  true
+
+def daemon_compile_error(msg : str) -> CompileRunOutput =
+  let err = Bytes.new()
+  err.push_str("bpurs daemon compile: ${msg}\n")
+  CompileRunOutput {
+    exit_code = 1u8,
+    total_files = 0,
+    compiled_modules = 0,
+    skipped_modules = 0,
+    error_count = 1u32,
+    warning_count = 0u32,
+    elapsed_ms = 0,
+    stdout_bytes = Bytes.new(),
+    stderr_bytes = move err
+  }
+
 --- Execute a warm incremental compile against `state`, updating in-memory workspace state
 --- and `WarmIfaceCache` (`Shared<ModuleInterface>`).
 pub def daemon_execute_compile(
@@ -325,6 +363,8 @@ pub def daemon_execute_compile(
   flags : CommonFlags
 ) -> CompileRunOutput
   needs Clock, Fs, Tasks =
+  if flags.bundle then
+    return daemon_compile_error("--bundle is unsupported. Use bpurs compile --bundle or bpurs bundle.")
   let timer = Timer.start()
   let stdout = Bytes.with_capacity(512)
   let stderr = Bytes.with_capacity(512)
@@ -514,9 +554,11 @@ pub def daemon_execute_compile(
 
   let file_set_changed = (not has_ws) or (total_files != ws.cached_files.len()) or (not str_vecs_equal(files, ws.cached_files))
 
-  -- ULTRA-FAST DAEMON NO-OP PATH (<2 ms server time!):
+  let trust_daemon_disk = has_ws and ws.warm_ready and manifest_matches_disk
+    and daemon_outputs_present(flags.output_dir, ws.manifest)
+  -- Warm daemon no-op path:
   -- Zero files changed, same flags & artifacts_fp, manifest untouched on disk!
-  if early_errors.is_empty() and flags_unchanged and changed_files == 0 and not file_set_changed and total_files > 0 then
+  if trust_daemon_disk and early_errors.is_empty() and flags_unchanged and changed_files == 0 and not file_set_changed and total_files > 0 then
     let has_stock = case try has_stock_cache_db(flags.output_dir) of
       .Ok(b)  -> b
       .Err(_) -> false
@@ -629,6 +671,16 @@ pub def daemon_execute_compile(
       stderr_bytes = move stderr
     }
 
+  -- Atomic writes replace leaf symlinks, but a symlink in the module
+  -- directory position would redirect every write outside the checked root.
+  for node in graph.nodes
+    let dir = join_in(host_flavor(), flags.output_dir, node.module_name)
+    case try Fs.lstat(dir) of
+      .Ok(st) ->
+        if st.kind == .Symlink then return daemon_compile_error("Refusing symlinked module directory '${dir}'")
+      .Err(err) ->
+        if err.kind != .NotFound then return daemon_compile_error("Cannot check module directory '${dir}'")
+
   let n = graph.nodes.len()
   let topo_rank : Vec u32 = Vec.with_capacity(n)
   let tri : u64 = 0
@@ -652,7 +704,6 @@ pub def daemon_execute_compile(
   let disk_statuses : Vec DiskVerifyResult = Vec.with_capacity(n)
   let force_rechecks : Vec bool = Vec.with_capacity(n)
   let all_noop = not flags.no_cache
-  let trust_daemon_disk = has_ws and ws.warm_ready and manifest_matches_disk
 
   let ni : u64 = 0
   while ni < n
@@ -679,6 +730,7 @@ pub def daemon_execute_compile(
     if not force_rc then
       case pe_opt of
         .Some(pe) ->
+          force_rc = not prev_manifest.dependencies_match(pe, prev_by_mod)
           for dep_n in pe.direct_deps
             if graph.find_node(dep_n) is .None then
               force_rc = true
@@ -830,6 +882,8 @@ pub def daemon_execute_compile(
 
   -- Commit updated manifest atomically and cache it in RAM!
   let updated_manifest = prev_manifest.clone()
+  for name in dag_out.unfinished_modules
+    removed_modules.push(name.clone())
   if not dag_out.succeeded_entries.is_empty() or not removed_modules.is_empty() then
     case try commit_partial_manifest(
       flags.output_dir,
@@ -919,6 +973,34 @@ def daemon_encode_status_json(state : DaemonState) -> Bytes
   out.push_str("}\n")
   out
 
+def daemon_request_error(message : str) -> (bool, Bytes) =
+  let out = Bytes.new()
+  out.push_str("{\"ok\":false,\"exit_code\":1,\"error\":")
+  p7_push_json_str(message, mut out)
+  out.push_str("}\n")
+  (false, move out)
+
+def daemon_has_traversal(path : str) -> bool =
+  for component in path.replace("\\", "/").split("/")
+    if component == ".." then return true
+  false
+
+def daemon_inside_root(path, root : str) -> bool =
+  not root.is_empty() and (path == root or path.starts_with(if root.ends_with("/") then root else "${root}/"))
+
+def daemon_checked_output(path, extra_root : str) -> Option str
+  needs Fs =
+  if daemon_has_traversal(path) then return .None
+  let workspace = case try Fs.resolve(".") of
+    .Ok(p)  -> move p
+    .Err(_) -> return .None
+  let canonical = case try Fs.resolve(path) of
+    .Ok(p)  -> move p
+    .Err(_) -> return .None
+  if daemon_inside_root(canonical, workspace) or daemon_inside_root(canonical, extra_root) then
+    .Some(move canonical)
+  else .None
+
 --- Handle a single JSON request line against `state`, returning `(should_stop, response_bytes)`.
 pub def handle_daemon_request_line(mut state : DaemonState, req_line : view str) -> (bool, Bytes)
   needs Clock, Fs, Process, Tasks =
@@ -935,6 +1017,9 @@ pub def handle_daemon_request_line(mut state : DaemonState, req_line : view str)
       out.push_str("{\"ok\":false,\"error\":\"invalid JSON request\"}\n")
       return (false, move out)
 
+  let supplied = daemon_json_field_str(root, "token")
+  if state.token.is_empty() or not std.crypto.ct_eq(state.token, supplied) then
+    return daemon_request_error("authentication failed")
   let cmd = daemon_json_field_str(root, "cmd")
   state.requests_served += 1
 
@@ -971,7 +1056,12 @@ pub def handle_daemon_request_line(mut state : DaemonState, req_line : view str)
           p7_push_json_str(err.message, mut out)
           out.push_str("}\n")
           return (false, move out)
+      if daemon_has_traversal(cwd) or daemon_has_traversal(parsed_flags.output_dir) then
+        return daemon_request_error("Path traversal is not allowed in daemon output paths")
       let resolved_flags = resolve_flags_against_cwd(move parsed_flags, cwd)
+      case daemon_checked_output(resolved_flags.output_dir, state.extra_root) of
+        .Some(path) -> resolved_flags.output_dir = move path
+        .None       -> return daemon_request_error("Output outside daemon workspace. Configure --allow-output-root at startup.")
       let res = daemon_execute_compile(mut state, resolved_flags)
       let out_s = res.stdout_bytes.into_str_lossy()
       let err_s = res.stderr_bytes.into_str_lossy()
@@ -1008,16 +1098,29 @@ pub def handle_daemon_request_line(mut state : DaemonState, req_line : view str)
 -- 4. TCP Server & Client Entry Points
 -- =============================================================================
 
-def daemon_addr_from_conn(conn : DaemonConnFlags, port : u16) -> SocketAddr =
-  if conn.addr.is_empty() or conn.addr == "127.0.0.1" or conn.addr == "localhost" then
-    SocketAddr.localhost(port)
-  else
-    case try Ipv4Addr.parse(conn.addr) of
-      .Ok(ip) -> SocketAddr.v4(ip, port)
-      .Err(_) -> SocketAddr.localhost(port)
+def daemon_token_path(conn : DaemonConnFlags, port : u16) -> str =
+  if conn.port_file.is_empty() then ".bpurs-daemon-${port}.token"
+  else "${conn.port_file}.token"
+
+--- Create the temporary inode with mode 0600 before writing any secret bytes.
+def daemon_publish_token(path, token : str)
+  needs Fs
+  fails IoError =
+  let file = AtomicFile.create(path, 384u32)?
+  case try file.write_all(token) of
+    .Ok(()) -> AtomicFile.commit(move file)?
+    .Err(err) ->
+      AtomicFile.abort(move file)
+      fail err
+
+def daemon_remove_file(path : str)
+  needs Fs =
+  case try Fs.remove(path) of
+    .Ok(()) -> ()
+    .Err(_) -> ()
 
 def run_daemon_start(conn : DaemonConnFlags) -> u8
-  needs Clock, Fs, Net, Process, Stdio, Tasks
+  needs Clock, Fs, Net, Process, Random, Stdio, Tasks
   fails IoError =
   if conn.show_help then
     Stdio.write_out(DAEMON_USAGE)?
@@ -1027,57 +1130,67 @@ def run_daemon_start(conn : DaemonConnFlags) -> u8
   let listen_port : u16 = if conn.has_port then conn.port
   else if not conn.port_file.is_empty() then 0u16
   else 4242u16
-  let bind_addr = daemon_addr_from_conn(conn, listen_port)
-  let listener = Net.listen(bind_addr, ListenOptions { reuse_addr = true, reuse_port = false, backlog = 128i32 })?
-  let actual_port = case try Net.local_port(listener) of
-    .Ok(p)  -> p
-    .Err(_) -> listen_port
-
+  let ip = case try validate_daemon_addr(conn) of
+    .Ok(v) -> v
+    .Err(err) ->
+      Stdio.eprintln(err.message)
+      return 1u8
+  let extra_root = if conn.allow_output_root.is_empty() then "" else Fs.resolve(conn.allow_output_root)?
+  let entropy = case try Random.bytes(32) of
+    .Ok(bytes) -> move bytes
+    .Err(_) ->
+      Stdio.eprintln("Cannot generate daemon authentication token")
+      return 1u8
+  let token = Digest32.hash_bytes(entropy.view_of()).to_hex()
+  let listener = Net.listen(SocketAddr.v4(ip, listen_port), ListenOptions { reuse_addr = true, reuse_port = false, backlog = 128i32 })?
+  defer Net.close_quiet(move listener)
+  let actual_port = Net.local_port(listener)?
+  let token_file = daemon_token_path(conn, actual_port)
+  daemon_publish_token(token_file, token)?
+  defer daemon_remove_file(token_file)
   if not conn.port_file.is_empty() then
     let pb = Bytes.with_capacity(16)
     pb.push_u64(actual_port.to_u64())
     pb.push_byte(10u8)
-    case try Fs.write_atomic(conn.port_file, pb.view_of()) of
-      .Ok(()) -> ()
-      .Err(_) -> ()
+    Fs.write_atomic(conn.port_file, pb.view_of())?
 
-  case try Stdio.write_out("bpurs daemon listening on 127.0.0.1:${actual_port}\n") of
+  case try Stdio.write_out("bpurs daemon listening on ${ip.text()}:${actual_port}\n") of
     .Ok(()) -> ()
     .Err(_) -> ()
 
   let state = DaemonState.new(actual_port)
+  state.token = move token
+  state.extra_root = move extra_root
   let stopping = false
   while not stopping
-    let client_res = try Net.accept(listener)
+    let client_res = net_accept_or_retry(listener, "daemon")
     case move client_res of
-      .Err(_) -> break
-      .Ok(client_fd) ->
-        let line_res = try net_read_line(client_fd)
+      .None -> continue
+      .Some(client_fd) ->
+        let line_res = try net_read_request(client_fd)
         case move line_res of
           .Ok(req_line) ->
             let (stop_now, resp) = handle_daemon_request_line(mut state, req_line)
-            case try net_write_line(client_fd, resp.view_of()) of
+            case try net_write_response(client_fd, resp) of
               .Ok(()) -> ()
               .Err(_) -> ()
             if stop_now then stopping = true
           .Err(_) -> ()
         Net.close_quiet(move client_fd)
     -- Periodically compact superseded `Shared<ModuleInterface>` slots if needed
-    let DaemonState { workspaces, warm_ifaces, requests_served, start_timer, bound_port } = move state
+    let DaemonState { workspaces, warm_ifaces, requests_served, start_timer, bound_port, token = secret, extra_root = allowed } = move state
     let compacted = WarmIfaceCache.compact_if_needed(move warm_ifaces)
     state = DaemonState {
       workspaces = move workspaces,
       warm_ifaces = move compacted,
       requests_served,
       start_timer,
-      bound_port
+      bound_port,
+      token = move secret,
+      extra_root = move allowed
     }
 
-  Net.close_quiet(move listener)
-  if not conn.port_file.is_empty() then
-    case try Fs.remove(conn.port_file) of
-      .Ok(()) -> ()
-      .Err(_) -> ()
+  if not conn.port_file.is_empty() then daemon_remove_file(conn.port_file)
   DaemonState.release(move state)
   0u8
 
@@ -1086,11 +1199,25 @@ def daemon_roundtrip(conn : DaemonConnFlags, req_bytes : [u8]) -> (bool, str)
   let port = case try resolve_port_with_file(conn.port, conn.has_port, conn.port_file) of
     .Ok(p)    -> p
     .Err(err) -> return (false, err.message)
-  let addr = daemon_addr_from_conn(conn, port)
+  let ip = case try validate_daemon_addr(conn) of
+    .Ok(v)    -> v
+    .Err(err) -> return (false, err.message)
+  let addr = SocketAddr.v4(ip, port)
+  let path = daemon_token_path(conn, port)
+  let token = case try Fs.read_regular_bounded_nofollow(path, 64) of
+    .Ok(b)  -> b.into_str_lossy()
+    .Err(_) -> return (false, "Cannot read daemon token '${path}'")
+  if token.len() != 64 then return (false, "Invalid daemon token file")
+  -- All three clients construct JSON objects with a nonempty command.
+  let authenticated = Bytes.with_capacity(req_bytes.len + 80)
+  authenticated.push_str("{\"token\":")
+  p7_push_json_str(token, mut authenticated)
+  authenticated.push_byte(44u8)
+  authenticated.push_bytes(req_bytes[1..req_bytes.len])
   let fd = case try Net.connect(addr, .None) of
     .Ok(f)    -> move f
-    .Err(err) -> return (false, "Failed to connect to bpurs daemon on 127.0.0.1:${port}: ${err.kind.message()}")
-  let send_res = try net_write_line(fd, req_bytes)
+    .Err(err) -> return (false, "Failed to connect to bpurs daemon on ${ip.text()}:${port}: ${err.kind.message()}")
+  let send_res = try net_write_line(fd, authenticated.view_of())
   case send_res of
     .Err(err) ->
       Net.close_quiet(move fd)
@@ -1102,7 +1229,13 @@ def daemon_roundtrip(conn : DaemonConnFlags, req_bytes : [u8]) -> (bool, str)
   let resp_res = try net_read_line(fd)
   Net.close_quiet(move fd)
   case move resp_res of
-    .Ok(line) -> (true, move line)
+    .Ok(line) ->
+      case try Value.parse(line) of
+        .Ok(v) ->
+          let err = daemon_json_field_str(v, "error")
+          if not err.is_empty() then return (false, move err)
+        .Err(_) -> return (false, "Invalid response from daemon")
+      (true, move line)
     .Err(err) -> (false, "Failed to read response from bpurs daemon: ${err.kind.message()}")
 
 def run_daemon_status(conn : DaemonConnFlags) -> u8
@@ -1191,7 +1324,7 @@ def run_daemon_compile(conn : DaemonConnFlags, explicit_cwd : str, compile_args 
 
 --- Dispatch `bpurs daemon <start|compile|status|stop>`.
 pub def run_daemon_cmd(move cmd : DaemonCliCommand) -> u8
-  needs Clock, Fs, Net, Process, Stdio, Tasks
+  needs Clock, Fs, Net, Process, Random, Stdio, Tasks
   fails IoError =
   case move cmd of
     .DaemonHelp ->

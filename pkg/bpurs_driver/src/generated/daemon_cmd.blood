@@ -5,10 +5,16 @@ priv const DAEMON_USAGE: str = """
 bpurs daemon — persistent PureScript 0.15.17 build daemon
 
 Usage:
-  bpurs daemon start   [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+  bpurs daemon start   [--port PORT] [--addr HOST:PORT] [--port-file FILE] [--allow-output-root DIR]
   bpurs daemon compile [--port PORT] [--addr HOST:PORT] [--port-file FILE] [--cwd DIR] [COMPILE_FLAGS...] [GLOBS...]
   bpurs daemon status  [--port PORT] [--addr HOST:PORT] [--port-file FILE]
   bpurs daemon stop    [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+
+Use --allow-remote on both ends for non-loopback IPv4 addresses. Use only
+trusted networks or an encrypted tunnel. The protocol sends a bearer token.
+Clients read FILE.token beside --port-file, or .bpurs-daemon-PORT.token in
+the working directory. Outputs must be inside the server working directory
+or the additional --allow-output-root directory.
 """
 
 priv struct DaemonCachedFile {
@@ -64,6 +70,8 @@ pub linear struct DaemonState {
     pub requests_served: u64
     pub start_timer: std.time.Timer
     pub bound_port: u16
+    priv token: str = ""
+    priv extra_root: str = ""
 }
 
 pub fn DaemonState.new(port: u16) -> DaemonState needs { std.sys.Clock } {
@@ -208,9 +216,36 @@ priv fn daemon_scan_single_file(file_idx: u64, path: str, target_js: bool, front
     (.Some(DaemonCachedFile { rel_path: move snap.path, abs_path: move snap.abs_path, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns, size: st.len, inode: st.inode, content: move snap.content, source_fp, foreign_path: move foreign_path, foreign_present, foreign_mtime_ns, foreign_ctime_ns, foreign_size, foreign_js: move foreign_js, foreign_fp, header_entry: move ghe, line_index: move li }), move errs)
 }
 
+/// The warm fast path can skip hashing, but cannot assume outputs still
+/// exist just because the manifest itself has not changed.
+priv fn daemon_outputs_present(output_dir: str, manifest: bpurs_cache.BuildManifest) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(std.path.join_in(std.path.host_flavor(), output_dir, "package.json"))) {
+        .Ok(st) => if st.kind != .File { return false },
+        .Err(_) => return false,
+    }
+    for entry in manifest.modules {
+        for artifact in entry.artifacts {
+            match (try std.sys.Fs.stat(std.path.join_in(std.path.host_flavor(), output_dir, artifact.relative_path))) {
+                .Ok(st) => if st.kind != .File || st.len != artifact.byte_len { return false },
+                .Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
+priv fn daemon_compile_error(msg: str) -> CompileRunOutput {
+    let err = std.bytes.Bytes.new()
+    err.push_str("bpurs daemon compile: ${msg}\n")
+    CompileRunOutput { exit_code: 1u8, total_files: 0, compiled_modules: 0, skipped_modules: 0, error_count: 1u32, warning_count: 0u32, elapsed_ms: 0, stdout_bytes: std.bytes.Bytes.new(), stderr_bytes: move err }
+}
+
 /// Execute a warm incremental compile against `state`, updating in-memory workspace state
 /// and `WarmIfaceCache` (`Shared<ModuleInterface>`).
 pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags) -> CompileRunOutput needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if flags.bundle {
+        return daemon_compile_error("--bundle is unsupported. Use bpurs compile --bundle or bpurs bundle.")
+    }
     let timer = std.time.Timer.start()
     let stdout = std.bytes.Bytes.with_capacity(512)
     let stderr = std.bytes.Bytes.with_capacity(512)
@@ -369,7 +404,8 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags) -> Com
         fi += 1
     }
     let file_set_changed = !has_ws || total_files != ws.cached_files.len() || !str_vecs_equal(files, ws.cached_files)
-    if early_errors.is_empty() && flags_unchanged && changed_files == 0 && !file_set_changed && total_files > 0 {
+    let trust_daemon_disk = has_ws && ws.warm_ready && manifest_matches_disk && daemon_outputs_present(flags.output_dir, ws.manifest)
+    if trust_daemon_disk && early_errors.is_empty() && flags_unchanged && changed_files == 0 && !file_set_changed && total_files > 0 {
         let has_stock = match (try bpurs_cache.has_stock_cache_db(flags.output_dir)) {
             .Ok(b) => b,
             .Err(_) => false,
@@ -445,6 +481,17 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags) -> Com
         render_compile_diags_output(Vec.new(), resolved_graph_errs, flags.json_errors, mut stdout, mut stderr)
         return CompileRunOutput { exit_code: 1u8, total_files, compiled_modules: 0, skipped_modules: 0, error_count: err_cnt, warning_count: 0u32, elapsed_ms: timer.elapsed_ms(), stdout_bytes: move stdout, stderr_bytes: move stderr }
     }
+    for node in graph.nodes {
+        let dir = std.path.join_in(std.path.host_flavor(), flags.output_dir, node.module_name)
+        match (try std.sys.Fs.lstat(dir)) {
+            .Ok(st) => {
+                if st.kind == .Symlink { return daemon_compile_error("Refusing symlinked module directory '${dir}'") }
+            }
+            .Err(err) => {
+                if err.kind != .NotFound { return daemon_compile_error("Cannot check module directory '${dir}'") }
+            }
+        }
+    }
     let n = graph.nodes.len()
     let topo_rank: Vec<u32> = Vec.with_capacity(n)
     let tri: u64 = 0
@@ -470,7 +517,6 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags) -> Com
     let disk_statuses: Vec<bpurs_cache.DiskVerifyResult> = Vec.with_capacity(n)
     let force_rechecks: Vec<bool> = Vec.with_capacity(n)
     let all_noop = !flags.no_cache
-    let trust_daemon_disk = has_ws && ws.warm_ready && manifest_matches_disk
     let ni: u64 = 0
     while ni < n {
         let gnode = graph.nodes[ni]
@@ -497,6 +543,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags) -> Com
         if !force_rc {
             match pe_opt {
                 .Some(pe) => {
+                    force_rc = !prev_manifest.dependencies_match(pe, prev_by_mod)
                     for dep_n in pe.direct_deps {
                         if graph.find_node(dep_n) is .None {
                             force_rc = true
@@ -601,6 +648,9 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags) -> Com
     let sched_cfg = CompileSchedConfig { output_dir: flags.output_dir.clone(), codegen: flags.codegen, cache_codegen, profile: cache_profile, abi_mode: cache_abi, fast_and_loose: flags.fast_and_loose, tier2: flags.tier2, verify_ir: flags.verify_ir, artifacts_fp, no_prefix: flags.no_prefix, comments: flags.comments, need_sidecar, workers: flags.jobs, max_active_bytes: 268435456u64 }
     let dag_out = run_compile_dag_scheduler_with_warm(compile_nodes, sched_cfg, mut state.warm_ifaces, true)
     let updated_manifest = prev_manifest.clone()
+    for name in dag_out.unfinished_modules {
+        removed_modules.push(name.clone())
+    }
     if !dag_out.succeeded_entries.is_empty() || !removed_modules.is_empty() {
         match (try bpurs_cache.commit_partial_manifest(flags.output_dir, prev_manifest, dag_out.succeeded_entries, removed_modules)) {
             .Ok(m) => { updated_manifest = move m }
@@ -675,6 +725,40 @@ priv fn daemon_encode_status_json(state: DaemonState) -> std.bytes.Bytes needs {
     out
 }
 
+priv fn daemon_request_error(message: str) -> (bool, std.bytes.Bytes) {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"exit_code\":1,\"error\":")
+    p7_push_json_str(message, mut out)
+    out.push_str("}\n");
+    (false, move out)
+}
+
+priv fn daemon_has_traversal(path: str) -> bool {
+    for component in path.replace("\\", "/").split("/") {
+        if component == ".." { return true }
+    }
+    false
+}
+
+priv fn daemon_inside_root(path: str, root: str) -> bool {
+    !root.is_empty() && (path == root || path.starts_with(if root.ends_with("/") { root } else { "${root}/" }))
+}
+
+priv fn daemon_checked_output(path: str, extra_root: str) -> Option<str> needs { std.sys.Fs } {
+    if daemon_has_traversal(path) { return .None }
+    let workspace = match (try std.sys.Fs.resolve(".")) {
+        .Ok(p) => move p,
+        .Err(_) => return .None,
+    }
+    let canonical = match (try std.sys.Fs.resolve(path)) {
+        .Ok(p) => move p,
+        .Err(_) => return .None,
+    }
+    if daemon_inside_root(canonical, workspace) || daemon_inside_root(canonical, extra_root) {
+        .Some(move canonical)
+    } else { .None }
+}
+
 /// Handle a single JSON request line against `state`, returning `(should_stop, response_bytes)`.
 pub fn handle_daemon_request_line(mut state: DaemonState, req_line: view str) -> (bool, std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let trimmed = req_line.trim()
@@ -690,6 +774,10 @@ pub fn handle_daemon_request_line(mut state: DaemonState, req_line: view str) ->
             out.push_str("{\"ok\":false,\"error\":\"invalid JSON request\"}\n")
             return (false, move out)
         }
+    }
+    let supplied = daemon_json_field_str(root, "token")
+    if state.token.is_empty() || !std.crypto.ct_eq(state.token, supplied) {
+        return daemon_request_error("authentication failed")
     }
     let cmd = daemon_json_field_str(root, "cmd")
     state.requests_served += 1
@@ -736,7 +824,14 @@ pub fn handle_daemon_request_line(mut state: DaemonState, req_line: view str) ->
                     return (false, move out)
                 }
             }
+            if daemon_has_traversal(cwd) || daemon_has_traversal(parsed_flags.output_dir) {
+                return daemon_request_error("Path traversal is not allowed in daemon output paths")
+            }
             let resolved_flags = resolve_flags_against_cwd(move parsed_flags, cwd)
+            match daemon_checked_output(resolved_flags.output_dir, state.extra_root) {
+                .Some(path) => { resolved_flags.output_dir = move path }
+                .None => return daemon_request_error("Output outside daemon workspace. Configure --allow-output-root at startup."),
+            }
             let res = daemon_execute_compile(mut state, resolved_flags)
             let out_s = res.stdout_bytes.into_str_lossy()
             let err_s = res.stderr_bytes.into_str_lossy()
@@ -772,55 +867,82 @@ pub fn handle_daemon_request_line(mut state: DaemonState, req_line: view str) ->
     }
 }
 
-priv fn daemon_addr_from_conn(conn: DaemonConnFlags, port: u16) -> std.sys.SocketAddr {
-    if conn.addr.is_empty() || conn.addr == "127.0.0.1" || conn.addr == "localhost" {
-        std.sys.SocketAddr.localhost(port)
-    } else {
-        match (try std.sys.Ipv4Addr.parse(conn.addr)) {
-            .Ok(ip) => std.sys.SocketAddr.v4(ip, port),
-            .Err(_) => std.sys.SocketAddr.localhost(port),
+priv fn daemon_token_path(conn: DaemonConnFlags, port: u16) -> str {
+    if conn.port_file.is_empty() { ".bpurs-daemon-${port}.token" } else { "${conn.port_file}.token" }
+}
+
+/// Create the temporary inode with mode 0600 before writing any secret bytes.
+priv fn daemon_publish_token(path: str, token: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384u32)?
+    match (try file.write_all(token)) {
+        .Ok(()) => std.sys.AtomicFile.commit(move file)?,
+        .Err(err) => {
+            std.sys.AtomicFile.abort(move file)
+            fail err
         }
     }
 }
 
-priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn daemon_remove_file(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(()) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     if conn.show_help {
         std.sys.Stdio.write_out(DAEMON_USAGE)?
         return 0u8
     }
     std.sys.Process.ignore_sigpipe()
     let listen_port: u16 = if conn.has_port { conn.port } else if !conn.port_file.is_empty() { 0u16 } else { 4242u16 }
-    let bind_addr = daemon_addr_from_conn(conn, listen_port)
-    let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 })?
-    let actual_port = match (try std.sys.Net.local_port(listener)) {
-        .Ok(p) => p,
-        .Err(_) => listen_port,
+    let ip = match (try validate_daemon_addr(conn)) {
+        .Ok(v) => v,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1u8
+        }
     }
+    let extra_root = if conn.allow_output_root.is_empty() { "" } else { std.sys.Fs.resolve(conn.allow_output_root)? }
+    let entropy = match (try std.sys.Random.bytes(32)) {
+        .Ok(bytes) => move bytes,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Cannot generate daemon authentication token")
+            return 1u8
+        }
+    }
+    let token = bpurs_cache.Digest32.hash_bytes(entropy.view_of()).to_hex()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, listen_port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener)?
+    let token_file = daemon_token_path(conn, actual_port)
+    daemon_publish_token(token_file, token)?
+    defer daemon_remove_file(token_file)
     if !conn.port_file.is_empty() {
         let pb = std.bytes.Bytes.with_capacity(16)
         pb.push_u64(actual_port.to_u64())
         pb.push_byte(10u8)
-        match (try std.sys.Fs.write_atomic(conn.port_file, pb.view_of())) {
-            .Ok(()) => (),
-            .Err(_) => (),
-        }
+        std.sys.Fs.write_atomic(conn.port_file, pb.view_of())?
     }
-    match (try std.sys.Stdio.write_out("bpurs daemon listening on 127.0.0.1:${actual_port}\n")) {
+    match (try std.sys.Stdio.write_out("bpurs daemon listening on ${ip.text()}:${actual_port}\n")) {
         .Ok(()) => (),
         .Err(_) => (),
     }
     let state = DaemonState.new(actual_port)
+    state.token = move token
+    state.extra_root = move extra_root
     let stopping = false
     while !stopping {
-        let client_res = try std.sys.Net.accept(listener)
+        let client_res = net_accept_or_retry(listener, "daemon")
         match move client_res {
-            .Err(_) => break,
-            .Ok(client_fd) => {
-                let line_res = try net_read_line(client_fd)
+            .None => continue,
+            .Some(client_fd) => {
+                let line_res = try net_read_request(client_fd)
                 match move line_res {
                     .Ok(req_line) => {
                         let (stop_now, resp) = handle_daemon_request_line(mut state, req_line)
-                        match (try net_write_line(client_fd, resp.view_of())) {
+                        match (try net_write_response(client_fd, resp)) {
                             .Ok(()) => (),
                             .Err(_) => (),
                         }
@@ -831,17 +953,11 @@ priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std
                 std.sys.Net.close_quiet(move client_fd)
             }
         }
-        let DaemonState { workspaces, warm_ifaces, requests_served, start_timer, bound_port } = move state
+        let DaemonState { workspaces, warm_ifaces, requests_served, start_timer, bound_port, token: secret, extra_root: allowed } = move state
         let compacted = WarmIfaceCache.compact_if_needed(move warm_ifaces)
-        state = DaemonState { workspaces: move workspaces, warm_ifaces: move compacted, requests_served, start_timer, bound_port }
+        state = DaemonState { workspaces: move workspaces, warm_ifaces: move compacted, requests_served, start_timer, bound_port, token: move secret, extra_root: move allowed }
     }
-    std.sys.Net.close_quiet(move listener)
-    if !conn.port_file.is_empty() {
-        match (try std.sys.Fs.remove(conn.port_file)) {
-            .Ok(()) => (),
-            .Err(_) => (),
-        }
-    }
+    if !conn.port_file.is_empty() { daemon_remove_file(conn.port_file) }
     DaemonState.release(move state)
     0u8
 }
@@ -851,12 +967,27 @@ priv fn daemon_roundtrip(conn: DaemonConnFlags, req_bytes: [u8]) -> (bool, str) 
         .Ok(p) => p,
         .Err(err) => return (false, err.message),
     }
-    let addr = daemon_addr_from_conn(conn, port)
+    let ip = match (try validate_daemon_addr(conn)) {
+        .Ok(v) => v,
+        .Err(err) => return (false, err.message),
+    }
+    let addr = std.sys.SocketAddr.v4(ip, port)
+    let path = daemon_token_path(conn, port)
+    let token = match (try std.sys.Fs.read_regular_bounded_nofollow(path, 64)) {
+        .Ok(b) => b.into_str_lossy(),
+        .Err(_) => return (false, "Cannot read daemon token '${path}'"),
+    }
+    if token.len() != 64 { return (false, "Invalid daemon token file") }
+    let authenticated = std.bytes.Bytes.with_capacity(req_bytes.len + 80)
+    authenticated.push_str("{\"token\":")
+    p7_push_json_str(token, mut authenticated)
+    authenticated.push_byte(44u8)
+    authenticated.push_bytes(req_bytes[1..req_bytes.len])
     let fd = match (try std.sys.Net.connect(addr, .None)) {
         .Ok(f) => move f,
-        .Err(err) => return (false, "Failed to connect to bpurs daemon on 127.0.0.1:${port}: ${err.kind.message()}"),
+        .Err(err) => return (false, "Failed to connect to bpurs daemon on ${ip.text()}:${port}: ${err.kind.message()}"),
     }
-    let send_res = try net_write_line(fd, req_bytes)
+    let send_res = try net_write_line(fd, authenticated.view_of())
     match send_res {
         .Err(err) => {
             std.sys.Net.close_quiet(move fd)
@@ -871,7 +1002,16 @@ priv fn daemon_roundtrip(conn: DaemonConnFlags, req_bytes: [u8]) -> (bool, str) 
     let resp_res = try net_read_line(fd)
     std.sys.Net.close_quiet(move fd)
     match move resp_res {
-        .Ok(line) => (true, move line),
+        .Ok(line) => {
+            match (try std.json.Value.parse(line)) {
+                .Ok(v) => {
+                    let err = daemon_json_field_str(v, "error")
+                    if !err.is_empty() { return (false, move err) }
+                }
+                .Err(_) => return (false, "Invalid response from daemon"),
+            };
+            (true, move line)
+        }
         .Err(err) => (false, "Failed to read response from bpurs daemon: ${err.kind.message()}"),
     }
 }
@@ -969,7 +1109,7 @@ priv fn run_daemon_compile(conn: DaemonConnFlags, explicit_cwd: str, compile_arg
 }
 
 /// Dispatch `bpurs daemon <start|compile|status|stop>`.
-pub fn run_daemon_cmd(move cmd: DaemonCliCommand) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run_daemon_cmd(move cmd: DaemonCliCommand) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     match move cmd {
         .DaemonHelp => {
             std.sys.Stdio.write_out(DAEMON_USAGE)?
