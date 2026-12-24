@@ -29,6 +29,7 @@ import bpurs_base (
 )
 
 import bpurs_resolve (
+  HiddenCtorInfo,
   RES_TYPE_APP,
   RES_TYPE_ARROW,
   RES_TYPE_CON,
@@ -43,6 +44,7 @@ import bpurs_resolve (
   RES_TYPE_VAR,
   RES_TYPE_WILDCARD,
   ResolvedArena,
+  ResolvedImport,
   ResolvedModule,
   ResolvedQual
 )
@@ -166,18 +168,15 @@ pub record LocalTypeDeclInfo
   pub newtype_inner : Option LocalTypeId
   pub roles         : Vec TypeRole
 
-pub record ImportedTypeInfo
+--- An imported newtype, ready for unwrapping.
+pub record ImportedNewtypeInfo
   pub module_name  : str
   pub name         : str
-  pub con_ref      : TypeConRef
-  pub is_newtype   : bool
-  pub is_foreign   : bool
   pub ctor_name    : str
   pub ctor_visible : bool
   pub via_module   : str
-  pub roles        : Vec TypeRole
-  pub nt_params    : Vec SynParam
-  pub nt_inner     : Option LocalTypeId
+  pub params       : Vec SynParam
+  pub inner        : Option LocalTypeId
 
 pub record ClassMemberInfo
   pub name    : str
@@ -222,7 +221,9 @@ pub record KindEnv
   pub filename : Option str
   pub prim : PrimTypes
   pub type_decls : Vec LocalTypeDeclInfo
-  pub imported_types : Vec ImportedTypeInfo
+  -- The module's own import list. Decides which imported constructors are visible.
+  pub imports : Vec ResolvedImport
+  pub hidden_ctors : Vec HiddenCtorInfo
   pub classes : Vec ClassInfo
   pub wildcards : Vec WildcardSite
   pub type_holes : Vec TypeHoleSite
@@ -243,7 +244,8 @@ pub def KindEnv.new(
     filename = filename.clone(),
     prim = move prim,
     type_decls = Vec.new(),
-    imported_types = Vec.new(),
+    imports = Vec.new(),
+    hidden_ctors = Vec.new(),
     classes = Vec.new(),
     wildcards = Vec.new(),
     type_holes = Vec.new(),
@@ -413,36 +415,74 @@ pub def remap_promoted_con_ref(
   fails TypeError =
   case pcon of
     .PLocalCon { name_ix } ->
-      let s = read_dep_str(deps, src_iface, name_ix)
-      -- Built-in `Prim.*` types keep canonical `LocalCon("Prim.*")`.
-      if s.len() >= 5u64 and s[0..5] == "Prim." then
-        return TypeConRef.LocalCon { name = ctx.intern_sym(s)? }
-      -- Otherwise this constructor was defined in `deps[src_iface]`: resolve to `ForeignType`!
-      case find_dep_con_node_by_name(deps, src_iface, s) of
-        .Some(tid) -> TypeConRef.ForeignType { iface = src_iface, ty = tid }
-        .None ->
-          let mod_name = deps[src_iface.raw.to_u64()].with \mi -> mi.module_name.clone()
-          TypeConRef.LocalCon { name = ctx.intern_sym("${mod_name}.${s}")? }
+      let key = (src_iface.raw, name_ix.raw)
+      if ctx.local_con_cache.get_cloned(key) is .Some(known) then return known
+      let con = remap_local_con(deps, src_iface, name_ix, mut ctx)?
+      ctx.local_con_cache.insert(key, con)
+      con
     .PForeignType { iface = dep_ix, ty = dep_ty } ->
       -- Remap `src_iface`'s `dep_ix` via `src_iface.arena.dep_modules[dep_ix]` into OUR `deps`!
-      if not ctx.dep_indices.is_empty() then
-        let mapped : Option InterfaceIx = deps[src_iface.raw.to_u64()].with \mi ->
-          let k = dep_ix.raw.to_u64()
-          if k < mi.arena.dep_modules.len() then ctx.dep_indices.get_cloned(mi.arena.dep_modules[k]) else .None
-        if mapped is .Some(our_ix) then return TypeConRef.ForeignType { iface = our_ix, ty = dep_ty }
+      let key = (src_iface.raw, dep_ix.raw)
+      if ctx.dep_ix_cache.get_cloned(key) is .Some(our_ix) then
+        return foreign_con(deps, our_ix, dep_ty, mut ctx)?
       let target_mod : Option str = deps[src_iface.raw.to_u64()].with \mi ->
         let k = dep_ix.raw.to_u64()
         if k < mi.arena.dep_modules.len() then .Some(mi.arena.dep_modules[k].clone())
         else .None
       case target_mod of
         .Some(mname) ->
-          case find_dep_iface(deps, mname) of
-            .Some(our_ix) -> TypeConRef.ForeignType { iface = our_ix, ty = dep_ty }
+          let mapped = if ctx.dep_indices.is_empty() then find_dep_iface(deps, mname) else ctx.dep_indices.get_cloned(mname)
+          case mapped of
+            .Some(our_ix) ->
+              ctx.dep_ix_cache.insert(key, our_ix)
+              foreign_con(deps, our_ix, dep_ty, mut ctx)?
             .None ->
               -- Transitive dependency not directly in `deps`; keep stable canonical name.
               TypeConRef.LocalCon { name = ctx.intern_sym("${mname}#${dep_ty.raw}")? }
         .None ->
           TypeConRef.ForeignType { iface = dep_ix, ty = dep_ty }
+
+def remap_local_con(
+  deps : Vec (Shared ModuleInterface),
+  src_iface : InterfaceIx,
+  name_ix : PromotedStrId,
+  mut ctx : CheckCtx
+) -> TypeConRef
+  fails TypeError =
+  let s = read_dep_str(deps, src_iface, name_ix)
+  -- Built-in `Prim.*` types keep canonical `LocalCon("Prim.*")`.
+  if s.len() >= 5u64 and s[0..5] == "Prim." then
+    return TypeConRef.LocalCon { name = ctx.intern_sym(s)? }
+  -- Otherwise this constructor was defined in `deps[src_iface]`: resolve to `ForeignType`!
+  case find_dep_con_node_by_name(deps, src_iface, s) of
+    .Some(tid) -> foreign_con(deps, src_iface, tid, mut ctx)?
+    .None ->
+      let mod_name = deps[src_iface.raw.to_u64()].with \mi -> mi.module_name.clone()
+      TypeConRef.LocalCon { name = ctx.intern_sym("${mod_name}.${s}")? }
+
+--- Build the reference to an imported constructor and keep its name for diagnostics. Every
+--- `ForeignType` that enters `ctx` comes from here, so untouched dependency types cost nothing.
+def foreign_con(
+  deps : Vec (Shared ModuleInterface),
+  iface : InterfaceIx,
+  ty : InterfaceTypeId,
+  mut ctx : CheckCtx
+) -> TypeConRef
+  fails TypeError =
+  let con = TypeConRef.ForeignType { iface, ty }
+  if not ctx.foreign_names.contains(con) then
+    let name : str = deps[iface.raw.to_u64()].with \mi ->
+      let t = ty.raw.to_u64()
+      let c = (ty.raw & 0x7FFFFFFFu32).to_u64()
+      if t < mi.arena.types.len() then
+        case mi.arena.types[t] of
+          .PTypeCon { con = .PLocalCon { name_ix }, .. } -> mi.arena.strings[name_ix.raw.to_u64()].clone()
+          _ -> ""
+      else if t != c and c < mi.arena.classes.len() then
+        mi.arena.strings[mi.arena.classes[c].name_ix.raw.to_u64()].clone()
+      else ""
+    if not name.is_empty() then ctx.foreign_names.insert(con, ctx.intern_sym(name)?)
+  con
 
 pub record BinderRemap
   pub old_id : BinderId
@@ -1426,7 +1466,7 @@ def resolve_type_con_head(
       case td_found of
         .Some((node_id, kind_pid)) ->
           let lk = import_promoted_type(deps, iface_ix, kind_pid, mut ctx)?
-          let fcon = TypeConRef.ForeignType { iface = iface_ix, ty = node_id }
+          let fcon = foreign_con(deps, iface_ix, node_id, mut ctx)?
           let tc = ctx.alloc_type(TypeNode.TypeCon { con = fcon, kind = lk })?
           return .Some(.HeadType { ty = tc, kind = lk })
         .None -> ()
@@ -1476,7 +1516,7 @@ def resolve_type_con_head(
             let kp = free_kbs[fkr]
             lk = ctx.alloc_forall(kp.binder, kp.name, kp.kind, .Invisible, lk)?
           let ik = instantiate_poly_kind(mut ctx, lk)?
-          let fcon = TypeConRef.ForeignType { iface = iface_ix, ty = node_id }
+          let fcon = foreign_con(deps, iface_ix, node_id, mut ctx)?
           let tc = ctx.alloc_type(TypeNode.TypeCon { con = fcon, kind = ik })?
           return .Some(.HeadType { ty = tc, kind = ik })
         .None -> ()

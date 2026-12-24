@@ -739,6 +739,72 @@ priv fn match_row_pattern(mut ctx: CheckCtx, rp: RowId, rt: RowId, mut bindings:
     }
 }
 
+/// Head-normalize the wanted arguments once. Matching expands them again for every candidate
+/// otherwise, and a synonym for a large record is expensive to expand.
+priv fn expand_match_targets(mut ctx: CheckCtx, w_args: Vec<LocalTypeId>, mut out: Vec<LocalTypeId>) fails { TypeError } {
+    for a in w_args {
+        out.push(unwrap_empty_open_row(mut ctx, a, 1u32)?)
+    }
+}
+
+/// Outermost constructor of a head-normalized type, or `.None` when a variable or a row could
+/// still make it match anything.
+priv fn fixed_head_con(ty: LocalTypeId, mut ctx: CheckCtx) -> Option<TypeConRef> fails { TypeError } {
+    let cur = ctx.deref_readonly(ty)
+    let steps: u32 = 0u32
+    while steps < ctx.depth_limit {
+        steps += 1u32
+        match ctx.types[cur.raw.to_u64()] {
+            .TypeApp { func, .. } => { cur = ctx.deref_readonly(func) }
+            .KindApp { func, .. } => { cur = ctx.deref_readonly(func) }
+            .TypeCon { con, .. } => return .Some(con),
+            .Fun { .. } => return .Some(.LocalCon { name: ctx.intern_sym("Prim.Function")? }),
+            .Record { .. } => return .Some(.LocalCon { name: ctx.intern_sym("Prim.Record")? }),
+            _ => return .None,
+        }
+    };
+    .None
+}
+
+/// `fixed_head_con` for a type that is still in a dependency's interface. Interfaces hold no
+/// synonym applications, so nothing has to be expanded.
+pub fn promoted_head_con(deps: Vec<std.sync.Shared<ModuleInterface>>, iface: InterfaceIx, ty: PromotedTypeId, mut ctx: CheckCtx) -> Option<TypeConRef> fails { TypeError } {
+    let cur = ty
+    let steps: u32 = 0u32
+    while steps < ctx.depth_limit {
+        steps += 1u32
+        match (lookup_foreign_type_node(deps, ForeignTypeRef { iface, ty: InterfaceTypeId { raw: cur.raw } })) {
+            .Some(.PTypeApp { func, .. }) => { cur = func }
+            .Some(.PKindApp { func, .. }) => { cur = func }
+            .Some(.PTypeCon { con, .. }) => return .Some(remap_promoted_con_ref(deps, iface, con, mut ctx)?),
+            .Some(.PFun { .. }) => return .Some(.LocalCon { name: ctx.intern_sym("Prim.Function")? }),
+            .Some(.PRecord { .. }) => return .Some(.LocalCon { name: ctx.intern_sym("Prim.Record")? }),
+            _ => return .None,
+        }
+    };
+    .None
+}
+
+/// Two different fixed constructors never match. If every covering set has such a position,
+/// the instance is apart from the target.
+priv fn heads_rule_out(inst_heads: Vec<Option<TypeConRef>>, target_heads: Vec<Option<TypeConRef>>, covering_sets: Vec<Vec<u32>>) -> bool {
+    if inst_heads.len() != target_heads.len() || covering_sets.is_empty() { return false }
+    for cov in covering_sets {
+        let apart = false
+        for p in cov {
+            let pos = p.to_u64()
+            if pos < inst_heads.len() {
+                match (inst_heads[pos], target_heads[pos]) {
+                    (.Some(a), .Some(b)) => if a != b { apart = true },
+                    _ => (),
+                }
+            }
+        }
+        if !apart { return false }
+    }
+    true
+}
+
 /// Classify candidate instance `inst` against wanted `(w_kargs, w_args)` using
 /// covering-set closure BEFORE rejecting on non-determined output disagreements,
 /// and checking repeated-variable consistency across all matched positions in each
@@ -1051,7 +1117,7 @@ priv fn solve_single_step(kenv: KindEnv, deps: Vec<std.sync.Shared<ModuleInterfa
         } else {
             1u64
         }
-        match solve_coercible_constraint(kenv, env.givens, mut ctx, class_con, w_args[0], w_args[1], mut env.coercion_used_ctors, max_c_steps)? {
+        match solve_coercible_constraint(kenv, deps, env.givens, mut ctx, class_con, w_args[0], w_args[1], mut env.coercion_used_ctors, max_c_steps)? {
             .CoercibleSolved { ev } => return .SolvedEv { ev },
             .CoercibleDeferred => return .DeferredWork,
             .CoercibleFailed { msg } => {
@@ -1086,11 +1152,21 @@ priv fn solve_single_step(kenv: KindEnv, deps: Vec<std.sync.Shared<ModuleInterfa
         }
         .PrimNotApplicable => (),
     }
-    let slot = match env.class_slots.get_cloned(class_con) {
-        .Some(n) => n.to_u64(),
-        .None => return .NoMatchFound,
+    let slot = class_candidates(deps, class_con, mut env, mut ctx)? ?? return .NoMatchFound
+    let members = env.class_members[slot].clone()
+    let targets: Vec<LocalTypeId> = Vec.with_capacity(w_args.len())
+    match (try expand_match_targets(mut ctx, w_args, mut targets)) {
+        .Ok(()) => (),
+        .Err(.DepthLimitExceeded { .. }) => {
+            emit_tc_error(kenv, .SolverBudgetExceeded, item.span, "  Solver depth budget exceeded during instance matching.\n", mut diags)
+            return .CommittedError
+        }
+        .Err(e) => fail e,
     }
-    let members = env.class_members[slot]
+    let target_heads: Vec<Option<TypeConRef>> = Vec.with_capacity(targets.len())
+    for t in targets {
+        target_heads.push(fixed_head_con(t, mut ctx)?)
+    }
     let matched_insts: Vec<u64> = Vec.new()
     let any_chain_blocked = false
     let k: u64 = 0u64
@@ -1101,7 +1177,9 @@ priv fn solve_single_step(kenv: KindEnv, deps: Vec<std.sync.Shared<ModuleInterfa
             let inst_idx = members[k].to_u64()
             k += 1u64
             if skip_rest || env.solver_exclude_inst == .Some(inst_idx) { continue }
-            let cls_res = try classify_instance_candidate(mut ctx, env.instances[inst_idx], w_kargs.view_of(), w_args.view_of(), cov_sets)
+            if heads_rule_out(env.instances[inst_idx].heads, target_heads, cov_sets) { continue }
+            load_instance(deps, inst_idx, mut env, mut ctx)?
+            let cls_res = try classify_instance_candidate(mut ctx, env.instances[inst_idx], w_kargs.view_of(), targets.view_of(), cov_sets)
             let mc = match cls_res {
                 .Ok(m) => m,
                 .Err(.DepthLimitExceeded { .. }) => {
@@ -1362,12 +1440,12 @@ priv fn instances_overlap_on_covering_sets(mut ctx: CheckCtx, i1: InstanceInfo, 
 /// 1. Covering-set-aware `OrphanInstance`
 /// 2. Apartness `OverlappingInstances` across distinct instance chains (NEVER flags instances
 /// within the same `else`-chain!)
-pub fn check_orphan_and_overlap_instances(kenv: KindEnv, env: InferEnv, mut ctx: CheckCtx, mut diags: bpurs_base.DiagBag) fails { TypeError } {
+pub fn check_orphan_and_overlap_instances(kenv: KindEnv, deps: Vec<std.sync.Shared<ModuleInterface>>, mut env: InferEnv, mut ctx: CheckCtx, mut diags: bpurs_base.DiagBag) fails { TypeError } {
     let n = env.instances.len()
     let i: u64 = 0u64
     while i < n {
-        let inst = env.instances[i]
-        if inst.is_local {
+        if env.instances[i].is_local {
+            let inst = env.instances[i].clone()
             let sp = inst.span ?? bpurs_base.Span.empty()
             let cov_sets = lookup_class_covering_sets(ctx, kenv, inst.class_con, inst.args.len().to_u32())
             let is_orphan = false
@@ -1398,10 +1476,16 @@ pub fn check_orphan_and_overlap_instances(kenv: KindEnv, env: InferEnv, mut ctx:
                 }
             }
             if !is_orphan {
-                if env.class_slots.get_cloned(inst.class_con) is .Some(slot) {
-                    for member in env.class_members[slot.to_u64()] {
+                if class_candidates(deps, inst.class_con, mut env, mut ctx)? is .Some(slot) {
+                    let inst_heads: Vec<Option<TypeConRef>> = Vec.with_capacity(inst.args.len())
+                    for a in inst.args {
+                        inst_heads.push(fixed_head_con(expand_synonym_head(mut ctx, a, 0u32)?, mut ctx)?)
+                    }
+                    for member in env.class_members[slot].clone() {
                         let j = member.to_u64()
-                        let other = env.instances[j]
+                        if heads_rule_out(env.instances[j].heads, inst_heads, cov_sets) { continue }
+                        load_instance(deps, j, mut env, mut ctx)?
+                        let other = env.instances[j].clone()
                         if other.chain_id != inst.chain_id && (!other.is_local || j < i) {
                             if instances_overlap_on_covering_sets(mut ctx, inst, other, cov_sets)? {
                                 emit_tc_error(kenv, .OverlappingInstances, sp, "  Overlapping type class instances ${inst.name} and ${other.name}.\n", mut diags)
