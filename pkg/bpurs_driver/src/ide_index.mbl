@@ -1,0 +1,532 @@
+--- What the IDE server knows about each loaded module: its exports with types,
+--- where they are declared, their doc comments, and what it re-exports.
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.json (Value)
+import std.path (host_flavor, join_in)
+import std.sync (Shared)
+import std.sys (Fs)
+
+import bpurs_base (DiagBag, LineIndex, PsStrInterner, SourceId, Span, SymInterner, is_unicode_alpha_num)
+import bpurs_syntax (ParseConfig, parse_cst_with_config, parse_module)
+
+import bpurs_resolve (
+  ModuleExports,
+  NamespaceKind,
+  RES_BINDER_CON,
+  ResolvedModule,
+  resolve_module
+)
+
+import bpurs_cache (BuildManifest, load_manifest_or_empty)
+import bpurs_elab (ModuleSites, module_sites)
+
+pub record IdeSpan
+  pub name       : str
+  pub start_line : u64
+  pub start_col  : u64
+  pub end_line   : u64
+  pub end_col    : u64
+  deriving Eq
+
+record IdeSymbol
+  identifier    : str
+  type_str      : str
+  is_type       : bool
+  decl_type     : str -- `declarationType` of the protocol
+  documentation : str
+  defined_at    : Option IdeSpan
+  alias_of      : Option (str, str) -- the module and name an operator stands for
+
+record IdeModuleRecord
+  module_name : str
+  source_path : str
+  direct_deps : Vec str
+  exports     : ModuleExports
+  symbols     : Vec IdeSymbol
+
+--- Live-arena IDE server state (linear because it owns `WarmIfaceCache` of `Shared<ModuleInterface>`s).
+pub linear record IdeServerState
+  pub project_dir : str
+  pub output_dir  : str
+  pub globs       : Vec str
+  pub modules     : Map str IdeModuleRecord
+  pub warm_ifaces : WarmIfaceCache
+  pub manifest    : BuildManifest
+  pub type_names  : TypeNames
+
+pub def IdeServerState.new(move project_dir, move output_dir : str, move globs : Vec str) -> IdeServerState
+  needs Fs =
+  let manifest = read_manifest(output_dir)
+  IdeServerState {
+    project_dir = move project_dir,
+    output_dir = move output_dir,
+    globs = move globs,
+    modules = Map.new(),
+    warm_ifaces = WarmIfaceCache.new(),
+    manifest = move manifest,
+    type_names = TypeNames.new()
+  }
+
+pub def IdeServerState.release(move state : IdeServerState) =
+  let IdeServerState { warm_ifaces, .. } = move state
+  WarmIfaceCache.release(move warm_ifaces)
+
+def read_manifest(output_dir : str) -> BuildManifest
+  needs Fs =
+  case load_manifest_or_empty(output_dir) of
+    .Loaded { manifest = m } -> move m
+    .FreshMissing { manifest = m } -> move m
+    .RecoveredFromInvalid { manifest = m, .. } -> move m
+
+def ide_join(a, b : view str) -> str =
+  if a.is_empty() then b.to_owned()
+  else join_in(host_flavor(), a.to_owned(), b.to_owned())
+
+pub def IdeServerState.module_names(self : IdeServerState) -> Vec str =
+  let names : Vec str = Vec.with_capacity(self.modules.len())
+  for k in self.modules.keys_view()
+    names.push(k.clone())
+  names.sort()
+  names
+
+def ide_span(name : str, li : LineIndex, src : view str, span : Span) -> IdeSpan =
+  let (from, to) = li.span_positions(src, span)
+  IdeSpan {
+    name = name.clone(),
+    start_line = from.line.to_u64(),
+    start_col = from.col.to_u64(),
+    end_line = to.line.to_u64(),
+    end_col = to.col.to_u64()
+  }
+
+--- Load a module from its `.psmi` and, for locations and comments, its source.
+def ide_load_module(mut state : IdeServerState, mod_name : str) -> bool
+  needs Fs =
+  let loaded = case load_cached_stage_a_iface(state.output_dir, mod_name) of
+    .Some(l) -> move l
+    .None    -> return false
+  let LoadedCachedStageA { exports, iface, header } = move loaded
+  let source_path = ""
+  let direct_deps : Vec str = Vec.new()
+  for me in state.manifest.modules
+    if me.module_name == mod_name then
+      source_path = me.source_path.clone()
+      direct_deps = me.direct_deps.clone()
+      break
+
+  let where_is : Map str (IdeSpan, str) = Map.new()
+  let whole : Option (IdeSpan, str) = .None
+  let src : Option str = try Fs.read_text(source_path)
+  if src is .Some(text) then
+    let index : Option LineIndex = try LineIndex.build(text)
+    let sites : Option (Option ModuleSites) = try module_sites(text)
+    if index is .Some(li) then
+      if sites is .Some(.Some(found)) then
+        whole = .Some((ide_span(source_path, li, text, found.span), found.comments.clone()))
+        for d in found.decls
+          where_is.insert(site_key(d.is_type, d.name), (ide_span(source_path, li, text, d.span), d.comments.clone()))
+
+  state.type_names.forget(mod_name)
+  Shared.with(iface) \mi -> state.type_names.prepare(state.output_dir, mi.arena)
+  let symbols : Vec IdeSymbol = Vec.new()
+  symbols.push(symbol(mod_name, "module", false, "module", move whole))
+  Shared.with(iface) \mi ->
+    let a = mi.arena
+    for v in a.values
+      let name = a.strings[v.name_ix.raw.to_u64()]
+      symbols.push(symbol(name, format_promoted_type(a, state.type_names, v.scheme), false, "value", where_is.lookup(site_key(false, name))))
+    for td in a.type_decls
+      let name = a.strings[td.name_ix.raw.to_u64()]
+      symbols.push(symbol(name, format_promoted_type(a, state.type_names, td.kind), true, "type", where_is.lookup(site_key(true, name))))
+      let at = td.ctors.start.to_u64()
+      for i in at..at + td.ctors.len.to_u64()
+        let ct = a.ctors[i]
+        let ctor = a.strings[ct.name_ix.raw.to_u64()]
+        symbols.push(symbol(ctor, format_promoted_type(a, state.type_names, ct.ty), false, "dataconstructor", where_is.lookup(site_key(false, ctor))))
+    for syn in a.synonyms
+      let name = a.strings[syn.name_ix.raw.to_u64()]
+      symbols.push(symbol(name, format_promoted_type(a, state.type_names, syn.body), true, "synonym", where_is.lookup(site_key(true, name))))
+    for cls in a.classes
+      let name = a.strings[cls.name_ix.raw.to_u64()]
+      symbols.push(symbol(name, "Constraint", true, "typeclass", where_is.lookup(site_key(true, name))))
+      let at = cls.members.start.to_u64()
+      for i in at..at + cls.members.len.to_u64()
+        let cm = a.class_members[i]
+        let member = a.strings[cm.name_ix.raw.to_u64()]
+        symbols.push(symbol(member, format_promoted_type(a, state.type_names, cm.ty), false, "value", where_is.lookup(site_key(false, member))))
+  -- An operator declared here is one that is not re-exported.
+  for (ops, is_type) in [(exports.value_ops.clone(), false), (exports.type_ops.clone(), true)]
+    for op in ops
+      let elsewhere = false
+      for r in exports.reexports
+        if r.name == op.op and (r.namespace == .NsTypeOp) == is_type and is_operator_space(r.namespace) then elsewhere = true
+      if not elsewhere then
+        let s = symbol(op.op, "${op.fixity.target.module_name}.${op.fixity.target.name}", is_type, if is_type then "typeoperator" else "valueoperator", where_is.lookup(site_key(is_type, op.op)))
+        s.alias_of = .Some((op.fixity.target.module_name.clone(), op.fixity.target.name.clone()))
+        symbols.push(move s)
+
+  let sem_fp = header.fingerprints.semantic
+  state.modules.insert(mod_name.clone(), IdeModuleRecord {
+    module_name = mod_name.clone(),
+    source_path = move source_path,
+    direct_deps = move direct_deps,
+    exports = exports.clone_val(),
+    symbols = move symbols
+  })
+  state.warm_ifaces.put(state.output_dir, mod_name, sem_fp, move iface, move exports)
+  true
+
+def is_operator_space(ns : NamespaceKind) -> bool = ns == .NsValueOp or ns == .NsTypeOp
+
+def is_type_space(ns : NamespaceKind) -> bool = ns == .NsType or ns == .NsClass or ns == .NsTypeOp
+
+def site_key(is_type : bool, name : view str) -> str = if is_type then "type ${name}" else name.to_owned()
+
+def symbol(identifier : view str, move type_str : str, is_type : bool, decl_type : str, move at : Option (IdeSpan, str)) -> IdeSymbol =
+  let documentation = ""
+  let defined_at : Option IdeSpan = .None
+  if move at is .Some((span, doc)) then
+    documentation = move doc
+    defined_at = .Some(move span)
+  IdeSymbol { identifier = identifier.to_owned(), type_str = move type_str, is_type, decl_type = decl_type.clone(), documentation = move documentation, defined_at = move defined_at, alias_of = .None }
+
+def ide_list_available_modules(output_dir : view str) -> Vec str
+  needs Fs =
+  let out : Vec str = Vec.new()
+  case try Fs.list(output_dir.to_owned()) of
+    .Err(_) -> out
+    .Ok(entries) ->
+      for ent in entries
+        if ent.kind == .Dir then
+          let there : Option bool = try Fs.exists(ide_join(ide_join(output_dir, ent.name), "module.psmi"))
+          if there ?? false then out.push(ent.name.clone())
+      out.sort()
+      out
+
+-- =============================================================================
+-- Searching
+-- =============================================================================
+
+--- The filters, matcher and options of a `complete` or `type` command.
+pub record IdeQuery
+  prefix       : Option str
+  exact        : Option str
+  modules      : Option (Vec str)
+  namespaces   : Option (Vec str)
+  decl_types   : Option (Vec str)
+  flex         : str
+  distance     : str
+  max_distance : u64
+  max_results  : u64
+
+def ide_field_str(v : Value, key : view str) -> str =
+  case v.get_view(key.to_owned()) of
+    .Some(sub) -> sub.as_str() ?? ""
+    .None      -> ""
+
+def ide_field_u64(v : Value, key : view str) -> Option u64 =
+  case v.get_view(key.to_owned()) of
+    .Some(sub) -> sub.as_u64()
+    .None      -> .None
+
+def str_items(v : Value) -> Vec str =
+  let out : Vec str = Vec.new()
+  for i in 0..v.len()
+    if v.at_view(i) is .Some(item) then
+      if item.as_str() is .Some(s) then out.push(s.clone())
+  out
+
+def ide_field_strs(v : Value, key : view str) -> Vec str =
+  case v.get_view(key.to_owned()) of
+    .Some(sub) -> str_items(sub)
+    .None      -> Vec.new()
+
+--- The filters stack: a module list narrows an earlier one.
+def narrow(old : Option (Vec str), new : Vec str) -> Option (Vec str) =
+  case old of
+    .None -> .Some(new.clone())
+    .Some(xs) ->
+      let both : Vec str = Vec.new()
+      for x in xs
+        if new.contains(x) then both.push(x.clone())
+      .Some(move both)
+
+pub def IdeQuery.any() -> IdeQuery =
+  IdeQuery {
+    prefix = .None, exact = .None, modules = .None, namespaces = .None, decl_types = .None,
+    flex = "", distance = "", max_distance = 0, max_results = 0xFFFFFFFFFFFF
+  }
+
+def parse_ide_query(params : Value) -> IdeQuery =
+  let q = IdeQuery.any()
+  if params.get_view("filters") is .Some(filters) then
+    for i in 0..filters.len()
+      if filters.at_view(i) is .Some(f) then
+        let kind = ide_field_str(f, "filter")
+        if f.get_view("params") is .Some(fp) then
+          case kind of
+            "prefix"       -> q.prefix = .Some(ide_field_str(fp, "search"))
+            "exact"        -> q.exact = .Some(ide_field_str(fp, "search"))
+            "modules"      -> q.modules = narrow(q.modules, ide_field_strs(fp, "modules"))
+            "namespace"    -> q.namespaces = narrow(q.namespaces, ide_field_strs(fp, "namespaces"))
+            "declarations" -> q.decl_types = narrow(q.decl_types, str_items(fp))
+            "dependencies" ->
+              q.modules = narrow(q.modules, imported_as(ide_field_str(fp, "moduleText"), ide_field_str(fp, "qualifier")))
+            _ -> ()
+  if params.get_view("matcher") is .Some(m) then
+    let kind = ide_field_str(m, "matcher")
+    if m.get_view("params") is .Some(mp) then
+      if kind == "flex" then q.flex = ide_field_str(mp, "search")
+      else if kind == "distance" then
+        q.distance = ide_field_str(mp, "search")
+        q.max_distance = ide_field_u64(mp, "maximumDistance") ?? 0
+  if params.get_view("options") is .Some(o) then q.max_results = ide_field_u64(o, "maxResults") ?? q.max_results
+  q
+
+--- The modules that the source `text` imports under `qualifier` (empty: without one).
+def imported_as(text, qualifier : view str) -> Vec str =
+  let out : Vec str = Vec.new()
+  if read_imports(text) is .Some((_, imports)) then
+    for i in imports
+      if (i.alias ?? "") == qualifier then out.push(i.module_name.clone())
+  out
+
+--- How well `text` matches a flex search, or 0. As in `purs ide`, the first two
+--- characters must stand together and each of the rest somewhere later, in the
+--- same case; an earlier and shorter match is better.
+def flex_score(query, text : view str) -> f64 =
+  let n = query.len()
+  let i : u64 = 0
+  while i < text.len()
+    let q : u64 = 0
+    let at = i
+    while q < n and at < text.len()
+      if text.byte(at) == query.byte(q) then q += 1
+      else if q < 2 then break
+      at += 1
+    if q == n then return 100.0 / ((1 + i).to_f64() * (1 + at - i).to_f64())
+    i += 1
+  0.0
+
+--- Edits, transpositions included, that turn `a` into `b`.
+def edit_distance(a, b : view str) -> u64 =
+  let w = b.len() + 1
+  let cost = Vec.filled(w * (a.len() + 1), 0u64)
+  for i in 0..a.len() + 1
+    for j in 0..w
+      if i == 0 or j == 0 then cost[i * w + j] = i + j
+      else
+        let same = a.byte(i - 1) == b.byte(j - 1)
+        let best = cost[(i - 1) * w + j - 1] + (if same then 0u64 else 1u64)
+        if cost[(i - 1) * w + j] + 1 < best then best = cost[(i - 1) * w + j] + 1
+        if cost[i * w + j - 1] + 1 < best then best = cost[i * w + j - 1] + 1
+        if i > 1 and j > 1 and a.byte(i - 1) == b.byte(j - 2) and a.byte(i - 2) == b.byte(j - 1) and cost[(i - 2) * w + j - 2] + 1 < best then
+          best = cost[(i - 2) * w + j - 2] + 1
+        cost[i * w + j] = best
+  cost[w * (a.len() + 1) - 1]
+
+--- The rank of a name: `.None` when it does not match, smaller for a better match.
+def IdeQuery.rank(self : IdeQuery, name : view str) -> Option f64 =
+  if self.exact is .Some(e) and name != e then return .None
+  if self.prefix is .Some(p) and not name.starts_with(p) then return .None
+  if not self.flex.is_empty() then
+    let score = flex_score(self.flex, name)
+    return if score > 0.0 then .Some(0.0 - score) else .None
+  if not self.distance.is_empty() then
+    let d = edit_distance(self.distance, name)
+    return if d <= self.max_distance then .Some(d.to_f64()) else .None
+  .Some(0.0)
+
+def IdeQuery.takes_kind(self : IdeQuery, s : IdeSymbol) -> bool =
+  if self.namespaces is .Some(ns) then
+    let own = if s.decl_type == "module" then "module" else if s.is_type then "type" else "value"
+    if not ns.contains(own) then return false
+  if self.decl_types is .Some(ds) and not ds.contains(s.decl_type) then return false
+  true
+
+--- A match: the module it is exported from and the symbol.
+record IdeMatch
+  from_module : str
+  rank        : f64
+  json        : Bytes
+
+--- Everything the query finds, best first, as JSON objects.
+def ide_search(state : IdeServerState, q : IdeQuery) -> Vec IdeMatch =
+  let found : Vec IdeMatch = Vec.new()
+  for m in state.module_names()
+    if q.modules is .Some(ms) and not ms.contains(m) then continue
+    if state.modules.get_view(m) is .Some(rec) then
+      for s in rec.symbols
+        if q.rank(s.identifier) is .Some(rank) and q.takes_kind(s) then
+          found.push(IdeMatch { from_module = m.clone(), rank, json = state.symbol_json(s, m) })
+      for r in rec.exports.reexports
+        if q.rank(r.name) is .Some(rank) then
+          if state.find_symbol(r.source_module, r.name, is_type_space(r.namespace), 0u32) is .Some(s) then
+            if q.takes_kind(s) then found.push(IdeMatch { from_module = m.clone(), rank, json = state.symbol_json(s, m) })
+  found.sort_by \(a, b : IdeMatch) : Ordering ->
+    if a.rank < b.rank then .Less else if a.rank > b.rank then .Greater else a.from_module.cmp(b.from_module)
+  if found.len() > q.max_results then found.truncate(q.max_results)
+  found
+
+--- What `module_name` exports as `name`, itself or from another module.
+def IdeServerState.find_symbol(self : IdeServerState, module_name, name : view str, is_type : bool, hops : u32) -> Option IdeSymbol =
+  if hops > 32u32 then return .None
+  if self.modules.get_view(module_name.to_owned()) is .Some(rec) then
+    for s in rec.symbols
+      if s.identifier == name and s.is_type == is_type and s.decl_type != "module" then return .Some(s.clone())
+    for r in rec.exports.reexports
+      if r.name == name and is_type_space(r.namespace) == is_type and r.source_module != module_name then
+        return self.find_symbol(r.source_module, name, is_type, hops + 1u32)
+  .None
+
+def ide_push_span_json(span : IdeSpan, mut out : Bytes) =
+  out.push_str("{\"name\":")
+  p7_push_json_str(span.name, mut out)
+  out.push_str(",\"start\":[")
+  out.push_u64(span.start_line)
+  out.push_byte(44u8)
+  out.push_u64(span.start_col)
+  out.push_str("],\"end\":[")
+  out.push_u64(span.end_line)
+  out.push_byte(44u8)
+  out.push_u64(span.end_col)
+  out.push_str("]}")
+
+def IdeServerState.symbol_json(self : IdeServerState, s : IdeSymbol, from_module : str) -> Bytes =
+  let out = Bytes.with_capacity(256)
+  let ty = s.type_str.clone()
+  if s.alias_of is .Some((m, n)) and not s.is_type then
+    if self.find_symbol(m, n, false, 0u32) is .Some(target) then ty = target.type_str.clone()
+  out.push_str("{\"module\":")
+  p7_push_json_str(from_module, mut out)
+  out.push_str(",\"identifier\":")
+  p7_push_json_str(s.identifier, mut out)
+  out.push_str(",\"type\":")
+  p7_push_json_str(ty, mut out)
+  out.push_str(",\"expandedType\":")
+  p7_push_json_str(ty, mut out)
+  out.push_str(",\"declarationType\":")
+  p7_push_json_str(s.decl_type, mut out)
+  out.push_str(",\"definedAt\":")
+  case s.defined_at of
+    .Some(sp) -> ide_push_span_json(sp, mut out)
+    .None     -> out.push_str("null")
+  out.push_str(",\"documentation\":")
+  if s.defined_at is .None then out.push_str("null")
+  else p7_push_json_str(s.documentation, mut out)
+  out.push_str(",\"exportedFrom\":[")
+  p7_push_json_str(from_module, mut out)
+  out.push_str("]}")
+  out
+
+-- =============================================================================
+-- Imports and usages
+-- =============================================================================
+
+record IdeImport
+  module_name : str
+  alias       : Option str
+  is_hiding   : bool
+  has_list    : bool
+  names       : Vec str
+
+--- The name of a module and its imports. Only the part up to the first
+--- declaration has to parse.
+def read_imports(src : view str) -> Option (str, Vec IdeImport) =
+  let syms = SymInterner.new()
+  let strs = PsStrInterner.new()
+  let quiet = DiagBag.new(16u32, 16u32)
+  let parsed = case try parse_cst_with_config(src, SourceId(0u32), ParseConfig.default(), mut syms, mut strs, mut quiet) of
+    .Ok((.Some(cst), _)) -> move cst
+    _ -> return .None
+  let out : Vec IdeImport = Vec.new()
+  for id in parsed.arena.ids.slice_view(parsed.imports)
+    let i = parsed.arena.imports[id.to_u64()]
+    let names : Vec str = Vec.new()
+    for k in parsed.arena.ids.slice_view(i.items)
+      let name = case parsed.arena.import_items[k.to_u64()].kind of
+        .CstImportValue(n) -> n
+        .CstImportOp(n) -> n
+        .CstImportType { name, .. } -> name
+        .CstImportTypeOp(n) -> n
+        .CstImportClass(n) -> n
+      names.push((syms.resolve(name) ?? "").to_owned())
+    out.push(IdeImport {
+      module_name = (syms.resolve(i.module_name) ?? "").to_owned(),
+      alias = case i.alias of
+        .Some(a) -> .Some((syms.resolve(a) ?? "").to_owned())
+        .None    -> .None,
+      is_hiding = i.is_hiding,
+      has_list = i.has_list,
+      names = move names
+    })
+  .Some(((syms.resolve(parsed.name) ?? "").to_owned(), move out))
+
+--- Every use of `ident` of `target`, written so, in a module.
+def ide_usages_in(state : IdeServerState, rec : IdeModuleRecord, target, ident : view str) -> Vec IdeSpan
+  needs Fs =
+  let out : Vec IdeSpan = Vec.new()
+  let text : Option str = try Fs.read_text(rec.source_path)
+  let src = text ?? ""
+  if not src.contains(ident) then return out
+  let syms = SymInterner.new()
+  let strs = PsStrInterner.new()
+  let quiet = DiagBag.new(16u32, 16u32)
+  let pm = case try parse_module(src, SourceId(0u32), mut syms, mut strs, mut quiet) of
+    .Ok(.Some(p)) -> move p
+    _ -> return out
+  let available : Vec ModuleExports = Vec.new()
+  for d in rec.direct_deps
+    if state.modules.get_view(d) is .Some(dep) then available.push(dep.exports.clone_val())
+  let rm = case try resolve_module(pm, src, .None, available, mut syms, mut quiet) of
+    .Ok(r)  -> move r
+    .Err(_) -> return out
+  -- An operator resolves to the function it stands for.
+  let (home, name) = (target.to_owned(), ident.to_owned())
+  for is_type in [false, true]
+    if state.find_symbol(target, ident, is_type, 0u32) is .Some(s) then
+      if s.alias_of is .Some((m, n)) then
+        home = m.clone()
+        name = n.clone()
+  let (spans, patterns) : (Vec Span, Vec Span) = (Vec.new(), Vec.new())
+  for i in 0..rm.arena.exprs.len()
+    let node = rm.arena.exprs[i]
+    if node.tag <= 1u8 and names_it(rm, syms, node.a, home, name) then spans.push(rm.arena.expr_spans[i])
+  for i in 0..rm.arena.binders.len()
+    let node = rm.arena.binders[i]
+    if node.tag == RES_BINDER_CON and names_it(rm, syms, rm.arena.extra[node.a.to_u64()], home, name) then
+      -- The whole pattern, as `purs ide` gives it, unless an operator stands for the name.
+      let at = rm.arena.binder_spans[i]
+      let name_end = at.start.to_u64()
+      while name_end < at.end.to_u64() and is_name_byte(src.byte(name_end))
+        name_end += 1
+      if is_written(src, Span { start = at.start, end = name_end.to_u32() }, ident) then patterns.push(at)
+  for i in 0..rm.arena.types.len()
+    let node = rm.arena.types[i]
+    if node.tag == 1u8 and names_it(rm, syms, node.a, home, name) then spans.push(rm.arena.type_spans[i])
+  spans.retain \s -> is_written(src, s, ident)
+  spans.append_move(move patterns)
+  spans.sort_by \(a, b : Span) : Ordering -> a.start.cmp(b.start)
+  for s in spans
+    let at = ide_span(rec.source_path, rm.line_index, src, s)
+    if not out.contains(at) then out.push(move at)
+  out
+
+def is_name_byte(b : u8) -> bool =
+  b >= 128u8 or is_unicode_alpha_num(b.to_u32()) or b == 95u8 or b == 39u8 or b == 46u8
+
+--- Whether the text at `span` is `ident`, maybe qualified, in parentheses (41) or in backquotes (96).
+def is_written(src : view str, span : Span, ident : view str) -> bool =
+  let end = span.end.to_u64()
+  if end > span.start.to_u64() and (src.byte(end - 1) == 41u8 or src.byte(end - 1) == 96u8) then end = end - 1
+  if end < span.start.to_u64() + ident.len() then return false
+  let start = end - ident.len()
+  for i in 0..ident.len()
+    if src.byte(start + i) != ident.byte(i) then return false
+  true
+
+def names_it(rm : ResolvedModule, syms : SymInterner, name : u32, target, ident : view str) -> bool =
+  let q = rm.arena.names[name.to_u64()]
+  not q.is_local and (syms.resolve(q.name_sym) ?? "") == ident and (syms.resolve(q.module_sym) ?? "") == target

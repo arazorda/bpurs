@@ -1,21 +1,12 @@
 --- Live-Arena `bpurs ide server` & `bpurs ide client` (`purs ide` JSON protocol).
 ---
---- Backed by live compiled `Shared<ModuleInterface>`s (`.psmi`) + `docs.json` +
---- `BuildManifest` source maps, supporting the core `purs ide` JSON protocol commands:
---- - `cwd`
---- - `load`
---- - `type`
---- - `complete` (prefix / exact / modules / namespace filters + flex matcher + maxResults)
---- - `usages`
---- - `rebuild` (incremental live-arena recompile + symbol index refresh)
---- - `list` (`loadedModules`, `availableModules`, `import`)
---- - `quit` (graceful shutdown releasing all `Shared<ModuleInterface>` handles)
+--- Backed by the interfaces (`.psmi`) of the output directory and the sources
+--- (see `ide_index.mbl`). Answers `cwd`, `load`, `reset`, `type`, `complete`,
+--- `usages`, `list`, `rebuild` and `quit`.
 module bpurs_driver
 
 import std.bytes (Bytes)
 import std.json (Value)
-import std.path (host_flavor, join_in)
-import std.sync (Shared)
 
 import std.sys (
   Clock,
@@ -29,11 +20,6 @@ import std.sys (
 
 import std.tasks (Tasks)
 
-import bpurs_base (DiagBag, LineIndex, PsStrInterner, SourceId, SymInterner)
-import bpurs_syntax (parse_module_header)
-import bpurs_resolve (graph_entry_from_header)
-import bpurs_cache (BuildManifest, load_manifest_or_empty)
-
 const IDE_USAGE : str = """
 bpurs ide — live-arena PureScript IDE server and client (`purs ide` JSON protocol)
 
@@ -43,494 +29,34 @@ Usage:
 """
 
 -- =============================================================================
--- 1. Live-Arena IDE Symbol Index & State
+-- 1. `purs ide` JSON Command Dispatcher
 -- =============================================================================
 
-record IdeSpan
-  name       : str
-  start_line : u64
-  start_col  : u64
-  end_line   : u64
-  end_col    : u64
-
-record IdeSymbol
-  module_name   : str
-  identifier    : str
-  type_str      : str
-  namespace     : str -- "value" | "type" | "kind"
-  documentation : Option str
-  defined_at    : Option IdeSpan
-  exported_from : Vec str
-
-record IdeModuleRecord
-  module_name : str
-  source_path : str
-  direct_deps : Vec str
-  symbols     : Vec IdeSymbol
-
---- Live-arena IDE server state (linear because it owns `WarmIfaceCache` of `Shared<ModuleInterface>`s).
-pub linear record IdeServerState
-  pub project_dir : str
-  pub output_dir  : str
-  pub globs       : Vec str
-  pub modules     : Map str IdeModuleRecord
-  pub warm_ifaces : WarmIfaceCache
-  pub manifest    : BuildManifest
-  pub type_names  : TypeNames
-
-pub def IdeServerState.new(move project_dir, move output_dir : str, move globs : Vec str) -> IdeServerState
-  needs Fs =
-  let manifest = case load_manifest_or_empty(output_dir) of
-    .Loaded { manifest = m } -> move m
-    .FreshMissing { manifest = m } -> move m
-    .RecoveredFromInvalid { manifest = m, .. } -> move m
-  IdeServerState {
-    project_dir = move project_dir,
-    output_dir = move output_dir,
-    globs = move globs,
-    modules = Map.new(),
-    warm_ifaces = WarmIfaceCache.new(),
-    manifest = move manifest,
-    type_names = TypeNames.new()
-  }
-
-pub def IdeServerState.release(move state : IdeServerState) =
-  let IdeServerState { warm_ifaces, .. } = move state
-  WarmIfaceCache.release(move warm_ifaces)
-
-def ide_join(a, b : view str) -> str =
-  if a.is_empty() then b.to_owned()
-  else join_in(host_flavor(), a.to_owned(), b.to_owned())
-
-def ide_field_str(v : Value, key : view str) -> str =
-  case v.get_view(key.to_owned()) of
-    .Some(sub) ->
-      case sub.as_str() of
-        .Some(s) -> move s
-        .None    -> ""
-    .None -> ""
-
-def ide_field_u64(v : Value, key : view str) -> Option u64 =
-  case v.get_view(key.to_owned()) of
-    .Some(sub) -> sub.as_u64()
-    .None      -> .None
-
-def parse_ide_docs_meta(output_dir, mod_name : view str) -> (Map str str, Map str IdeSpan)
-  needs Fs =
-  let docs_map : Map str str = Map.new()
-  let span_map : Map str IdeSpan = Map.new()
-  let dj_path = ide_join(ide_join(output_dir, mod_name), "docs.json")
-  let raw_opt : Option str = try Fs.read_text(dj_path)
-  let raw = case move raw_opt of
-    .Some(t) -> move t
-    .None    -> return (move docs_map, move span_map)
-  let root = case try Value.parse(raw) of
-    .Ok(v)  -> move v
-    .Err(_) -> return (move docs_map, move span_map)
-  case root.get_view("declarations") of
-    .Some(darr) ->
-      let i : u64 = 0
-      while i < darr.len()
-        case darr.at_view(i) of
-          .Some(dv) ->
-            let title = ide_field_str(dv, "title")
-            let doc = ide_field_str(dv, "comments")
-            if not title.is_empty() and not doc.is_empty() then
-              docs_map.insert(title.clone(), move doc)
-            case dv.get_view("sourceSpan") of
-              .Some(sv) ->
-                if sv.is_object() then
-                  let sname = ide_field_str(sv, "name")
-                  let sl : u64 = case sv.get_view("start") of
-                    .Some(sa) ->
-                      case sa.at_view(0) of
-                        .Some(x) -> x.as_u64() ?? 1
-                        .None    -> 1
-                    .None -> 1
-                  let sc : u64 = case sv.get_view("start") of
-                    .Some(sa) ->
-                      case sa.at_view(1) of
-                        .Some(x) -> x.as_u64() ?? 1
-                        .None    -> 1
-                    .None -> 1
-                  let el : u64 = case sv.get_view("end") of
-                    .Some(ea) ->
-                      case ea.at_view(0) of
-                        .Some(x) -> x.as_u64() ?? sl
-                        .None    -> sl
-                    .None -> sl
-                  let ec : u64 = case sv.get_view("end") of
-                    .Some(ea) ->
-                      case ea.at_view(1) of
-                        .Some(x) -> x.as_u64() ?? sc
-                        .None    -> sc
-                    .None -> sc
-                  if not sname.is_empty() then
-                    span_map.insert(title.clone(), IdeSpan { name = move sname, start_line = sl, start_col = sc, end_line = el, end_col = ec })
-              .None -> ()
-            -- Also index children (constructors, class members)
-            case dv.get_view("children") of
-              .Some(carr) ->
-                let ci : u64 = 0
-                while ci < carr.len()
-                  case carr.at_view(ci) of
-                    .Some(cv) ->
-                      let ct = ide_field_str(cv, "title")
-                      let cd = ide_field_str(cv, "comments")
-                      if not ct.is_empty() and not cd.is_empty() then
-                        docs_map.insert(ct.clone(), move cd)
-                    .None -> ()
-                  ci += 1
-              .None -> ()
-          .None -> ()
-        i += 1
-    .None -> ()
-  (move docs_map, move span_map)
-
---- Load a single module into the live-arena `IdeServerState` from `.psmi` + `docs.json` + manifest.
-def ide_load_single_module(mut state : IdeServerState, mod_name : str) -> bool
-  needs Fs =
-  let loaded = case load_cached_stage_a_iface(state.output_dir, mod_name) of
-    .Some(l) -> move l
-    .None    -> return false
-  let LoadedCachedStageA { exports, iface, header } = move loaded
-  let (docs_map, span_map) = parse_ide_docs_meta(state.output_dir, mod_name)
-
-  -- Find source path & direct deps from manifest (if available)
-  let source_path = ""
-  let direct_deps : Vec str = Vec.new()
-  for me in state.manifest.modules
-    if me.module_name == mod_name then
-      source_path = me.source_path.clone()
-      direct_deps = me.direct_deps.clone()
-      break
-
-  state.type_names.forget(mod_name)
-  Shared.with(iface) \mi -> state.type_names.prepare(state.output_dir, mi.arena)
-  let symbols : Vec IdeSymbol = Vec.new()
-  Shared.with(iface) \mi ->
-    let a = mi.arena
-    -- Exported values
-    for v in a.values
-      let nm = a.strings[v.name_ix.raw.to_u64()].clone()
-      let sig = format_promoted_type(a, state.type_names, v.scheme)
-      let doc_opt = docs_map.lookup(nm)
-      let span_opt = span_map.lookup(nm)
-      symbols.push(IdeSymbol {
-        module_name = mod_name.clone(),
-        identifier = move nm,
-        type_str = move sig,
-        namespace = "value",
-        documentation = move doc_opt,
-        defined_at = move span_opt,
-        exported_from = [mod_name.clone()]
-      })
-    -- Exported types & data constructors
-    for td in a.type_decls
-      let tnm = a.strings[td.name_ix.raw.to_u64()].clone()
-      let ksig = format_promoted_type(a, state.type_names, td.kind)
-      let tdoc = docs_map.lookup(tnm)
-      let tspan = span_map.lookup(tnm)
-      symbols.push(IdeSymbol {
-        module_name = mod_name.clone(),
-        identifier = move tnm,
-        type_str = move ksig,
-        namespace = "type",
-        documentation = move tdoc,
-        defined_at = move tspan,
-        exported_from = [mod_name.clone()]
-      })
-      let cstart = td.ctors.start.to_u64()
-      let ccount = td.ctors.len.to_u64()
-      let ci : u64 = 0
-      while ci < ccount and cstart + ci < a.ctors.len()
-        let ct = a.ctors[cstart + ci]
-        let cnm = a.strings[ct.name_ix.raw.to_u64()].clone()
-        let csig = format_promoted_type(a, state.type_names, ct.ty)
-        let cdoc = docs_map.lookup(cnm)
-        let cspan = span_map.lookup(cnm)
-        symbols.push(IdeSymbol {
-          module_name = mod_name.clone(),
-          identifier = move cnm,
-          type_str = move csig,
-          namespace = "value",
-          documentation = move cdoc,
-          defined_at = move cspan,
-          exported_from = [mod_name.clone()]
-        })
-        ci += 1
-    -- Type synonyms
-    for syn in a.synonyms
-      let snm = a.strings[syn.name_ix.raw.to_u64()].clone()
-      let bsig = format_promoted_type(a, state.type_names, syn.body)
-      let sdoc = docs_map.lookup(snm)
-      let sspan = span_map.lookup(snm)
-      symbols.push(IdeSymbol {
-        module_name = mod_name.clone(),
-        identifier = move snm,
-        type_str = move bsig,
-        namespace = "type",
-        documentation = move sdoc,
-        defined_at = move sspan,
-        exported_from = [mod_name.clone()]
-      })
-    -- Type classes & class members
-    for cls in a.classes
-      let cnm = a.strings[cls.name_ix.raw.to_u64()].clone()
-      let cdoc = docs_map.lookup(cnm)
-      let cspan = span_map.lookup(cnm)
-      symbols.push(IdeSymbol {
-        module_name = mod_name.clone(),
-        identifier = move cnm,
-        type_str = "Constraint",
-        namespace = "type",
-        documentation = move cdoc,
-        defined_at = move cspan,
-        exported_from = [mod_name.clone()]
-      })
-      let mstart = cls.members.start.to_u64()
-      let mcount = cls.members.len.to_u64()
-      let mi_i : u64 = 0
-      while mi_i < mcount and mstart + mi_i < a.class_members.len()
-        let cm = a.class_members[mstart + mi_i]
-        let mnm = a.strings[cm.name_ix.raw.to_u64()].clone()
-        let msig = format_promoted_type(a, state.type_names, cm.ty)
-        let mdoc = docs_map.lookup(mnm)
-        let mspan = span_map.lookup(mnm)
-        symbols.push(IdeSymbol {
-          module_name = mod_name.clone(),
-          identifier = move mnm,
-          type_str = move msig,
-          namespace = "value",
-          documentation = move mdoc,
-          defined_at = move mspan,
-          exported_from = [mod_name.clone()]
-        })
-        mi_i += 1
-
-  -- Keep live `Shared<ModuleInterface>` resident in the arena!
-  let sem_fp = header.fingerprints.semantic
-  state.warm_ifaces.put(state.output_dir, mod_name, sem_fp, move iface, move exports)
-  state.modules.insert(mod_name.clone(), IdeModuleRecord {
-    module_name = mod_name.clone(),
-    source_path = move source_path,
-    direct_deps = move direct_deps,
-    symbols = move symbols
-  })
-  true
-
-def ide_list_available_modules(output_dir : view str) -> Vec str
-  needs Fs =
-  let out : Vec str = Vec.new()
-  case try Fs.list(output_dir.to_owned()) of
-    .Err(_) -> out
-    .Ok(entries) ->
-      for ent in entries
-        if ent.kind == .Dir then
-          let psmi = ide_join(ide_join(output_dir, ent.name), "module.psmi")
-          let ok = case try Fs.exists(psmi) of
-            .Ok(b)  -> b
-            .Err(_) -> false
-          if ok then out.push(ent.name.clone())
-      out.sort()
-      out
-
--- =============================================================================
--- 2. JSON Encoding & Filtering Helpers (`purs ide` Schema)
--- =============================================================================
-
-def ide_push_span_json(span : IdeSpan, mut out : Bytes) =
-  out.push_str("{\"name\":")
-  p7_push_json_str(span.name, mut out)
-  out.push_str(",\"start\":[")
-  out.push_u64(span.start_line)
-  out.push_byte(44u8)
-  out.push_u64(span.start_col)
-  out.push_str("],\"end\":[")
-  out.push_u64(span.end_line)
-  out.push_byte(44u8)
-  out.push_u64(span.end_col)
-  out.push_str("]}")
-
-def ide_push_symbol_json(sym : IdeSymbol, mut out : Bytes) =
+def push_import_json(i : IdeImport, mut out : Bytes) =
   out.push_str("{\"module\":")
-  p7_push_json_str(sym.module_name, mut out)
-  out.push_str(",\"identifier\":")
-  p7_push_json_str(sym.identifier, mut out)
-  out.push_str(",\"type\":")
-  p7_push_json_str(sym.type_str, mut out)
-  out.push_str(",\"definedAt\":")
-  case sym.defined_at of
-    .Some(sp) -> ide_push_span_json(sp, mut out)
-    .None     -> out.push_str("null")
-  out.push_str(",\"documentation\":")
-  case sym.documentation of
-    .Some(doc) -> p7_push_json_str(doc, mut out)
-    .None      -> out.push_str("null")
-  out.push_str(",\"exportedFrom\":[")
-  let i : u64 = 0
-  while i < sym.exported_from.len()
-    if i > 0 then out.push_byte(44u8)
-    p7_push_json_str(sym.exported_from[i], mut out)
-    i += 1
-  out.push_str("]}")
+  p7_push_json_str(i.module_name, mut out)
+  out.push_str(",\"importType\":\"")
+  out.push_str(if i.is_hiding then "hiding" else if i.has_list then "explicit" else "implicit")
+  out.push_byte(34u8)
+  if i.has_list then
+    out.push_str(",\"identifiers\":[")
+    for k in 0..i.names.len()
+      if k > 0 then out.push_byte(44u8)
+      p7_push_json_str(i.names[k], mut out)
+    out.push_byte(93u8)
+  if i.alias is .Some(a) then
+    out.push_str(",\"qualifier\":")
+    p7_push_json_str(a, mut out)
+  out.push_byte(125u8)
 
-def ide_ascii_lower(b : u8) -> u8 =
-  if b >= 65u8 and b <= 90u8 then b + 32u8 else b
-
---- Case-insensitive subsequence match (matches `purs ide` `flex` matcher).
-def ide_flex_match(query, text : view str) -> bool =
-  if query.is_empty() then return true
-  let qi : u64 = 0
-  let ti : u64 = 0
-  while qi < query.len() and ti < text.len()
-    if ide_ascii_lower(query.byte(qi)) == ide_ascii_lower(text.byte(ti)) then
-      qi += 1
-    ti += 1
-  qi == query.len()
-
-record IdeQueryFilter
-  has_prefix   : bool
-  prefix_str   : str
-  has_exact    : bool
-  exact_str    : str
-  has_modules  : bool
-  modules_list : Vec str
-  has_ns       : bool
-  ns_list      : Vec str
-  flex_query   : str
-  max_results  : u64
-
-def parse_ide_filters(params : Value) -> IdeQueryFilter =
-  let qf = IdeQueryFilter {
-    has_prefix = false,
-    prefix_str = "",
-    has_exact = false,
-    exact_str = "",
-    has_modules = false,
-    modules_list = Vec.new(),
-    has_ns = false,
-    ns_list = Vec.new(),
-    flex_query = "",
-    max_results = 200
-  }
-  case params.get_view("filters") of
-    .Some(farr) ->
-      let i : u64 = 0
-      while i < farr.len()
-        case farr.at_view(i) of
-          .Some(fv) ->
-            let ftype = ide_field_str(fv, "filter")
-            case fv.get_view("params") of
-              .Some(fp) ->
-                if ftype == "prefix" then
-                  qf.has_prefix = true
-                  qf.prefix_str = ide_field_str(fp, "search")
-                else if ftype == "exact" then
-                  qf.has_exact = true
-                  qf.exact_str = ide_field_str(fp, "search")
-                else if ftype == "modules" then
-                  qf.has_modules = true
-                  case fp.get_view("modules") of
-                    .Some(marr) ->
-                      let mi : u64 = 0
-                      while mi < marr.len()
-                        case marr.at_view(mi) of
-                          .Some(mv) ->
-                            case mv.as_str() of
-                              .Some(ms) -> qf.modules_list.push(move ms)
-                              .None     -> ()
-                          .None -> ()
-                        mi += 1
-                    .None -> ()
-                else if ftype == "namespace" then
-                  qf.has_ns = true
-                  case fp.get_view("namespaces") of
-                    .Some(narr) ->
-                      let ni : u64 = 0
-                      while ni < narr.len()
-                        case narr.at_view(ni) of
-                          .Some(nv) ->
-                            case nv.as_str() of
-                              .Some(ns) -> qf.ns_list.push(move ns)
-                              .None     -> ()
-                          .None -> ()
-                        ni += 1
-                    .None -> ()
-              .None -> ()
-          .None -> ()
-        i += 1
-    .None -> ()
-
-  case params.get_view("matcher") of
-    .Some(mv) ->
-      let mkind = ide_field_str(mv, "matcher")
-      if mkind == "flex" or mkind == "distance" then
-        case mv.get_view("params") of
-          .Some(mp) -> qf.flex_query = ide_field_str(mp, "query")
-          .None     -> ()
-    .None -> ()
-
-  case params.get_view("options") of
-    .Some(ov) ->
-      case ide_field_u64(ov, "maxResults") of
-        .Some(mr) -> qf.max_results = mr
-        .None     -> ()
-    .None -> ()
-  qf
-
-def ide_symbol_matches(sym : IdeSymbol, qf : IdeQueryFilter) -> bool =
-  if qf.has_modules and not qf.modules_list.contains(sym.module_name) then
-    return false
-  if qf.has_ns and not qf.ns_list.contains(sym.namespace) then
-    return false
-  if qf.has_exact and sym.identifier != qf.exact_str then
-    return false
-  if qf.has_prefix and not sym.identifier.starts_with(qf.prefix_str) then
-    return false
-  if not qf.flex_query.is_empty() and not ide_flex_match(qf.flex_query, sym.identifier) then
-    return false
-  true
-
-def is_ps_ident_char(b : u8) -> bool =
-  (b >= 65u8 and b <= 90u8)
-    or (b >= 97u8 and b <= 122u8)
-    or (b >= 48u8 and b <= 57u8)
-    or b == 95u8
-    or b == 39u8
-
---- Find all word-boundary occurrences of `ident` inside `src`, returning `IdeSpan`s.
-def find_ident_usages_in_source(src : view str, abs_path : view str, ident : view str) -> Vec IdeSpan =
-  let out : Vec IdeSpan = Vec.new()
-  let ilen = ident.len()
-  let slen = src.len()
-  if ilen == 0 or slen < ilen then return out
-  let li = case try LineIndex.build(src) of
-    .Ok(idx) -> move idx
-    .Err(_)  -> return out
-  let i : u64 = 0
-  while i + ilen <= slen
-    if src[i..i + ilen] == ident then
-      let left_ok = i == 0 or not is_ps_ident_char(src.byte(i - 1))
-      let right_ok = (i + ilen == slen) or not is_ps_ident_char(src.byte(i + ilen))
-      if left_ok and right_ok then
-        let sp_span = bpurs_base.Span.new(i.to_u32(), (i + ilen).to_u32())
-        let (sp, ep) = li.span_positions(src, sp_span)
-        out.push(IdeSpan {
-          name = abs_path.to_owned(),
-          start_line = sp.line.to_u64(),
-          start_col = sp.col.to_u64(),
-          end_line = ep.line.to_u64(),
-          end_col = ep.col.to_u64()
-        })
-        i += ilen
-        continue
-    i += 1
-  out
-
--- =============================================================================
--- 3. `purs ide` JSON Command Dispatcher
--- =============================================================================
+--- `Mod.name` as the loaded module `Mod` and `name`.
+def qualified_split(state : IdeServerState, search : view str) -> Option (str, str) =
+  let i = search.len()
+  while i > 1
+    i -= 1
+    if search.byte(i) == 46u8 and i + 1 < search.len() and state.modules.contains(search[0..i].clone()) then
+      return .Some((search[0..i].clone(), search[i + 1..].clone()))
+  .None
 
 --- Execute a single `purs ide` JSON command against `state`, returning `(should_quit, response_bytes)`.
 pub def handle_ide_command_line(mut state : IdeServerState, req_line : view str) -> (bool, Bytes)
@@ -560,28 +86,11 @@ pub def handle_ide_command_line(mut state : IdeServerState, req_line : view str)
       (true, move out)
 
     "load" ->
-      -- Refresh manifest from disk so newly compiled modules are visible!
-      state.manifest = case load_manifest_or_empty(state.output_dir) of
-        .Loaded { manifest = m } -> move m
-        .FreshMissing { manifest = m } -> move m
-        .RecoveredFromInvalid { manifest = m, .. } -> move m
-      let req_mods : Vec str = Vec.new()
-      case root.get_view("params") of
-        .Some(pv) ->
-          case pv.get_view("modules") of
-            .Some(marr) ->
-              let mi : u64 = 0
-              while mi < marr.len()
-                case marr.at_view(mi) of
-                  .Some(mv) ->
-                    case mv.as_str() of
-                      .Some(ms) -> req_mods.push(move ms)
-                      .None     -> ()
-                  .None -> ()
-                mi += 1
-            .None -> ()
-        .None -> ()
-
+      -- Modules may have been compiled since.
+      state.manifest = read_manifest(state.output_dir)
+      let req_mods : Vec str = case root.get_view("params") of
+        .Some(pv) -> ide_field_strs(pv, "modules")
+        .None     -> Vec.new()
       let to_load = if req_mods.is_empty() then
         ide_list_available_modules(state.output_dir)
       else
@@ -589,136 +98,53 @@ pub def handle_ide_command_line(mut state : IdeServerState, req_line : view str)
 
       let loaded_count : u64 = 0
       for mn in to_load
-        if ide_load_single_module(mut state, mn.clone()) then
+        if ide_load_module(mut state, mn) then
           loaded_count += 1
 
       out.push_str("{\"resultType\":\"success\",\"result\":\"Loaded ${loaded_count} module(s)\"}\n")
       (false, move out)
 
-    "type" ->
-      let search = ""
-      let qf = case root.get_view("params") of
-        .Some(pv) ->
-          search = ide_field_str(pv, "search")
-          parse_ide_filters(pv)
-        .None ->
-          IdeQueryFilter {
-            has_prefix = false,
-            prefix_str = "",
-            has_exact = false,
-            exact_str = "",
-            has_modules = false,
-            modules_list = Vec.new(),
-            has_ns = false,
-            ns_list = Vec.new(),
-            flex_query = "",
-            max_results = 200
-          }
-      -- Support qualified `Mod.ident` search as well as unqualified `ident`
-      let search_mod = ""
-      let search_ident = search.clone()
-      let last_dot : Option u64 = .None
-      let si : u64 = 0
-      while si < search.len()
-        if search.byte(si) == 46u8 then last_dot = .Some(si)
-        si += 1
-      case last_dot of
-        .Some(dp) ->
-          search_mod = search[0..dp].clone()
-          search_ident = search[dp + 1..search.len()].clone()
-        .None -> ()
-
-      let mod_keys : Vec str = Vec.with_capacity(state.modules.len())
-      for k in state.modules.keys_view()
-        mod_keys.push(k.clone())
-      mod_keys.sort()
-
-      out.push_str("{\"resultType\":\"success\",\"result\":[")
-      let emitted : u64 = 0
-      for mk in mod_keys
-        if not search_mod.is_empty() and mk != search_mod then continue
-        case state.modules.get_view(mk) of
-          .Some(rec) ->
-            for sym in rec.symbols
-              if sym.identifier == search_ident and ide_symbol_matches(sym, qf) then
-                if emitted > 0 then out.push_byte(44u8)
-                ide_push_symbol_json(sym, mut out)
-                emitted += 1
-                if emitted >= qf.max_results then break
-          .None -> ()
-        if emitted >= qf.max_results then break
-      out.push_str("]}\n")
+    "reset" ->
+      state.modules = Map.new()
+      out.push_str("{\"resultType\":\"success\",\"result\":\"State has been reset.\"}\n")
       (false, move out)
 
-    "complete" ->
-      let qf = case root.get_view("params") of
-        .Some(pv) -> parse_ide_filters(pv)
-        .None ->
-          IdeQueryFilter {
-            has_prefix = false,
-            prefix_str = "",
-            has_exact = false,
-            exact_str = "",
-            has_modules = false,
-            modules_list = Vec.new(),
-            has_ns = false,
-            ns_list = Vec.new(),
-            flex_query = "",
-            max_results = 200
-          }
-
-      let mod_keys : Vec str = Vec.with_capacity(state.modules.len())
-      for k in state.modules.keys_view()
-        mod_keys.push(k.clone())
-      mod_keys.sort()
-
+    "type" | "complete" ->
+      let query = case root.get_view("params") of
+        .Some(pv) ->
+          let q = parse_ide_query(pv)
+          if cmd == "type" then
+            let search = ide_field_str(pv, "search")
+            -- `Mod.name` also searches one module.
+            case qualified_split(state, search) of
+              .Some((m, name)) ->
+                q.modules = narrow(q.modules, [move m])
+                q.exact = .Some(move name)
+              .None -> q.exact = .Some(move search)
+          move q
+        .None -> IdeQuery.any()
       out.push_str("{\"resultType\":\"success\",\"result\":[")
-      let emitted : u64 = 0
-      for mk in mod_keys
-        case state.modules.get_view(mk) of
-          .Some(rec) ->
-            for sym in rec.symbols
-              if ide_symbol_matches(sym, qf) then
-                if emitted > 0 then out.push_byte(44u8)
-                ide_push_symbol_json(sym, mut out)
-                emitted += 1
-                if emitted >= qf.max_results then break
-          .None -> ()
-        if emitted >= qf.max_results then break
+      let found = ide_search(state, query)
+      for i in 0..found.len()
+        if i > 0 then out.push_byte(44u8)
+        out.push_bytes(found[i].json.view_of())
       out.push_str("]}\n")
       (false, move out)
 
     "usages" ->
       let target_mod = ""
       let target_ident = ""
-      case root.get_view("params") of
-        .Some(pv) ->
-          target_mod = ide_field_str(pv, "module")
-          target_ident = ide_field_str(pv, "identifier")
-        .None -> ()
-
-      let mod_keys : Vec str = Vec.with_capacity(state.modules.len())
-      for k in state.modules.keys_view()
-        mod_keys.push(k.clone())
-      mod_keys.sort()
-
+      if root.get_view("params") is .Some(pv) then
+        target_mod = ide_field_str(pv, "module")
+        target_ident = ide_field_str(pv, "identifier")
       out.push_str("{\"resultType\":\"success\",\"result\":[")
       let emitted : u64 = 0
-      for mk in mod_keys
-        case state.modules.get_view(mk) of
-          .Some(rec) ->
-            let relevant = rec.module_name == target_mod or rec.direct_deps.contains(target_mod) or target_mod.is_empty()
-            if relevant and not rec.source_path.is_empty() then
-              let src_opt : Option str = try Fs.read_text(rec.source_path)
-              case move src_opt of
-                .Some(src_txt) ->
-                  let hits = find_ident_usages_in_source(src_txt, rec.source_path, target_ident)
-                  for h in hits
-                    if emitted > 0 then out.push_byte(44u8)
-                    ide_push_span_json(h, mut out)
-                    emitted += 1
-                .None -> ()
-          .None -> ()
+      for mk in state.module_names()
+        if state.modules.get_view(mk) is .Some(rec) then
+          for h in ide_usages_in(state, rec, target_mod, target_ident)
+            if emitted > 0 then out.push_byte(44u8)
+            ide_push_span_json(h, mut out)
+            emitted += 1
       out.push_str("]}\n")
       (false, move out)
 
@@ -742,42 +168,28 @@ pub def handle_ide_command_line(mut state : IdeServerState, req_line : view str)
             .Some(pv) -> ide_field_str(pv, "file")
             .None     -> ""
           let abs_f = resolve_path_against(state.project_dir, fpath)
-          let src_opt : Option str = try Fs.read_text(abs_f)
-          let src = case move src_opt of
+          let text : Option str = try Fs.read_text(abs_f)
+          let src = case move text of
             .Some(t) -> move t
             .None ->
-              out.push_str("{\"resultType\":\"error\",\"result\":\"Failed to read file for list import\"}\n")
+              out.push_str("{\"resultType\":\"error\",\"result\":")
+              p7_push_json_str("Couldn't find file at: \"${abs_f}\"", mut out)
+              out.push_str("}\n")
               return (false, move out)
-          let syms = SymInterner.new()
-          let strs = PsStrInterner.new()
-          let bag = DiagBag.new()
-          let hdr_opt : Option bpurs_syntax.ModuleHeader = case try parse_module_header(src, SourceId(0u32), mut syms, mut strs, mut bag) of
-            .Ok(h)  -> move h
-            .Err(_) -> .None
-          case move hdr_opt of
-            .None ->
-              out.push_str("{\"resultType\":\"error\",\"result\":\"Failed to parse module header\"}\n")
-              (false, move out)
-            .Some(hdr) ->
-              let ghe = graph_entry_from_header(hdr, abs_f, syms)
+          case read_imports(src) of
+            .None -> out.push_str("{\"resultType\":\"error\",\"result\":\"Failed to parse module header\"}\n")
+            .Some((name, imports)) ->
               out.push_str("{\"resultType\":\"success\",\"result\":{\"moduleName\":")
-              p7_push_json_str(ghe.module_name, mut out)
+              p7_push_json_str(name, mut out)
               out.push_str(",\"imports\":[")
-              let ii : u64 = 0
-              while ii < ghe.imports.len()
-                if ii > 0 then out.push_byte(44u8)
-                out.push_str("{\"module\":")
-                p7_push_json_str(ghe.imports[ii], mut out)
-                out.push_str(",\"importType\":\"implicit\"}")
-                ii += 1
+              for k in 0..imports.len()
+                if k > 0 then out.push_byte(44u8)
+                push_import_json(imports[k], mut out)
               out.push_str("]}}\n")
-              (false, move out)
+          (false, move out)
         _ ->
           -- Default: `loadedModules`
-          let mod_keys : Vec str = Vec.with_capacity(state.modules.len())
-          for k in state.modules.keys_view()
-            mod_keys.push(k.clone())
-          mod_keys.sort()
+          let mod_keys = state.module_names()
           out.push_str("{\"resultType\":\"success\",\"result\":[")
           let i : u64 = 0
           while i < mod_keys.len()
@@ -821,13 +233,10 @@ pub def handle_ide_command_line(mut state : IdeServerState, req_line : view str)
 
       let cres = execute_compile(cflags)
       -- Reload manifest & live interfaces for compiled modules
-      state.manifest = case load_manifest_or_empty(state.output_dir) of
-        .Loaded { manifest = m } -> move m
-        .FreshMissing { manifest = m } -> move m
-        .RecoveredFromInvalid { manifest = m, .. } -> move m
+      state.manifest = read_manifest(state.output_dir)
       let avail = ide_list_available_modules(state.output_dir)
       for mn in avail
-        let _ = ide_load_single_module(mut state, mn.clone())
+        let _ = ide_load_module(mut state, mn)
 
       -- Parse structured JSON errors/warnings emitted by `execute_compile`
       let diag_json = cres.stdout_bytes.into_str_lossy()
@@ -862,7 +271,7 @@ pub def handle_ide_command_line(mut state : IdeServerState, req_line : view str)
       (false, move out)
 
 -- =============================================================================
--- 4. TCP Server & Client Entry Points
+-- 2. TCP Server & Client Entry Points
 -- =============================================================================
 
 def run_ide_server(
