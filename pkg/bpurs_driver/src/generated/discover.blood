@@ -4,7 +4,7 @@ namespace bpurs_driver
 /// Hard safety bound on a single PureScript source file snapshot (64 MiB).
 pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 67108864
 
-/// Maximum directory recursion depth during glob traversal (guards against symlink loops).
+/// Maximum directory recursion depth during glob traversal.
 priv const MAX_WALK_DEPTH: u32 = 64u32
 
 /// Typed file discovery / source snapshotting error.
@@ -128,20 +128,105 @@ priv struct WalkItem {
     priv depth: u32
 }
 
+/// What `path` names once links are followed. `Fs.stat` describes the link itself.
+pub fn follow_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// Identity of a file or directory when it was last looked at. An edit, a
+/// replacement, or a new or removed directory entry changes it.
+@derive(Eq)
+pub struct PathStamp {
+    pub path: str
+    pub modified: i64
+    pub changed: i64
+    pub inode: u64
+    pub len: u64
+}
+
+pub fn PathStamp.from_stat(path: str, st: std.sys.Stat) -> PathStamp {
+    PathStamp { path: path.clone(), modified: st.modified.ns, changed: st.changed.ns, inode: st.inode, len: st.len }
+}
+
+pub fn PathStamp.holds(r#self: PathStamp) -> bool needs { std.sys.Fs } {
+    match (try follow_stat(r#self.path)) {
+        .Ok(st) => PathStamp.from_stat(r#self.path, st) == r#self,
+        .Err(_) => false,
+    }
+}
+
+/// Directories and glob files that decided a file list. While every stamp holds,
+/// discovery would give the same list. `complete` is false if something else
+/// decided it too, such as a link to a file or a directory that is not there.
+pub struct GlobTrace {
+    pub dirs: Vec<PathStamp>
+    pub complete: bool
+}
+
+pub fn GlobTrace.new() -> GlobTrace {
+    GlobTrace { dirs: Vec.new(), complete: true }
+}
+
+/// Stamped before the directory is listed, so that a later entry changes it.
+priv fn trace_dir(mut trace: GlobTrace, dir: str) needs { std.sys.Fs } {
+    let n = trace.dirs.len()
+    if n > 0 && trace.dirs[n - 1].path == dir { return () }
+    match (try follow_stat(dir)) {
+        .Ok(st) => trace.dirs.push(PathStamp.from_stat(dir, st)),
+        .Err(_) => { trace.complete = false },
+    }
+}
+
+priv fn parent_dir(path: view str) -> Option<str> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47u8 { return .Some(if i == 0 { "/" } else { path[0..i].clone() }) }
+    }
+    if path == "." || path.is_empty() { .None } else { .Some(".") }
+}
+
+/// A link to a directory it is inside of would be walked forever.
+priv fn leads_to_ancestor(path: str, target: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let at = path.clone()
+    while true {
+        match parent_dir(at) {
+            .None => return false,
+            .Some(dir) => {
+                match (try follow_stat(dir)) {
+                    .Ok(st) => if st.inode == target.inode && st.dev == target.dev { return true },
+                    .Err(_) => (),
+                }
+                if dir == at { return false }
+                at = move dir
+            },
+        }
+    }
+    false
+}
+
 /// Expand a single glob pattern (or literal file path) over the filesystem, returning
 /// deterministically sorted matching file paths.
 pub fn expand_glob_pattern(pattern: view str) -> Vec<str> needs { std.sys.Fs } {
+    let trace = GlobTrace.new()
+    expand_glob_traced(pattern, mut trace)
+}
+
+priv fn expand_glob_traced(pattern: view str, mut trace: GlobTrace) -> Vec<str> needs { std.sys.Fs } {
     let norm = bpurs_base.normalize_glob_path(pattern)
     if norm.is_empty() { return Vec.new() }
     if !has_glob_meta(norm) {
         let out: Vec<str> = Vec.new()
-        let st_res = try std.sys.Fs.stat(norm)
-        match st_res {
-            .Ok(st) => {
-                if st.kind == .File || st.kind == .Symlink {
-                    out.push(norm)
-                }
-            },
+        match parent_dir(norm) {
+            .Some(dir) => trace_dir(mut trace, dir),
+            .None => (),
+        }
+        match (try std.sys.Fs.stat(norm)) {
+            .Ok(st) => if st.kind == .Symlink { trace.complete = false },
+            .Err(_) => (),
+        }
+        match (try follow_stat(norm)) {
+            .Ok(st) => if st.kind == .File { out.push(norm) },
             .Err(_) => (),
         }
         return out
@@ -156,20 +241,26 @@ pub fn expand_glob_pattern(pattern: view str) -> Vec<str> needs { std.sys.Fs } {
             .Ok(it) => move it,
             .Err(_) => break,
         }
+        trace_dir(mut trace, item.dir)
         let entries_res = try std.sys.Fs.list(item.dir)
         match entries_res {
-            .Err(_) => (),
+            .Err(_) => { trace.complete = false },
             .Ok(entries) => {
                 for ent in entries {
                     let child_path = join_dir_child(item.dir, ent.name)
                     let is_dir = ent.kind == .Dir
                     let is_file = ent.kind == .File
                     if ent.kind == .Symlink {
-                        match (try std.sys.Fs.stat(child_path)) {
+                        match (try follow_stat(child_path)) {
                             .Ok(st) => {
-                                if st.kind == .Dir { is_dir = true } else if st.kind == .File { is_file = true }
+                                if st.kind == .Dir {
+                                    is_dir = !leads_to_ancestor(child_path, st)
+                                } else {
+                                    trace.complete = false
+                                    is_file = st.kind == .File
+                                }
                             },
-                            .Err(_) => (),
+                            .Err(_) => { trace.complete = false },
                         }
                     }
                     if is_dir {
@@ -196,11 +287,17 @@ pub fn expand_glob_pattern(pattern: view str) -> Vec<str> needs { std.sys.Fs } {
 /// Preserves CLI pattern ordering (matching `purs graph` duplicate-module last-wins semantics),
 /// sorts matches deterministically within every glob pattern, and deduplicates exact paths.
 pub fn discover_source_files(globs: Vec<str>, source_globs_files: Vec<str>, exclude_globs: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { DiscoverError } {
+    let trace = GlobTrace.new()
+    discover_source_files_traced(globs, source_globs_files, exclude_globs, mut trace)?
+}
+
+pub fn discover_source_files_traced(globs: Vec<str>, source_globs_files: Vec<str>, exclude_globs: Vec<str>, mut trace: GlobTrace) -> Vec<str> needs { std.sys.Fs } fails { DiscoverError } {
     let all_includes: Vec<str> = Vec.with_capacity(globs.len() + source_globs_files.len() * 4)
     for g in globs {
         all_includes.push(g.clone())
     }
     for gf in source_globs_files {
+        trace_dir(mut trace, gf)
         let text = try { std.sys.Fs.read_text(gf)? } catch {
             std.sys.IoError { kind, .. } => {
                 fail DiscoverError.GlobFileReadFailed { path: gf.clone(), reason: kind.message() }
@@ -217,7 +314,7 @@ pub fn discover_source_files(globs: Vec<str>, source_globs_files: Vec<str>, excl
     let seen: Set<str> = Set.new()
     let out: Vec<str> = Vec.new()
     for pat in all_includes {
-        let found = expand_glob_pattern(pat)
+        let found = expand_glob_traced(pat, mut trace)
         for f in found {
             let norm = bpurs_base.normalize_glob_path(f)
             if !bpurs_base.glob_match_any(exclude_globs, norm) && !bpurs_base.glob_match_any(exclude_globs, f) {
@@ -241,7 +338,7 @@ pub fn discover_source_files_sorted(globs: Vec<str>, source_globs_files: Vec<str
 /// Checks file size against `max_bytes`, reads into an owned `Bytes` buffer, and validates UTF-8.
 pub fn snapshot_source_file(path: view str, max_bytes: u64 = DEFAULT_MAX_SOURCE_BYTES) -> SourceSnapshot needs { std.sys.Fs } fails { DiscoverError } {
     let path_str = path.to_owned()
-    let st = try { std.sys.Fs.stat(path_str)? } catch {
+    let st = try { follow_stat(path_str)? } catch {
         std.sys.IoError { kind, .. } => {
             fail DiscoverError.SourceReadFailed { path: path_str, reason: kind.message() }
         },

@@ -1,0 +1,197 @@
+--- One request per connection for the daemon and IDE servers. Requests are
+--- served one at a time, but all waiting clients are read side by side, so
+--- a client that connects and says nothing does not hold up the others.
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.os (EINTR, Fd, from_raw, into_raw)
+
+import std.sys (
+  Clock,
+  Interest,
+  IoError,
+  ListenOptions,
+  Net,
+  Poll,
+  PollEvent,
+  Poller,
+  SocketAddr,
+  Stdio,
+  Token
+)
+
+const MAX_WAITING_CLIENTS : u64 = 64
+const MAX_REQUEST_BYTES : u64 = 16777216
+const REQUEST_TIMEOUT_NS : u64 = 2000000000
+
+--- Client tokens are the descriptor plus one.
+const LISTENER_TOKEN : u64 = 0
+
+--- Held by raw descriptor because a `Vec` item cannot be linear.
+record WaitingClient
+  fd       : i32
+  inbox    : Bytes
+  deadline : u64
+
+pub record RequestQueue
+  pub port   : u16
+  listener   : i32
+  server     : str
+  poll       : Poller
+  waiting    : Vec WaitingClient -- oldest first
+  handed_out : u64 -- when the last request left the queue
+  timeout_ns : u64
+
+pub linear record Request
+  pub fd   : Fd
+  pub line : str
+
+data ClientRead
+  = Complete
+  | Partial
+  | Gone
+  deriving Copy
+
+--- Port 0 picks a free one, which `port` then tells.
+pub def RequestQueue.listen(addr : SocketAddr, server : str, timeout_ns : u64 = REQUEST_TIMEOUT_NS) -> RequestQueue
+  needs Clock, Net, Poll
+  fails IoError =
+  let listener = Net.listen(addr, ListenOptions { reuse_addr = true, reuse_port = false, backlog = 128i32 })?
+  let raw = into_raw(move listener)
+  case try open_poll(raw) of
+    .Ok((port, poll)) ->
+      RequestQueue {
+        port,
+        listener = raw,
+        server = server.clone(),
+        poll,
+        waiting = Vec.new(),
+        handed_out = Clock.now(),
+        timeout_ns
+      }
+    .Err(err) ->
+      Net.close_quiet(from_raw(raw))
+      fail err
+
+def open_poll(listener : i32) -> (u16, Poller)
+  needs Net, Poll
+  fails IoError =
+  let fd = from_raw(listener)
+  let set = try Net.set_nonblocking(fd, true)
+  let port = try Net.local_port(fd)
+  let _ = into_raw(move fd)
+  set?
+  let bound = port?
+  let poll = Poll.open()?
+  Poll.register(mut poll, listener, Token { raw = LISTENER_TOKEN }, Interest.of(.Readable))?
+  (bound, move poll)
+
+pub def RequestQueue.close(mut self : RequestQueue)
+  needs Net, Poll =
+  while not self.waiting.is_empty()
+    self.drop_client(0)
+  case try Poll.close(mut self.poll) of
+    .Ok(()) -> ()
+    .Err(_) -> ()
+  Net.close_quiet(from_raw(self.listener))
+
+def RequestQueue.forget(mut self : RequestQueue, at : u64) -> Option WaitingClient
+  needs Poll =
+  case try self.waiting.remove(at) of
+    .Ok(client) ->
+      case try Poll.deregister(mut self.poll, client.fd) of
+        .Ok(()) -> ()
+        .Err(_) -> ()
+      .Some(move client)
+    .Err(_) -> .None
+
+def RequestQueue.drop_client(mut self : RequestQueue, at : u64)
+  needs Net, Poll =
+  case self.forget(at) of
+    .Some(client) -> Net.close_quiet(from_raw(client.fd))
+    .None         -> ()
+
+--- Take every client the kernel has ready. At capacity the oldest one goes.
+def RequestQueue.accept_all(mut self : RequestQueue)
+  needs Clock, Net, Poll, Stdio =
+  while true
+    let listener = from_raw(self.listener)
+    let accepted = try Net.accept_nonblocking(listener)
+    let _ = into_raw(move listener)
+    case move accepted of
+      .Err(err) ->
+        if err.kind != .WouldBlock then
+          Stdio.eprintln("bpurs ${self.server} accept failed (${err.kind.message()}). Retrying.")
+          Clock.sleep(std.time.millis(10i64))
+        return ()
+      .Ok(client) ->
+        if self.waiting.len() >= MAX_WAITING_CLIENTS then self.drop_client(0)
+        let fd = into_raw(move client)
+        case try Poll.register(mut self.poll, fd, Token { raw = fd.to_u64() + 1 }, Interest.of(.Readable)) of
+          .Ok(()) -> self.waiting.push(WaitingClient { fd, inbox = Bytes.new(), deadline = Clock.now() + self.timeout_ns })
+          .Err(_) -> Net.close_quiet(from_raw(fd))
+
+--- Read what one client has sent. A closed connection ends its request too.
+def read_client(mut client : WaitingClient, mut chunk : Bytes) -> ClientRead
+  needs Net =
+  let fd = from_raw(client.fd)
+  let state : ClientRead = .Partial
+  while state is .Partial
+    chunk.clear()
+    case try Net.recv_upto(fd, mut chunk, 65536) of
+      .Ok(n) ->
+        if n == 0 then
+          state = if client.inbox.is_empty() then .Gone else .Complete
+        else if append_line_chunk(mut client.inbox, chunk) then
+          state = .Complete
+        else if client.inbox.len() >= MAX_REQUEST_BYTES then
+          state = .Gone
+      .Err(err) ->
+        if err.kind == .WouldBlock then break
+        if err.kind != .Other(EINTR) then state = .Gone
+  let _ = into_raw(move fd)
+  state
+
+--- Wait for the next complete request.
+pub def RequestQueue.next(mut self : RequestQueue) -> Request
+  needs Clock, Net, Poll, Stdio =
+  -- Nobody was read while the last request was served.
+  let busy = Clock.now() - self.handed_out
+  let c : u64 = 0
+  while c < self.waiting.len()
+    self.waiting[c].deadline += busy
+    c += 1
+
+  let events : Vec PollEvent = Vec.new()
+  let chunk = Bytes.with_capacity(65536)
+  loop
+    let timeout : Option u64 = if self.waiting.is_empty() then .None else
+      let now = Clock.now()
+      let first = self.waiting[0].deadline
+      .Some(if first > now then first - now else 0)
+    case try Poll.wait(mut self.poll, mut events, timeout) of
+      .Ok(_) -> ()
+      .Err(err) ->
+        events.clear()
+        if err.kind != .Other(EINTR) then
+          Stdio.eprintln("bpurs ${self.server} wait failed (${err.kind.message()}). Retrying.")
+          Clock.sleep(std.time.millis(10i64))
+    for ev in events
+      if ev.token.raw == LISTENER_TOKEN then self.accept_all()
+      else
+        let at : u64 = 0
+        while at < self.waiting.len() and self.waiting[at].fd.to_u64() + 1 != ev.token.raw
+          at += 1
+        if at < self.waiting.len() then
+          case read_client(mut self.waiting[at], mut chunk) of
+            .Partial -> ()
+            .Gone    -> self.drop_client(at)
+            .Complete ->
+              case self.forget(at) of
+                .None -> ()
+                .Some(client) ->
+                  self.handed_out = Clock.now()
+                  return Request { fd = from_raw(client.fd), line = finish_line(move client.inbox) }
+    let now = Clock.now()
+    while not self.waiting.is_empty() and self.waiting[0].deadline <= now
+      self.drop_client(0)

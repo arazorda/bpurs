@@ -37,12 +37,6 @@ priv struct DaemonCachedFile {
     priv line_index: bpurs_base.LineIndex
 }
 
-priv struct DaemonGlobsFileStat {
-    priv path: str
-    priv mtime_ns: i64
-    priv size: u64
-}
-
 priv struct DaemonWorkspace {
     priv output_dir: str
     priv manifest: bpurs_cache.BuildManifest
@@ -52,8 +46,8 @@ priv struct DaemonWorkspace {
     priv last_globs: Vec<str>
     priv last_globs_files: Vec<str>
     priv last_excludes: Vec<str>
-    priv last_globs_file_stats: Vec<DaemonGlobsFileStat>
-    priv has_wildcard_globs: bool
+    priv trace: GlobTrace
+    priv outputs: Vec<PathStamp>
     priv cached_files: Vec<str>
     priv files_by_path: Map<str, DaemonCachedFile>
     priv last_artifacts_fp: bpurs_cache.Digest32
@@ -104,13 +98,6 @@ priv fn str_vecs_equal(a: Vec<str>, b: Vec<str>) -> bool {
     true
 }
 
-priv fn any_has_glob_meta(xs: Vec<str>) -> bool {
-    for x in xs {
-        if has_glob_meta(x) { return true }
-    }
-    false
-}
-
 priv fn daemon_manifest_stat(output_dir: view str) -> Option<(i64, u64)> needs { std.sys.Fs } {
     let mpath = if output_dir.is_empty() { bpurs_cache.MANIFEST_FILENAME.clone() } else { std.path.join_in(std.path.host_flavor(), output_dir.to_owned(), bpurs_cache.MANIFEST_FILENAME.clone()) }
     match (try std.sys.Fs.stat(mpath)) {
@@ -141,7 +128,7 @@ priv fn resolve_flags_against_cwd(move flags: CommonFlags, cwd: view str) -> Com
 
 priv fn daemon_scan_single_file(file_idx: u64, path: str, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags) -> (Option<DaemonCachedFile>, Vec<CompileResolvedDiag>) needs { std.sys.Fs } {
     let errs: Vec<CompileResolvedDiag> = Vec.new()
-    let st = match (try std.sys.Fs.stat(path)) {
+    let st = match (try follow_stat(path)) {
         .Ok(s) => s,
         .Err(err) => {
             errs.push(CompileResolvedDiag { severity: .Error, code: .ErrorParsingModule, message: "  Failed to stat source file '${path}': ${err.kind.message()}\n", filename: .Some(path.clone()), module_name: .None, primary: .None, all_spans: Vec.new() })
@@ -168,9 +155,9 @@ priv fn daemon_scan_single_file(file_idx: u64, path: str, target_js: bool, front
     if target_js {
         match foreign_path {
             .Some(js_path) => {
-                match (try std.sys.Fs.stat(js_path)) {
+                match (try follow_stat(js_path)) {
                     .Ok(jst) => {
-                        if jst.kind == .File || jst.kind == .Symlink {
+                        if jst.kind == .File {
                             match (try snapshot_source_file(js_path)) {
                                 .Ok(js_snap) => {
                                     foreign_present = true
@@ -216,22 +203,66 @@ priv fn daemon_scan_single_file(file_idx: u64, path: str, target_js: bool, front
     (.Some(DaemonCachedFile { rel_path: move snap.path, abs_path: move snap.abs_path, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns, size: st.len, inode: st.inode, content: move snap.content, source_fp, foreign_path: move foreign_path, foreign_present, foreign_mtime_ns, foreign_ctime_ns, foreign_size, foreign_js: move foreign_js, foreign_fp, header_entry: move ghe, line_index: move li }), move errs)
 }
 
-/// The warm fast path can skip hashing, but cannot assume outputs still
-/// exist just because the manifest itself has not changed.
-priv fn daemon_outputs_present(output_dir: str, manifest: bpurs_cache.BuildManifest) -> bool needs { std.sys.Fs } {
-    match (try std.sys.Fs.stat(std.path.join_in(std.path.host_flavor(), output_dir, "package.json"))) {
-        .Ok(st) => if st.kind != .File { return false },
-        .Err(_) => return false,
-    }
+/// Stamps of everything `manifest` says was written. What is missing or has
+/// another length gets a stamp that never holds.
+priv fn daemon_output_stamps(output_dir: str, manifest: bpurs_cache.BuildManifest) -> Vec<PathStamp> needs { std.sys.Fs, std.tasks.Tasks } {
+    let expected: Vec<PathStamp> = Vec.with_capacity(manifest.modules.len() * 4 + 1)
+    expected.push(PathStamp { path: std.path.join_in(std.path.host_flavor(), output_dir, "package.json"), modified: 0i64, changed: 0i64, inode: 0, len: 0 })
     for entry in manifest.modules {
         for artifact in entry.artifacts {
-            match (try std.sys.Fs.stat(std.path.join_in(std.path.host_flavor(), output_dir, artifact.relative_path))) {
-                .Ok(st) => if st.kind != .File || st.len != artifact.byte_len { return false },
-                .Err(_) => return false,
-            }
+            expected.push(PathStamp { path: std.path.join_in(std.path.host_flavor(), output_dir, artifact.relative_path), modified: 0i64, changed: 0i64, inode: 0, len: artifact.byte_len })
         }
     }
-    true
+    let package_json = expected[0].path.clone()
+    std.tasks.par_map_dynamic(expected, 32u64, { want =>
+        match (try std.sys.Fs.stat(want.path)) {
+            .Ok(st) => if st.len == want.len || want.path == package_json { PathStamp.from_stat(want.path, st) } else { want.clone() },
+            .Err(_) => want.clone(),
+        }
+    })
+}
+
+/// The warm fast path skips hashing, so each output must still be the very
+/// file that was hashed.
+priv fn daemon_outputs_untouched(outputs: Vec<PathStamp>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let same = std.tasks.par_map_dynamic(outputs, 32u64, { was =>
+        match (try std.sys.Fs.stat(was.path)) {
+            .Ok(st) => st.kind == .File && PathStamp.from_stat(was.path, st) == was,
+            .Err(_) => false,
+        }
+    })
+    !same.is_empty() && same.r#all({ ok => ok })
+}
+
+/// A directory that changed within the last second may change again without
+/// a new time on file systems that keep whole seconds.
+priv fn GlobTrace.settle(mut r#self: GlobTrace, looked_at: i64) {
+    for dir in r#self.dirs {
+        if dir.modified > looked_at - 1000000000 || dir.changed > looked_at - 1000000000 { r#self.complete = false }
+    }
+}
+
+priv fn GlobTrace.holds(r#self: GlobTrace) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    r#self.complete && std.tasks.par_map_dynamic(r#self.dirs, 32u64, { dir => dir.holds() }).r#all({ ok => ok })
+}
+
+priv fn DaemonCachedFile.is_current(r#self: DaemonCachedFile, target_js: bool) -> bool needs { std.sys.Fs } {
+    let same = match (try follow_stat(r#self.rel_path)) {
+        .Ok(st) => st.modified.ns == r#self.mtime_ns && st.changed.ns == r#self.ctime_ns && st.len == r#self.size && st.inode == r#self.inode,
+        .Err(_) => false,
+    }
+    if !same || !target_js { return same }
+    match r#self.foreign_path {
+        .Some(path) => {
+            match (try follow_stat(path)) {
+                .Ok(st) => {
+                    r#self.foreign_present && st.modified.ns == r#self.foreign_mtime_ns && st.changed.ns == r#self.foreign_ctime_ns && st.len == r#self.foreign_size
+                },
+                .Err(_) => !r#self.foreign_present,
+            }
+        },
+        .None => true,
+    }
 }
 
 priv fn daemon_compile_error(msg: str) -> CompileRunOutput {
@@ -280,7 +311,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
             move existing
         },
         .None => {
-            DaemonWorkspace { output_dir: flags.output_dir.clone(), manifest: bpurs_cache.BuildManifest.empty(), manifest_mtime_ns: 0i64, manifest_size: 0, has_manifest_stat: false, last_globs: Vec.new(), last_globs_files: Vec.new(), last_excludes: Vec.new(), last_globs_file_stats: Vec.new(), has_wildcard_globs: true, cached_files: Vec.new(), files_by_path: Map.new(), last_artifacts_fp: bpurs_cache.Digest32.zero(), last_frontend_flags: frontend_flags.clone(), last_target_js: target_js, last_module_count: 0, warm_ready: false }
+            DaemonWorkspace { output_dir: flags.output_dir.clone(), manifest: bpurs_cache.BuildManifest.empty(), manifest_mtime_ns: 0i64, manifest_size: 0, has_manifest_stat: false, last_globs: Vec.new(), last_globs_files: Vec.new(), last_excludes: Vec.new(), trace: GlobTrace { dirs: Vec.new(), complete: false }, outputs: Vec.new(), cached_files: Vec.new(), files_by_path: Map.new(), last_artifacts_fp: bpurs_cache.Digest32.zero(), last_frontend_flags: frontend_flags.clone(), last_target_js: target_js, last_module_count: 0, warm_ready: false }
         },
     }
     let disk_mstat = daemon_manifest_stat(flags.output_dir)
@@ -290,28 +321,18 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         },
         .None => false,
     }
-    let can_reuse_file_list = has_ws && !ws.has_wildcard_globs && str_vecs_equal(ws.last_globs, flags.globs) && str_vecs_equal(ws.last_globs_files, flags.source_globs_files) && str_vecs_equal(ws.last_excludes, flags.exclude_files)
-    if can_reuse_file_list {
-        for gfs in ws.last_globs_file_stats {
-            match (try std.sys.Fs.stat(gfs.path)) {
-                .Ok(st) => {
-                    if st.modified.ns != gfs.mtime_ns || st.len != gfs.size {
-                        can_reuse_file_list = false
-                        break
-                    }
-                },
-                .Err(_) => {
-                    can_reuse_file_list = false
-                    break
-                },
-            }
-        }
-    }
+    let can_reuse_file_list = has_ws && str_vecs_equal(ws.last_globs, flags.globs) && str_vecs_equal(ws.last_globs_files, flags.source_globs_files) && str_vecs_equal(ws.last_excludes, flags.exclude_files) && ws.trace.holds()
+    let trace = if can_reuse_file_list { ws.trace.clone() } else { GlobTrace.new() }
     let files: Vec<str> = if can_reuse_file_list {
         ws.cached_files.clone()
     } else {
-        match (try discover_source_files_sorted(flags.globs, flags.source_globs_files, flags.exclude_files)) {
-            .Ok(fs) => move fs,
+        let looked_at = std.sys.Clock.wall().ns
+        match (try discover_source_files_traced(flags.globs, flags.source_globs_files, flags.exclude_files, mut trace)) {
+            .Ok(fs) => {
+                trace.settle(looked_at)
+                fs.sort()
+                move fs
+            },
             .Err(err) => {
                 state.workspaces.insert(out_key, move ws)
                 let msg = err.message()
@@ -327,58 +348,27 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
             },
         }
     }
-    let new_gfs: Vec<DaemonGlobsFileStat> = Vec.with_capacity(flags.source_globs_files.len())
-    for gf in flags.source_globs_files {
-        match (try std.sys.Fs.stat(gf)) {
-            .Ok(st) => new_gfs.push(DaemonGlobsFileStat { path: gf.clone(), mtime_ns: st.modified.ns, size: st.len }),
-            .Err(_) => (),
-        }
-    }
-    let has_wild = any_has_glob_meta(flags.globs)
     let total_files = files.len()
     let flags_unchanged = has_ws && ws.warm_ready && !flags.no_cache && manifest_matches_disk && ws.last_artifacts_fp == artifacts_fp && ws.last_frontend_flags == frontend_flags && ws.last_target_js == target_js
     let changed_files: u64 = 0
     let scanned_files: Vec<DaemonCachedFile> = Vec.with_capacity(total_files)
     let early_errors: Vec<CompileResolvedDiag> = Vec.new()
     let new_files_map: Map<str, DaemonCachedFile> = Map.new()
-    let fi: u64 = 0
-    while fi < total_files {
-        let path = files[fi]
-        let reused_opt: Option<DaemonCachedFile> = if has_ws && ws.last_frontend_flags == frontend_flags && ws.last_target_js == target_js {
-            match ws.files_by_path.remove(path) {
-                .Some(cached) => {
-                    let still_valid = match (try std.sys.Fs.stat(path)) {
-                        .Ok(st) => {
-                            st.modified.ns == cached.mtime_ns && st.changed.ns == cached.ctime_ns && st.len == cached.size && st.inode == cached.inode
-                        },
-                        .Err(_) => false,
-                    }
-                    if still_valid && target_js {
-                        match cached.foreign_path {
-                            .Some(fp) => {
-                                match (try std.sys.Fs.stat(fp)) {
-                                    .Ok(jst) => {
-                                        if !cached.foreign_present || jst.modified.ns != cached.foreign_mtime_ns || jst.changed.ns != cached.foreign_ctime_ns || jst.len != cached.foreign_size {
-                                            still_valid = false
-                                        }
-                                    },
-                                    .Err(_) => {
-                                        if cached.foreign_present {
-                                            still_valid = false
-                                        }
-                                    },
-                                }
-                            },
-                            .None => (),
-                        }
-                    }
-                    if still_valid { .Some(move cached) } else { .None }
-                },
-                .None => .None,
-            }
-        } else {
-            .None
+    let reusable = has_ws && ws.last_frontend_flags == frontend_flags && ws.last_target_js == target_js
+    let known: Vec<Option<DaemonCachedFile>> = Vec.with_capacity(total_files)
+    for path in files {
+        known.push(if reusable { ws.files_by_path.remove(path) } else { .None })
+    }
+    let current = std.tasks.par_map_dynamic(known, 16u64, { file =>
+        match file {
+            .Some(cached) => cached.is_current(target_js),
+            .None => false,
         }
+    })
+    let fi: u64 = 0
+    for cached_opt in move known {
+        let path = files[fi]
+        let reused_opt: Option<DaemonCachedFile> = if current[fi] { move cached_opt } else { .None }
         match move reused_opt {
             .Some(cached) => {
                 let updated = cached
@@ -404,7 +394,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         fi += 1
     }
     let file_set_changed = !has_ws || total_files != ws.cached_files.len() || !str_vecs_equal(files, ws.cached_files)
-    let trust_daemon_disk = has_ws && ws.warm_ready && manifest_matches_disk && daemon_outputs_present(flags.output_dir, ws.manifest)
+    let trust_daemon_disk = has_ws && ws.warm_ready && manifest_matches_disk && daemon_outputs_untouched(ws.outputs)
     if trust_daemon_disk && early_errors.is_empty() && flags_unchanged && changed_files == 0 && !file_set_changed && total_files > 0 {
         let has_stock = match (try bpurs_cache.has_stock_cache_db(flags.output_dir)) {
             .Ok(b) => b,
@@ -417,7 +407,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
             }
         }
         ws.files_by_path = move new_files_map
-        ws.last_globs_file_stats = move new_gfs
+        ws.trace = move trace
         let skipped = ws.last_module_count
         state.workspaces.insert(out_key, move ws)
         if flags.json_errors {
@@ -616,8 +606,8 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         ws.last_globs = flags.globs.clone()
         ws.last_globs_files = flags.source_globs_files.clone()
         ws.last_excludes = flags.exclude_files.clone()
-        ws.last_globs_file_stats = move new_gfs
-        ws.has_wildcard_globs = has_wild
+        ws.trace = move trace
+        ws.outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
         ws.cached_files = move files
         ws.files_by_path = move new_files_map
         ws.last_artifacts_fp = artifacts_fp
@@ -669,8 +659,8 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     ws.last_globs = flags.globs.clone()
     ws.last_globs_files = flags.source_globs_files.clone()
     ws.last_excludes = flags.exclude_files.clone()
-    ws.last_globs_file_stats = move new_gfs
-    ws.has_wildcard_globs = has_wild
+    ws.trace = move trace
+    ws.outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
     ws.cached_files = move files
     ws.files_by_path = move new_files_map
     ws.last_artifacts_fp = artifacts_fp
@@ -892,7 +882,7 @@ priv fn daemon_remove_file(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     if conn.show_help {
         std.sys.Stdio.write_out(DAEMON_USAGE)?
         return 0u8
@@ -915,9 +905,9 @@ priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std
         },
     }
     let token = bpurs_cache.Digest32.hash_bytes(entropy.view_of()).to_hex()
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, listen_port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 })?
-    defer std.sys.Net.close_quiet(move listener)
-    let actual_port = std.sys.Net.local_port(listener)?
+    let queue = RequestQueue.listen(std.sys.SocketAddr.v4(ip, listen_port), "daemon")?
+    defer queue.close()
+    let actual_port = queue.port
     let token_file = daemon_token_path(conn, actual_port)
     daemon_publish_token(token_file, token)?
     defer daemon_remove_file(token_file)
@@ -936,25 +926,14 @@ priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std
     state.extra_root = move extra_root
     let stopping = false
     while !stopping {
-        let client_res = net_accept_or_retry(listener, "daemon")
-        match move client_res {
-            .None => continue,
-            .Some(client_fd) => {
-                let line_res = try net_read_request(client_fd)
-                match move line_res {
-                    .Ok(req_line) => {
-                        let (stop_now, resp) = handle_daemon_request_line(mut state, req_line)
-                        match (try net_write_response(client_fd, resp)) {
-                            .Ok(()) => (),
-                            .Err(_) => (),
-                        }
-                        if stop_now { stopping = true }
-                    },
-                    .Err(_) => (),
-                }
-                std.sys.Net.close_quiet(move client_fd)
-            },
+        let Request { fd, line } = queue.next()
+        let (stop_now, resp) = handle_daemon_request_line(mut state, line)
+        match (try net_write_response(fd, resp)) {
+            .Ok(()) => (),
+            .Err(_) => (),
         }
+        std.sys.Net.close_quiet(move fd)
+        if stop_now { stopping = true }
         let DaemonState { workspaces, warm_ifaces, requests_served, start_timer, bound_port, token: secret, extra_root: allowed } = move state
         let compacted = WarmIfaceCache.compact_if_needed(move warm_ifaces)
         state = DaemonState { workspaces: move workspaces, warm_ifaces: move compacted, requests_served, start_timer, bound_port, token: move secret, extra_root: move allowed }
@@ -1111,7 +1090,7 @@ priv fn run_daemon_compile(conn: DaemonConnFlags, explicit_cwd: str, compile_arg
 }
 
 /// Dispatch `bpurs daemon <start|compile|status|stop>`.
-pub fn run_daemon_cmd(move cmd: DaemonCliCommand) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run_daemon_cmd(move cmd: DaemonCliCommand) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     match move cmd {
         .DaemonHelp => {
             std.sys.Stdio.write_out(DAEMON_USAGE)?

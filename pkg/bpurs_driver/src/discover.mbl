@@ -4,7 +4,8 @@
 module bpurs_driver
 
 import std.bytes (Bytes)
-import std.sys (Fs, IoError)
+import std.path (OsPath)
+import std.sys (Fs, IoError, Stat)
 
 import bpurs_base (
   glob_match,
@@ -17,7 +18,7 @@ import bpurs_base (
 --- Hard safety bound on a single PureScript source file snapshot (64 MiB).
 pub const DEFAULT_MAX_SOURCE_BYTES : u64 = 67108864
 
---- Maximum directory recursion depth during glob traversal (guards against symlink loops).
+--- Maximum directory recursion depth during glob traversal.
 const MAX_WALK_DEPTH : u32 = 64u32
 
 --- Typed file discovery / source snapshotting error.
@@ -123,9 +124,79 @@ record WalkItem
   dir   : str
   depth : u32
 
+--- What `path` names once links are followed. `Fs.stat` describes the link itself.
+pub def follow_stat(path : str) -> Stat
+  needs Fs
+  fails IoError =
+  Fs.stat_follow_os(OsPath.from_str(path))?
+
+--- Identity of a file or directory when it was last looked at. An edit, a
+--- replacement, or a new or removed directory entry changes it.
+pub record PathStamp
+  pub path     : str
+  pub modified : i64
+  pub changed  : i64
+  pub inode    : u64
+  pub len      : u64
+  deriving Eq
+
+pub def PathStamp.from_stat(path : str, st : Stat) -> PathStamp =
+  PathStamp { path = path.clone(), modified = st.modified.ns, changed = st.changed.ns, inode = st.inode, len = st.len }
+
+pub def PathStamp.holds(self : PathStamp) -> bool
+  needs Fs =
+  case try follow_stat(self.path) of
+    .Ok(st) -> PathStamp.from_stat(self.path, st) == self
+    .Err(_) -> false
+
+--- Directories and glob files that decided a file list. While every stamp holds,
+--- discovery would give the same list. `complete` is false if something else
+--- decided it too, such as a link to a file or a directory that is not there.
+pub record GlobTrace
+  pub dirs     : Vec PathStamp
+  pub complete : bool
+
+pub def GlobTrace.new() -> GlobTrace = GlobTrace { dirs = Vec.new(), complete = true }
+
+--- Stamped before the directory is listed, so that a later entry changes it.
+def trace_dir(mut trace : GlobTrace, dir : str)
+  needs Fs =
+  let n = trace.dirs.len()
+  if n > 0 and trace.dirs[n - 1].path == dir then return ()
+  case try follow_stat(dir) of
+    .Ok(st) -> trace.dirs.push(PathStamp.from_stat(dir, st))
+    .Err(_) -> trace.complete = false
+
+def parent_dir(path : view str) -> Option str =
+  let i = path.len()
+  while i > 0
+    i -= 1
+    if path.byte(i) == 47u8 then return .Some(if i == 0 then "/" else path[0..i].clone())
+  if path == "." or path.is_empty() then .None else .Some(".")
+
+--- A link to a directory it is inside of would be walked forever.
+def leads_to_ancestor(path : str, target : Stat) -> bool
+  needs Fs =
+  let at = path.clone()
+  while true
+    case parent_dir(at) of
+      .None -> return false
+      .Some(dir) ->
+        case try follow_stat(dir) of
+          .Ok(st) -> if st.inode == target.inode and st.dev == target.dev then return true
+          .Err(_) -> ()
+        if dir == at then return false
+        at = move dir
+  false
+
 --- Expand a single glob pattern (or literal file path) over the filesystem, returning
 --- deterministically sorted matching file paths.
 pub def expand_glob_pattern(pattern : view str) -> Vec str
+  needs Fs =
+  let trace = GlobTrace.new()
+  expand_glob_traced(pattern, mut trace)
+
+def expand_glob_traced(pattern : view str, mut trace : GlobTrace) -> Vec str
   needs Fs =
   let norm = normalize_glob_path(pattern)
   if norm.is_empty() then return Vec.new()
@@ -133,11 +204,14 @@ pub def expand_glob_pattern(pattern : view str) -> Vec str
   -- Fast path: literal file path without wildcards.
   if not has_glob_meta(norm) then
     let out : Vec str = Vec.new()
-    let st_res = try Fs.stat(norm)
-    case st_res of
-      .Ok(st) ->
-        if st.kind == .File or st.kind == .Symlink then
-          out.push(norm)
+    case parent_dir(norm) of
+      .Some(dir) -> trace_dir(mut trace, dir)
+      .None      -> ()
+    case try Fs.stat(norm) of
+      .Ok(st) -> if st.kind == .Symlink then trace.complete = false
+      .Err(_) -> ()
+    case try follow_stat(norm) of
+      .Ok(st) -> if st.kind == .File then out.push(norm)
       .Err(_) -> ()
     return out
 
@@ -152,21 +226,24 @@ pub def expand_glob_pattern(pattern : view str) -> Vec str
     let item = case try stack.pop() of
       .Ok(it) -> move it
       .Err(_) -> break
+    trace_dir(mut trace, item.dir)
     let entries_res = try Fs.list(item.dir)
     case entries_res of
-      .Err(_) -> ()
+      .Err(_) -> trace.complete = false
       .Ok(entries) ->
         for ent in entries
           let child_path = join_dir_child(item.dir, ent.name)
           let is_dir = ent.kind == .Dir
           let is_file = ent.kind == .File
-          -- Follow symlinks conservatively via `Fs.stat` (bounded by `MAX_WALK_DEPTH`).
           if ent.kind == .Symlink then
-            case try Fs.stat(child_path) of
+            case try follow_stat(child_path) of
               .Ok(st) ->
-                if st.kind == .Dir then is_dir = true
-                else if st.kind == .File then is_file = true
-              .Err(_) -> ()
+                if st.kind == .Dir then
+                  is_dir = not leads_to_ancestor(child_path, st)
+                else
+                  trace.complete = false
+                  is_file = st.kind == .File
+              .Err(_) -> trace.complete = false
           if is_dir then
             if item.depth < MAX_WALK_DEPTH then
               let dsegs = split_path_segments(child_path)
@@ -189,10 +266,22 @@ pub def discover_source_files(
 ) -> Vec str
   needs Fs
   fails DiscoverError =
+  let trace = GlobTrace.new()
+  discover_source_files_traced(globs, source_globs_files, exclude_globs, mut trace)?
+
+pub def discover_source_files_traced(
+  globs : Vec str,
+  source_globs_files : Vec str,
+  exclude_globs : Vec str,
+  mut trace : GlobTrace
+) -> Vec str
+  needs Fs
+  fails DiscoverError =
   let all_includes : Vec str = Vec.with_capacity(globs.len() + source_globs_files.len() * 4)
   for g in globs
     all_includes.push(g.clone())
   for gf in source_globs_files
+    trace_dir(mut trace, gf)
     let text = try Fs.read_text(gf)? catch
       IoError { kind, .. } ->
         fail DiscoverError.GlobFileReadFailed { path = gf.clone(), reason = kind.message() }
@@ -205,7 +294,7 @@ pub def discover_source_files(
   let seen : Set str = Set.new()
   let out : Vec str = Vec.new()
   for pat in all_includes
-    let found = expand_glob_pattern(pat)
+    let found = expand_glob_traced(pat, mut trace)
     for f in found
       let norm = normalize_glob_path(f)
       if not glob_match_any(exclude_globs, norm) and not glob_match_any(exclude_globs, f) then
@@ -234,7 +323,7 @@ pub def snapshot_source_file(
   needs Fs
   fails DiscoverError =
   let path_str = path.to_owned()
-  let st = try Fs.stat(path_str)? catch
+  let st = try follow_stat(path_str)? catch
     IoError { kind, .. } ->
       fail DiscoverError.SourceReadFailed { path = path_str, reason = kind.message() }
   if st.len > max_bytes then

@@ -26,15 +26,15 @@ import std.sys (
   Clock,
   Fs,
   IoError,
-  ListenOptions,
   Net,
+  Poll,
   Process,
   Random,
   SocketAddr,
   Stdio
 )
 
-import std.tasks (Tasks)
+import std.tasks (Tasks, par_map_dynamic)
 import std.time (Timer)
 
 import bpurs_base (
@@ -109,11 +109,6 @@ record DaemonCachedFile
   header_entry : GraphHeaderEntry
   line_index : LineIndex
 
-record DaemonGlobsFileStat
-  path     : str
-  mtime_ns : i64
-  size     : u64
-
 record DaemonWorkspace
   output_dir : str
   manifest : BuildManifest
@@ -123,8 +118,8 @@ record DaemonWorkspace
   last_globs : Vec str
   last_globs_files : Vec str
   last_excludes : Vec str
-  last_globs_file_stats : Vec DaemonGlobsFileStat
-  has_wildcard_globs : bool
+  trace : GlobTrace -- what `cached_files` was found from
+  outputs : Vec PathStamp -- as this daemon last wrote or verified them
   cached_files : Vec str
   files_by_path : Map str DaemonCachedFile
   last_artifacts_fp : Digest32
@@ -173,11 +168,6 @@ def str_vecs_equal(a, b : Vec str) -> bool =
     i += 1
   true
 
-def any_has_glob_meta(xs : Vec str) -> bool =
-  for x in xs
-    if has_glob_meta(x) then return true
-  false
-
 def daemon_manifest_stat(output_dir : view str) -> Option (i64, u64)
   needs Fs =
   let mpath = if output_dir.is_empty() then MANIFEST_FILENAME.clone()
@@ -216,7 +206,7 @@ def daemon_scan_single_file(
 ) -> (Option DaemonCachedFile, Vec CompileResolvedDiag)
   needs Fs =
   let errs : Vec CompileResolvedDiag = Vec.new()
-  let st = case try Fs.stat(path) of
+  let st = case try follow_stat(path) of
     .Ok(s) -> s
     .Err(err) ->
       errs.push(CompileResolvedDiag {
@@ -259,9 +249,9 @@ def daemon_scan_single_file(
   if target_js then
     case foreign_path of
       .Some(js_path) ->
-        case try Fs.stat(js_path) of
+        case try follow_stat(js_path) of
           .Ok(jst) ->
-            if jst.kind == .File or jst.kind == .Symlink then
+            if jst.kind == .File then
               case try snapshot_source_file(js_path) of
                 .Ok(js_snap) ->
                   foreign_present = true
@@ -327,19 +317,65 @@ def daemon_scan_single_file(
     line_index = move li
   }), move errs)
 
---- The warm fast path can skip hashing, but cannot assume outputs still
---- exist just because the manifest itself has not changed.
-def daemon_outputs_present(output_dir : str, manifest : BuildManifest) -> bool
-  needs Fs =
-  case try Fs.stat(join_in(host_flavor(), output_dir, "package.json")) of
-    .Ok(st) -> if st.kind != .File then return false
-    .Err(_) -> return false
+--- Stamps of everything `manifest` says was written. What is missing or has
+--- another length gets a stamp that never holds.
+def daemon_output_stamps(output_dir : str, manifest : BuildManifest) -> Vec PathStamp
+  needs Fs, Tasks =
+  let expected : Vec PathStamp = Vec.with_capacity(manifest.modules.len() * 4 + 1)
+  expected.push(PathStamp {
+    path = join_in(host_flavor(), output_dir, "package.json"), modified = 0i64, changed = 0i64, inode = 0, len = 0
+  })
   for entry in manifest.modules
     for artifact in entry.artifacts
-      case try Fs.stat(join_in(host_flavor(), output_dir, artifact.relative_path)) of
-        .Ok(st) -> if st.kind != .File or st.len != artifact.byte_len then return false
-        .Err(_) -> return false
-  true
+      expected.push(PathStamp {
+        path = join_in(host_flavor(), output_dir, artifact.relative_path),
+        modified = 0i64,
+        changed = 0i64,
+        inode = 0,
+        len = artifact.byte_len
+      })
+  let package_json = expected[0].path.clone()
+  par_map_dynamic(expected, 32u64) \want ->
+    case try Fs.stat(want.path) of
+      .Ok(st) -> if st.len == want.len or want.path == package_json then PathStamp.from_stat(want.path, st) else want.clone()
+      .Err(_) -> want.clone()
+
+--- The warm fast path skips hashing, so each output must still be the very
+--- file that was hashed.
+def daemon_outputs_untouched(outputs : Vec PathStamp) -> bool
+  needs Fs, Tasks =
+  let same = par_map_dynamic(outputs, 32u64) \was ->
+    case try Fs.stat(was.path) of
+      .Ok(st) -> st.kind == .File and PathStamp.from_stat(was.path, st) == was
+      .Err(_) -> false
+  not same.is_empty() and same.all(\ok -> ok)
+
+--- A directory that changed within the last second may change again without
+--- a new time on file systems that keep whole seconds.
+def GlobTrace.settle(mut self : GlobTrace, looked_at : i64) =
+  for dir in self.dirs
+    if dir.modified > looked_at - 1000000000 or dir.changed > looked_at - 1000000000 then self.complete = false
+
+def GlobTrace.holds(self : GlobTrace) -> bool
+  needs Fs, Tasks =
+  self.complete and par_map_dynamic(self.dirs, 32u64, \dir -> dir.holds()).all(\ok -> ok)
+
+def DaemonCachedFile.is_current(self : DaemonCachedFile, target_js : bool) -> bool
+  needs Fs =
+  let same = case try follow_stat(self.rel_path) of
+    .Ok(st) -> st.modified.ns == self.mtime_ns and st.changed.ns == self.ctime_ns and st.len == self.size and st.inode == self.inode
+    .Err(_) -> false
+  if not same or not target_js then return same
+  case self.foreign_path of
+    .Some(path) ->
+      case try follow_stat(path) of
+        .Ok(st) ->
+          self.foreign_present
+            and st.modified.ns == self.foreign_mtime_ns
+            and st.changed.ns == self.foreign_ctime_ns
+            and st.len == self.foreign_size
+        .Err(_) -> not self.foreign_present
+    .None -> true
 
 def daemon_compile_error(msg : str) -> CompileRunOutput =
   let err = Bytes.new()
@@ -421,8 +457,8 @@ pub def daemon_execute_compile(
         last_globs = Vec.new(),
         last_globs_files = Vec.new(),
         last_excludes = Vec.new(),
-        last_globs_file_stats = Vec.new(),
-        has_wildcard_globs = true,
+        trace = GlobTrace { dirs = Vec.new(), complete = false },
+        outputs = Vec.new(),
         cached_files = Vec.new(),
         files_by_path = Map.new(),
         last_artifacts_fp = Digest32.zero(),
@@ -439,29 +475,23 @@ pub def daemon_execute_compile(
       ws.has_manifest_stat and ws.manifest_mtime_ns == mt and ws.manifest_size == sz
     .None -> false
 
-  -- Step 1: Fast file discovery (skip directory walks if globs & globs-files are unchanged & non-wildcard!).
+  -- Step 1: File discovery, skipped while the directories it read are unchanged.
   let can_reuse_file_list = has_ws
-    and not ws.has_wildcard_globs
     and str_vecs_equal(ws.last_globs, flags.globs)
     and str_vecs_equal(ws.last_globs_files, flags.source_globs_files)
     and str_vecs_equal(ws.last_excludes, flags.exclude_files)
+    and ws.trace.holds()
 
-  if can_reuse_file_list then
-    for gfs in ws.last_globs_file_stats
-      case try Fs.stat(gfs.path) of
-        .Ok(st) ->
-          if st.modified.ns != gfs.mtime_ns or st.len != gfs.size then
-            can_reuse_file_list = false
-            break
-        .Err(_) ->
-          can_reuse_file_list = false
-          break
-
+  let trace = if can_reuse_file_list then ws.trace.clone() else GlobTrace.new()
   let files : Vec str = if can_reuse_file_list then
     ws.cached_files.clone()
   else
-    case try discover_source_files_sorted(flags.globs, flags.source_globs_files, flags.exclude_files) of
-      .Ok(fs) -> move fs
+    let looked_at = Clock.wall().ns
+    case try discover_source_files_traced(flags.globs, flags.source_globs_files, flags.exclude_files, mut trace) of
+      .Ok(fs) ->
+        trace.settle(looked_at)
+        fs.sort()
+        move fs
       .Err(err) ->
         state.workspaces.insert(out_key, move ws)
         let msg = err.message()
@@ -484,14 +514,6 @@ pub def daemon_execute_compile(
           stderr_bytes = move stderr
         }
 
-  -- Record fresh globs-file stats for subsequent fast checks.
-  let new_gfs : Vec DaemonGlobsFileStat = Vec.with_capacity(flags.source_globs_files.len())
-  for gf in flags.source_globs_files
-    case try Fs.stat(gf) of
-      .Ok(st) -> new_gfs.push(DaemonGlobsFileStat { path = gf.clone(), mtime_ns = st.modified.ns, size = st.len })
-      .Err(_) -> ()
-
-  let has_wild = any_has_glob_meta(flags.globs)
   let total_files = files.len()
   let flags_unchanged = has_ws
     and ws.warm_ready
@@ -507,35 +529,19 @@ pub def daemon_execute_compile(
   let early_errors : Vec CompileResolvedDiag = Vec.new()
   let new_files_map : Map str DaemonCachedFile = Map.new()
 
-  let fi : u64 = 0
-  while fi < total_files
-    let path = files[fi]
-    let reused_opt : Option DaemonCachedFile = if has_ws and ws.last_frontend_flags == frontend_flags and ws.last_target_js == target_js then
-      case ws.files_by_path.remove(path) of
-        .Some(cached) ->
-          let still_valid = case try Fs.stat(path) of
-            .Ok(st) ->
-              st.modified.ns == cached.mtime_ns
-                and st.changed.ns == cached.ctime_ns
-                and st.len == cached.size
-                and st.inode == cached.inode
-            .Err(_) -> false
-          if still_valid and target_js then
-            case cached.foreign_path of
-              .Some(fp) ->
-                case try Fs.stat(fp) of
-                  .Ok(jst) ->
-                    if not cached.foreign_present or jst.modified.ns != cached.foreign_mtime_ns or jst.changed.ns != cached.foreign_ctime_ns or jst.len != cached.foreign_size then
-                      still_valid = false
-                  .Err(_) ->
-                    if cached.foreign_present then
-                      still_valid = false
-              .None -> ()
-          if still_valid then .Some(move cached) else .None
-        .None -> .None
-    else
-      .None
+  let reusable = has_ws and ws.last_frontend_flags == frontend_flags and ws.last_target_js == target_js
+  let known : Vec (Option DaemonCachedFile) = Vec.with_capacity(total_files)
+  for path in files
+    known.push(if reusable then ws.files_by_path.remove(path) else .None)
+  let current = par_map_dynamic(known, 16u64) \file ->
+    case file of
+      .Some(cached) -> cached.is_current(target_js)
+      .None         -> false
 
+  let fi : u64 = 0
+  for cached_opt in move known
+    let path = files[fi]
+    let reused_opt : Option DaemonCachedFile = if current[fi] then move cached_opt else .None
     case move reused_opt of
       .Some(cached) ->
         let updated = cached
@@ -557,7 +563,7 @@ pub def daemon_execute_compile(
   let file_set_changed = (not has_ws) or (total_files != ws.cached_files.len()) or (not str_vecs_equal(files, ws.cached_files))
 
   let trust_daemon_disk = has_ws and ws.warm_ready and manifest_matches_disk
-    and daemon_outputs_present(flags.output_dir, ws.manifest)
+    and daemon_outputs_untouched(ws.outputs)
   -- Warm daemon no-op path:
   -- Zero files changed, same flags & artifacts_fp, manifest untouched on disk!
   if trust_daemon_disk and early_errors.is_empty() and flags_unchanged and changed_files == 0 and not file_set_changed and total_files > 0 then
@@ -569,7 +575,7 @@ pub def daemon_execute_compile(
         .Ok(_)  -> ()
         .Err(_) -> ()
     ws.files_by_path = move new_files_map
-    ws.last_globs_file_stats = move new_gfs
+    ws.trace = move trace
     let skipped = ws.last_module_count
     state.workspaces.insert(out_key, move ws)
     if flags.json_errors then
@@ -805,8 +811,8 @@ pub def daemon_execute_compile(
     ws.last_globs = flags.globs.clone()
     ws.last_globs_files = flags.source_globs_files.clone()
     ws.last_excludes = flags.exclude_files.clone()
-    ws.last_globs_file_stats = move new_gfs
-    ws.has_wildcard_globs = has_wild
+    ws.trace = move trace
+    ws.outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
     ws.cached_files = move files
     ws.files_by_path = move new_files_map
     ws.last_artifacts_fp = artifacts_fp
@@ -910,8 +916,8 @@ pub def daemon_execute_compile(
   ws.last_globs = flags.globs.clone()
   ws.last_globs_files = flags.source_globs_files.clone()
   ws.last_excludes = flags.exclude_files.clone()
-  ws.last_globs_file_stats = move new_gfs
-  ws.has_wildcard_globs = has_wild
+  ws.trace = move trace
+  ws.outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
   ws.cached_files = move files
   ws.files_by_path = move new_files_map
   ws.last_artifacts_fp = artifacts_fp
@@ -1126,7 +1132,7 @@ def daemon_remove_file(path : str)
     .Err(_) -> ()
 
 def run_daemon_start(conn : DaemonConnFlags) -> u8
-  needs Clock, Fs, Net, Process, Random, Stdio, Tasks
+  needs Clock, Fs, Net, Poll, Process, Random, Stdio, Tasks
   fails IoError =
   if conn.show_help then
     Stdio.write_out(DAEMON_USAGE)?
@@ -1148,9 +1154,9 @@ def run_daemon_start(conn : DaemonConnFlags) -> u8
       Stdio.eprintln("Cannot generate daemon authentication token")
       return 1u8
   let token = Digest32.hash_bytes(entropy.view_of()).to_hex()
-  let listener = Net.listen(SocketAddr.v4(ip, listen_port), ListenOptions { reuse_addr = true, reuse_port = false, backlog = 128i32 })?
-  defer Net.close_quiet(move listener)
-  let actual_port = Net.local_port(listener)?
+  let queue = RequestQueue.listen(SocketAddr.v4(ip, listen_port), "daemon")?
+  defer queue.close()
+  let actual_port = queue.port
   let token_file = daemon_token_path(conn, actual_port)
   daemon_publish_token(token_file, token)?
   defer daemon_remove_file(token_file)
@@ -1169,20 +1175,13 @@ def run_daemon_start(conn : DaemonConnFlags) -> u8
   state.extra_root = move extra_root
   let stopping = false
   while not stopping
-    let client_res = net_accept_or_retry(listener, "daemon")
-    case move client_res of
-      .None -> continue
-      .Some(client_fd) ->
-        let line_res = try net_read_request(client_fd)
-        case move line_res of
-          .Ok(req_line) ->
-            let (stop_now, resp) = handle_daemon_request_line(mut state, req_line)
-            case try net_write_response(client_fd, resp) of
-              .Ok(()) -> ()
-              .Err(_) -> ()
-            if stop_now then stopping = true
-          .Err(_) -> ()
-        Net.close_quiet(move client_fd)
+    let Request { fd, line } = queue.next()
+    let (stop_now, resp) = handle_daemon_request_line(mut state, line)
+    case try net_write_response(fd, resp) of
+      .Ok(()) -> ()
+      .Err(_) -> ()
+    Net.close_quiet(move fd)
+    if stop_now then stopping = true
     -- Periodically compact superseded `Shared<ModuleInterface>` slots if needed
     let DaemonState { workspaces, warm_ifaces, requests_served, start_timer, bound_port, token = secret, extra_root = allowed } = move state
     let compacted = WarmIfaceCache.compact_if_needed(move warm_ifaces)
@@ -1330,7 +1329,7 @@ def run_daemon_compile(conn : DaemonConnFlags, explicit_cwd : str, compile_args 
 
 --- Dispatch `bpurs daemon <start|compile|status|stop>`.
 pub def run_daemon_cmd(move cmd : DaemonCliCommand) -> u8
-  needs Clock, Fs, Net, Process, Random, Stdio, Tasks
+  needs Clock, Fs, Net, Poll, Process, Random, Stdio, Tasks
   fails IoError =
   case move cmd of
     .DaemonHelp ->
