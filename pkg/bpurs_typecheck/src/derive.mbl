@@ -26,6 +26,21 @@ def type_mentions_skolem(mut ctx : CheckCtx, needle : SkolemId, ty : LocalTypeId
   skolem_occurs_in(mut ctx, needle, ty, depth)?
 
 --- Find a class by unqualified name (matching `Data.<...>.<name>` or local `<name>`).
+def is_std_bi_type(ctx : CheckCtx, kenv : KindEnv, bi_con : LocalTypeId) -> bool =
+  let b = ctx.deref_readonly(bi_con)
+  case ctx.types[b.raw.to_u64()] of
+    .TypeCon { con, .. } ->
+      let i : u64 = 0u64
+      while i < kenv.imported_types.len()
+        let it = kenv.imported_types[i]
+        if it.con_ref == con then
+          if (it.module_name == "Data.Tuple" and it.name == "Tuple")
+            or (it.module_name == "Data.Either" and it.name == "Either") then
+            return true
+        i += 1u64
+      false
+    _ -> false
+
 def find_class_con_by_name(kenv : KindEnv, target_name : view str) -> Option TypeConRef =
   let i : u64 = 0u64
   while i < kenv.classes.len()
@@ -34,11 +49,115 @@ def find_class_con_by_name(kenv : KindEnv, target_name : view str) -> Option Typ
     i += 1u64
   .None
 
+--- Probe whether `cls_name arg_ty` is solvable without emitting diagnostics or mutating state on failure.
+def try_probe_unary_class(
+  kenv : KindEnv,
+  deps : Vec (Shared ModuleInterface),
+  mut ctx : CheckCtx,
+  mut env : InferEnv,
+  cls_name : view str,
+  arg_ty : LocalTypeId,
+  span : Span
+) -> Option EvidenceId
+  fails TypeError =
+  let ccon = case find_class_con_by_name(kenv, cls_name) of
+    .Some(c) -> c
+    .None    -> return .None
+  let snap = ctx.snapshot()?
+  let probe_diags = DiagBag.new()
+  let empty_k : [LocalTypeId; 0] = []
+  let rargs : [LocalTypeId; 1] = [arg_ty]
+  let (rcid, _) = ctx.alloc_constraint(ccon, empty_k, rargs, .Some(FullSpan.new(kenv.source_id, span)))?
+  let res = solve_single_constraint_full(kenv, deps, mut ctx, mut env, rcid, span, mut probe_diags)?
+  if probe_diags.has_errors() then
+    ctx.rollback(snap)
+    return .None
+  case res of
+    .Some(ev) -> .Some(ev)
+    .None ->
+      ctx.rollback(snap)
+      .None
+
+--- Recursively verify `Eq` or `Ord` on a constructor field, supporting `Record` field
+--- decomposition and `Eq1 f` + `Eq a` / `Ord1 f` + `Ord a` (e.g. `DerivingFunctor`, `DerivingTraversable`).
+def check_eq_ord_field(
+  kenv : KindEnv,
+  deps : Vec (Shared ModuleInterface),
+  mut ctx : CheckCtx,
+  mut env : InferEnv,
+  class_con : TypeConRef,
+  is_eq : bool,
+  fty : LocalTypeId,
+  span : Span,
+  mut derive_evs : Vec EvidenceId,
+  depth : u32
+) -> bool
+  fails TypeError =
+  if depth >= 32u32 then return false
+  let empty_k : [LocalTypeId; 0] = []
+  let fargs : [LocalTypeId; 1] = [fty]
+  let snap0 = ctx.snapshot()?
+  let probe_diags = DiagBag.new()
+  let (fcid, _) = ctx.alloc_constraint(class_con, empty_k, fargs, .Some(FullSpan.new(kenv.source_id, span)))?
+  case solve_single_constraint_full(kenv, deps, mut ctx, mut env, fcid, span, mut probe_diags)? of
+    .Some(fev) ->
+      if not probe_diags.has_errors() then
+        derive_evs.push(fev)
+        return true
+    .None -> ()
+  ctx.rollback(snap0)
+
+  let fty_res = expand_synonym_head(mut ctx, fty, 0u32)?
+  case ctx.types[fty_res.raw.to_u64()] of
+    .Record { row_id } ->
+      let norm = normalize_row_id(mut ctx, row_id, 0u32)?
+      if norm.tail is .Closed then
+        let fi : u64 = 0u64
+        while fi < norm.fields.len()
+          let sub_evs : Vec EvidenceId = Vec.new()
+          if not check_eq_ord_field(kenv, deps, mut ctx, mut env, class_con, is_eq, norm.fields[fi].ty, span, mut sub_evs, depth + 1u32)? then
+            return false
+          fi += 1u64
+        return true
+      false
+    .TypeApp { func = f_con, arg = f_arg } ->
+      -- `Array elem`: recurse on `elem` (handles `Array (f a)` when `Eq1 f` is in scope!)
+      let f_con_res = expand_synonym_head(mut ctx, f_con, 0u32)?
+      case ctx.types[f_con_res.raw.to_u64()] of
+        .TypeCon { con, .. } ->
+          if con == kenv.prim.con_array then
+            let sub_evs : Vec EvidenceId = Vec.new()
+            return check_eq_ord_field(kenv, deps, mut ctx, mut env, class_con, is_eq, f_arg, span, mut sub_evs, depth + 1u32)?
+        _ -> ()
+      let higher_name = if is_eq then "Eq1" else "Ord1"
+      case try_probe_unary_class(kenv, deps, mut ctx, mut env, higher_name, f_con, span)? of
+        .Some(hev) ->
+          let arg_evs : Vec EvidenceId = Vec.new()
+          if check_eq_ord_field(kenv, deps, mut ctx, mut env, class_con, is_eq, f_arg, span, mut arg_evs, depth + 1u32)? then
+            let aev = if not arg_evs.is_empty() then arg_evs[0] else hev
+            let pair_evs : [EvidenceId; 2] = [hev, aev]
+            let ev_slice = ctx.commit_ev_slice(pair_evs)?
+            let tag_name = if is_eq then "__derive_eq1" else "__derive_ord1"
+            let tag_sym = ctx.intern_sym(tag_name)?
+            let hcon = find_class_con_by_name(kenv, higher_name) ?? class_con
+            let comb = ctx.alloc_evidence(EvidenceTerm.EvDict {
+              class_con = hcon,
+              instance_name = tag_sym,
+              args = ev_slice
+            })?
+            derive_evs.push(comb)
+            return true
+        .None -> ()
+      false
+    _ -> false
+
 --- Validate variance of a single parameter `param_sk` inside `ty` for `Functor` (`target_pol = Covariant`)
 --- or `Contravariant` (`target_pol = Contravariant`), collecting any nested functorial constraints
---- (e.g. `Functor g` / `Contravariant g`) required on outer type constructors `g`!
+--- (e.g. `Functor g` / `Contravariant g` / `Bifunctor h` / `Profunctor h`) required on outer constructors!
 def check_unary_variance(
   kenv : KindEnv,
+  deps : Vec (Shared ModuleInterface),
+  mut env : InferEnv,
   mut ctx : CheckCtx,
   self_con : TypeConRef,
   param_sk : SkolemId,
@@ -47,7 +166,9 @@ def check_unary_variance(
   target_pol : Polarity,
   allow_functions : bool,
   req_class_name : view str,
+  span : Span,
   mut extra_reqs : Vec (TypeConRef, LocalTypeId),
+  mut solved_evs : Vec EvidenceId,
   depth : u32
 ) -> Option str
   fails TypeError =
@@ -66,19 +187,78 @@ def check_unary_variance(
     .Fun { dom, cod } ->
       if not allow_functions then
         return .Some("Cannot derive ${req_class_name} when type parameter occurs inside a function type.")
-      case check_unary_variance(kenv, mut ctx, self_con, param_sk, dom, flip_polarity(cur_pol), target_pol, allow_functions, req_class_name, mut extra_reqs, depth + 1u32)? of
+      case check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, dom, flip_polarity(cur_pol), target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)? of
         .Some(err) -> return .Some(move err)
         .None      -> ()
-      check_unary_variance(kenv, mut ctx, self_con, param_sk, cod, cur_pol, target_pol, allow_functions, req_class_name, mut extra_reqs, depth + 1u32)?
+      check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, cod, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
     .Record { row_id } ->
-      check_row_unary_variance(kenv, mut ctx, self_con, param_sk, row_id, cur_pol, target_pol, allow_functions, req_class_name, mut extra_reqs, depth + 1u32)?
+      check_row_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, row_id, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
     .Row { row_id } ->
-      check_row_unary_variance(kenv, mut ctx, self_con, param_sk, row_id, cur_pol, target_pol, allow_functions, req_class_name, mut extra_reqs, depth + 1u32)?
+      check_row_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, row_id, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
     .TypeApp { func, arg } ->
-      -- Parameter MUST NOT occur in `func` (non-last argument position or applied head)!
+      -- If `param_sk` occurs in `func`, allow binary deriving classes (`Bifunctor`/`Profunctor`
+      -- for `Functor`/`Contravariant`, `Bifoldable` for `Foldable`, `Bitraversable` for `Traversable`)
+      -- when `func = bi_con arg1` and `param_sk` does NOT occur in `bi_con`!
       if type_mentions_skolem(mut ctx, param_sk, func, 0u32)? then
+        let func_exp = expand_synonym_head(mut ctx, func, depth + 1u32)?
+        case ctx.types[func_exp.raw.to_u64()] of
+          .TypeApp { func = bi_con, arg = arg1 } ->
+            if not type_mentions_skolem(mut ctx, param_sk, bi_con, 0u32)? then
+              let arg1_exp = expand_synonym_head(mut ctx, arg1, depth + 1u32)?
+              let arg_exp2 = expand_synonym_head(mut ctx, arg, depth + 1u32)?
+              if ctx.types[arg1_exp.raw.to_u64()] is .Row { .. } or ctx.types[arg_exp2.raw.to_u64()] is .Row { .. } then
+                return .Some("Cannot derive ${req_class_name} when type parameter occurs inside a row argument.")
+              if req_class_name == "Functor" or req_class_name == "Contravariant" then
+                let bi_ok = case try_probe_unary_class(kenv, deps, mut ctx, mut env, "Bifunctor", bi_con, span)? of
+                  .Some(ev) ->
+                    solved_evs.push(ev)
+                    true
+                  .None ->
+                    (find_class_con_by_name(kenv, "Bifunctor") is .None) and is_std_bi_type(ctx, kenv, bi_con)
+                if bi_ok then
+                  case check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, arg1, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)? of
+                    .Some(err) -> return .Some(move err)
+                    .None      -> ()
+                  return check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, arg, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
+                case try_probe_unary_class(kenv, deps, mut ctx, mut env, "Profunctor", bi_con, span)? of
+                  .Some(ev) ->
+                    solved_evs.push(ev)
+                    case check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, arg1, flip_polarity(cur_pol), target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)? of
+                      .Some(err) -> return .Some(move err)
+                      .None      -> ()
+                    return check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, arg, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
+                  .None -> ()
+              else if req_class_name == "Foldable" then
+                let bi_ok = case try_probe_unary_class(kenv, deps, mut ctx, mut env, "Bifoldable", bi_con, span)? of
+                  .Some(ev) ->
+                    solved_evs.push(ev)
+                    true
+                  .None ->
+                    (find_class_con_by_name(kenv, "Bifoldable") is .None) and is_std_bi_type(ctx, kenv, bi_con)
+                if bi_ok then
+                  case check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, arg1, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)? of
+                    .Some(err) -> return .Some(move err)
+                    .None      -> ()
+                  return check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, arg, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
+              else if req_class_name == "Traversable" then
+                let bi_ok = case try_probe_unary_class(kenv, deps, mut ctx, mut env, "Bitraversable", bi_con, span)? of
+                  .Some(ev) ->
+                    solved_evs.push(ev)
+                    true
+                  .None ->
+                    (find_class_con_by_name(kenv, "Bitraversable") is .None) and is_std_bi_type(ctx, kenv, bi_con)
+                if bi_ok then
+                  case check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, arg1, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)? of
+                    .Some(err) -> return .Some(move err)
+                    .None      -> ()
+                  return check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, arg, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
+          _ -> ()
         return .Some("Type variable cannot occur in non-last type argument position when deriving ${req_class_name}.")
-      -- Check if `func` is self-recursive (`self_con ...`) or requires nested `Functor`/`Foldable`/`Traversable`/`Contravariant`!
+      -- Reject constructors applied directly to a `Row` containing `param_sk` (e.g. `Variant (a :: a)`).
+      let arg_exp = expand_synonym_head(mut ctx, arg, depth + 1u32)?
+      if ctx.types[arg_exp.raw.to_u64()] is .Row { .. } then
+        return .Some("Cannot derive ${req_class_name} when type parameter occurs inside a row argument.")
+      -- Check if `func` is self-recursive (`self_con ...`) or `Array`.
       let (fhead, _) = unwind_type_app_spine(mut ctx, func)?
       let is_self = case ctx.types[fhead.raw.to_u64()] of
         .TypeCon { con, .. } -> con == self_con
@@ -86,17 +266,58 @@ def check_unary_variance(
       let is_array = case ctx.types[fhead.raw.to_u64()] of
         .TypeCon { con, .. } -> con == kenv.prim.con_array
         _ -> false
+      let next_pol = cur_pol
       if not is_self and not is_array then
-        case find_class_con_by_name(kenv, req_class_name) of
-          .Some(ccon) -> extra_reqs.push((ccon, func))
-          .None       -> ()
-      check_unary_variance(kenv, mut ctx, self_con, param_sk, arg, cur_pol, target_pol, allow_functions, req_class_name, mut extra_reqs, depth + 1u32)?
+        if req_class_name == "Functor" or req_class_name == "Contravariant" then
+          -- Prefer simpler `Functor` first, then `Contravariant` (which flips polarity!),
+          -- then `Bifunctor` / `Profunctor` on the unary head constructor!
+          let matched_cls = false
+          case try_probe_unary_class(kenv, deps, mut ctx, mut env, "Functor", func, span)? of
+            .Some(ev) ->
+              solved_evs.push(ev)
+              matched_cls = true
+            .None -> ()
+          if not matched_cls then
+            case try_probe_unary_class(kenv, deps, mut ctx, mut env, "Contravariant", func, span)? of
+              .Some(ev) ->
+                solved_evs.push(ev)
+                next_pol = flip_polarity(cur_pol)
+                matched_cls = true
+              .None -> ()
+          if not matched_cls then
+            let func_exp = expand_synonym_head(mut ctx, func, depth + 1u32)?
+            case ctx.types[func_exp.raw.to_u64()] of
+              .TypeApp { func = bi_con, .. } ->
+                case try_probe_unary_class(kenv, deps, mut ctx, mut env, "Bifunctor", bi_con, span)? of
+                  .Some(ev) ->
+                    solved_evs.push(ev)
+                    matched_cls = true
+                  .None ->
+                    case try_probe_unary_class(kenv, deps, mut ctx, mut env, "Profunctor", bi_con, span)? of
+                      .Some(ev) ->
+                        solved_evs.push(ev)
+                        matched_cls = true
+                      .None -> ()
+              _ -> ()
+          if not matched_cls then
+            case find_class_con_by_name(kenv, req_class_name) of
+              .Some(ccon) -> extra_reqs.push((ccon, func))
+              .None       -> ()
+        else
+          case find_class_con_by_name(kenv, req_class_name) of
+            .Some(ccon) -> extra_reqs.push((ccon, func))
+            .None       -> ()
+      check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, arg, next_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
     .Forall { body, .. } ->
-      check_unary_variance(kenv, mut ctx, self_con, param_sk, body, cur_pol, target_pol, allow_functions, req_class_name, mut extra_reqs, depth + 1u32)?
+      check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, body, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
+    .Constrained { body, .. } ->
+      check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, body, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)?
     _ -> .None
 
 def check_row_unary_variance(
   kenv : KindEnv,
+  deps : Vec (Shared ModuleInterface),
+  mut env : InferEnv,
   mut ctx : CheckCtx,
   self_con : TypeConRef,
   param_sk : SkolemId,
@@ -105,14 +326,16 @@ def check_row_unary_variance(
   target_pol : Polarity,
   allow_functions : bool,
   req_class_name : view str,
+  span : Span,
   mut extra_reqs : Vec (TypeConRef, LocalTypeId),
+  mut solved_evs : Vec EvidenceId,
   depth : u32
 ) -> Option str
   fails TypeError =
   let norm = normalize_row_id(mut ctx, rid, depth + 1u32)?
   let i : u64 = 0u64
   while i < norm.fields.len()
-    case check_unary_variance(kenv, mut ctx, self_con, param_sk, norm.fields[i].ty, cur_pol, target_pol, allow_functions, req_class_name, mut extra_reqs, depth + 1u32)? of
+    case check_unary_variance(kenv, deps, mut env, mut ctx, self_con, param_sk, norm.fields[i].ty, cur_pol, target_pol, allow_functions, req_class_name, span, mut extra_reqs, mut solved_evs, depth + 1u32)? of
       .Some(err) -> return .Some(move err)
       .None      -> ()
     i += 1u64
@@ -128,6 +351,8 @@ def check_row_unary_variance(
 --- `Bifoldable` (`Cov, Cov`, no functions), `Bitraversable` (`Cov, Cov`, no functions).
 def check_binary_variance(
   kenv : KindEnv,
+  deps : Vec (Shared ModuleInterface),
+  mut env : InferEnv,
   mut ctx : CheckCtx,
   self_con : TypeConRef,
   sk_a : SkolemId,
@@ -138,6 +363,7 @@ def check_binary_variance(
   cls_name : view str,
   ty : LocalTypeId,
   cur_pol : Polarity,
+  span : Span,
   depth : u32
 ) -> Option str
   fails TypeError =
@@ -157,24 +383,39 @@ def check_binary_variance(
     .Fun { dom, cod } ->
       if not allow_functions then
         return .Some("Cannot derive ${cls_name} when type parameters occur inside a function type.")
-      case check_binary_variance(kenv, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, dom, flip_polarity(cur_pol), depth + 1u32)? of
+      case check_binary_variance(kenv, deps, mut env, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, dom, flip_polarity(cur_pol), span, depth + 1u32)? of
         .Some(err) -> return .Some(move err)
         .None      -> ()
-      check_binary_variance(kenv, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, cod, cur_pol, depth + 1u32)?
+      check_binary_variance(kenv, deps, mut env, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, cod, cur_pol, span, depth + 1u32)?
     .Record { row_id } ->
       let norm = normalize_row_id(mut ctx, row_id, depth + 1u32)?
       let i : u64 = 0u64
       while i < norm.fields.len()
-        case check_binary_variance(kenv, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, norm.fields[i].ty, cur_pol, depth + 1u32)? of
+        case check_binary_variance(kenv, deps, mut env, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, norm.fields[i].ty, cur_pol, span, depth + 1u32)? of
           .Some(err) -> return .Some(move err)
           .None      -> ()
         i += 1u64
       .None
-    .TypeApp { .. } ->
+    .Forall { body, .. } ->
+      check_binary_variance(kenv, deps, mut env, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, body, cur_pol, span, depth + 1u32)?
+    .Constrained { body, .. } ->
+      check_binary_variance(kenv, deps, mut env, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, body, cur_pol, span, depth + 1u32)?
+    .TypeApp { func = app_f, arg = app_a } ->
+      -- Single-argument contravariant wrapper (e.g. `Predicate (a -> Int)`, `Predicate b`)!
+      let f_mentions = type_mentions_skolem(mut ctx, sk_a, app_f, 0u32)? or type_mentions_skolem(mut ctx, sk_b, app_f, 0u32)?
+      if not f_mentions then
+        if allow_functions then
+          let is_contra = (try_probe_unary_class(kenv, deps, mut ctx, mut env, "Functor", app_f, span)? is .None)
+            and (try_probe_unary_class(kenv, deps, mut ctx, mut env, "Contravariant", app_f, span)? is .Some(_))
+          let next_pol = if is_contra then flip_polarity(cur_pol) else cur_pol
+          return check_binary_variance(kenv, deps, mut env, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, app_a, next_pol, span, depth + 1u32)?
       let (head, args) = unwind_type_app_spine(mut ctx, r)?
       if type_mentions_skolem(mut ctx, sk_a, head, 0u32)? or type_mentions_skolem(mut ctx, sk_b, head, 0u32)? then
         return .Some("Type parameter cannot appear in constructor head position for ${cls_name}.")
       let n = args.len()
+      let is_pro = allow_functions and n >= 2u64
+        and (try_probe_unary_class(kenv, deps, mut ctx, mut env, "Bifunctor", head, span)? is .None)
+        and (try_probe_unary_class(kenv, deps, mut ctx, mut env, "Profunctor", head, span)? is .Some(_))
       -- Check non-last-two arguments don't mention `sk_a` or `sk_b`.
       let i : u64 = 0u64
       while i < n
@@ -183,12 +424,12 @@ def check_binary_variance(
           if type_mentions_skolem(mut ctx, sk_a, args[i], 0u32)? or type_mentions_skolem(mut ctx, sk_b, args[i], 0u32)? then
             return .Some("Type parameter occurs in non-trailing argument position for ${cls_name}.")
         else if from_end == 1u64 then
-          -- Second-to-last arg: for `Profunctor`, check contravariant if head is `Function`, otherwise covariant/matching.
-          case check_binary_variance(kenv, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, args[i], cur_pol, depth + 1u32)? of
+          let p1 = if is_pro then flip_polarity(cur_pol) else cur_pol
+          case check_binary_variance(kenv, deps, mut env, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, args[i], p1, span, depth + 1u32)? of
             .Some(err) -> return .Some(move err)
             .None      -> ()
         else
-          case check_binary_variance(kenv, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, args[i], cur_pol, depth + 1u32)? of
+          case check_binary_variance(kenv, deps, mut env, mut ctx, self_con, sk_a, sk_b, pol_a, pol_b, allow_functions, cls_name, args[i], cur_pol, span, depth + 1u32)? of
             .Some(err) -> return .Some(move err)
             .None      -> ()
         i += 1u64
@@ -464,11 +705,14 @@ pub def check_derived_instance_decl(
   let prev_excl = env.solver_exclude_inst
   env.solver_exclude_inst = .Some(inst_idx)
 
+  let body_err_before = diags.errors.len()
   if body_first then
     check_standard_derive_body(deps, inst_idx, class_con, class_name, inst_name, span, b_ids.view_of(), sk_tys.view_of(), head_args, mut sk_head_args, mut kenv, mut env, mut ctx, mut derive_evs, mut target_type_name, mut diags)?
 
   -- 1. Check ALL superclasses of the derived class at `sk_head_args`!
-  --    (Critical for BOTH `derive instance Ord` AND `derive newtype instance Ord Age`!)
+  --    Skip superclass checks if `body_first` already emitted a structural derive error
+  --    (e.g. `ExpectedWildcard` or `CannotDeriveNewtypeForData`) to avoid cascade `NoInstanceFound`!
+  let skip_supers = body_first and diags.errors.len() > body_err_before
   let cls_idx_opt : Option u64 =
     let found : Option u64 = .None
     let k : u64 = 0u64
@@ -479,47 +723,108 @@ pub def check_derived_instance_decl(
       k += 1u64
     found
 
-  case cls_idx_opt of
-    .Some(cls_idx) ->
-      let n_cls_params = kenv.classes[cls_idx].type_params.len()
-      if n_cls_params == sk_head_args.len() then
-        let cls_bs : Vec BinderId = Vec.with_capacity @BinderId(n_cls_params)
-        let cpi : u64 = 0u64
-        while cpi < n_cls_params
-          cls_bs.push(kenv.classes[cls_idx].type_params[cpi].binder)
-          cpi += 1u64
-        let sci : u64 = 0u64
-        while sci < kenv.classes[cls_idx].superclasses.len()
-          let sc = ctx.constraints[kenv.classes[cls_idx].superclasses[sci].raw.to_u64()]
-          let sc_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(sc.args.len.to_u64())
-          let ai : u32 = 0u32
-          while ai < sc.args.len
-            let raw_a = ctx.type_slices.pool[sc.args.start.to_u64() + ai.to_u64()]
-            sc_args.push(subst_many(mut ctx, raw_a, cls_bs.view_of(), sk_head_args.view_of(), 0u32)?)
-            ai += 1u32
-          let empty_k : [LocalTypeId; 0] = []
-          let (sup_cid, _) = ctx.alloc_constraint(sc.class_con, empty_k, sc_args.view_of(), .Some(FullSpan.new(kenv.source_id, span)))?
-          case solve_single_constraint_full(kenv, deps, mut ctx, mut env, sup_cid, span, mut diags)? of
-            .Some(sev) -> super_evs.push(sev)
-            .None ->
-              if is_newtype then
-                emit_tc_warning(
-                  kenv,
-                  .Custom("MissingNewtypeSuperclassInstance"),
-                  span,
-                  "  No superclass instance found while deriving newtype instance ${inst_name}.\n",
-                  mut diags
-                )
-              else
-                emit_tc_error(
-                  kenv,
-                  .NoInstanceFound,
-                  span,
-                  "  No superclass instance found while deriving ${inst_name}.\n",
-                  mut diags
-                )
-          sci += 1u64
-    .None -> ()
+  if not skip_supers then
+    case cls_idx_opt of
+      .Some(cls_idx) ->
+        let n_cls_params = kenv.classes[cls_idx].type_params.len()
+        if n_cls_params == sk_head_args.len() then
+          let cls_bs : Vec BinderId = Vec.with_capacity @BinderId(n_cls_params)
+          let cpi : u64 = 0u64
+          while cpi < n_cls_params
+            cls_bs.push(kenv.classes[cls_idx].type_params[cpi].binder)
+            cpi += 1u64
+          -- For `derive newtype instance`, compute which class type parameters are determined by
+          -- the trailing newtype parameter via functional dependencies (`UnverifiableSuperclassInstance`)!
+          let det_from_last : Vec bool = Vec.with_capacity @bool(n_cls_params)
+          let dpi : u64 = 0u64
+          while dpi < n_cls_params
+            det_from_last.push(dpi + 1u64 == n_cls_params)
+            dpi += 1u64
+          if is_newtype and n_cls_params > 1u64 then
+            let fd_changed = true
+            while fd_changed
+              fd_changed = false
+              let fdi : u64 = 0u64
+              while fdi < kenv.classes[cls_idx].fundeps.len()
+                let fd = kenv.classes[cls_idx].fundeps[fdi]
+                let all_det = true
+                let di2 : u64 = 0u64
+                while di2 < fd.determinants.len()
+                  let p = fd.determinants[di2].to_u64()
+                  if p >= n_cls_params or not det_from_last[p] then
+                    all_det = false
+                    break
+                  di2 += 1u64
+                if all_det then
+                  let ti2 : u64 = 0u64
+                  while ti2 < fd.determined.len()
+                    let p = fd.determined[ti2].to_u64()
+                    if p < n_cls_params and not det_from_last[p] then
+                      det_from_last[p] = true
+                      fd_changed = true
+                    ti2 += 1u64
+                fdi += 1u64
+
+          let sci : u64 = 0u64
+          while sci < kenv.classes[cls_idx].superclasses.len()
+            let sc = ctx.constraints[kenv.classes[cls_idx].superclasses[sci].raw.to_u64()]
+            let sc_unverifiable = false
+            if is_newtype and n_cls_params > 1u64 then
+              let sc_mentions_last = false
+              let sc_mentions_undet = false
+              let last_binder = cls_bs[n_cls_params - 1u64]
+              let ai0 : u32 = 0u32
+              while ai0 < sc.args.len
+                let raw_a0 = ctx.type_slices.pool[sc.args.start.to_u64() + ai0.to_u64()]
+                if binder_occurs_free(ctx, last_binder, raw_a0)? then
+                  sc_mentions_last = true
+                let pi0 : u64 = 0u64
+                while pi0 < n_cls_params
+                  if not det_from_last[pi0] and binder_occurs_free(ctx, cls_bs[pi0], raw_a0)? then
+                    sc_mentions_undet = true
+                    break
+                  pi0 += 1u64
+                ai0 += 1u32
+              sc_unverifiable = sc_mentions_last and sc_mentions_undet
+            let sc_args : Vec LocalTypeId = Vec.with_capacity @LocalTypeId(sc.args.len.to_u64())
+            let ai : u32 = 0u32
+            while ai < sc.args.len
+              let raw_a = ctx.type_slices.pool[sc.args.start.to_u64() + ai.to_u64()]
+              sc_args.push(subst_many(mut ctx, raw_a, cls_bs.view_of(), sk_head_args.view_of(), 0u32)?)
+              ai += 1u32
+            let empty_k : [LocalTypeId; 0] = []
+            let (sup_cid, _) = ctx.alloc_constraint(sc.class_con, empty_k, sc_args.view_of(), .Some(FullSpan.new(kenv.source_id, span)))?
+            case solve_single_constraint_full(kenv, deps, mut ctx, mut env, sup_cid, span, mut diags)? of
+              .Some(sev) ->
+                super_evs.push(sev)
+                if sc_unverifiable then
+                  emit_tc_warning(
+                    kenv,
+                    .Custom("UnverifiableSuperclassInstance"),
+                    span,
+                    "  The derived newtype instance ${inst_name} implies a superclass instance which could not be verified.\n",
+                    mut diags
+                  )
+              .None ->
+                if is_newtype then
+                  let wcode = if sc_unverifiable then "UnverifiableSuperclassInstance" else "MissingNewtypeSuperclassInstance"
+                  emit_tc_warning(
+                    kenv,
+                    .Custom(wcode),
+                    span,
+                    "  No superclass instance found while deriving newtype instance ${inst_name}.\n",
+                    mut diags
+                  )
+                else
+                  emit_tc_error(
+                    kenv,
+                    .NoInstanceFound,
+                    span,
+                    "  No superclass instance found while deriving ${inst_name}.\n",
+                    mut diags
+                  )
+            sci += 1u64
+      .None -> ()
 
   -- 2. Dispatch: `derive newtype instance` vs standard `derive instance`!
   if not body_first then
@@ -695,6 +1000,10 @@ def check_standard_derive_body(
     if sk_head_args.len() != 2u64 then
       emit_tc_error(kenv, .Custom("CannotDerive"), span, "  Cannot derive Newtype instance ${inst_name}: expected 2 type arguments.\n", mut diags)
       return
+    -- PureScript 0.15.17 requires the second argument of `derive instance Newtype T _` to be a wildcard `_`!
+    if not (ctx.types[ctx.deref(raw_head_args[1]).raw.to_u64()] is .Meta { .. }) then
+      emit_tc_error(kenv, .Custom("ExpectedWildcard"), span, "  Expected a wildcard `_` as the second argument of derived Newtype instance ${inst_name}.\n", mut diags)
+      return
     let (nt_head, nt_args) = unwind_type_app_spine(mut ctx, sk_head_args[0])?
     let nt_con = case ctx.types[nt_head.raw.to_u64()] of
       .TypeCon { con, .. } -> con
@@ -703,7 +1012,11 @@ def check_standard_derive_body(
         return
     case lookup_newtype_def(kenv, nt_con) of
       .None ->
-        emit_tc_error(kenv, .Custom("InvalidNewtypeInstance"), span, "  Cannot derive Newtype instance ${inst_name}: target is not a newtype.\n", mut diags)
+        case find_local_type_decl_by_con(kenv, nt_con) of
+          .Some(_) ->
+            emit_tc_error(kenv, .Custom("CannotDeriveNewtypeForData"), span, "  Cannot derive Newtype instance ${inst_name} for a `data` declaration.\n", mut diags)
+          .None ->
+            emit_tc_error(kenv, .Custom("InvalidNewtypeInstance"), span, "  Cannot derive Newtype instance ${inst_name}: target is not a newtype.\n", mut diags)
         return
       .Some((nt_params, raw_inner, ctor_vis, type_mod, type_name, ctor_name, via_mod)) ->
         if not ctor_vis then
@@ -897,52 +1210,14 @@ def check_standard_derive_body(
       let fi : u64 = 0u64
       while fi < td.ctor_fields[cfi].len()
         let fty = subst_many(mut ctx, td.ctor_fields[cfi][fi], sub_bs.view_of(), sub_ts.view_of(), 0u32)?
-        let empty_k : [LocalTypeId; 0] = []
-        let fargs : [LocalTypeId; 1] = [fty]
-        let (fcid, _) = ctx.alloc_constraint(class_con, empty_k, fargs, .Some(FullSpan.new(kenv.source_id, span)))?
-        let solved_opt = solve_single_constraint_full(kenv, deps, mut ctx, mut env, fcid, span, mut diags)?
-        case solved_opt of
-          .Some(fev) -> derive_evs.push(fev)
-          .None ->
-            -- Fallback: for applied field `f a`, try `Eq1 f` + `Eq a` (or `Ord1 f` + `Ord a`)!
-            let fty_res = expand_synonym_head(mut ctx, fty, 0u32)?
-            let solved_higher = false
-            case ctx.types[fty_res.raw.to_u64()] of
-              .TypeApp { func = f_con, arg = f_arg } ->
-                let higher_name = if is_eq then "Eq1" else "Ord1"
-                case find_class_con_by_name(kenv, higher_name) of
-                  .Some(hcon) ->
-                    let hargs : [LocalTypeId; 1] = [f_con]
-                    let aargs : [LocalTypeId; 1] = [f_arg]
-                    let (hcid, _) = ctx.alloc_constraint(hcon, empty_k, hargs, .Some(FullSpan.new(kenv.source_id, span)))?
-                    let (acid, _) = ctx.alloc_constraint(class_con, empty_k, aargs, .Some(FullSpan.new(kenv.source_id, span)))?
-                    case solve_single_constraint_full(kenv, deps, mut ctx, mut env, hcid, span, mut diags)? of
-                      .Some(hev) ->
-                        case solve_single_constraint_full(kenv, deps, mut ctx, mut env, acid, span, mut diags)? of
-                          .Some(aev) ->
-                            let pair_evs : [EvidenceId; 2] = [hev, aev]
-                            let ev_slice = ctx.commit_ev_slice(pair_evs)?
-                            let tag_name = if is_eq then "__derive_eq1" else "__derive_ord1"
-                            let tag_sym = ctx.intern_sym(tag_name)?
-                            let comb = ctx.alloc_evidence(EvidenceTerm.EvDict {
-                              class_con = hcon,
-                              instance_name = tag_sym,
-                              args = ev_slice
-                            })?
-                            derive_evs.push(comb)
-                            solved_higher = true
-                          .None -> ()
-                      .None -> ()
-                  .None -> ()
-              _ -> ()
-            if not solved_higher then
-              emit_tc_error(
-                kenv,
-                .NoInstanceFound,
-                span,
-                "  No ${class_name} instance found for constructor field while deriving ${inst_name}.\n",
-                mut diags
-              )
+        if not check_eq_ord_field(kenv, deps, mut ctx, mut env, class_con, is_eq, fty, span, mut derive_evs, 0u32)? then
+          emit_tc_error(
+            kenv,
+            .NoInstanceFound,
+            span,
+            "  No ${class_name} instance found for constructor field while deriving ${inst_name}.\n",
+            mut diags
+          )
         fi += 1u64
       cfi += 1u64
     env.givens.truncate(saved_g)
@@ -993,11 +1268,11 @@ def check_standard_derive_body(
       let fi : u64 = 0u64
       while fi < td.ctor_fields[cfi].len()
         let fty = subst_many(mut ctx, td.ctor_fields[cfi][fi], sub_bs.view_of(), sub_ts.view_of(), 0u32)?
-        case check_unary_variance(kenv, mut ctx, t_con, param_sk, fty, .Covariant, target_pol, allow_fns, class_name, mut extra_reqs, 0u32)? of
+        case check_unary_variance(kenv, deps, mut env, mut ctx, t_con, param_sk, fty, .Covariant, target_pol, allow_fns, class_name, span, mut extra_reqs, mut derive_evs, 0u32)? of
           .Some(reason) ->
             emit_tc_error(
               kenv,
-              .Custom("CannotDerive"),
+              .Custom("CannotDeriveInvalidConstructorArg"),
               span,
               "  Cannot derive ${class_name} instance ${inst_name}: ${reason}\n",
               mut diags
@@ -1039,11 +1314,11 @@ def check_standard_derive_body(
     let fi : u64 = 0u64
     while fi < td.ctor_fields[cfi].len()
       let fty = subst_many(mut ctx, td.ctor_fields[cfi][fi], sub_bs.view_of(), sub_ts.view_of(), 0u32)?
-      case check_binary_variance(kenv, mut ctx, t_con, sk_a, sk_b, pol_a, pol_b, allow_fns_bin, class_name, fty, .Covariant, 0u32)? of
+      case check_binary_variance(kenv, deps, mut env, mut ctx, t_con, sk_a, sk_b, pol_a, pol_b, allow_fns_bin, class_name, fty, .Covariant, span, 0u32)? of
         .Some(reason) ->
           emit_tc_error(
             kenv,
-            .Custom("CannotDerive"),
+            .Custom("CannotDeriveInvalidConstructorArg"),
             span,
             "  Cannot derive ${class_name} instance ${inst_name}: ${reason}\n",
             mut diags
