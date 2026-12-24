@@ -29,14 +29,14 @@ import bpurs_js (
   build_runtime_lazy_helper_stmt, build_lazy_thunk_stmt, build_lazy_force_expr,
   build_lazy_value_stmt, build_self_tco_fn_stmt, build_self_tco_continue_stmts,
   MutualTcoMember, build_mutual_tco_group_stmts, build_mutual_tco_continue_stmts,
-  build_prim_op_call, emit_module_bytes, emit_module_with_sourcemap
+  mutual_tco_slot_name, build_prim_op_call, emit_module_bytes, emit_module_with_sourcemap
 )
 
 --- Active tail-call rewrite context while lowering a TCO function body.
 data ActiveTco
   = NoTco
   | SelfTco { target : TcoTarget, param_js_names : Vec str, loop_label : str }
-  | MutualTco { targets : Vec TcoTarget, loop_label : str }
+  | MutualTco { targets : Vec TcoTarget, helper_slot_offset : u64, loop_label : str }
 
 --- Mutable lowering context shared across one module's lowering pass.
 record LowerCtx
@@ -46,7 +46,148 @@ record LowerCtx
   active_lazy      : Vec ElabTextId -- names in current Rec group requiring `$lazy_<n>(line)`
   shadowed         : Vec ElabTextId -- lexically shadowed local names
   hoisted_dict_map : Vec (ElabTextId, ElabExprId) -- hoisted CSE top-level name -> RHS expr
+  import_aliases   : Vec (ElabTextId, str) -- imported module ElabTextId -> collision-free JS alias
+  top_names        : Vec str -- top-level JS declarations/aliases in module
+  local_renames    : Vec (ElabTextId, str) -- stack of renamed local bindings avoiding top-level shadowing
+  enable_tco       : bool
+  tco_depth        : u32
   has_line_index   : bool
+
+def LowerCtx.resolve_import_alias(self : LowerCtx, arena : ElabArena, mod_id : ElabTextId) -> str =
+  let i : u64 = 0
+  let n = self.import_aliases.len()
+  while i < n
+    if self.import_aliases[i].0 == mod_id then return self.import_aliases[i].1.clone()
+    i += 1
+  module_name_to_js(arena.resolve_text(mod_id))
+
+def LowerCtx.resolve_local_js(self : LowerCtx, arena : ElabArena, ident_id : ElabTextId) -> str =
+  let i = self.local_renames.len()
+  while i > 0
+    i -= 1
+    if self.local_renames[i].0 == ident_id then return self.local_renames[i].1.clone()
+  ident_to_js(arena.resolve_text(ident_id))
+
+def LowerCtx.next_tco_label(self : LowerCtx) -> str =
+  if self.tco_depth == 0u32 then "tco"
+  else "tco_${self.tco_depth}"
+
+def LowerCtx.alloc_non_shadowing_local_name(self : LowerCtx, base : view str) -> str =
+  let suffix : u32 = 1u32
+  loop
+    let cand = "${base}${suffix}"
+    let taken = vec_contains_str(self.top_names, cand)
+    if not taken then
+      let i : u64 = 0
+      while i < self.local_renames.len()
+        if self.local_renames[i].1 == cand then
+          taken = true
+          break
+        i += 1
+    if not taken then return cand
+    suffix += 1u32
+
+def vec_contains_str(xs : Vec str, needle : view str) -> bool =
+  let i : u64 = 0
+  let n = xs.len()
+  while i < n
+    if xs[i] == needle then return true
+    i += 1
+  false
+
+--- Check whether `expr` contains a top-level/ctor reference to `target_name` in `current_mod`.
+def expr_refs_top_level_name(
+  arena : ElabArena,
+  expr : ElabExprId,
+  target_name : ElabTextId,
+  current_mod : ElabTextId,
+  depth : u32
+) -> bool =
+  if depth > 256u32 then return false
+  let node = arena.exprs[expr.raw.to_u64()]
+  case node.tag of
+    7u8 -> -- EE_VAR
+      let kind = elab_var_kind_from_u8(node.aux)
+      case kind of
+        .VarTopLevel -> ElabTextId(node.b) == target_name
+        .VarImported -> (ElabTextId(node.a) == INVALID_ELAB_TEXT or ElabTextId(node.a) == current_mod) and ElabTextId(node.b) == target_name
+        .VarAdtCtor | .VarNewtypeCtor -> (ElabTextId(node.a) == INVALID_ELAB_TEXT or ElabTextId(node.a) == current_mod) and ElabTextId(node.b) == target_name
+        _ -> false
+    5u8 ->
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let i : u64 = 0
+      while i < len
+        if expr_refs_top_level_name(arena, arena.expr_lists[s + i], target_name, current_mod, depth + 1u32) then return true
+        i += 1
+      false
+    6u8 ->
+      let s = node.a.to_u64()
+      let len = node.b.to_u64()
+      let i : u64 = 0
+      while i < len
+        if expr_refs_top_level_name(arena, arena.field_lists[s + i].value, target_name, current_mod, depth + 1u32) then return true
+        i += 1
+      false
+    8u8 ->
+      expr_refs_top_level_name(arena, ElabExprId(node.b), target_name, current_mod, depth + 1u32)
+    9u8 ->
+      expr_refs_top_level_name(arena, ElabExprId(node.a), target_name, current_mod, depth + 1u32)
+        or expr_refs_top_level_name(arena, ElabExprId(node.b), target_name, current_mod, depth + 1u32)
+    10u8 ->
+      let gs = node.a.to_u64()
+      let glen = node.b.to_u64()
+      let gi : u64 = 0
+      while gi < glen
+        let grp = arena.bind_groups[gs + gi]
+        let bs = grp.binds.start.to_u64()
+        let blen = grp.binds.len.to_u64()
+        let bi : u64 = 0
+        while bi < blen
+          if expr_refs_top_level_name(arena, arena.binds[bs + bi].expr, target_name, current_mod, depth + 1u32) then return true
+          bi += 1
+        gi += 1
+      expr_refs_top_level_name(arena, ElabExprId(node.c), target_name, current_mod, depth + 1u32)
+    11u8 ->
+      let desc = arena.case_descs[node.a.to_u64()]
+      let ss = desc.scrutinees.start.to_u64()
+      let slen = desc.scrutinees.len.to_u64()
+      let si : u64 = 0
+      while si < slen
+        if expr_refs_top_level_name(arena, arena.expr_lists[ss + si], target_name, current_mod, depth + 1u32) then return true
+        si += 1
+      let as_ = desc.alts.start.to_u64()
+      let alen = desc.alts.len.to_u64()
+      let ai : u64 = 0
+      while ai < alen
+        let alt = arena.case_alts[as_ + ai]
+        if alt.is_guarded then
+          let gstart = alt.guards.start.to_u64()
+          let glen = alt.guards.len.to_u64()
+          let gi : u64 = 0
+          while gi < glen
+            let ge = arena.guarded_exprs[gstart + gi]
+            if expr_refs_top_level_name(arena, ge.guard, target_name, current_mod, depth + 1u32)
+              or expr_refs_top_level_name(arena, ge.body, target_name, current_mod, depth + 1u32) then
+              return true
+            gi += 1
+        else
+          if expr_refs_top_level_name(arena, alt.body, target_name, current_mod, depth + 1u32) then return true
+        ai += 1
+      false
+    12u8 | 15u8 ->
+      expr_refs_top_level_name(arena, ElabExprId(node.a), target_name, current_mod, depth + 1u32)
+    13u8 ->
+      let desc = arena.update_descs[node.a.to_u64()]
+      if expr_refs_top_level_name(arena, desc.target, target_name, current_mod, depth + 1u32) then return true
+      let us = desc.updates.start.to_u64()
+      let ulen = desc.updates.len.to_u64()
+      let ui : u64 = 0
+      while ui < ulen
+        if expr_refs_top_level_name(arena, arena.field_lists[us + ui].value, target_name, current_mod, depth + 1u32) then return true
+        ui += 1
+      false
+    _ -> false
 
 def LowerCtx.fresh_var(mut self : LowerCtx, prefix : view str) -> str =
   let n = self.fresh_counter
@@ -123,7 +264,7 @@ def lower_var_expr(
       if ctx.is_lazy_active(ident_id) then
         let ln = line_of_span(node.span, li, src, ctx.has_line_index)
         return build_lazy_force_expr(mut js, orig_ident, ln, false, js_span)?
-      js.expr_ident(ident_to_js(orig_ident), js_span)?
+      js.expr_ident(ctx.resolve_local_js(arena, ident_id), js_span)?
     .VarTopLevel ->
       if ctx.is_lazy_active(ident_id) then
         let ln = line_of_span(node.span, li, src, ctx.has_line_index)
@@ -131,7 +272,7 @@ def lower_var_expr(
       js.expr_ident(ident_to_js(orig_ident), js_span)?
     .VarForeign ->
       let fmod = js.expr_ident(r"$foreign", js_span)?
-      js.expr_member(fmod, ident_to_js(orig_ident), js_span)?
+      js.expr_member(fmod, export_name_for_ps(orig_ident), js_span)?
     .VarImported ->
       let mod_id = ElabTextId(node.a)
       if mod_id != INVALID_ELAB_TEXT and arena.resolve_text(mod_id) == "Prim" and orig_ident == "undefined" then
@@ -142,7 +283,7 @@ def lower_var_expr(
           return build_lazy_force_expr(mut js, orig_ident, ln, false, js_span)?
         js.expr_ident(ident_to_js(orig_ident), js_span)?
       else
-        let mod_js = module_name_to_js(arena.resolve_text(mod_id))
+        let mod_js = ctx.resolve_import_alias(arena, mod_id)
         let mod_e = js.expr_ident(mod_js, js_span)?
         js.expr_member(mod_e, export_name_for_ps(orig_ident), js_span)?
     .VarAdtCtor ->
@@ -165,7 +306,7 @@ def lower_ctor_base_expr(
   if mod_id == INVALID_ELAB_TEXT or mod_id == ctx.current_mod then
     js.expr_ident(proper_name_to_js(orig_ctor), js_span)?
   else
-    let mod_js = module_name_to_js(arena.resolve_text(mod_id))
+    let mod_js = ctx.resolve_import_alias(arena, mod_id)
     let mod_e = js.expr_ident(mod_js, js_span)?
     js.expr_member(mod_e, export_name_for_ps(orig_ctor), js_span)?
 
@@ -211,7 +352,9 @@ def try_lower_saturated_prim_op(
               let dict_name = arena.resolve_text(ElabTextId(rd.b)).to_owned()
               let val_count = args.len().to_u8()
               case lookup_prim_op(mod_name, dict_name, mem_name, val_count, .Saturated) of
-                .Some(_) ->
+                .Some(entry) ->
+                  if entry.lowering == .JsIntEuclideanDiv or entry.lowering == .JsIntEuclideanMod then
+                    return .None
                   let js_args : Vec JsExprId = Vec.with_capacity(args.len())
                   let i : u64 = 0
                   while i < args.len()
@@ -233,7 +376,9 @@ def try_lower_saturated_prim_op(
   -- Case 1: Direct module primop (`dict_name = ""`), e.g. `Data.Int.Bits.zshr(a)(b)`
   if args.len() <= 4 then
     case lookup_prim_op(mod_name, "", mem_name, args.len().to_u8(), .Saturated) of
-      .Some(_) ->
+      .Some(entry) ->
+        if entry.lowering == .JsIntEuclideanDiv or entry.lowering == .JsIntEuclideanMod then
+          return .None
         let js_args : Vec JsExprId = Vec.with_capacity(args.len())
         let i : u64 = 0
         while i < args.len()
@@ -249,7 +394,9 @@ def try_lower_saturated_prim_op(
       let dict_name = arena.resolve_text(ElabTextId(dnode.b)).to_owned()
       let val_count = (args.len() - 1).to_u8()
       case lookup_prim_op(mod_name, dict_name, mem_name, val_count, .Saturated) of
-        .Some(_) ->
+        .Some(entry) ->
+          if entry.lowering == .JsIntEuclideanDiv or entry.lowering == .JsIntEuclideanMod then
+            return .None
           let js_args : Vec JsExprId = Vec.with_capacity(args.len() - 1)
           let i : u64 = 1
           while i < args.len()
@@ -361,7 +508,7 @@ pub def lower_expr(
       build_dict_expr(mut js, js_params.view_of(), props.view_of(), js_span)?
     15u8 -> -- EE_DICT_PROJ
       let dict_e = lower_expr(arena, ps, mut js, ElabExprId(node.a), allow_pure, mut ctx, lazy_plan, li, src)?
-      let mname = ident_to_js(arena.resolve_text(ElabTextId(node.b)))
+      let mname = arena.resolve_text(ElabTextId(node.b))
       let is_thunk = node.aux != 0u8
       if is_thunk then
         let mem = js.expr_member(dict_e, mname, js_span)?
@@ -593,7 +740,7 @@ def lower_tail_stmts(
             i += 1
           return build_self_tco_continue_stmts(mut js, param_js_names.view_of(), js_args.view_of(), loop_label, js_span)?
         .None -> ()
-    .MutualTco { targets, loop_label } ->
+    .MutualTco { targets, helper_slot_offset, loop_label } ->
       case match_exact_tail_call(arena, expr, targets.view_of(), ctx.shadowed, ctx.current_mod) of
         .Some(tidx) ->
           let (_, args) = collect_app_spine(arena, expr)
@@ -602,6 +749,19 @@ def lower_tail_stmts(
           while i < args.len()
             js_args.push(lower_expr(arena, ps, mut js, args[i], false, mut ctx, lazy_plan, li, src)?)
             i += 1
+          if tidx > 0u32 and helper_slot_offset > 0 then
+            let stmts : Vec JsStmtId = Vec.with_capacity(js_args.len() + 2)
+            let tag_var = js.expr_ident(r"$tco_tag")?
+            let tag_lit = js.expr_int(tidx.to_i32())?
+            stmts.push(js.stmt_assign(tag_var, tag_lit, js_span)?)
+            let ai : u64 = 0
+            while ai < js_args.len()
+              let slot = js.expr_ident(mutual_tco_slot_name(helper_slot_offset + ai))?
+              stmts.push(js.stmt_assign(slot, js_args[ai], js_span)?)
+              ai += 1
+            let lbl_id = js.intern_text(loop_label)?
+            stmts.push(js.stmt_continue(.Some(lbl_id), js_span)?)
+            return move stmts
           return build_mutual_tco_continue_stmts(mut js, tidx, js_args.view_of(), loop_label, js_span)?
         .None -> ()
     .NoTco -> ()
@@ -613,7 +773,199 @@ def lower_tail_stmts(
       let e = lower_expr(arena, ps, mut js, expr, false, mut ctx, lazy_plan, li, src)?
       [js.stmt_return(e, js_span)?]
 
---- Lower an `EE_LET` into a sequence of local `var` / `$runtime_lazy` statements + tail body.
+--- Emit a `TcoWhereMutual` binding (`f p0 ... = ... where h0 ...`) into a single `var f = (function () { ... })();` stmt.
+--- Supports BOTH closed helpers (`tco1`..`tco3`) AND helpers capturing outer params (`tco4`, `plan.captures_outer == true`)!
+def lower_where_mutual_tco_stmt(
+  arena : ElabArena,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  b : ElabBind,
+  fn_js : str,
+  dname : str,
+  plan : WhereMutualPlan,
+  mut ctx : LowerCtx,
+  lazy_plan : LazyInitPlan,
+  li : LineIndex,
+  src : view str
+) -> JsStmtId
+  fails InternalError =
+  let (outer_params, outer_body) = collect_abs_params(arena, b.expr)
+  let bnode = arena.exprs[outer_body.raw.to_u64()]
+  let gs = bnode.a.to_u64()
+  let glen = bnode.b.to_u64()
+  let helpers : Vec ElabBind = Vec.new()
+  let lgi : u64 = 0
+  while lgi < glen
+    let lgrp = arena.bind_groups[gs + lgi]
+    let lbs = lgrp.binds.start.to_u64()
+    let lblen = lgrp.binds.len.to_u64()
+    let lbi : u64 = 0
+    while lbi < lblen
+      helpers.push(arena.binds[lbs + lbi])
+      lbi += 1
+    lgi += 1
+
+  let targets : Vec TcoTarget = Vec.with_capacity(1 + helpers.len())
+  targets.push(TcoTarget { name = b.name, arity = plan.outer_arity, target_index = 0u32 })
+  let hi : u64 = 0
+  while hi < helpers.len()
+    let (hparams, _) = collect_abs_params(arena, helpers[hi].expr)
+    targets.push(TcoTarget { name = helpers[hi].name, arity = hparams.len().to_u32(), target_index = (hi + 1).to_u32() })
+    hi += 1
+
+  let lbl = ctx.next_tco_label()
+  let helper_slot_offset : u64 = if plan.captures_outer then outer_params.len() else 0
+  ctx.tco_depth += 1u32
+
+  -- Member 0: outer function
+  let outer_pjs : Vec str = Vec.with_capacity(outer_params.len())
+  let mark0 = ctx.shadowed.len()
+  let pi0 : u64 = 0
+  while pi0 < outer_params.len()
+    ctx.shadowed.push(outer_params[pi0])
+    outer_pjs.push(ident_to_js(arena.resolve_text(outer_params[pi0])))
+    pi0 += 1
+  let body0 = lower_tail_stmts(
+    arena, ps, mut js, ElabExprId(bnode.c),
+    .MutualTco { targets = targets.clone(), helper_slot_offset, loop_label = lbl.clone() },
+    mut ctx, lazy_plan, li, src
+  )?
+  ctx.shadowed.truncate(mark0)
+
+  -- Members 1..m: `where`-bound helpers
+  let helper_pjs_list : Vec (Vec str) = Vec.with_capacity(helpers.len())
+  let helper_bodies : Vec (Vec JsStmtId) = Vec.with_capacity(helpers.len())
+  let hi2 : u64 = 0
+  while hi2 < helpers.len()
+    let hb = helpers[hi2]
+    let (hparams, hbody) = collect_abs_params(arena, hb.expr)
+    let hpjs : Vec str = Vec.with_capacity(hparams.len())
+    let mark_h = ctx.shadowed.len()
+    let hpi : u64 = 0
+    while hpi < hparams.len()
+      ctx.shadowed.push(hparams[hpi])
+      hpjs.push(ident_to_js(arena.resolve_text(hparams[hpi])))
+      hpi += 1
+    let h_stmts = lower_tail_stmts(
+      arena, ps, mut js, hbody,
+      .MutualTco { targets = targets.clone(), helper_slot_offset, loop_label = lbl.clone() },
+      mut ctx, lazy_plan, li, src
+    )?
+    ctx.shadowed.truncate(mark_h)
+    helper_pjs_list.push(move hpjs)
+    helper_bodies.push(move h_stmts)
+    hi2 += 1
+
+  ctx.tco_depth -= 1u32
+  let sp = span_to_js(b.span)
+
+  if not plan.captures_outer then
+    let members : Vec MutualTcoMember = Vec.with_capacity(1 + helpers.len())
+    members.push(MutualTcoMember { fn_js_name = fn_js.clone(), param_names = move outer_pjs, body_stmts = move body0 })
+    let hi3 : u64 = 0
+    while hi3 < helpers.len()
+      members.push(MutualTcoMember {
+        fn_js_name = ident_to_js(arena.resolve_text(helpers[hi3].name)),
+        param_names = helper_pjs_list[hi3].clone(),
+        body_stmts = helper_bodies[hi3].clone()
+      })
+      hi3 += 1
+    let grp_stmts = build_mutual_tco_group_stmts(mut js, dname, members.view_of(), lbl, sp)?
+    let fn_ref = js.expr_ident(fn_js, sp)?
+    grp_stmts.push(js.stmt_return(fn_ref, sp)?)
+    let iife = js.expr_iife(grp_stmts.view_of(), true, sp)?
+    return js.stmt_var(fn_js, iife, sp)?
+
+  -- Capturing outer params: outer params occupy `$copy_0..$copy_{K-1}` (preserved across helper jumps!),
+  -- helper params occupy `$copy_K..$copy_{K + max_helper_arity - 1}`!
+  let outer_k = outer_pjs.len()
+  let max_h_arity : u64 = 0
+  let hi4 : u64 = 0
+  while hi4 < helper_pjs_list.len()
+    if helper_pjs_list[hi4].len() > max_h_arity then max_h_arity = helper_pjs_list[hi4].len()
+    hi4 += 1
+  let total_slots = outer_k + max_h_arity
+
+  let disp_params : Vec JsTextId = Vec.with_capacity(1 + total_slots)
+  let tag_id = js.intern_text(r"$tco_tag")?
+  let tag_expr = js.expr_ident_id(tag_id)?
+  disp_params.push(tag_id)
+  let slot_ids : Vec JsTextId = Vec.with_capacity(total_slots)
+  let si : u64 = 0
+  while si < total_slots
+    let sid = js.intern_text(mutual_tco_slot_name(si))?
+    disp_params.push(sid)
+    slot_ids.push(sid)
+    si += 1
+
+  let dispatch_stmts : Vec JsStmtId = Vec.with_capacity(1 + helpers.len())
+  -- Branch 0: outer function
+  let b0_stmts : Vec JsStmtId = Vec.with_capacity(outer_k + body0.len())
+  let opi : u64 = 0
+  while opi < outer_k
+    b0_stmts.push(js.stmt_let(outer_pjs[opi], js.expr_ident_id(slot_ids[opi])?)?)
+    opi += 1
+  let bi0 : u64 = 0
+  while bi0 < body0.len()
+    b0_stmts.push(body0[bi0])
+    bi0 += 1
+  dispatch_stmts.push(js.stmt_if(js.expr_binary(.BinStrictEq, tag_expr, js.expr_int(0i32)?)?, b0_stmts.view_of(), [])?)
+
+  -- Branches 1..m: helpers (bind unshadowed outer params from `$copy_0..$copy_{K-1}`, then own params from `$copy_K..`)
+  let hi5 : u64 = 0
+  while hi5 < helpers.len()
+    let hpjs = helper_pjs_list[hi5]
+    let hstmts = helper_bodies[hi5]
+    let bh_stmts : Vec JsStmtId = Vec.with_capacity(outer_k + hpjs.len() + hstmts.len())
+    let oi : u64 = 0
+    while oi < outer_k
+      if not vec_contains_str(hpjs, outer_pjs[oi]) then
+        bh_stmts.push(js.stmt_let(outer_pjs[oi], js.expr_ident_id(slot_ids[oi])?)?)
+      oi += 1
+    let hpi : u64 = 0
+    while hpi < hpjs.len()
+      bh_stmts.push(js.stmt_let(hpjs[hpi], js.expr_ident_id(slot_ids[outer_k + hpi])?)?)
+      hpi += 1
+    let hbi : u64 = 0
+    while hbi < hstmts.len()
+      bh_stmts.push(hstmts[hbi])
+      hbi += 1
+    let tag_lit = js.expr_int((hi5 + 1).to_i32())?
+    dispatch_stmts.push(js.stmt_if(js.expr_binary(.BinStrictEq, tag_expr, tag_lit)?, bh_stmts.view_of(), [])?)
+    hi5 += 1
+
+  let lbl_id = js.intern_text(lbl)?
+  let while_s = js.stmt_while_true(.Some(lbl_id), dispatch_stmts.view_of(), sp)?
+  let disp_fn = js.expr_fn(.None, disp_params.view_of(), [while_s], sp)?
+  let disp_stmt = js.stmt_var(dname, disp_fn, sp)?
+
+  -- Curried wrapper for outer function `f` calling `dname(0, p0, ..., p_{K-1}, undefined, ...)`
+  let disp_ident = js.expr_ident(dname)?
+  let call_args : Vec JsExprId = Vec.with_capacity(1 + total_slots)
+  call_args.push(js.expr_int(0i32)?)
+  let p_ids : Vec JsTextId = Vec.with_capacity(outer_k)
+  let piw : u64 = 0
+  while piw < outer_k
+    let pid = js.intern_text(outer_pjs[piw])?
+    p_ids.push(pid)
+    call_args.push(js.expr_ident_id(pid)?)
+    piw += 1
+  while call_args.len() < 1 + total_slots
+    call_args.push(js.expr_undefined()?)
+  let disp_call = js.expr_call(disp_ident, call_args.view_of(), false, sp)?
+  let ret_call = js.stmt_return(disp_call, sp)?
+  let w = p_ids.len() - 1
+  let cur_w = js.expr_fn(.None, [p_ids[w]], [ret_call], sp)?
+  while w > 0
+    w -= 1
+    cur_w = js.expr_fn(.None, [p_ids[w]], [js.stmt_return(cur_w)?], sp)?
+  let fn_stmt = js.stmt_var(fn_js, cur_w, sp)?
+  let fn_ref = js.expr_ident(fn_js, sp)?
+  let ret_fn = js.stmt_return(fn_ref, sp)?
+  let iife = js.expr_iife([disp_stmt, fn_stmt, ret_fn], true, sp)?
+  js.stmt_var(fn_js, iife, sp)?
+
+--- Lower an `EE_LET` into a sequence of local `var` / `$runtime_lazy` / local-TCO statements + tail body.
 def lower_let_stmts(
   arena : ElabArena,
   ps : PsStrInterner,
@@ -629,8 +981,10 @@ def lower_let_stmts(
   let node = arena.exprs[let_expr.raw.to_u64()]
   let gs = node.a.to_u64()
   let glen = node.b.to_u64()
+  let let_body_expr = ElabExprId(node.c)
   let out : Vec JsStmtId = Vec.new()
   let mark = ctx.shadowed.len()
+  let rename_mark = ctx.local_renames.len()
 
   let gi : u64 = 0
   while gi < glen
@@ -686,30 +1040,150 @@ def lower_let_stmts(
         if grp.is_rec then
           let bi : u64 = 0
           while bi < blen
-            ctx.shadowed.push(arena.binds[bs + bi].name)
+            let bname = arena.binds[bs + bi].name
+            let base_js = ident_to_js(arena.resolve_text(bname))
+            if vec_contains_str(ctx.top_names, base_js) and expr_refs_top_level_name(arena, let_body_expr, bname, ctx.current_mod, 0u32) then
+              let renamed = ctx.alloc_non_shadowing_local_name(base_js)
+              ctx.local_renames.push((bname, move renamed))
             bi += 1
-          let bi2 : u64 = 0
-          while bi2 < blen
-            let b = arena.binds[bs + bi2]
-            let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, src)?
-            let jname = ident_to_js(arena.resolve_text(b.name))
-            out.push(js.stmt_var(jname, init_e, span_to_js(b.span))?)
-            bi2 += 1
+          if ctx.enable_tco and blen == 1 then
+            let b = arena.binds[bs]
+            let fn_js = ctx.resolve_local_js(arena, b.name)
+            case detect_where_mutual_tco_plan(arena, b, ctx.current_mod) of
+              .Some(wplan) ->
+                let dname = ctx.fresh_var(r"$$tco_where_")
+                out.push(lower_where_mutual_tco_stmt(arena, ps, mut js, b, fn_js, dname, wplan, mut ctx, lazy_plan, li, src)?)
+              .None ->
+                case detect_self_tco_arity(arena, b, ctx.current_mod) of
+                  .Some(arity) ->
+                    let (params, body_expr) = collect_abs_params(arena, b.expr)
+                    let param_js : Vec str = Vec.with_capacity(params.len())
+                    let pmark = ctx.shadowed.len()
+                    let pi : u64 = 0
+                    while pi < params.len()
+                      ctx.shadowed.push(params[pi])
+                      param_js.push(ident_to_js(arena.resolve_text(params[pi])))
+                      pi += 1
+                    let lbl = ctx.next_tco_label()
+                    ctx.tco_depth += 1u32
+                    let tgt = TcoTarget { name = b.name, arity, target_index = 0u32 }
+                    let body_stmts = lower_tail_stmts(
+                      arena, ps, mut js, body_expr,
+                      .SelfTco { target = tgt, param_js_names = param_js.clone(), loop_label = lbl.clone() },
+                      mut ctx, lazy_plan, li, src
+                    )?
+                    ctx.tco_depth -= 1u32
+                    ctx.shadowed.truncate(pmark)
+                    out.push(build_self_tco_fn_stmt(mut js, fn_js, param_js.view_of(), body_stmts.view_of(), lbl, span_to_js(b.span))?)
+                  .None ->
+                    ctx.shadowed.push(b.name)
+                    let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, src)?
+                    out.push(js.stmt_var(fn_js, init_e, span_to_js(b.span))?)
+          else if ctx.enable_tco and blen > 1 and detect_local_group_mutual_tco(arena, grp, ctx.current_mod) then
+            let targets : Vec TcoTarget = Vec.with_capacity(blen)
+            let ti : u64 = 0
+            while ti < blen
+              let (ps_t, _) = collect_abs_params(arena, arena.binds[bs + ti].expr)
+              targets.push(TcoTarget { name = arena.binds[bs + ti].name, arity = ps_t.len().to_u32(), target_index = ti.to_u32() })
+              ti += 1
+            let lbl = ctx.next_tco_label()
+            ctx.tco_depth += 1u32
+            let members : Vec MutualTcoMember = Vec.with_capacity(blen)
+            let mi : u64 = 0
+            while mi < blen
+              let b = arena.binds[bs + mi]
+              let (params, body_expr) = collect_abs_params(arena, b.expr)
+              let param_js : Vec str = Vec.with_capacity(params.len())
+              let pmark = ctx.shadowed.len()
+              let pi : u64 = 0
+              while pi < params.len()
+                ctx.shadowed.push(params[pi])
+                param_js.push(ident_to_js(arena.resolve_text(params[pi])))
+                pi += 1
+              let body_stmts = lower_tail_stmts(
+                arena, ps, mut js, body_expr,
+                .MutualTco { targets = targets.clone(), helper_slot_offset = 0, loop_label = lbl.clone() },
+                mut ctx, lazy_plan, li, src
+              )?
+              ctx.shadowed.truncate(pmark)
+              members.push(MutualTcoMember {
+                fn_js_name = ctx.resolve_local_js(arena, b.name),
+                param_names = move param_js,
+                body_stmts = move body_stmts
+              })
+              mi += 1
+            ctx.tco_depth -= 1u32
+            let dname = ctx.fresh_var(r"$$tco_local_")
+            let grp_stmts = build_mutual_tco_group_stmts(mut js, dname, members.view_of(), lbl, span_to_js(arena.binds[bs].span))?
+            let si : u64 = 0
+            while si < grp_stmts.len()
+              out.push(grp_stmts[si])
+              si += 1
+          else
+            let bi2 : u64 = 0
+            while bi2 < blen
+              let b = arena.binds[bs + bi2]
+              let jname = ctx.resolve_local_js(arena, b.name)
+              if ctx.enable_tco then
+                case detect_self_tco_arity(arena, b, ctx.current_mod) of
+                  .Some(arity) ->
+                    let (params, body_expr) = collect_abs_params(arena, b.expr)
+                    let param_js : Vec str = Vec.with_capacity(params.len())
+                    let pmark = ctx.shadowed.len()
+                    let pi : u64 = 0
+                    while pi < params.len()
+                      ctx.shadowed.push(params[pi])
+                      param_js.push(ident_to_js(arena.resolve_text(params[pi])))
+                      pi += 1
+                    let lbl = ctx.next_tco_label()
+                    ctx.tco_depth += 1u32
+                    let tgt = TcoTarget { name = b.name, arity, target_index = 0u32 }
+                    let body_stmts = lower_tail_stmts(
+                      arena, ps, mut js, body_expr,
+                      .SelfTco { target = tgt, param_js_names = param_js.clone(), loop_label = lbl.clone() },
+                      mut ctx, lazy_plan, li, src
+                    )?
+                    ctx.tco_depth -= 1u32
+                    ctx.shadowed.truncate(pmark)
+                    out.push(build_self_tco_fn_stmt(mut js, jname, param_js.view_of(), body_stmts.view_of(), lbl, span_to_js(b.span))?)
+                  .None ->
+                    let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, src)?
+                    out.push(js.stmt_var(jname, init_e, span_to_js(b.span))?)
+              else
+                let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, src)?
+                out.push(js.stmt_var(jname, init_e, span_to_js(b.span))?)
+              bi2 += 1
+          let bi_sh : u64 = 0
+          while bi_sh < blen
+            ctx.shadowed.push(arena.binds[bs + bi_sh].name)
+            bi_sh += 1
         else
+          let pending_renames : Vec (ElabTextId, str) = Vec.new()
           let bi : u64 = 0
           while bi < blen
             let b = arena.binds[bs + bi]
             let init_e = lower_expr(arena, ps, mut js, b.expr, false, mut ctx, lazy_plan, li, src)?
-            let jname = ident_to_js(arena.resolve_text(b.name))
+            let base_js = ident_to_js(arena.resolve_text(b.name))
+            let jname : str = if vec_contains_str(ctx.top_names, base_js) and expr_refs_top_level_name(arena, let_body_expr, b.name, ctx.current_mod, 0u32) then
+              let renamed = ctx.alloc_non_shadowing_local_name(base_js)
+              pending_renames.push((b.name, renamed.clone()))
+              move renamed
+            else
+              move base_js
             out.push(js.stmt_var(jname, init_e, span_to_js(b.span))?)
             bi += 1
           let bi2 : u64 = 0
           while bi2 < blen
             ctx.shadowed.push(arena.binds[bs + bi2].name)
             bi2 += 1
+          let ri : u64 = 0
+          while ri < pending_renames.len()
+            ctx.local_renames.push((pending_renames[ri].0, pending_renames[ri].1.clone()))
+            ri += 1
     gi += 1
 
-  let body_stmts = lower_tail_stmts(arena, ps, mut js, ElabExprId(node.c), tco, mut ctx, lazy_plan, li, src)?
+  let body_stmts = lower_tail_stmts(arena, ps, mut js, let_body_expr, tco, mut ctx, lazy_plan, li, src)?
+  ctx.local_renames.truncate(rename_mark)
   ctx.shadowed.truncate(mark)
   let si : u64 = 0
   while si < body_stmts.len()
@@ -1001,6 +1475,33 @@ pub def lower_module_to_js(
       bi += 1
     hgi += 1
 
+  -- Collect all top-level local JS identifiers so imported module aliases never collide with them!
+  let used_top_names : Vec str = Vec.new()
+  if not m.foreigns.is_empty() then used_top_names.push(r"$foreign")
+  if lazy_plan.needs_helper then used_top_names.push(r"$runtime_lazy")
+  let ldi : u64 = 0
+  while ldi < m.data_types.len()
+    let lci : u64 = 0
+    while lci < m.data_types[ldi].ctors.len()
+      used_top_names.push(proper_name_to_js(arena.resolve_text(m.data_types[ldi].ctors[lci].name)))
+      lci += 1
+    ldi += 1
+  let lni : u64 = 0
+  while lni < m.newtypes.len()
+    used_top_names.push(proper_name_to_js(arena.resolve_text(m.newtypes[lni].ctor_name)))
+    lni += 1
+  let lgi : u64 = 0
+  while lgi < m.bind_groups.len()
+    let grp = m.bind_groups[lgi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let lbi : u64 = 0
+    while lbi < blen
+      used_top_names.push(ident_to_js(arena.resolve_text(arena.binds[bs + lbi].name)))
+      lbi += 1
+    lgi += 1
+
+  let enable_tco = m.bind_groups.is_empty() or not tco_plan.groups.is_empty()
   let ctx = LowerCtx {
     current_mod = m.name,
     current_mod_str = mod_name_str.clone(),
@@ -1008,15 +1509,22 @@ pub def lower_module_to_js(
     active_lazy = Vec.new(),
     shadowed = Vec.new(),
     hoisted_dict_map = move hmap,
+    import_aliases = Vec.new(),
+    top_names = used_top_names.clone(),
+    local_renames = Vec.new(),
+    enable_tco,
+    tco_depth = 0u32,
     has_line_index = has_li
   }
 
-  -- 1. Emit ESM imports (`$foreign` first if foreigns exist, then imported modules deduplicated)
+  -- 1. Emit ESM imports (`$foreign` first if foreigns exist, then imported modules deduplicated
+  --    with collision-free namespace aliases so local constructors/values never clash with imports!)
   if not m.foreigns.is_empty() then
     let falias = js.intern_text(r"$foreign")?
     let fpath = js.intern_text("./foreign.js")?
     jmod.add_namespace_import(falias, fpath)
 
+  let dollar = r"$"
   let seen_imports : Vec ElabTextId = Vec.new()
   let ii : u64 = 0
   while ii < m.imports.len()
@@ -1024,8 +1532,16 @@ pub def lower_module_to_js(
     let imp_mod_str = arena.resolve_text(imp.module_name)
     if imp.module_name != m.name and not is_prim_builtin_module(imp_mod_str) and not vec_contains_text(seen_imports, imp.module_name) then
       seen_imports.push(imp.module_name)
-      let alias_str = if imp.alias != INVALID_ELAB_TEXT then arena.resolve_text(imp.alias).to_owned()
+      let base_alias = if imp.alias != INVALID_ELAB_TEXT then arena.resolve_text(imp.alias).to_owned()
       else module_name_to_js(imp_mod_str)
+      let alias_str = base_alias.clone()
+      let suffix : u32 = 1u32
+      while vec_contains_str(used_top_names, alias_str)
+        alias_str = "${base_alias}${dollar}${suffix}"
+        suffix += 1u32
+      used_top_names.push(alias_str.clone())
+      ctx.top_names.push(alias_str.clone())
+      ctx.import_aliases.push((imp.module_name, alias_str.clone()))
       let path_str = module_import_path(imp_mod_str)
       let aid = js.intern_text(alias_str)?
       let pid = js.intern_text(path_str)?
@@ -1123,7 +1639,7 @@ pub def lower_module_to_js(
           pi += 1
         let body_stmts = lower_tail_stmts(
           arena, ps, mut js, body_expr,
-          .MutualTco { targets = targets.clone(), loop_label = "tco" },
+          .MutualTco { targets = targets.clone(), helper_slot_offset = 0, loop_label = "tco" },
           mut ctx, lazy_plan, li, source_text
         )?
         ctx.shadowed.truncate(mark)
@@ -1162,83 +1678,16 @@ pub def lower_module_to_js(
             ctx.shadowed.truncate(mark)
             let fn_js = ident_to_js(arena.resolve_text(b.name))
             jmod.add_stmt(build_self_tco_fn_stmt(mut js, fn_js, param_js.view_of(), body_stmts.view_of(), "tco", span_to_js(b.span))?)
-          .TcoWhereMutual { arity, .. } ->
-            let (outer_params, outer_body) = collect_abs_params(arena, b.expr)
-            let bnode = arena.exprs[outer_body.raw.to_u64()]
-            let gs = bnode.a.to_u64()
-            let glen = bnode.b.to_u64()
-            let helpers : Vec ElabBind = Vec.new()
-            let lgi : u64 = 0
-            while lgi < glen
-              let lgrp = arena.bind_groups[gs + lgi]
-              let lbs = lgrp.binds.start.to_u64()
-              let lblen = lgrp.binds.len.to_u64()
-              let lbi : u64 = 0
-              while lbi < lblen
-                helpers.push(arena.binds[lbs + lbi])
-                lbi += 1
-              lgi += 1
-            let targets : Vec TcoTarget = Vec.with_capacity(1 + helpers.len())
-            targets.push(TcoTarget { name = b.name, arity, target_index = 0u32 })
-            let hi : u64 = 0
-            while hi < helpers.len()
-              let (hparams, _) = collect_abs_params(arena, helpers[hi].expr)
-              targets.push(TcoTarget { name = helpers[hi].name, arity = hparams.len().to_u32(), target_index = (hi + 1).to_u32() })
-              hi += 1
-            let members : Vec MutualTcoMember = Vec.with_capacity(1 + helpers.len())
-            -- Member 0: outer function
-            let outer_pjs : Vec str = Vec.with_capacity(outer_params.len())
-            let mark0 = ctx.shadowed.len()
-            let pi0 : u64 = 0
-            while pi0 < outer_params.len()
-              ctx.shadowed.push(outer_params[pi0])
-              outer_pjs.push(ident_to_js(arena.resolve_text(outer_params[pi0])))
-              pi0 += 1
-            let body0 = lower_tail_stmts(
-              arena, ps, mut js, ElabExprId(bnode.c),
-              .MutualTco { targets = targets.clone(), loop_label = "tco" },
-              mut ctx, lazy_plan, li, source_text
-            )?
-            ctx.shadowed.truncate(mark0)
+          .TcoWhereMutual { arity, helper_count } ->
             let fn_js = ident_to_js(arena.resolve_text(b.name))
-            members.push(MutualTcoMember {
-              fn_js_name = fn_js.clone(),
-              param_names = move outer_pjs,
-              body_stmts = move body0
-            })
-            -- Members 1..m: `where`-bound helpers
-            let hi2 : u64 = 0
-            while hi2 < helpers.len()
-              let hb = helpers[hi2]
-              let (hparams, hbody) = collect_abs_params(arena, hb.expr)
-              let hpjs : Vec str = Vec.with_capacity(hparams.len())
-              let mark_h = ctx.shadowed.len()
-              let hpi : u64 = 0
-              while hpi < hparams.len()
-                ctx.shadowed.push(hparams[hpi])
-                hpjs.push(ident_to_js(arena.resolve_text(hparams[hpi])))
-                hpi += 1
-              let h_stmts = lower_tail_stmts(
-                arena, ps, mut js, hbody,
-                .MutualTco { targets = targets.clone(), loop_label = "tco" },
-                mut ctx, lazy_plan, li, source_text
-              )?
-              ctx.shadowed.truncate(mark_h)
-              members.push(MutualTcoMember {
-                fn_js_name = ident_to_js(arena.resolve_text(hb.name)),
-                param_names = move hpjs,
-                body_stmts = move h_stmts
-              })
-              hi2 += 1
             let dname = if gi < tco_plan.groups.len() and not tco_plan.groups[gi].dispatcher_name.is_empty() then
               tco_plan.groups[gi].dispatcher_name.clone()
             else
               ctx.fresh_var(r"$$tco_where_")
-            let grp_stmts = build_mutual_tco_group_stmts(mut js, dname, members.view_of(), "tco", span_to_js(b.span))?
-            let fn_ref = js.expr_ident(fn_js, span_to_js(b.span))?
-            grp_stmts.push(js.stmt_return(fn_ref, span_to_js(b.span))?)
-            let iife = js.expr_iife(grp_stmts.view_of(), true, span_to_js(b.span))?
-            jmod.add_stmt(js.stmt_var(fn_js, iife, span_to_js(b.span))?)
+            let wplan = case detect_where_mutual_tco_plan(arena, b, ctx.current_mod) of
+              .Some(p) -> p
+              .None    -> WhereMutualPlan { outer_arity = arity, helper_count, captures_outer = false }
+            jmod.add_stmt(lower_where_mutual_tco_stmt(arena, ps, mut js, b, fn_js, dname, wplan, mut ctx, lazy_plan, li, source_text)?)
           _ ->
             let allow_pure = b.is_hoisted_cse or is_pure_top_level_expr(arena, b.expr)
             let init_e = lower_expr(arena, ps, mut js, b.expr, allow_pure, mut ctx, lazy_plan, li, source_text)?
@@ -1247,7 +1696,8 @@ pub def lower_module_to_js(
         bi += 1
     gi += 1
 
-  -- 6. Emit ESM exports (foreign re-exports, local exports, module re-exports)
+  -- 6. Emit ESM exports (foreign re-exports, local exports, module re-exports — strictly deduplicated!)
+  let emitted_export_names : Vec str = Vec.new()
   let local_specs : Vec JsExportSpec = Vec.new()
   let foreign_specs : Vec JsExportSpec = Vec.new()
   let ei : u64 = 0
@@ -1256,13 +1706,15 @@ pub def lower_module_to_js(
     let orig = arena.resolve_text(ex.name)
     let loc_s = if ex.is_ctor then proper_name_to_js(orig) else ident_to_js(orig)
     let exp_s = export_name_for_ps(orig)
-    let loc_id = js.intern_text(loc_s)?
-    let exp_id = js.intern_text(exp_s)?
-    if ex.is_foreign then
-      let f_orig_id = js.intern_text(orig)?
-      foreign_specs.push(JsExportSpec { local = f_orig_id, exported = exp_id })
-    else
-      local_specs.push(JsExportSpec { local = loc_id, exported = exp_id })
+    if not vec_contains_str(emitted_export_names, exp_s) then
+      emitted_export_names.push(exp_s.clone())
+      let loc_id = js.intern_text(loc_s)?
+      let exp_id = js.intern_text(exp_s)?
+      if ex.is_foreign then
+        let f_orig_id = js.intern_text(export_name_for_ps(orig))?
+        foreign_specs.push(JsExportSpec { local = f_orig_id, exported = exp_id })
+      else
+        local_specs.push(JsExportSpec { local = loc_id, exported = exp_id })
     ei += 1
 
   if not foreign_specs.is_empty() then
@@ -1273,7 +1725,7 @@ pub def lower_module_to_js(
     let lr = js.push_spec_list(local_specs.view_of())?
     jmod.add_local_exports(lr)
 
-  -- Group re-exports by source module
+  -- Group re-exports by source module (skipping any export name already emitted locally/foreign/earlier)
   let re_mods : Vec ElabTextId = Vec.new()
   let ri : u64 = 0
   while ri < m.re_exports.len()
@@ -1290,12 +1742,15 @@ pub def lower_module_to_js(
       if m.re_exports[rj].source_module == sm then
         let orig = arena.resolve_text(m.re_exports[rj].name)
         let exp_s = export_name_for_ps(orig)
-        let eid = js.intern_text(exp_s)?
-        specs.push(JsExportSpec { local = eid, exported = eid })
+        if not vec_contains_str(emitted_export_names, exp_s) then
+          emitted_export_names.push(exp_s.clone())
+          let eid = js.intern_text(exp_s)?
+          specs.push(JsExportSpec { local = eid, exported = eid })
       rj += 1
-    let sr = js.push_spec_list(specs.view_of())?
-    let path_id = js.intern_text(module_import_path(arena.resolve_text(sm)))?
-    jmod.add_reexports(sr, path_id)
+    if not specs.is_empty() then
+      let sr = js.push_spec_list(specs.view_of())?
+      let path_id = js.intern_text(module_import_path(arena.resolve_text(sm)))?
+      jmod.add_reexports(sr, path_id)
     rmi += 1
 
   (move js, move jmod)
