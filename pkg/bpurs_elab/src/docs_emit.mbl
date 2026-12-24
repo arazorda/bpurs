@@ -1,398 +1,1488 @@
---- Streaming Direct-`Bytes` PureScript `0.15.17` `docs.json` Emitter (PLAN.md §6.1).
----
---- Streams `0.15.17`-compatible `docs.json` (`Docs/Convert.hs` schema) directly into
---- `std.bytes.Bytes` from `ElabModule` + `ElabSourceMeta`, preserving user declaration
---- order, doc comments, source spans, constructors, type signatures, roles, and re-exports.
+--- `docs.json` as `purs 0.15.17` writes it: the exported declarations with
+--- types as the source gives them (parentheses and operators included), names
+--- resolved to the module that defines them, and inferred types, kinds and
+--- roles where the source has none.
 module bpurs_elab
 
 import std.bytes (Bytes)
 import std.json (PutStrOptions, push_str_with)
-import bpurs_base (Span, LineIndex)
+import std.sync (Shared)
 
-@inline
-def docs_push_str(s : view str, mut out : Bytes) =
+import bpurs_base (
+  DiagBag,
+  InternalError,
+  LineIndex,
+  PsStrId,
+  PsStrInterner,
+  SliceRange,
+  Span,
+  SymId,
+  SymInterner
+)
+
+import bpurs_syntax (
+  CstDecl,
+  CstLabel,
+  CstModule,
+  CstName,
+  CstTypeId,
+  CstTypeKind,
+  ParseConfig,
+  Trivia,
+  TypeId,
+  TypeRole,
+  parse_cst_with_config
+)
+
+import bpurs_resolve (ExportedOp, ResolvedModule)
+
+import bpurs_typecheck (
+  ExportedSynonym,
+  InterfaceArena,
+  ModuleInterface,
+  PromotedConstraintId,
+  PromotedRowId,
+  PromotedStrId,
+  PromotedTypeConRef,
+  PromotedTypeId
+)
+
+const FUNCTION_JSON : str = "{\"annotation\":[],\"contents\":[[\"Prim\"],\"Function\"],\"tag\":\"TypeConstructor\"}"
+
+--- A declaration as it is being put together: instances, roles and kind
+--- signatures are written apart from the declaration they belong to.
+record DocDecl
+  name     : str
+  order    : u64 -- see `DeclOrder`
+  title    : str
+  comments : Option str
+  span     : Span
+  children : Vec Bytes
+  info     : DocInfo
+  keyword  : str -- `data`, `newtype`, `type` or `class`, empty for values and operators
+  kind     : DocKind
+
+data DocKind
+  = KindInferred
+  | KindGiven Bytes
+  | KindPlain -- given, but not worth telling
+
+data DocInfo
+  = DocDone Bytes
+  | DocData { args : Bytes, roles : Vec TypeRole }
+
+record DocsCtx
+  cst         : CstModule
+  trivia      : Vec Trivia
+  names       : Map u64 u32 -- source range of a type or class name to `ResolvedArena.names`
+  ops         : Map u32 SymId -- start of a type operator to the module that defines it
+  module_name : str
+  foreign     : Map u64 (str, str) -- `foreign_key` to the module and name of a type or class
+  filename    : str
+
+def push_json(s : view str, mut out : Bytes) =
   push_str_with(mut out, s, PutStrOptions { escape_del = false, escape_non_ascii = false })
 
-def docs_push_opt_str(opt : Option str, mut out : Bytes) =
-  case opt of
-    .Some(s) -> docs_push_str(s, mut out)
+def push_json_opt(s : Option str, mut out : Bytes) =
+  case s of
+    .Some(t) -> push_json(t, mut out)
     .None    -> out.push_str("null")
 
-def docs_push_span(
-  span : Span,
-  filename : view str,
-  li : LineIndex,
-  src : view str,
-  has_li : bool,
+def push_ps_str(strs : PsStrInterner, id : PsStrId, mut out : Bytes) =
+  case strs.as_utf8(id) of
+    .Some(s) -> push_json(s, mut out)
+    .None ->
+      let units = strs.to_utf16_vec(id)
+      let i : u64 = 0
+      while i < units.len()
+        out.push_byte(if i == 0 then 91u8 else 44u8)
+        out.push_u64(units[i].to_u64())
+        i += 1
+      out.push_byte(93u8)
+
+def push_qualified(module_name, name : view str, mut out : Bytes) =
+  out.push_byte(91u8)
+  cfn_push_mod_name_array(module_name, mut out)
+  out.push_byte(44u8)
+  push_json(name, mut out)
+  out.push_byte(93u8)
+
+def push_type_con(module_name, name : view str, mut out : Bytes) =
+  out.push_str("{\"annotation\":[],\"contents\":")
+  push_qualified(module_name, name, mut out)
+  out.push_str(",\"tag\":\"TypeConstructor\"}")
+
+def push_app_open(mut out : Bytes) =
+  out.push_str("{\"annotation\":[],\"contents\":[")
+
+def push_app_close(mut out : Bytes) =
+  out.push_str("],\"tag\":\"TypeApp\"}")
+
+--- `a -> ` up to where the result goes; `push_app_close` ends it.
+def push_arrow_open(mut out : Bytes) =
+  push_app_open(mut out)
+  push_app_open(mut out)
+  out.push_str(FUNCTION_JSON)
+  out.push_byte(44u8)
+
+def push_forall_open(name : view str, mut out : Bytes) =
+  out.push_str("{\"annotation\":[],\"contents\":{\"identifier\":")
+  push_json(name, mut out)
+  out.push_str(",\"kind\":")
+
+def push_forall_close(visible : bool, mut out : Bytes) =
+  out.push_str(if visible then ",\"visibility\":\"TypeVarVisible\"},\"tag\":\"ForAll\"}" else ",\"visibility\":\"TypeVarInvisible\"},\"tag\":\"ForAll\"}")
+
+def push_type_var(name : view str, mut out : Bytes) =
+  out.push_str("{\"annotation\":[],\"contents\":")
+  push_json(name, mut out)
+  out.push_str(",\"tag\":\"TypeVar\"}")
+
+--- Class name and arguments, up to the closing brace.
+def push_constraint_open(mut out : Bytes) =
+  out.push_str("{\"constraintAnn\":[],\"constraintArgs\":[")
+
+def push_constraint_close(module_name, name : view str, mut out : Bytes) =
+  out.push_str("],\"constraintClass\":")
+  push_qualified(module_name, name, mut out)
+  out.push_str(",\"constraintData\":null,\"constraintKindArgs\":[]}")
+
+def sym_text(syms : SymInterner, id : SymId) -> view str from syms =
+  syms.resolve(id) ?? ""
+
+-- =============================================================================
+-- Types as written in the source
+-- =============================================================================
+
+def span_key(span : Span) -> u64 = (span.start.to_u64() << 32) | span.end.to_u64()
+
+def DocsCtx.push_named_type(self : DocsCtx, rm : ResolvedModule, syms : SymInterner, name : CstName, class_of : bool, mut out : Bytes) =
+  let (m, n) = self.resolved(rm, name)
+  if class_of then push_qualified(sym_text(syms, m), sym_text(syms, n), mut out)
+  else push_type_con(sym_text(syms, m), sym_text(syms, n), mut out)
+
+def DocsCtx.resolved(self : DocsCtx, rm : ResolvedModule, name : CstName) -> (SymId, SymId) =
+  case self.names.lookup(span_key(name.span)) of
+    .Some(i) ->
+      let q = rm.arena.names[i.to_u64()]
+      (q.module_sym, q.name_sym)
+    .None -> (name.qualifier, name.name)
+
+def DocsCtx.push_op(self : DocsCtx, syms : SymInterner, op : CstName, mut out : Bytes) =
+  let m = self.ops.lookup(op.span.start) ?? op.qualifier
+  out.push_str("{\"annotation\":[],\"contents\":")
+  push_qualified(sym_text(syms, m), sym_text(syms, op.name), mut out)
+  out.push_str(",\"tag\":\"TypeOp\"}")
+
+def DocsCtx.push_type(self : DocsCtx, rm : ResolvedModule, syms : SymInterner, strs : PsStrInterner, id : CstTypeId, mut out : Bytes) =
+  let arena = self.cst.arena
+  let ty = arena.types[id.raw.to_u64()]
+  case ty.kind of
+    .TyVar(name) -> push_type_var(sym_text(syms, name), mut out)
+    .TyCon(name) -> self.push_named_type(rm, syms, name, false, mut out)
+    .TyWildcard  -> out.push_str("{\"annotation\":[],\"contents\":null,\"tag\":\"TypeWildcard\"}")
+    .TyHole(name) ->
+      out.push_str("{\"annotation\":[],\"contents\":")
+      push_json(sym_text(syms, name), mut out)
+      out.push_str(",\"tag\":\"TypeWildcard\"}")
+    .TyString(s) ->
+      out.push_str("{\"annotation\":[],\"contents\":")
+      push_ps_str(strs, s, mut out)
+      out.push_str(",\"tag\":\"TypeLevelString\"}")
+    .TyInt { neg, int_idx } ->
+      out.push_str("{\"annotation\":[],\"contents\":")
+      if neg then out.push_byte(45u8)
+      out.push_str(self.cst.ints[int_idx.to_u64()].to_decimal_str())
+      out.push_str(",\"tag\":\"TypeLevelInt\"}")
+    .TyRow { fields, tail } -> self.push_row(rm, syms, strs, fields, tail, mut out)
+    .TyRecord { fields, tail } ->
+      push_app_open(mut out)
+      push_type_con("Prim", "Record", mut out)
+      out.push_byte(44u8)
+      self.push_row(rm, syms, strs, fields, tail, mut out)
+      push_app_close(mut out)
+    .TyApp { head, arg } ->
+      push_app_open(mut out)
+      self.push_type(rm, syms, strs, head, mut out)
+      out.push_byte(44u8)
+      self.push_type(rm, syms, strs, arg, mut out)
+      push_app_close(mut out)
+    .TyArrow { dom, cod } ->
+      push_arrow_open(mut out)
+      self.push_type(rm, syms, strs, dom, mut out)
+      push_app_close(mut out)
+      out.push_byte(44u8)
+      self.push_type(rm, syms, strs, cod, mut out)
+      push_app_close(mut out)
+    .TyConstrained { constraint, body } ->
+      out.push_str("{\"annotation\":[],\"contents\":[")
+      self.push_constraint(rm, syms, strs, constraint, mut out)
+      out.push_byte(44u8)
+      self.push_type(rm, syms, strs, body, mut out)
+      out.push_str("],\"tag\":\"ConstrainedType\"}")
+    .TyForall { vars, body } ->
+      let ids = arena.ids.slice_view(vars)
+      let i : u64 = 0
+      while i < ids.len
+        let v = arena.type_vars[ids[i].to_u64()]
+        push_forall_open(sym_text(syms, v.name), mut out)
+        self.push_opt_type(rm, syms, strs, v.kind, mut out)
+        out.push_str(",\"skolem\":null,\"type\":")
+        i += 1
+      self.push_type(rm, syms, strs, body, mut out)
+      while i > 0
+        i -= 1
+        push_forall_close(arena.type_vars[ids[i].to_u64()].visible, mut out)
+    .TyKinded { ty = inner, kind } ->
+      out.push_str("{\"annotation\":[],\"contents\":[")
+      self.push_type(rm, syms, strs, inner, mut out)
+      out.push_byte(44u8)
+      self.push_type(rm, syms, strs, kind, mut out)
+      out.push_str("],\"tag\":\"KindedType\"}")
+    .TyOp { .. } ->
+      -- Operators lean left in the tree; the format has them lean right.
+      let chain : Vec CstTypeId = Vec.new()
+      let ops : Vec CstName = Vec.new()
+      let at = id
+      loop
+        case arena.types[at.raw.to_u64()].kind of
+          .TyOp { lhs, op, rhs } ->
+            chain.push(rhs)
+            ops.push(op)
+            at = lhs
+          _ -> break
+      chain.push(at)
+      let n = ops.len()
+      let i = n
+      while i > 0
+        i -= 1
+        out.push_str("{\"annotation\":[],\"contents\":[")
+        self.push_op(syms, ops[i], mut out)
+        out.push_byte(44u8)
+        self.push_type(rm, syms, strs, chain[i + 1], mut out)
+        out.push_byte(44u8)
+      self.push_type(rm, syms, strs, chain[0], mut out)
+      while i < n
+        out.push_str("],\"tag\":\"BinaryNoParensType\"}")
+        i += 1
+    .TyOpName(op) -> self.push_op(syms, op, mut out)
+    .TyParens(inner) ->
+      out.push_str("{\"annotation\":[],\"contents\":")
+      self.push_type(rm, syms, strs, inner, mut out)
+      out.push_str(",\"tag\":\"ParensInType\"}")
+    .TyError -> out.push_str("null")
+
+def DocsCtx.push_opt_type(self : DocsCtx, rm : ResolvedModule, syms : SymInterner, strs : PsStrInterner, id : Option CstTypeId, mut out : Bytes) =
+  case id of
+    .Some(t) -> self.push_type(rm, syms, strs, t, mut out)
+    .None    -> out.push_str("null")
+
+def push_cst_label(syms : SymInterner, strs : PsStrInterner, label : CstLabel, mut out : Bytes) =
+  case label of
+    .LabelIdent(s)  -> push_json(sym_text(syms, s), mut out)
+    .LabelString(s) -> push_ps_str(strs, s, mut out)
+
+def DocsCtx.push_row(
+  self : DocsCtx,
+  rm : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  fields : SliceRange,
+  tail : Option CstTypeId,
   mut out : Bytes
 ) =
-  if has_li and has_elab_span(span) then
-    let (sp, ep) = li.span_positions(src, span)
-    out.push_str("{\"end\":[")
-    out.push_u64(ep.line.to_u64())
-    out.push_byte(44u8)
-    out.push_u64(ep.col.to_u64())
-    out.push_str("],\"name\":")
-    docs_push_str(filename, mut out)
-    out.push_str(",\"start\":[")
-    out.push_u64(sp.line.to_u64())
-    out.push_byte(44u8)
-    out.push_u64(sp.col.to_u64())
-    out.push_str("]}")
-  else if not filename.is_empty() and has_elab_span(span) then
-    out.push_str("{\"end\":[0,0],\"name\":")
-    docs_push_str(filename, mut out)
-    out.push_str(",\"start\":[0,0]}")
-  else
-    out.push_str("null")
-
---- Encode a type signature string into a `0.15.17` `docs.json` Type JSON node:
---- - Primitive / qualified constructors (`Int`, `String`, `Number`, `Boolean`, `Char`, `Array`,
----   `Record`, `Mod.Ty`) -> `{"annotation":[],"contents":[[mod],name],"tag":"TypeConstructor"}`
---- - Lowercase type variable (`a`, `r`) -> `{"annotation":[],"contents":"a","tag":"TypeVar"}`
---- - Simple arrow `A -> B` -> nested `TypeApp(TypeApp(Prim.Function, A), B)`
---- - General type text -> `{"annotation":[],"contents":...,"tag":"TypeVar"}` (fallback preserving signature).
-def docs_emit_type_sig(sig : view str, mut out : Bytes) =
-  let trimmed = trim_ascii_spaces(sig)
-  -- Split on top-level `->` (right-associative)
-  case find_top_level_arrow(trimmed) of
-    .Some(arrow_pos) ->
-      let lhs : view str = trimmed[0..arrow_pos]
-      let rhs : view str = trimmed[arrow_pos + 2..trimmed.len()]
-      out.push_str("{\"annotation\":[],\"contents\":[{\"annotation\":[],\"contents\":[{\"annotation\":[],\"contents\":[[\"Prim\"],\"Function\"],\"tag\":\"TypeConstructor\"},")
-      docs_emit_type_sig(lhs, mut out)
-      out.push_str("],\"tag\":\"TypeApp\"},")
-      docs_emit_type_sig(rhs, mut out)
-      out.push_str("],\"tag\":\"TypeApp\"}")
-    .None ->
-      if trimmed.is_empty() then
-        out.push_str("{\"annotation\":[],\"contents\":[[\"Prim\"],\"Unit\"],\"tag\":\"TypeConstructor\"}")
-      else
-        let b0 = trimmed.byte(0)
-        if b0 >= 65u8 and b0 <= 90u8 and is_simple_type_ident(trimmed) then
-          docs_emit_type_ctor(trimmed, mut out)
-        else
-          out.push_str("{\"annotation\":[],\"contents\":")
-          docs_push_str(trimmed, mut out)
-          out.push_str(",\"tag\":\"TypeVar\"}")
-
-def trim_ascii_spaces(s : view str) -> view str from s =
-  let lo : u64 = 0
-  let hi = s.len()
-  while lo < hi and (s.byte(lo) == 32u8 or s.byte(lo) == 9u8 or s.byte(lo) == 10u8 or s.byte(lo) == 13u8)
-    lo += 1
-  while hi > lo and (s.byte(hi - 1) == 32u8 or s.byte(hi - 1) == 9u8 or s.byte(hi - 1) == 10u8 or s.byte(hi - 1) == 13u8)
-    hi -= 1
-  s[lo..hi]
-
-def find_top_level_arrow(s : view str) -> Option u64 =
-  let n = s.len()
-  let depth : i32 = 0i32
+  let arena = self.cst.arena
+  let ids = arena.ids.slice_view(fields)
   let i : u64 = 0
-  while i + 1 < n
-    let b = s.byte(i)
-    if b == 40u8 or b == 123u8 or b == 91u8 then depth += 1i32
-    else if b == 41u8 or b == 125u8 or b == 93u8 then depth -= 1i32
-    else if depth == 0i32 and b == 45u8 and s.byte(i + 1) == 62u8 then
-      return .Some(i)
+  while i < ids.len
+    let f = arena.row_fields[ids[i].to_u64()]
+    out.push_str("{\"annotation\":[],\"contents\":[")
+    push_cst_label(syms, strs, f.label, mut out)
+    out.push_byte(44u8)
+    self.push_type(rm, syms, strs, f.ty, mut out)
+    out.push_byte(44u8)
+    i += 1
+  case tail of
+    .Some(t) -> self.push_type(rm, syms, strs, t, mut out)
+    .None    -> out.push_str("{\"annotation\":[],\"tag\":\"REmpty\"}")
+  while i > 0
+    out.push_str("],\"tag\":\"RCons\"}")
+    i -= 1
+
+def DocsCtx.push_constraint(
+  self : DocsCtx,
+  rm : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  id : CstTypeId,
+  mut out : Bytes
+) =
+  let args : Vec CstTypeId = Vec.new()
+  let at = id
+  loop
+    case self.cst.arena.types[at.raw.to_u64()].kind of
+      .TyParens(inner) -> at = inner
+      .TyApp { head, arg } ->
+        args.push(arg)
+        at = head
+      _ -> break
+  push_constraint_open(mut out)
+  let i = args.len()
+  while i > 0
+    i -= 1
+    self.push_type(rm, syms, strs, args[i], mut out)
+    if i > 0 then out.push_byte(44u8)
+  case self.cst.arena.types[at.raw.to_u64()].kind of
+    .TyCon(name) ->
+      let (m, n) = self.resolved(rm, name)
+      push_constraint_close(sym_text(syms, m), sym_text(syms, n), mut out)
+    _ -> push_constraint_close("", "", mut out)
+
+--- `[["a",null],["b",<kind>]]`
+def DocsCtx.push_type_args(self : DocsCtx, rm : ResolvedModule, syms : SymInterner, strs : PsStrInterner, vars : SliceRange, mut out : Bytes) =
+  let ids = self.cst.arena.ids.slice_view(vars)
+  out.push_byte(91u8)
+  let i : u64 = 0
+  while i < ids.len
+    let v = self.cst.arena.type_vars[ids[i].to_u64()]
+    out.push_str(if i > 0 then ",[" else "[")
+    push_json(sym_text(syms, v.name), mut out)
+    out.push_byte(44u8)
+    self.push_opt_type(rm, syms, strs, v.kind, mut out)
+    out.push_byte(93u8)
+    i += 1
+  out.push_byte(93u8)
+
+def DocsCtx.strip_parens(self : DocsCtx, id : CstTypeId) -> CstTypeKind =
+  let at = id
+  loop
+    case self.cst.arena.types[at.raw.to_u64()].kind of
+      .TyParens(inner) -> at = inner
+      other -> break other
+
+def DocsCtx.is_prim(self : DocsCtx, rm : ResolvedModule, syms : SymInterner, kind : CstTypeKind, name : view str) -> bool =
+  case kind of
+    .TyCon(c) ->
+      let (m, n) = self.resolved(rm, c)
+      sym_text(syms, m) == "Prim" and sym_text(syms, n) == name
+    _ -> false
+
+--- `Type -> Type -> Type` says no more than the number of arguments does.
+def DocsCtx.is_plain_kind(self : DocsCtx, rm : ResolvedModule, syms : SymInterner, id : CstTypeId, for_class : bool) -> bool =
+  let at = id
+  loop
+    let kind = self.strip_parens(at)
+    case kind of
+      .TyArrow { dom, cod } ->
+        if not self.is_prim(rm, syms, self.strip_parens(dom), "Type") then break false
+        at = cod
+      _ -> break self.is_prim(rm, syms, kind, "Type") or (for_class and self.is_prim(rm, syms, kind, "Constraint"))
+
+--- How many arguments a foreign type takes, going by its kind.
+def DocsCtx.kind_arity(self : DocsCtx, id : CstTypeId) -> u64 =
+  let n : u64 = 0
+  let at = id
+  loop
+    case self.strip_parens(at) of
+      .TyArrow { cod, .. } ->
+        n += 1
+        at = cod
+      .TyForall { body, .. } -> at = body
+      _ -> break n
+
+-- =============================================================================
+-- Instance heads, with operators replaced by what they stand for
+-- =============================================================================
+
+def push_resolved_type(rm : ResolvedModule, syms : SymInterner, strs : PsStrInterner, id : TypeId, mut out : Bytes) =
+  let arena = rm.arena
+  let node = arena.ty(id)
+  case node.tag of
+    0u8 -> push_type_var(sym_text(syms, SymId(node.a)), mut out) -- RES_TYPE_VAR
+    1u8 -> -- RES_TYPE_CON
+      let q = arena.names[node.a.to_u64()]
+      push_type_con(sym_text(syms, q.module_sym), sym_text(syms, q.name_sym), mut out)
+    3u8 -> -- RES_TYPE_HOLE
+      out.push_str("{\"annotation\":[],\"contents\":")
+      push_json(sym_text(syms, SymId(node.a)), mut out)
+      out.push_str(",\"tag\":\"TypeWildcard\"}")
+    4u8 -> -- RES_TYPE_STRING
+      out.push_str("{\"annotation\":[],\"contents\":")
+      push_ps_str(strs, PsStrId(node.a), mut out)
+      out.push_str(",\"tag\":\"TypeLevelString\"}")
+    5u8 -> -- RES_TYPE_INT
+      out.push_str("{\"annotation\":[],\"contents\":")
+      if node.a == 1u32 then out.push_byte(45u8)
+      out.push_str(arena.ints[node.b.to_u64()].to_decimal_str())
+      out.push_str(",\"tag\":\"TypeLevelInt\"}")
+    6u8 -> push_resolved_row(rm, syms, strs, node.a, node.b, mut out) -- RES_TYPE_ROW
+    7u8 -> -- RES_TYPE_RECORD
+      push_app_open(mut out)
+      push_type_con("Prim", "Record", mut out)
+      out.push_byte(44u8)
+      push_resolved_row(rm, syms, strs, node.a, node.b, mut out)
+      push_app_close(mut out)
+    8u8 -> -- RES_TYPE_APP
+      push_app_open(mut out)
+      push_resolved_type(rm, syms, strs, TypeId(node.a), mut out)
+      out.push_byte(44u8)
+      push_resolved_type(rm, syms, strs, TypeId(node.b), mut out)
+      push_app_close(mut out)
+    9u8 -> -- RES_TYPE_ARROW
+      push_arrow_open(mut out)
+      push_resolved_type(rm, syms, strs, TypeId(node.a), mut out)
+      push_app_close(mut out)
+      out.push_byte(44u8)
+      push_resolved_type(rm, syms, strs, TypeId(node.b), mut out)
+      push_app_close(mut out)
+    10u8 -> -- RES_TYPE_CONSTRAINED
+      out.push_str("{\"annotation\":[],\"contents\":[")
+      push_resolved_constraint(rm, syms, strs, TypeId(node.a), mut out)
+      out.push_byte(44u8)
+      push_resolved_type(rm, syms, strs, TypeId(node.b), mut out)
+      out.push_str("],\"tag\":\"ConstrainedType\"}")
+    11u8 -> -- RES_TYPE_FORALL
+      let ex = node.a.to_u64()
+      let ids = arena.slice_u32(SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1] })
+      let i : u64 = 0
+      while i < ids.len
+        let v = arena.type_vars[ids[i].to_u64()]
+        push_forall_open(sym_text(syms, v.name), mut out)
+        case v.kind of
+          .Some(k) -> push_resolved_type(rm, syms, strs, k, mut out)
+          .None    -> out.push_str("null")
+        out.push_str(",\"skolem\":null,\"type\":")
+        i += 1
+      push_resolved_type(rm, syms, strs, TypeId(node.b), mut out)
+      while i > 0
+        i -= 1
+        push_forall_close(arena.type_vars[ids[i].to_u64()].visible, mut out)
+    12u8 -> -- RES_TYPE_KINDED
+      out.push_str("{\"annotation\":[],\"contents\":[")
+      push_resolved_type(rm, syms, strs, TypeId(node.a), mut out)
+      out.push_byte(44u8)
+      push_resolved_type(rm, syms, strs, TypeId(node.b), mut out)
+      out.push_str("],\"tag\":\"KindedType\"}")
+    _ -> out.push_str("{\"annotation\":[],\"contents\":null,\"tag\":\"TypeWildcard\"}")
+
+def push_resolved_row(rm : ResolvedModule, syms : SymInterner, strs : PsStrInterner, extra : u32, tail : u32, mut out : Bytes) =
+  let arena = rm.arena
+  let ex = extra.to_u64()
+  let ids = arena.slice_u32(SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1] })
+  let i : u64 = 0
+  while i < ids.len
+    let f = arena.row_fields[ids[i].to_u64()]
+    out.push_str("{\"annotation\":[],\"contents\":[")
+    push_cst_label(syms, strs, f.label, mut out)
+    out.push_byte(44u8)
+    push_resolved_type(rm, syms, strs, f.ty, mut out)
+    out.push_byte(44u8)
+    i += 1
+  if tail == bpurs_syntax.INVALID_AST_ID then out.push_str("{\"annotation\":[],\"tag\":\"REmpty\"}")
+  else push_resolved_type(rm, syms, strs, TypeId(tail), mut out)
+  while i > 0
+    out.push_str("],\"tag\":\"RCons\"}")
+    i -= 1
+
+def push_resolved_constraint(rm : ResolvedModule, syms : SymInterner, strs : PsStrInterner, id : TypeId, mut out : Bytes) =
+  let args : Vec TypeId = Vec.new()
+  let at = id
+  while rm.arena.ty(at).tag == 8u8 -- RES_TYPE_APP
+    let node = rm.arena.ty(at)
+    args.push(TypeId(node.b))
+    at = TypeId(node.a)
+  push_constraint_open(mut out)
+  let i = args.len()
+  while i > 0
+    i -= 1
+    push_resolved_type(rm, syms, strs, args[i], mut out)
+    if i > 0 then out.push_byte(44u8)
+  let head = rm.arena.ty(at)
+  if head.tag == 1u8 then -- RES_TYPE_CON
+    let q = rm.arena.names[head.a.to_u64()]
+    push_constraint_close(sym_text(syms, q.module_sym), sym_text(syms, q.name_sym), mut out)
+  else push_constraint_close("", "", mut out)
+
+--- Every type and class named in `id`, as (module, name) with whether it is a class.
+def collect_names(rm : ResolvedModule, id : TypeId, as_class : bool, mut out : Vec (SymId, SymId, bool)) =
+  let arena = rm.arena
+  let node = arena.ty(id)
+  case node.tag of
+    1u8 ->
+      let q = arena.names[node.a.to_u64()]
+      out.push((q.module_sym, q.name_sym, as_class))
+    6u8 | 7u8 ->
+      let ex = node.a.to_u64()
+      let ids = arena.slice_u32(SliceRange { start = arena.extra[ex], len = arena.extra[ex + 1] })
+      let i : u64 = 0
+      while i < ids.len
+        collect_names(rm, arena.row_fields[ids[i].to_u64()].ty, false, mut out)
+        i += 1
+      if node.b != bpurs_syntax.INVALID_AST_ID then collect_names(rm, TypeId(node.b), false, mut out)
+    8u8 ->
+      collect_names(rm, TypeId(node.a), as_class, mut out)
+      collect_names(rm, TypeId(node.b), false, mut out)
+    9u8 | 12u8 ->
+      collect_names(rm, TypeId(node.a), false, mut out)
+      collect_names(rm, TypeId(node.b), false, mut out)
+    10u8 ->
+      collect_names(rm, TypeId(node.a), true, mut out)
+      collect_names(rm, TypeId(node.b), false, mut out)
+    11u8 -> collect_names(rm, TypeId(node.b), false, mut out)
+    _    -> ()
+
+-- =============================================================================
+-- Inferred types and kinds
+-- =============================================================================
+
+def iface_str(arena : InterfaceArena, ix : PromotedStrId) -> view str from arena =
+  let i = ix.raw.to_u64()
+  if i < arena.strings.len() then arena.strings[i] else ""
+
+const PRIM_BY_ID : [str; 9] = ["Function", "Array", "Record", "Number", "Int", "String", "Char", "Boolean", "Partial"]
+
+def foreign_key(iface, ty : u32) -> u64 = (iface.to_u64() << 32) | ty.to_u64()
+
+--- Modules and names of the types and classes `arena` refers to in `deps`.
+def foreign_names(arena : InterfaceArena, deps : Vec (Shared ModuleInterface)) -> Map u64 (str, str) =
+  let out : Map u64 (str, str) = Map.new()
+  for t in arena.types
+    case t of
+      .PTypeCon { con = .PForeignType { iface, ty }, .. } -> add_foreign_name(deps, iface.raw, ty.raw, mut out)
+      _ -> ()
+  for c in arena.constraints
+    case c.class_con of
+      .PForeignType { iface, ty } -> add_foreign_name(deps, iface.raw, ty.raw, mut out)
+      .PLocalCon { .. }           -> ()
+  out
+
+def add_foreign_name(deps : Vec (Shared ModuleInterface), iface, ty : u32, mut out : Map u64 (str, str)) =
+  let key = foreign_key(iface, ty)
+  if iface.to_u64() >= deps.len() or out.contains(key) then return ()
+  let found : Option (str, str) = deps[iface.to_u64()].with \mi ->
+    case mi.arena.type_con_name(ty) of
+      .Some(name) -> .Some((mi.module_name.clone(), last_segment(name).to_owned()))
+      .None       -> .None
+  case found of
+    .Some(name) -> out.insert(key, move name)
+    .None       -> ()
+
+--- `Name` of `Module.Name`.
+def last_segment(full : view str) -> view str from full =
+  let i = full.len()
+  while i > 0
+    if full.byte(i - 1) == 46u8 then return full[i..full.len()]
+    i -= 1
+  full
+
+def con_ref_name(c : DocsCtx, arena : InterfaceArena, con : PromotedTypeConRef) -> (str, str) =
+  case con of
+    .PLocalCon { name_ix } ->
+      let full = iface_str(arena, name_ix)
+      let name = last_segment(full)
+      if name.len() == full.len() then (c.module_name.clone(), name.to_owned())
+      else (full[0..full.len() - name.len() - 1].clone(), name.to_owned())
+    .PForeignType { iface, ty } ->
+      if c.foreign.lookup(foreign_key(iface.raw, ty.raw)) is .Some((m, n)) then return (m.clone(), n.clone())
+      let i = ty.raw.to_u64()
+      ("Prim", if i < 9 then PRIM_BY_ID[i].clone() else "")
+
+def push_iface_type(c : DocsCtx, arena : InterfaceArena, id : PromotedTypeId, kind_vars : Vec str, mut out : Bytes) =
+  case arena.types[id.raw.to_u64()] of
+    .PBoundVar { name_ix, .. } ->
+      let name = iface_str(arena, name_ix)
+      case try kind_vars.index_of(name.to_owned()) of
+        .Ok(i)  -> push_type_var(kind_var_name(kind_vars, i), mut out)
+        .Err(_) -> push_type_var(name, mut out)
+    .PTypeCon { con, .. } ->
+      let (m, n) = con_ref_name(c, arena, con)
+      push_type_con(m, n, mut out)
+    .PTypeApp { func, arg } ->
+      push_app_open(mut out)
+      push_iface_type(c, arena, func, kind_vars, mut out)
+      out.push_byte(44u8)
+      push_iface_type(c, arena, arg, kind_vars, mut out)
+      push_app_close(mut out)
+    .PKindApp { func, kind_arg } ->
+      out.push_str("{\"annotation\":[],\"contents\":[")
+      push_iface_type(c, arena, func, kind_vars, mut out)
+      out.push_byte(44u8)
+      push_iface_type(c, arena, kind_arg, kind_vars, mut out)
+      out.push_str("],\"tag\":\"KindApp\"}")
+    .PForall { name_ix, kind, visibility, body, .. } ->
+      push_forall_open(iface_str(arena, name_ix), mut out)
+      push_iface_type(c, arena, kind, kind_vars, mut out)
+      out.push_str(",\"skolem\":null,\"type\":")
+      push_iface_type(c, arena, body, kind_vars, mut out)
+      push_forall_close(visibility == .Visible, mut out)
+    .PConstrained { constraint, body } ->
+      out.push_str("{\"annotation\":[],\"contents\":[")
+      push_iface_constraint(c, arena, constraint, kind_vars, mut out)
+      out.push_byte(44u8)
+      push_iface_type(c, arena, body, kind_vars, mut out)
+      out.push_str("],\"tag\":\"ConstrainedType\"}")
+    .PFun { dom, cod } | .PKindFun { dom, cod } ->
+      push_arrow_open(mut out)
+      push_iface_type(c, arena, dom, kind_vars, mut out)
+      push_app_close(mut out)
+      out.push_byte(44u8)
+      push_iface_type(c, arena, cod, kind_vars, mut out)
+      push_app_close(mut out)
+    .PRow { row_id } -> push_iface_row(c, arena, row_id, kind_vars, mut out)
+    .PRecord { row_id } ->
+      push_app_open(mut out)
+      push_type_con("Prim", "Record", mut out)
+      out.push_byte(44u8)
+      push_iface_row(c, arena, row_id, kind_vars, mut out)
+      push_app_close(mut out)
+    .PTypeLevelString { str_id } ->
+      out.push_str("{\"annotation\":[],\"contents\":")
+      push_ps_str(arena.ps_strings, str_id, mut out)
+      out.push_str(",\"tag\":\"TypeLevelString\"}")
+    .PTypeLevelInt { int_id } ->
+      out.push_str("{\"annotation\":[],\"contents\":")
+      out.push_str(arena.type_ints[int_id.raw.to_u64()].to_decimal_str())
+      out.push_str(",\"tag\":\"TypeLevelInt\"}")
+    .PTypeHole { name_ix, .. } ->
+      out.push_str("{\"annotation\":[],\"contents\":")
+      push_json(iface_str(arena, name_ix), mut out)
+      out.push_str(",\"tag\":\"TypeWildcard\"}")
+    .PKindType       -> push_type_con("Prim", "Type", mut out)
+    .PKindRow        -> push_type_con("Prim", "Row", mut out)
+    .PKindSymbol     -> push_type_con("Prim", "Symbol", mut out)
+    .PKindInt        -> push_type_con("Prim", "Int", mut out)
+    .PKindConstraint -> push_type_con("Prim", "Constraint", mut out)
+
+def push_iface_row(c : DocsCtx, arena : InterfaceArena, row_id : PromotedRowId, kind_vars : Vec str, mut out : Bytes) =
+  let row = arena.rows[row_id.raw.to_u64()]
+  let i : u64 = 0
+  while i < row.fields.len.to_u64()
+    let f = arena.row_fields[row.fields.start.to_u64() + i]
+    out.push_str("{\"annotation\":[],\"contents\":[")
+    push_ps_str(arena.ps_strings, f.label, mut out)
+    out.push_byte(44u8)
+    push_iface_type(c, arena, f.ty, kind_vars, mut out)
+    out.push_byte(44u8)
+    i += 1
+  case row.tail of
+    .PClosed        -> out.push_str("{\"annotation\":[],\"tag\":\"REmpty\"}")
+    .POpen { tail } -> push_iface_type(c, arena, tail, kind_vars, mut out)
+  while i > 0
+    out.push_str("],\"tag\":\"RCons\"}")
+    i -= 1
+
+def push_iface_constraint(c : DocsCtx, arena : InterfaceArena, id : PromotedConstraintId, kind_vars : Vec str, mut out : Bytes) =
+  let con = arena.constraints[id.raw.to_u64()]
+  push_constraint_open(mut out)
+  let i : u64 = 0
+  while i < con.args.len.to_u64()
+    if i > 0 then out.push_byte(44u8)
+    push_iface_type(c, arena, arena.type_pool[con.args.start.to_u64() + i], kind_vars, mut out)
+    i += 1
+  let (m, n) = con_ref_name(c, arena, con.class_con)
+  push_constraint_close(m, n, mut out)
+
+--- Whether the checker made up this variable, as it does for a kind left open.
+def is_made_up(name : view str) -> bool =
+  if name.len() < 2 or name.byte(0) != 107u8 then return false
+  let i : u64 = 1
+  while i < name.len()
+    if name.byte(i) < 48u8 or name.byte(i) > 57u8 then return false
+    i += 1
+  true
+
+--- `purs` calls a lone open kind `k` and several `k1`, `k2`, ….
+def kind_var_name(vars : Vec str, i : u64) -> str =
+  if not is_made_up(vars[i]) then vars[i].clone()
+  else
+    let nth : u64 = 0
+    let count : u64 = 0
+    let k : u64 = 0
+    while k < vars.len()
+      if is_made_up(vars[k]) then
+        count += 1
+        if k <= i then nth += 1
+      k += 1
+    if count == 1 then "k" else "k${nth}"
+
+--- The variables of a kind in the order they appear.
+def collect_kind_vars(arena : InterfaceArena, id : PromotedTypeId, mut out : Vec str) =
+  case arena.types[id.raw.to_u64()] of
+    .PBoundVar { name_ix, .. } ->
+      let name = iface_str(arena, name_ix).to_owned()
+      if not out.contains(name) then out.push(move name)
+    .PTypeApp { func = a, arg = b } | .PKindApp { func = a, kind_arg = b } | .PFun { dom = a, cod = b } | .PKindFun { dom = a, cod = b } ->
+      collect_kind_vars(arena, a, mut out)
+      collect_kind_vars(arena, b, mut out)
+    _ -> ()
+
+--- A kind nobody wrote down: `params -> result`, over all of its variables.
+def push_open_kind(c : DocsCtx, arena : InterfaceArena, params : Vec PromotedTypeId, result : Option PromotedTypeId, mut out : Bytes) =
+  let vars : Vec str = Vec.new()
+  for p in params
+    collect_kind_vars(arena, p, mut vars)
+  if result is .Some(k) then collect_kind_vars(arena, k, mut vars)
+  let i : u64 = 0
+  while i < vars.len()
+    push_forall_open(kind_var_name(vars, i), mut out)
+    out.push_str("null,\"skolem\":null,\"type\":")
+    i += 1
+  for p in params
+    push_arrow_open(mut out)
+    push_iface_type(c, arena, p, vars, mut out)
+    push_app_close(mut out)
+    out.push_byte(44u8)
+  case result of
+    .Some(k) -> push_iface_type(c, arena, k, vars, mut out)
+    .None    -> push_type_con("Prim", "Type", mut out)
+  i = params.len()
+  while i > 0
+    push_app_close(mut out)
+    i -= 1
+  i = vars.len()
+  while i > 0
+    push_forall_close(false, mut out)
+    i -= 1
+
+--- `kind` without the variables in front of it.
+def kind_body(arena : InterfaceArena, kind : PromotedTypeId) -> PromotedTypeId =
+  let at = kind
+  loop
+    case arena.types[at.raw.to_u64()] of
+      .PForall { body, .. } -> at = body
+      _ -> break at
+
+def is_plain_iface_kind(arena : InterfaceArena, id : PromotedTypeId, for_class : bool) -> bool =
+  let at = id
+  loop
+    case arena.types[at.raw.to_u64()] of
+      .PFun { dom, cod } | .PKindFun { dom, cod } ->
+        if arena.types[dom.raw.to_u64()] is .PKindType then at = cod else break false
+      .PKindType -> break true
+      .PKindConstraint -> break for_class
+      _ -> break false
+
+-- =============================================================================
+-- Doc comments
+-- =============================================================================
+
+--- The text of `-- |` lines, each ended by a newline.
+def push_doc_lines(text : view str, is_block : bool, mut out : Bytes) -> bool =
+  let any = false
+  let n = text.len()
+  let at : u64 = 0
+  loop
+    let end = at
+    while end < n and text.byte(end) != 10u8
+      end += 1
+    let i = at
+    while i < end and text.byte(i) == 32u8
+      i += 1
+    if i < end and text.byte(i) == 124u8 then
+      i += 1
+      if i < end and text.byte(i) == 32u8 then i += 1
+      out.push_str(text[i..end])
+      out.push_byte(10u8)
+      any = true
+    if not is_block or end >= n then break
+    at = end + 1
+  any
+
+--- Doc comments in front of the token at `pos`. What follows the token before
+--- it on the same line belongs to that one.
+def DocsCtx.comments_before(self : DocsCtx, src : view str, pos : u32) -> Option str =
+  let lo : u64 = 0
+  let hi = self.trivia.len()
+  while lo < hi
+    let mid = (lo + hi) / 2
+    if self.trivia[mid].span.start < pos then lo = mid + 1 else hi = mid
+  let first = lo
+  let at = pos.to_u64()
+  while first > 0
+    let end = self.trivia[first - 1].span.end.to_u64()
+    if not is_blank(src, end, at) then break
+    first -= 1
+    at = self.trivia[first].span.start.to_u64()
+  -- Skip those that trail the previous token.
+  while first < lo and at > 0 and not starts_line(src, at)
+    let line_ended = false
+    let end = self.trivia[first].span.end.to_u64()
+    first += 1
+    let next = if first < lo then self.trivia[first].span.start.to_u64() else pos.to_u64()
+    let i = end
+    while i < next
+      if src.byte(i) == 10u8 then line_ended = true
+      i += 1
+    if line_ended then break
+  let out = Bytes.new()
+  let any = false
+  while first < lo
+    let t = self.trivia[first]
+    let is_block = t.kind == .BlockComment
+    let start = t.span.start.to_u64() + 2
+    let end = if is_block then t.span.end.to_u64() - 2 else t.span.end.to_u64()
+    if t.kind != .Shebang and start <= end and push_doc_lines(src[start..end], is_block, mut out) then any = true
+    first += 1
+  if any then .Some(out.into_str_lossy()) else .None
+
+def is_blank(src : view str, start, end : u64) -> bool =
+  let i = start
+  while i < end
+    let b = src.byte(i)
+    if b != 32u8 and b != 10u8 and b != 13u8 and b != 9u8 then return false
+    i += 1
+  true
+
+--- Whether only blanks stand between `pos` and the start of its line.
+def starts_line(src : view str, pos : u64) -> bool =
+  let i = pos
+  while i > 0
+    i -= 1
+    let b = src.byte(i)
+    if b == 10u8 then return true
+    if b != 32u8 and b != 13u8 and b != 9u8 then return false
+  true
+
+def merge_comments(top, bottom : Option str) -> Option str =
+  case (top, bottom) of
+    (.Some(a), .Some(b)) -> .Some("${a}\n${b}")
+    (.Some(a), .None)    -> .Some(a.clone())
+    (.None, _)           -> bottom.clone()
+
+-- =============================================================================
+-- Declarations
+-- =============================================================================
+
+def role_name(role : TypeRole) -> view str =
+  case role of
+    .RoleNominal          -> "Nominal"
+    .RoleRepresentational -> "Representational"
+    .RolePhantom          -> "Phantom"
+
+def DocsCtx.push_span(self : DocsCtx, li : LineIndex, src : view str, span : Span, mut out : Bytes) =
+  let (start, end) = li.span_positions(src, span)
+  out.push_str("{\"end\":[")
+  out.push_u64(end.line.to_u64())
+  out.push_byte(44u8)
+  out.push_u64(end.col.to_u64())
+  out.push_str("],\"name\":")
+  push_json(self.filename, mut out)
+  out.push_str(",\"start\":[")
+  out.push_u64(start.line.to_u64())
+  out.push_byte(44u8)
+  out.push_u64(start.col.to_u64())
+  out.push_str("]}")
+
+--- `info` is the inside of the object, in key order.
+def DocsCtx.child(self : DocsCtx, li : LineIndex, src : view str, title : view str, at : Span, info : Bytes) -> Bytes =
+  let out = Bytes.with_capacity(info.len() + 256)
+  out.push_str("{\"comments\":")
+  push_json_opt(self.comments_before(src, at.start), mut out)
+  out.push_str(",\"info\":{")
+  out.push_bytes(info.view_of())
+  out.push_str("},\"sourceSpan\":")
+  self.push_span(li, src, at, mut out)
+  out.push_str(",\"title\":")
+  push_json(title, mut out)
+  out.push_byte(125u8)
+  out
+
+--- From the `=` or `|` in front of a constructor at `start` to `end`.
+def DocsCtx.ctor_span(self : DocsCtx, src : view str, start, end : u32) -> Span =
+  let at = start.to_u64()
+  while at > 0
+    let b = src.byte(at - 1)
+    if b == 61u8 or b == 124u8 then
+      -- A comment may hold either character.
+      let inside = false
+      for t in self.trivia
+        if t.span.start.to_u64() < at and at <= t.span.end.to_u64() then
+          inside = true
+          at = t.span.start.to_u64()
+          break
+      if not inside then return Span { start = at.to_u32() - 1u32, end }
+    else at -= 1
+  Span { start, end }
+
+def find_exported_op(ops : Vec ExportedOp, module_name, op : view str) -> Option u64 =
+  let i : u64 = 0
+  while i < ops.len()
+    if ops[i].op == op and ops[i].origin.module_name == module_name then return .Some(i)
     i += 1
   .None
 
-def is_simple_type_ident(s : view str) -> bool =
-  let n = s.len()
-  let i : u64 = 0
-  while i < n
-    let b = s.byte(i)
-    let ok = (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 95u8 or b == 46u8
-    if not ok then return false
-    i += 1
-  n > 0
+def push_alias_info(op : ExportedOp, is_type : bool, mut out : Bytes) =
+  out.push_str("{\"alias\":[")
+  cfn_push_mod_name_array(op.fixity.target.module_name, mut out)
+  if is_type then
+    out.push_str(",{\"Left\":")
+    push_json(op.fixity.target.name, mut out)
+    out.push_str("}]")
+  else if op.fixity.target_is_ctor then
+    out.push_str(",{\"Right\":{\"Right\":")
+    push_json(op.fixity.target.name, mut out)
+    out.push_str("}}]")
+  else
+    out.push_str(",{\"Right\":{\"Left\":{\"Ident\":")
+    push_json(op.fixity.target.name, mut out)
+    out.push_str("}}}]")
+  out.push_str(",\"declType\":\"alias\",\"fixity\":{\"associativity\":\"")
+  out.push_str(case op.fixity.assoc of
+    .InfixNone  -> "infix"
+    .InfixLeft  -> "infixl"
+    .InfixRight -> "infixr")
+  out.push_str("\",\"precedence\":")
+  out.push_u64(op.fixity.precedence.to_u64())
+  out.push_str("}}")
 
-def docs_emit_type_ctor(name : view str, mut out : Bytes) =
-  let last_dot : Option u64 = .None
-  let i : u64 = 0
-  while i < name.len()
-    if name.byte(i) == 46u8 then last_dot = .Some(i)
-    i += 1
-  out.push_str("{\"annotation\":[],\"contents\":[")
-  case last_dot of
-    .Some(dp) ->
-      let mod_part : view str = name[0..dp]
-      let ty_part : view str = name[dp + 1..name.len()]
-      cfn_push_mod_name_array(mod_part, mut out)
-      out.push_byte(44u8)
-      docs_push_str(ty_part, mut out)
-    .None ->
-      out.push_str("[\"Prim\"],")
-      docs_push_str(name, mut out)
-  out.push_str("],\"tag\":\"TypeConstructor\"}")
+--- What the module exports of its own.
+record OwnExports
+  values  : Set str
+  types   : Set str
+  classes : Set str
+  ctors   : Set str
 
-def docs_emit_child(
-  child : ElabDocChild,
-  filename : view str,
-  li : LineIndex,
+def own_exports(rm : ResolvedModule) -> OwnExports =
+  let e = rm.exports
+  let own = OwnExports { values = Set.new(), types = Set.new(), classes = Set.new(), ctors = Set.new() }
+  for v in e.values
+    if v.origin.module_name == rm.module_name then own.values.insert(v.name.clone())
+  for t in e.types
+    if t.origin.module_name == rm.module_name then own.types.insert(t.name.clone())
+  for c in e.classes
+    if c.origin.module_name == rm.module_name then own.classes.insert(c.name.clone())
+  for c in e.ctors
+    if c.origin.module_name == rm.module_name then own.ctors.insert(c.name.clone())
+  own
+
+--- Where a declaration goes: as in the export list, else as in the source.
+--- What the list only covers by naming the module itself comes first, sorted by
+--- sort and name.
+record DeclOrder
+  has_list : bool
+  listed   : Map str u64
+
+const SORT_TYPE : u64 = 0
+const SORT_TYPE_OP : u64 = 1
+const SORT_CLASS : u64 = 2
+const SORT_VALUE : u64 = 3
+const SORT_VALUE_OP : u64 = 4
+
+--- `at` is the position in the source.
+def DeclOrder.of(self : DeclOrder, sort : u64, name : view str, at : u64) -> u64 =
+  if not self.has_list then return at
+  case self.listed.lookup("${sort}${name}") of
+    .Some(i) -> i + 8
+    .None    -> sort
+
+def DocsCtx.decl_order(self : DocsCtx, syms : SymInterner) -> DeclOrder =
+  let listed : Map str u64 = Map.new()
+  let ids = self.cst.arena.ids.slice_view(self.cst.exports)
+  let i : u64 = 0
+  while i < ids.len
+    let (sort, name) = case self.cst.arena.exports[ids[i].to_u64()].kind of
+      .CstExportValue(n) -> (SORT_VALUE, n)
+      .CstExportOp(n) -> (SORT_VALUE_OP, n)
+      .CstExportType { name = n, .. } -> (SORT_TYPE, n)
+      .CstExportTypeOp(n) -> (SORT_TYPE_OP, n)
+      .CstExportClass(n) -> (SORT_CLASS, n)
+      .CstExportModule(n) -> (9u64, n)
+    listed.insert("${sort}${sym_text(syms, name)}", i)
+    i += 1
+  DeclOrder { has_list = self.cst.has_exports, listed = move listed }
+
+--- An instance is worth documenting if nothing it mentions is private.
+def OwnExports.show_instance(self : OwnExports, rm : ResolvedModule, syms : SymInterner, names : Vec (SymId, SymId, bool)) -> bool =
+  for (m, n, is_class) in names
+    if sym_text(syms, m) == rm.module_name then
+      let known = if is_class then self.classes.contains(sym_text(syms, n).to_owned()) else self.types.contains(sym_text(syms, n).to_owned())
+      if not known then return false
+  true
+
+--- `docs.json` for a module that compiled. `arena` is its compacted interface
+--- and `deps` the interfaces it was checked against.
+pub def emit_docs_json(
+  rm : ResolvedModule,
+  arena : InterfaceArena,
+  deps : Vec (Shared ModuleInterface),
+  mut syms : SymInterner,
+  mut strs : PsStrInterner,
   src : view str,
-  has_li : bool,
-  mut out : Bytes
-) =
+  filename : str
+) -> Bytes
+  fails InternalError =
+  let quiet = DiagBag.new(16u32, 16u32)
+  let (parsed, trivia) = parse_cst_with_config(src, rm.source_id, ParseConfig.default(), mut syms, mut strs, mut quiet)?
+  let cst = case move parsed of
+    .Some(c) -> move c
+    .None    -> return Bytes.new()
+
+  let names : Map u64 u32 = Map.new()
+  let ti : u64 = 0
+  while ti < rm.arena.types.len()
+    let node = rm.arena.types[ti]
+    if node.tag == 1u8 then names.insert(span_key(rm.arena.type_spans[ti]), node.a) -- RES_TYPE_CON
+    ti += 1
+  let ops : Map u32 SymId = Map.new()
+  for op in rm.arena.type_ops
+    ops.insert(op.span.start, op.module_sym)
+  let c = DocsCtx { cst = move cst, trivia = move trivia, names = move names, ops = move ops, module_name = rm.module_name.clone(), foreign = foreign_names(arena, deps), filename = filename.clone() }
+  docs_module(c, rm, arena, syms, strs, src)
+
+def docs_module(
+  c : DocsCtx,
+  rm : ResolvedModule,
+  arena : InterfaceArena,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  src : view str
+) -> Bytes =
+  let li = rm.line_index
+  let own = own_exports(rm)
+  let decls : Vec DocDecl = Vec.new()
+  let kind_sigs : Vec CstDecl = Vec.new()
+  let role_decls : Vec CstDecl = Vec.new()
+  let ids = c.cst.arena.ids.slice_view(c.cst.decls)
+  let order = c.decl_order(syms)
+  let last_value = SymId(0xFFFFFFFFu32)
+  let i : u64 = 0
+  while i < ids.len
+    let d = c.cst.arena.decls[ids[i].to_u64()]
+    i += 1
+    let this_value = SymId(0xFFFFFFFFu32)
+    case d.kind of
+      .DeclValueSig { name, ty } ->
+        this_value = name
+        let title = sym_text(syms, name)
+        if own.values.contains(title.to_owned()) then
+          let info = Bytes.new()
+          info.push_str("{\"declType\":\"value\",\"type\":")
+          c.push_type(rm, syms, strs, ty, mut info)
+          info.push_byte(125u8)
+          decls.push(c.decl(src, order.of(SORT_VALUE, title, i), title, d.span, "", .DocDone(move info)))
+      .DeclForeignValue { name, ty } ->
+        let title = sym_text(syms, name)
+        if own.values.contains(title.to_owned()) then
+          let info = Bytes.new()
+          info.push_str("{\"declType\":\"value\",\"type\":")
+          c.push_type(rm, syms, strs, ty, mut info)
+          info.push_byte(125u8)
+          decls.push(c.decl(src, order.of(SORT_VALUE, title, i), title, d.span, "", .DocDone(move info)))
+      .DeclValue { name, .. } ->
+        this_value = name
+        let title = sym_text(syms, name)
+        if name != last_value and own.values.contains(title.to_owned()) then
+          let info = Bytes.new()
+          info.push_str("{\"declType\":\"value\",\"type\":")
+          for v in arena.values
+            if iface_str(arena, v.name_ix) == title then
+              push_iface_type(c, arena, v.scheme, Vec.new(), mut info)
+              break
+          info.push_byte(125u8)
+          decls.push(c.decl(src, order.of(SORT_VALUE, title, i), title, d.span, "", .DocDone(move info)))
+        else if not order.has_list and not decls.is_empty() and decls[decls.len() - 1].name == title then
+          decls[decls.len() - 1].order = i
+      .DeclData { name, vars, ctors, .. } ->
+        let title = sym_text(syms, name)
+        if own.types.contains(title.to_owned()) then
+          let args = Bytes.new()
+          c.push_type_args(rm, syms, strs, vars, mut args)
+          let decl = c.decl(src, order.of(SORT_TYPE, title, i), title, d.span, "data", .DocData { args = move args, roles = Vec.new() })
+          let cids = c.cst.arena.ids.slice_view(ctors)
+          let k : u64 = 0
+          while k < cids.len
+            let dc = c.cst.arena.data_ctors[cids[k].to_u64()]
+            let cname = sym_text(syms, dc.name)
+            if own.ctors.contains(cname.to_owned()) then
+              let info = Bytes.new()
+              info.push_str("\"arguments\":[")
+              let fids = c.cst.arena.ids.slice_view(dc.fields)
+              let f : u64 = 0
+              while f < fids.len
+                if f > 0 then info.push_byte(44u8)
+                c.push_type(rm, syms, strs, CstTypeId(fids[f]), mut info)
+                f += 1
+              info.push_str("],\"declType\":\"dataConstructor\"")
+              decl.children.push(c.child(li, src, cname, c.ctor_span(src, dc.span.start, dc.span.start + cname.len().to_u32()), info))
+            k += 1
+          decls.push(move decl)
+      .DeclNewtype { name, vars, ctor_name, ctor_ty, .. } ->
+        let title = sym_text(syms, name)
+        if own.types.contains(title.to_owned()) then
+          let args = Bytes.new()
+          c.push_type_args(rm, syms, strs, vars, mut args)
+          let decl = c.decl(src, order.of(SORT_TYPE, title, i), title, d.span, "newtype", .DocData { args = move args, roles = Vec.new() })
+          let cname = sym_text(syms, ctor_name)
+          if own.ctors.contains(cname.to_owned()) then
+            let info = Bytes.new()
+            info.push_str("\"arguments\":[")
+            c.push_type(rm, syms, strs, ctor_ty, mut info)
+            info.push_str("],\"declType\":\"dataConstructor\"")
+            -- The name is the last word before the wrapped type.
+            let wrapped = c.cst.arena.types[ctor_ty.raw.to_u64()].span
+            let start = c.last_word_before(src, wrapped.start.to_u64())
+            decl.children.push(c.child(li, src, cname, c.ctor_span(src, start.to_u32(), wrapped.end), info))
+          decls.push(move decl)
+      .DeclForeignData { name, kind_ty } ->
+        let title = sym_text(syms, name)
+        if own.types.contains(title.to_owned()) then
+          let args = Bytes.new()
+          args.push_byte(91u8)
+          let n = c.kind_arity(kind_ty)
+          let k : u64 = 0
+          while k < n
+            args.push_str(if k > 0 then ",[\"t" else "[\"t")
+            args.push_u64(k)
+            args.push_str("\",null]")
+            k += 1
+          args.push_byte(93u8)
+          let decl = c.decl(src, order.of(SORT_TYPE, title, i), title, d.span, "data", .DocData { args = move args, roles = Vec.new() })
+          if c.is_plain_kind(rm, syms, kind_ty, false) then decl.kind = .KindPlain
+          else
+            let kind = Bytes.new()
+            c.push_type(rm, syms, strs, kind_ty, mut kind)
+            decl.kind = .KindGiven(move kind)
+          decls.push(move decl)
+      .DeclTypeSyn { name, vars, ty } ->
+        let title = sym_text(syms, name)
+        if own.types.contains(title.to_owned()) then
+          let info = Bytes.new()
+          info.push_str("{\"arguments\":")
+          c.push_type_args(rm, syms, strs, vars, mut info)
+          info.push_str(",\"declType\":\"typeSynonym\",\"type\":")
+          c.push_type(rm, syms, strs, ty, mut info)
+          info.push_byte(125u8)
+          decls.push(c.decl(src, order.of(SORT_TYPE, title, i), title, d.span, "type", .DocDone(move info)))
+      .DeclClass { supers, name, vars, fundeps, members } ->
+        let title = sym_text(syms, name)
+        if own.classes.contains(title.to_owned()) then
+          let info = Bytes.new()
+          info.push_str("{\"arguments\":")
+          c.push_type_args(rm, syms, strs, vars, mut info)
+          info.push_str(",\"declType\":\"typeClass\",\"fundeps\":[")
+          let fids = c.cst.arena.ids.slice_view(fundeps)
+          let f : u64 = 0
+          while f < fids.len
+            let fd = c.cst.arena.fundeps[fids[f].to_u64()]
+            info.push_str(if f > 0 then ",[" else "[")
+            c.push_names(syms, fd.lhs, mut info)
+            info.push_byte(44u8)
+            c.push_names(syms, fd.rhs, mut info)
+            info.push_byte(93u8)
+            f += 1
+          info.push_str("],\"superclasses\":[")
+          let sids = c.cst.arena.ids.slice_view(supers)
+          let s : u64 = 0
+          while s < sids.len
+            if s > 0 then info.push_byte(44u8)
+            c.push_constraint(rm, syms, strs, CstTypeId(sids[s]), mut info)
+            s += 1
+          info.push_str("]}")
+          let decl = c.decl(src, order.of(SORT_CLASS, title, i), title, d.span, "class", .DocDone(move info))
+          let mids = c.cst.arena.ids.slice_view(members)
+          let m : u64 = 0
+          while m < mids.len
+            let cm = c.cst.arena.class_members[mids[m].to_u64()]
+            let member = Bytes.new()
+            member.push_str("\"declType\":\"typeClassMember\",\"type\":")
+            c.push_type(rm, syms, strs, cm.ty, mut member)
+            decl.children.push(c.child(li, src, sym_text(syms, cm.name), cm.span, member))
+            m += 1
+          decls.push(move decl)
+      .DeclFixity { is_type, op, .. } ->
+        let name = sym_text(syms, op)
+        let exported = if is_type then rm.exports.type_ops else rm.exports.value_ops
+        case find_exported_op(exported, rm.module_name, name) of
+          .Some(k) ->
+            let info = Bytes.new()
+            push_alias_info(exported[k], is_type, mut info)
+            let sort = if is_type then SORT_TYPE_OP else SORT_VALUE_OP
+            let decl = c.decl(src, order.of(sort, name, i), name, d.span, "", .DocDone(move info))
+            decl.title = if is_type then "type (${name})" else "(${name})"
+            decls.push(move decl)
+          .None -> ()
+      .DeclKindSig { .. } -> kind_sigs.push(d)
+      .DeclTypeRole { .. } -> role_decls.push(d)
+      _ -> ()
+    last_value = this_value
+
+  -- What is written apart from the declaration it belongs to, in source order.
+  for d in kind_sigs
+    if d.kind is .DeclKindSig { kind_for, name, kind_ty } then
+      let title = sym_text(syms, name)
+      for decl in mut decls
+        if decl.title == title and not decl.keyword.is_empty() then
+          decl.comments = merge_comments(c.comments_before(src, d.span.start), decl.comments)
+          if c.is_plain_kind(rm, syms, kind_ty, kind_for == 3u8) then decl.kind = .KindPlain
+          else
+            let kind = Bytes.new()
+            c.push_type(rm, syms, strs, kind_ty, mut kind)
+            decl.kind = .KindGiven(move kind)
+  for d in role_decls
+    if d.kind is .DeclTypeRole { name, roles } then
+      let title = sym_text(syms, name)
+      let given = c.cst.arena.ids.slice_view(roles)
+      for decl in mut decls
+        if decl.title == title then
+          if decl.info is .DocData { args, .. } then
+            decl.comments = merge_comments(decl.comments, c.comments_before(src, d.span.start))
+            let list : Vec TypeRole = Vec.new()
+            let k : u64 = 0
+            while k < given.len
+              list.push(if given[k] == 0u32 then .RoleNominal else if given[k] == 1u32 then .RoleRepresentational else .RolePhantom)
+              k += 1
+            decl.info = .DocData { args = args.clone(), roles = move list }
+  for d in rm.decls
+    if d is .ResDeclInstance { is_generated, inst_name, constraints, class_qual, types, span, .. } then
+      let mentioned : Vec (SymId, SymId, bool) = Vec.new()
+      let heads = rm.arena.slice_u32(types)
+      let k : u64 = 0
+      while k < heads.len
+        collect_names(rm, TypeId(heads[k]), false, mut mentioned)
+        k += 1
+      let in_heads = mentioned.len()
+      let given = rm.arena.slice_u32(constraints)
+      k = 0
+      while k < given.len
+        collect_names(rm, TypeId(given[k]), true, mut mentioned)
+        k += 1
+      mentioned.push((class_qual.module_sym, class_qual.name_sym, true))
+      if own.show_instance(rm, syms, mentioned) then
+        let info = Bytes.new()
+        info.push_str("\"declType\":\"instance\",\"dependencies\":[")
+        k = 0
+        while k < given.len
+          if k > 0 then info.push_byte(44u8)
+          push_resolved_constraint(rm, syms, strs, TypeId(given[k]), mut info)
+          k += 1
+        info.push_str("],\"type\":")
+        k = 0
+        while k < heads.len
+          push_app_open(mut info)
+          k += 1
+        push_type_con(sym_text(syms, class_qual.module_sym), sym_text(syms, class_qual.name_sym), mut info)
+        k = 0
+        while k < heads.len
+          info.push_byte(44u8)
+          push_resolved_type(rm, syms, strs, TypeId(heads[k]), mut info)
+          push_app_close(mut info)
+          k += 1
+        let child = c.child(li, src, if is_generated then "<anonymous>" else inst_name, span, info)
+        for decl in mut decls
+          let hit = decl.keyword == "class" and decl.title == sym_text(syms, class_qual.name_sym)
+          if not hit and not decl.keyword.is_empty() and decl.keyword != "class" then
+            k = 0
+            while k < in_heads and not hit
+              let (_, n, as_class) = mentioned[k]
+              hit = not as_class and decl.title == sym_text(syms, n)
+              k += 1
+          if hit then decl.children.push(child.clone())
+
+  let out = Bytes.with_capacity(src.len() * 8 + 1024)
   out.push_str("{\"comments\":")
-  docs_push_opt_str(child.comments, mut out)
-  out.push_str(",\"info\":")
-  case child.kind of
-    .DocDataCtor { args } ->
-      out.push_str("{\"arguments\":[")
-      let i : u64 = 0
-      while i < args.len()
-        if i > 0 then out.push_byte(44u8)
-        docs_emit_type_sig(args[i], mut out)
-        i += 1
-      out.push_str("],\"declType\":\"dataConstructor\"}")
-    .DocClassMember { type_sig } ->
-      out.push_str("{\"declType\":\"typeClassMember\",\"type\":")
-      docs_emit_type_sig(type_sig, mut out)
-      out.push_byte(125u8)
-    .DocInstance { type_sig } ->
-      out.push_str("{\"declType\":\"instance\",\"dependencies\":[],\"type\":")
-      docs_emit_type_sig(type_sig, mut out)
-      out.push_byte(125u8)
-  out.push_str(",\"sourceSpan\":")
-  docs_push_span(child.span, filename, li, src, has_li, mut out)
-  out.push_str(",\"title\":")
-  docs_push_str(child.title, mut out)
-  out.push_byte(125u8)
+  push_json_opt(c.comments_before(src, c.cst.header_span.start), mut out)
+  out.push_str(",\"declarations\":[")
+  let sorted : Vec u64 = Vec.with_capacity(decls.len())
+  let n : u64 = 0
+  while n < decls.len()
+    sorted.push(n)
+    n += 1
+  sorted.sort_by \(a, b : u64) : Ordering ->
+    let x = decls[a]
+    let y = decls[b]
+    if x.order != y.order then x.order.cmp(y.order) else x.name.cmp(y.name)
+  n = 0
+  while n < sorted.len()
+    if n > 0 then out.push_byte(44u8)
+    c.push_decl(arena, li, src, decls[sorted[n]], mut out)
+    n += 1
+  out.push_str("],\"name\":")
+  push_json(rm.module_name, mut out)
+  out.push_str(",\"reExports\":[]}")
+  out
 
-def docs_emit_decl(
-  d : ElabDocDecl,
-  filename : view str,
-  li : LineIndex,
-  src : view str,
-  has_li : bool,
-  mut out : Bytes
-) =
+def DocsCtx.decl(self : DocsCtx, src : view str, order : u64, name : view str, span : Span, keyword : str, move info : DocInfo) -> DocDecl =
+  DocDecl {
+    name = name.to_owned(),
+    order,
+    title = name.to_owned(),
+    comments = self.comments_before(src, span.start),
+    span,
+    children = Vec.new(),
+    info = move info,
+    keyword = keyword.clone(),
+    kind = .KindInferred
+  }
+
+def DocsCtx.push_names(self : DocsCtx, syms : SymInterner, names : SliceRange, mut out : Bytes) =
+  let ids = self.cst.arena.ids.slice_view(names)
+  out.push_byte(91u8)
+  let i : u64 = 0
+  while i < ids.len
+    if i > 0 then out.push_byte(44u8)
+    push_json(sym_text(syms, SymId(ids[i])), mut out)
+    i += 1
+  out.push_byte(93u8)
+
+--- Start of the last name before `pos`, past blanks, comments and brackets.
+def DocsCtx.last_word_before(self : DocsCtx, src : view str, pos : u64) -> u64 =
+  let at = pos
+  loop
+    let moved = false
+    for t in self.trivia
+      if t.span.end.to_u64() == at then
+        at = t.span.start.to_u64()
+        moved = true
+    if at == 0 then return 0
+    let b = src.byte(at - 1)
+    if b == 32u8 or b == 10u8 or b == 13u8 or b == 9u8 or b == 40u8 then at -= 1
+    else if not moved then break
+  while at > 0
+    let b = src.byte(at - 1)
+    if b == 32u8 or b == 10u8 or b == 13u8 or b == 9u8 or b == 61u8 then break
+    at -= 1
+  at
+
+def DocsCtx.push_decl(self : DocsCtx, arena : InterfaceArena, li : LineIndex, src : view str, decl : DocDecl, mut out : Bytes) =
   out.push_str("{\"children\":[")
-  let ci : u64 = 0
-  while ci < d.children.len()
-    if ci > 0 then out.push_byte(44u8)
-    docs_emit_child(d.children[ci], filename, li, src, has_li, mut out)
-    ci += 1
+  let i : u64 = 0
+  while i < decl.children.len()
+    if i > 0 then out.push_byte(44u8)
+    out.push_bytes(decl.children[i].view_of())
+    i += 1
   out.push_str("],\"comments\":")
-  docs_push_opt_str(d.comments, mut out)
+  push_json_opt(decl.comments, mut out)
   out.push_str(",\"info\":")
-  case d.kind of
-    .DocValue { type_sig } ->
-      out.push_str("{\"declType\":\"value\",\"type\":")
-      docs_emit_type_sig(type_sig, mut out)
-      out.push_byte(125u8)
-    .DocData { is_newtype, type_args, roles } ->
+  case decl.info of
+    .DocDone(info) -> out.push_bytes(info.view_of())
+    .DocData { args, roles } ->
       out.push_str("{\"dataDeclType\":")
-      out.push_str(if is_newtype then "\"newtype\"" else "\"data\"")
-      out.push_str(",\"declType\":\"data\",\"roles\":[")
-      let ri : u64 = 0
-      while ri < roles.len()
-        if ri > 0 then out.push_byte(44u8)
-        docs_push_str(roles[ri], mut out)
-        ri += 1
-      out.push_str("],\"typeArguments\":[")
-      let ti : u64 = 0
-      while ti < type_args.len()
-        if ti > 0 then out.push_byte(44u8)
-        out.push_byte(91u8)
-        docs_push_str(type_args[ti], mut out)
-        out.push_str(",null]")
-        ti += 1
-      out.push_str("]}")
-    .DocTypeSynonym { type_args, rhs_type } ->
-      out.push_str("{\"arguments\":[")
-      let ti : u64 = 0
-      while ti < type_args.len()
-        if ti > 0 then out.push_byte(44u8)
-        out.push_byte(91u8)
-        docs_push_str(type_args[ti], mut out)
-        out.push_str(",null]")
-        ti += 1
-      out.push_str("],\"declType\":\"typeSynonym\",\"type\":")
-      docs_emit_type_sig(rhs_type, mut out)
-      out.push_byte(125u8)
-    .DocTypeClass { type_args, superclasses } ->
-      out.push_str("{\"arguments\":[")
-      let ti : u64 = 0
-      while ti < type_args.len()
-        if ti > 0 then out.push_byte(44u8)
-        out.push_byte(91u8)
-        docs_push_str(type_args[ti], mut out)
-        out.push_str(",null]")
-        ti += 1
-      out.push_str("],\"declType\":\"typeClass\",\"fundeps\":[],\"superclasses\":[")
-      let si : u64 = 0
-      while si < superclasses.len()
-        if si > 0 then out.push_byte(44u8)
-        docs_emit_type_sig(superclasses[si], mut out)
-        si += 1
-      out.push_str("]}")
-    .DocExternData { kind_sig } ->
-      out.push_str("{\"declType\":\"externData\",\"kind\":")
-      docs_emit_type_sig(kind_sig, mut out)
+      push_json(decl.keyword, mut out)
+      out.push_str(",\"declType\":\"data\",\"roles\":")
+      push_roles(if roles.is_empty() then inferred_roles(arena, decl.title) else roles.clone(), mut out)
+      out.push_str(",\"typeArguments\":")
+      out.push_bytes(args.view_of())
       out.push_byte(125u8)
   out.push_str(",\"kind\":")
-  case d.kind_sig of
-    .Some(ks) -> docs_emit_type_sig(ks, mut out)
-    .None     -> out.push_str("null")
+  if decl.keyword.is_empty() then out.push_str("null")
+  else
+    let kind = Bytes.new()
+    case decl.kind of
+      .KindGiven(given) -> kind.push_bytes(given.view_of())
+      .KindPlain        -> ()
+      .KindInferred     -> push_inferred_kind(self, arena, decl.title, decl.keyword, mut kind)
+    if kind.is_empty() then out.push_str("null")
+    else
+      out.push_str("{\"keyword\":")
+      push_json(decl.keyword, mut out)
+      out.push_str(",\"kind\":")
+      out.push_bytes(kind.view_of())
+      out.push_byte(125u8)
   out.push_str(",\"sourceSpan\":")
-  docs_push_span(d.span, filename, li, src, has_li, mut out)
+  self.push_span(li, src, decl.span, mut out)
   out.push_str(",\"title\":")
-  docs_push_str(d.title, mut out)
+  push_json(decl.title, mut out)
   out.push_byte(125u8)
 
---- Synthesize fallback `ElabDocDecl`s from `ElabModule` when `source_meta.doc_decls` is empty.
-def synthesize_doc_decls(arena : ElabArena, m : ElabModule) -> Vec ElabDocDecl =
-  let out : Vec ElabDocDecl = Vec.new()
-  let di : u64 = 0
-  while di < m.data_types.len()
-    let dt_title = arena.resolve_text(m.data_types[di].name).to_owned()
-    let children : Vec ElabDocChild = Vec.new()
-    let ci : u64 = 0
-    while ci < m.data_types[di].ctors.len()
-      let cname = arena.resolve_text(m.data_types[di].ctors[ci].name).to_owned()
-      children.push(ElabDocChild {
-        title = cname,
-        comments = m.data_types[di].ctors[ci].doc.clone(),
-        kind = .DocDataCtor { args = m.data_types[di].ctors[ci].field_types.clone() },
-        span = m.data_types[di].ctors[ci].span
-      })
-      ci += 1
-    out.push(ElabDocDecl {
-      title = dt_title,
-      comments = m.data_types[di].doc.clone(),
-      kind = .DocData {
-        is_newtype = false,
-        type_args = m.data_types[di].type_args.clone(),
-        roles = m.data_types[di].roles.clone()
-      },
-      kind_sig = .None,
-      children = move children,
-      span = m.data_types[di].span
-    })
-    di += 1
+def push_roles(roles : Vec TypeRole, mut out : Bytes) =
+  out.push_byte(91u8)
+  let i : u64 = 0
+  while i < roles.len()
+    if i > 0 then out.push_byte(44u8)
+    push_json(role_name(roles[i]), mut out)
+    i += 1
+  out.push_byte(93u8)
 
-  let ni : u64 = 0
-  while ni < m.newtypes.len()
-    let nt_title = arena.resolve_text(m.newtypes[ni].name).to_owned()
-    let ctor_title = arena.resolve_text(m.newtypes[ni].ctor_name).to_owned()
-    let args : Vec str = [m.newtypes[ni].wrapped_type.clone()]
-    let child = ElabDocChild {
-      title = ctor_title,
-      comments = .None,
-      kind = .DocDataCtor { args = move args },
-      span = m.newtypes[ni].span
-    }
-    out.push(ElabDocDecl {
-      title = nt_title,
-      comments = m.newtypes[ni].doc.clone(),
-      kind = .DocData {
-        is_newtype = true,
-        type_args = m.newtypes[ni].type_args.clone(),
-        roles = Vec.new()
-      },
-      kind_sig = .None,
-      children = [move child],
-      span = m.newtypes[ni].span
-    })
-    ni += 1
+--- Names in the interface may carry the module they are from.
+def is_own_name(full, name : view str) -> bool =
+  full == name or (full.len() > name.len() and full.ends_with(name) and full.byte(full.len() - name.len() - 1) == 46u8)
 
-  let fi : u64 = 0
-  while fi < m.foreigns.len()
-    let fname = arena.resolve_text(m.foreigns[fi].name).to_owned()
-    out.push(ElabDocDecl {
-      title = fname,
-      comments = m.foreigns[fi].doc.clone(),
-      kind = .DocValue { type_sig = m.foreigns[fi].type_sig.clone() },
-      kind_sig = .None,
-      children = Vec.new(),
-      span = m.foreigns[fi].span
-    })
-    fi += 1
-
+def inferred_roles(arena : InterfaceArena, title : view str) -> Vec TypeRole =
+  let out : Vec TypeRole = Vec.new()
+  let i : u64 = 0
+  while i < arena.type_decls.len()
+    if is_own_name(iface_str(arena, arena.type_decls[i].name_ix), title) and i < arena.type_decl_roles.len() then
+      let range = arena.type_decl_roles[i]
+      let k : u64 = 0
+      while k < range.len.to_u64()
+        out.push(arena.type_role_pool[range.start.to_u64() + k])
+        k += 1
+      return out
+    i += 1
   out
 
---- Stream PureScript `0.15.17`-compatible `docs.json` directly into `out`.
-pub def emit_docs_json_into(
-  arena : ElabArena,
-  m : ElabModule,
-  line_index : Option LineIndex,
-  source_text : view str,
-  mut out : Bytes
-) =
-  let (has_li, li) = case line_index of
-    .Some(l) -> (true, l.clone())
-    .None    -> (false, LineIndex { line_starts = Vec.new(), byte_len = 0u32 })
-  let mod_name_str = arena.resolve_text(m.name).to_owned()
-  let filename = m.source_meta.module_path.clone()
-
-  out.push_str("{\"comments\":")
-  docs_push_opt_str(m.source_meta.module_doc, mut out)
-  out.push_str(",\"declarations\":[")
-
-  if not m.source_meta.doc_decls.is_empty() then
+def push_inferred_kind(c : DocsCtx, arena : InterfaceArena, title, keyword : view str, mut out : Bytes) =
+  if keyword == "class" then
     let i : u64 = 0
-    while i < m.source_meta.doc_decls.len()
-      if i > 0 then out.push_byte(44u8)
-      docs_emit_decl(m.source_meta.doc_decls[i], filename, li, source_text, has_li, mut out)
+    while i < arena.classes.len()
+      if is_own_name(iface_str(arena, arena.classes[i].name_ix), title) and i < arena.class_nodes.len() then
+        case arena.types[arena.class_nodes[i].raw.to_u64()] of
+          .PTypeCon { kind, .. } -> if not is_plain_iface_kind(arena, kind, true) then push_open_kind(c, arena, Vec.new(), .Some(kind_body(arena, kind)), mut out)
+          _ -> ()
+        return ()
       i += 1
   else
-    let synth = synthesize_doc_decls(arena, m)
-    let i : u64 = 0
-    while i < synth.len()
-      if i > 0 then out.push_byte(44u8)
-      docs_emit_decl(synth[i], filename, li, source_text, has_li, mut out)
-      i += 1
+    for d in arena.type_decls
+      if is_own_name(iface_str(arena, d.name_ix), title) then
+        if not is_plain_iface_kind(arena, d.kind, false) then push_open_kind(c, arena, Vec.new(), .Some(kind_body(arena, d.kind)), mut out)
+        return ()
+    for d in arena.synonyms
+      if is_own_name(iface_str(arena, d.name_ix), title) then
+        push_synonym_kind(c, arena, d, mut out)
+        return ()
 
-  out.push_str("],\"name\":")
-  docs_push_str(mod_name_str, mut out)
-  out.push_str(",\"reExports\":[")
-  -- Group re-exports by source module
-  let re_mods : Vec ElabTextId = Vec.new()
-  let ri : u64 = 0
-  while ri < m.re_exports.len()
-    let sm = m.re_exports[ri].source_module
-    if not vec_contains_text(re_mods, sm) then re_mods.push(sm)
-    ri += 1
-  let rmi : u64 = 0
-  while rmi < re_mods.len()
-    if rmi > 0 then out.push_byte(44u8)
-    let sm = re_mods[rmi]
-    out.push_str("[{\"moduleName\":")
-    docs_push_str(arena.resolve_text(sm), mut out)
-    out.push_str(",\"package\":null},[")
-    let rcnt : u64 = 0
-    let rj : u64 = 0
-    while rj < m.re_exports.len()
-      if m.re_exports[rj].source_module == sm then
-        if rcnt > 0 then out.push_byte(44u8)
-        rcnt += 1
-        out.push_str("{\"children\":[],\"comments\":null,\"info\":{\"declType\":\"value\",\"type\":{\"annotation\":[],\"contents\":[[\"Prim\"],\"Unit\"],\"tag\":\"TypeConstructor\"}},\"kind\":null,\"sourceSpan\":null,\"title\":")
-        docs_push_str(arena.resolve_text(m.re_exports[rj].name), mut out)
-        out.push_byte(125u8)
-      rj += 1
-    out.push_str("]]")
-    rmi += 1
-  out.push_str("]}")
+--- Nothing for `Type -> … -> Type`, and nothing for a kind that is not known.
+def push_synonym_kind(c : DocsCtx, arena : InterfaceArena, syn : ExportedSynonym, mut out : Bytes) =
+  let result = body_kind(arena, syn.body)
+  let plain = case result of
+    .TypeKind    -> true
+    .KindNode(k) -> is_plain_iface_kind(arena, k, false)
+    .UnknownKind -> return ()
+  let params : Vec PromotedTypeId = Vec.new()
+  let i : u64 = 0
+  while i < syn.params.len.to_u64()
+    let kind = arena.syn_param_pool[syn.params.start.to_u64() + i].kind
+    if not (arena.types[kind.raw.to_u64()] is .PKindType) then plain = false
+    params.push(kind)
+    i += 1
+  if plain then return ()
+  push_open_kind(c, arena, params, if result is .KindNode(k) then .Some(k) else .None, mut out)
 
---- Emit `docs.json` directly into an owned `std.bytes.Bytes` buffer.
-pub def emit_docs_json_bytes(
-  arena : ElabArena,
-  m : ElabModule,
-  line_index : Option LineIndex = .None,
-  source_text : view str = "",
-  initial_capacity : u64 = 1024
-) -> Bytes =
-  let out = Bytes.with_capacity(initial_capacity)
-  emit_docs_json_into(arena, m, line_index, source_text, mut out)
-  out
+data BodyKind
+  = TypeKind
+  | KindNode PromotedTypeId
+  | UnknownKind
+  deriving Copy
 
-pub def emit_docs_json_str(
-  arena : ElabArena,
-  m : ElabModule,
-  line_index : Option LineIndex = .None,
-  source_text : view str = ""
-) -> str =
-  emit_docs_json_bytes(arena, m, line_index, source_text).into_str_lossy()
+--- The kind of `F a b`: that of `F` with an arrow taken off for each argument.
+def applied_kind(arena : InterfaceArena, id : PromotedTypeId) -> BodyKind =
+  let at = id
+  let args : u64 = 0
+  loop
+    case arena.types[at.raw.to_u64()] of
+      .PTypeApp { func, .. } ->
+        at = func
+        args += 1
+      .PKindApp { func, .. } -> at = func
+      _ -> break
+  let head = case body_kind(arena, at) of
+    .KindNode(k) -> k
+    _ -> return .UnknownKind
+  let is_open = arena.types[head.raw.to_u64()] is .PForall { .. }
+  let kind = kind_body(arena, head)
+  while args > 0
+    args -= 1
+    case arena.types[kind.raw.to_u64()] of
+      .PFun { cod, .. } | .PKindFun { cod, .. } -> kind = cod
+      _ -> return .UnknownKind
+  -- What a variable of an open kind stands for here is not worked out.
+  let left : Vec str = Vec.new()
+  if is_open then collect_kind_vars(arena, kind, mut left)
+  if left.is_empty() then .KindNode(kind) else .UnknownKind
+
+def body_kind(arena : InterfaceArena, id : PromotedTypeId) -> BodyKind =
+  case arena.types[id.raw.to_u64()] of
+    .PBoundVar { kind, .. } | .PTypeCon { kind, .. } -> .KindNode(kind)
+    .PTypeApp { .. } | .PKindApp { .. } -> applied_kind(arena, id)
+    .PForall { .. } | .PConstrained { .. } | .PFun { .. } | .PRecord { .. } -> .TypeKind
+    _ -> .UnknownKind
