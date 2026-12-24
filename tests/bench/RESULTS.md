@@ -55,9 +55,19 @@ Measured on **Apple M4 Pro (14 logical cores, 24 GiB RAM, macOS arm64)** on the 
 
 ---
 
-## 4. Mode 4: Persistent Daemon Mode
+## 4. Mode 4: Persistent Daemon Mode (`bpurs daemon`)
 
-Reserved Phase 7 hook (`--daemon-cmd` in `tests/bench/bench.mjs`; target: `<15 ms` no-op, `<50 ms` 1-module edit).
+Measured over loopback TCP (`127.0.0.1`, including `bpurs daemon compile` client process spawn, JSON round-trip, and `/usr/bin/time -l` overhead; median of 3 measured runs after 1 warmup on all **360 modules** with 360 warm resident `Shared<ModuleInterface>`s):
+
+| Scenario (360 modules) | Stock `purs 0.15.17` | Fresh `bpurs` | **`bpurs daemon` (Mode 4)** | Speedup vs. `purs` / Fresh `bpurs` | Target |
+|---|---:|---:|---:|---:|---:|
+| **Spago 4-target warm no-op (Wall)** | 328.86 ms | 71.09 ms | **6.32 ms** | **52.0× / 11.2× faster** | `<15 ms` (PASS) |
+| **Spago 4-target 1-mod body edit (Wall)** | 366.53 ms | 79.83 ms | **13.71 ms** | **26.7× / 5.8× faster** | `<50 ms` (PASS) |
+| **JS-only warm no-op (Wall)** | 312.88 ms | 39.29 ms | **6.67 ms** | **46.9× / 5.9× faster** | `<15 ms` (PASS) |
+| **JS-only 1-mod body edit (Wall)** | 318.43 ms | 47.86 ms | **12.59 ms** | **25.3× / 3.8× faster** | `<50 ms` (PASS) |
+| **Daemon Resident RSS (360 warm ifaces)** | — | — | **64.33–69.91 MiB** (client: **2.97 MiB**) | — | `<100–200 MB` |
+
+> Exceeds both PLAN.md §1.3 & §7 Mode 4 targets (**6.32 ms** vs. `<15 ms` no-op; **12.59–13.71 ms** vs. `<50 ms` warm 1-module edit). Direct Node/Bun client invocations without `/usr/bin/time -l` overhead run at **3.72–4.68 ms** no-op and **9.71–9.79 ms** 1-module edit.
 
 ---
 

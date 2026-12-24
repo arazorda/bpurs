@@ -1,0 +1,1207 @@
+--- Persistent Build Daemon (`bpurs daemon start|compile|status|stop`).
+---
+--- Target (PLAN.md §1.3 Mode 4, §7 Phase 7):
+--- - `<15 ms` warm no-op compile (including client round-trip!)
+--- - `<50 ms` warm 1-module body edit (including client round-trip!)
+---
+--- Architecture:
+--- - Loopback TCP (`std.sys.Net`, `127.0.0.1:<port>`, optional `--port-file` / `--addr`) with
+---   line-delimited JSON request/response protocol.
+--- - Keeps warm in-memory per-workspace `BuildManifest`, source `(mtime_ns, ctime_ns, size, inode)`
+---   snapshots, BLAKE3 fingerprints, parsed `GraphHeaderEntry`s, `LineIndex`es, and promoted
+---   `Shared<ModuleInterface>`s (`WarmIfaceCache`) across requests.
+--- - No-op compile validates source/foreign mtimes + manifest stat directly in memory (~1-2 ms).
+--- - Warm 1-module body edit re-reads ONLY the modified file and compiles ONLY that module
+---   directly against warm in-memory `Shared<ModuleInterface>` dependencies (zero `.psmi` decode!).
+--- - Graceful `daemon stop` releases all linear `Shared<ModuleInterface>` handles cleanly.
+module bpurs_driver
+
+import std (Ordering)
+import std.bytes (Bytes)
+import std.json (Value)
+import std.path (host_flavor, join_in)
+
+import std.sys (
+  Clock,
+  Fs,
+  IoError,
+  Ipv4Addr,
+  ListenOptions,
+  Net,
+  Process,
+  SocketAddr,
+  Stdio
+)
+
+import std.tasks (Tasks)
+import std.time (Timer)
+
+import bpurs_base (
+  DiagBag,
+  Diagnostic,
+  LineIndex,
+  SourceId,
+  render_json_errors_into
+)
+
+import bpurs_resolve (GraphHeaderEntry, build_module_graph)
+
+import bpurs_cache (
+  BuildManifest,
+  DepFingerprintChange,
+  Digest32,
+  DiskVerifyResult,
+  EvalInput,
+  FfiMode,
+  ForeignInput,
+  FrontendFlags,
+  MANIFEST_FILENAME,
+  ManifestModuleEntry,
+  commit_partial_manifest,
+  evaluate_module_invalidation,
+  fingerprint_artifacts,
+  fingerprint_foreign,
+  fingerprint_source,
+  has_stock_cache_db,
+  invalidate_stock_cache_db,
+  load_manifest_or_empty,
+  prepare_output_dir,
+  verify_module_artifacts_on_disk
+)
+
+const DAEMON_USAGE : str = """
+bpurs daemon — persistent PureScript 0.15.17 build daemon
+
+Usage:
+  bpurs daemon start   [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+  bpurs daemon compile [--port PORT] [--addr HOST:PORT] [--port-file FILE] [--cwd DIR] [COMPILE_FLAGS...] [GLOBS...]
+  bpurs daemon status  [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+  bpurs daemon stop    [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+"""
+
+-- =============================================================================
+-- 1. Warm In-Memory Workspace Cache Structures
+-- =============================================================================
+
+record DaemonCachedFile
+  rel_path : str
+  abs_path : str
+  mtime_ns : i64
+  ctime_ns : i64
+  size : u64
+  inode : u64
+  content : str
+  source_fp : Digest32
+  foreign_path : Option str
+  foreign_present : bool
+  foreign_mtime_ns : i64
+  foreign_ctime_ns : i64
+  foreign_size : u64
+  foreign_js : Option str
+  foreign_fp : Digest32
+  header_entry : GraphHeaderEntry
+  line_index : LineIndex
+
+record DaemonGlobsFileStat
+  path     : str
+  mtime_ns : i64
+  size     : u64
+
+record DaemonWorkspace
+  output_dir : str
+  manifest : BuildManifest
+  manifest_mtime_ns : i64
+  manifest_size : u64
+  has_manifest_stat : bool
+  last_globs : Vec str
+  last_globs_files : Vec str
+  last_excludes : Vec str
+  last_globs_file_stats : Vec DaemonGlobsFileStat
+  has_wildcard_globs : bool
+  cached_files : Vec str
+  files_by_path : Map str DaemonCachedFile
+  last_artifacts_fp : Digest32
+  last_frontend_flags : FrontendFlags
+  last_target_js : bool
+  last_module_count : u64
+  warm_ready : bool
+
+--- Full daemon server state (linear because it owns `WarmIfaceCache` holding `Shared<ModuleInterface>`s).
+pub linear record DaemonState
+  pub workspaces      : Map str DaemonWorkspace
+  pub warm_ifaces     : WarmIfaceCache
+  pub requests_served : u64
+  pub start_timer     : Timer
+  pub bound_port      : u16
+
+pub def DaemonState.new(port : u16) -> DaemonState
+  needs Clock =
+  DaemonState {
+    workspaces = Map.new(),
+    warm_ifaces = WarmIfaceCache.new(),
+    requests_served = 0,
+    start_timer = Timer.start(),
+    bound_port = port
+  }
+
+pub def DaemonState.release(move state : DaemonState) =
+  let DaemonState { warm_ifaces, .. } = move state
+  WarmIfaceCache.release(move warm_ifaces)
+
+def daemon_total_cached_modules(workspaces : Map str DaemonWorkspace) -> u64 =
+  let total : u64 = 0
+  for k in workspaces.keys_view()
+    case workspaces.get_view(k) of
+      .Some(ws) -> total += ws.files_by_path.len()
+      .None     -> ()
+  total
+
+def str_vecs_equal(a, b : Vec str) -> bool =
+  if a.len() != b.len() then return false
+  let i : u64 = 0
+  while i < a.len()
+    if a[i] != b[i] then return false
+    i += 1
+  true
+
+def any_has_glob_meta(xs : Vec str) -> bool =
+  for x in xs
+    if has_glob_meta(x) then return true
+  false
+
+def daemon_manifest_stat(output_dir : view str) -> Option (i64, u64)
+  needs Fs =
+  let mpath = if output_dir.is_empty() then MANIFEST_FILENAME.clone()
+  else join_in(host_flavor(), output_dir.to_owned(), MANIFEST_FILENAME.clone())
+  case try Fs.stat(mpath) of
+    .Ok(st) -> .Some((st.modified.ns, st.len))
+    .Err(_) -> .None
+
+def resolve_flags_against_cwd(move flags : CommonFlags, cwd : view str) -> CommonFlags =
+  if cwd.is_empty() then return flags
+  let out = move flags
+  let ng : Vec str = Vec.with_capacity(out.globs.len())
+  for g in out.globs
+    ng.push(resolve_path_against(cwd, g))
+  out.globs = move ng
+
+  let ngf : Vec str = Vec.with_capacity(out.source_globs_files.len())
+  for gf in out.source_globs_files
+    ngf.push(resolve_path_against(cwd, gf))
+  out.source_globs_files = move ngf
+
+  out.output_dir = resolve_path_against(cwd, out.output_dir)
+  if not out.bundle_out.is_empty() and out.bundle_out != "-" then
+    out.bundle_out = resolve_path_against(cwd, out.bundle_out)
+  out
+
+-- =============================================================================
+-- 2. Warm Incremental Compile Engine Inside the Daemon
+-- =============================================================================
+
+def daemon_scan_single_file(
+  file_idx : u64,
+  path : str,
+  target_js : bool,
+  frontend_flags : FrontendFlags
+) -> (Option DaemonCachedFile, Vec CompileResolvedDiag)
+  needs Fs =
+  let errs : Vec CompileResolvedDiag = Vec.new()
+  let st = case try Fs.stat(path) of
+    .Ok(s) -> s
+    .Err(err) ->
+      errs.push(CompileResolvedDiag {
+        severity = .Error,
+        code = .ErrorParsingModule,
+        message = "  Failed to stat source file '${path}': ${err.kind.message()}\n",
+        filename = .Some(path.clone()),
+        module_name = .None,
+        primary = .None,
+        all_spans = Vec.new()
+      })
+      return (.None, move errs)
+
+  let snap = case try snapshot_source_file(path) of
+    .Ok(s) -> move s
+    .Err(err) ->
+      errs.push(CompileResolvedDiag {
+        severity = .Error,
+        code = .ErrorParsingModule,
+        message = "  ${err.message()}\n",
+        filename = .Some(path.clone()),
+        module_name = .None,
+        primary = .None,
+        all_spans = Vec.new()
+      })
+      return (.None, move errs)
+
+  let src_bytes_buf = Bytes.with_capacity(snap.content.len())
+  src_bytes_buf.push_str(snap.content)
+  let source_fp = fingerprint_source(src_bytes_buf.view_of(), frontend_flags)
+
+  let foreign_path = sibling_js_path(path)
+  let foreign_present = false
+  let foreign_mtime_ns : i64 = 0i64
+  let foreign_ctime_ns : i64 = 0i64
+  let foreign_size : u64 = 0
+  let foreign_js : Option str = .None
+  let foreign_bytes : Vec u8 = Vec.new()
+
+  if target_js then
+    case foreign_path of
+      .Some(js_path) ->
+        case try Fs.stat(js_path) of
+          .Ok(jst) ->
+            if jst.kind == .File or jst.kind == .Symlink then
+              case try snapshot_source_file(js_path) of
+                .Ok(js_snap) ->
+                  foreign_present = true
+                  foreign_mtime_ns = jst.modified.ns
+                  foreign_ctime_ns = jst.changed.ns
+                  foreign_size = jst.len
+                  let fb = Bytes.with_capacity(js_snap.content.len())
+                  fb.push_str(js_snap.content)
+                  let fv = fb.view_of()
+                  let fvi : u64 = 0
+                  while fvi < fv.len
+                    foreign_bytes.push(fv[fvi])
+                    fvi += 1
+                  foreign_js = .Some(move js_snap.content)
+                .Err(jerr) ->
+                  errs.push(CompileResolvedDiag {
+                    severity = .Error,
+                    code = .ErrorParsingModule,
+                    message = "  ${jerr.message()}\n",
+                    filename = .Some(js_path.clone()),
+                    module_name = .None,
+                    primary = .None,
+                    all_spans = Vec.new()
+                  })
+                  return (.None, move errs)
+          .Err(_) -> ()
+      .None -> ()
+
+  let foreign_fp = fingerprint_foreign(ForeignInput {
+    js_target_active = target_js,
+    present = foreign_present,
+    foreign_bytes = move foreign_bytes,
+    ffi_mode = FfiMode.EsmOnly
+  })
+
+  let (hdr_opt, li_opt, herrs) = parse_header_for_file(file_idx, snap.abs_path.clone(), snap.content.clone())
+  if not herrs.is_empty() then
+    return (.None, move herrs)
+  let ghe = case move hdr_opt of
+    .Some(h) -> move h
+    .None    -> return (.None, move errs)
+  let li = case move li_opt of
+    .Some(l) -> move l
+    .None    -> LineIndex { line_starts = [0u32], byte_len = 0u32 }
+
+  (.Some(DaemonCachedFile {
+    rel_path = move snap.path,
+    abs_path = move snap.abs_path,
+    mtime_ns = st.modified.ns,
+    ctime_ns = st.changed.ns,
+    size = st.len,
+    inode = st.inode,
+    content = move snap.content,
+    source_fp,
+    foreign_path = move foreign_path,
+    foreign_present,
+    foreign_mtime_ns,
+    foreign_ctime_ns,
+    foreign_size,
+    foreign_js = move foreign_js,
+    foreign_fp,
+    header_entry = move ghe,
+    line_index = move li
+  }), move errs)
+
+--- Execute a warm incremental compile against `state`, updating in-memory workspace state
+--- and `WarmIfaceCache` (`Shared<ModuleInterface>`).
+pub def daemon_execute_compile(
+  mut state : DaemonState,
+  flags : CommonFlags
+) -> CompileRunOutput
+  needs Clock, Fs, Tasks =
+  let timer = Timer.start()
+  let stdout = Bytes.with_capacity(512)
+  let stderr = Bytes.with_capacity(512)
+
+  if flags.globs.is_empty() and flags.source_globs_files.is_empty() then
+    let msg = "bpurs compile: No input files."
+    if flags.json_errors then
+      let bag = DiagBag.new()
+      bag.push(Diagnostic.error(.Custom("NoInputFiles"), .None, "  ${msg}\n"))
+      render_json_errors_into(bag, \_ -> .None, mut stdout)
+      stdout.push_byte(10u8)
+    else
+      stderr.push_str("${msg}\n")
+    return CompileRunOutput {
+      exit_code = 1u8,
+      total_files = 0,
+      compiled_modules = 0,
+      skipped_modules = 0,
+      error_count = 1u32,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
+
+  let target_js = flags.codegen.js or flags.codegen.sourcemaps
+  let need_sidecar = flags.extract_sidecar or flags.codegen.docs or flags.codegen.corefn
+  let frontend_flags = build_frontend_flags(flags)
+  let artifact_cfg = build_artifact_config(flags)
+  let artifacts_fp = fingerprint_artifacts(artifact_cfg)
+  let cache_codegen = driver_to_cache_codegen(flags.codegen)
+  let cache_profile = driver_to_cache_profile(flags.mode)
+  let cache_abi = driver_to_cache_abi(flags.abi)
+
+  let out_key = case try Fs.resolve(flags.output_dir) of
+    .Ok(p)  -> move p
+    .Err(_) -> flags.output_dir.clone()
+
+  -- Pull existing workspace state (if any) out of the map so we can mutate it cleanly.
+  let has_ws = false
+  let ws = case state.workspaces.remove(out_key) of
+    .Some(existing) ->
+      has_ws = true
+      move existing
+    .None ->
+      DaemonWorkspace {
+        output_dir = flags.output_dir.clone(),
+        manifest = BuildManifest.empty(),
+        manifest_mtime_ns = 0i64,
+        manifest_size = 0,
+        has_manifest_stat = false,
+        last_globs = Vec.new(),
+        last_globs_files = Vec.new(),
+        last_excludes = Vec.new(),
+        last_globs_file_stats = Vec.new(),
+        has_wildcard_globs = true,
+        cached_files = Vec.new(),
+        files_by_path = Map.new(),
+        last_artifacts_fp = Digest32.zero(),
+        last_frontend_flags = frontend_flags.clone(),
+        last_target_js = target_js,
+        last_module_count = 0,
+        warm_ready = false
+      }
+
+  -- Check if manifest on disk still matches what this daemon last committed.
+  let disk_mstat = daemon_manifest_stat(flags.output_dir)
+  let manifest_matches_disk = case disk_mstat of
+    .Some((mt, sz)) ->
+      ws.has_manifest_stat and ws.manifest_mtime_ns == mt and ws.manifest_size == sz
+    .None -> false
+
+  -- Step 1: Fast file discovery (skip directory walks if globs & globs-files are unchanged & non-wildcard!).
+  let can_reuse_file_list = has_ws
+    and not ws.has_wildcard_globs
+    and str_vecs_equal(ws.last_globs, flags.globs)
+    and str_vecs_equal(ws.last_globs_files, flags.source_globs_files)
+    and str_vecs_equal(ws.last_excludes, flags.exclude_files)
+
+  if can_reuse_file_list then
+    for gfs in ws.last_globs_file_stats
+      case try Fs.stat(gfs.path) of
+        .Ok(st) ->
+          if st.modified.ns != gfs.mtime_ns or st.len != gfs.size then
+            can_reuse_file_list = false
+            break
+        .Err(_) ->
+          can_reuse_file_list = false
+          break
+
+  let files : Vec str = if can_reuse_file_list then
+    ws.cached_files.clone()
+  else
+    case try discover_source_files_sorted(flags.globs, flags.source_globs_files, flags.exclude_files) of
+      .Ok(fs) -> move fs
+      .Err(err) ->
+        state.workspaces.insert(out_key, move ws)
+        let msg = err.message()
+        if flags.json_errors then
+          let bag = DiagBag.new()
+          bag.push(Diagnostic.error(.ErrorParsingModule, .None, "  ${msg}\n"))
+          render_json_errors_into(bag, \_ -> .None, mut stdout)
+          stdout.push_byte(10u8)
+        else
+          stderr.push_str("bpurs compile: ${msg}\n")
+        return CompileRunOutput {
+          exit_code = 1u8,
+          total_files = 0,
+          compiled_modules = 0,
+          skipped_modules = 0,
+          error_count = 1u32,
+          warning_count = 0u32,
+          elapsed_ms = timer.elapsed_ms(),
+          stdout_bytes = move stdout,
+          stderr_bytes = move stderr
+        }
+
+  -- Record fresh globs-file stats for subsequent fast checks.
+  let new_gfs : Vec DaemonGlobsFileStat = Vec.with_capacity(flags.source_globs_files.len())
+  for gf in flags.source_globs_files
+    case try Fs.stat(gf) of
+      .Ok(st) -> new_gfs.push(DaemonGlobsFileStat { path = gf.clone(), mtime_ns = st.modified.ns, size = st.len })
+      .Err(_) -> ()
+
+  let has_wild = any_has_glob_meta(flags.globs)
+  let total_files = files.len()
+  let flags_unchanged = has_ws
+    and ws.warm_ready
+    and not flags.no_cache
+    and manifest_matches_disk
+    and ws.last_artifacts_fp == artifacts_fp
+    and ws.last_frontend_flags == frontend_flags
+    and ws.last_target_js == target_js
+
+  -- Step 2: Fast stat-check across all source files; re-read ONLY files whose stat changed!
+  let changed_files : u64 = 0
+  let scanned_files : Vec DaemonCachedFile = Vec.with_capacity(total_files)
+  let early_errors : Vec CompileResolvedDiag = Vec.new()
+  let new_files_map : Map str DaemonCachedFile = Map.new()
+
+  let fi : u64 = 0
+  while fi < total_files
+    let path = files[fi]
+    let reused_opt : Option DaemonCachedFile = if has_ws and ws.last_frontend_flags == frontend_flags and ws.last_target_js == target_js then
+      case ws.files_by_path.remove(path) of
+        .Some(cached) ->
+          let still_valid = case try Fs.stat(path) of
+            .Ok(st) ->
+              st.modified.ns == cached.mtime_ns
+                and st.changed.ns == cached.ctime_ns
+                and st.len == cached.size
+                and st.inode == cached.inode
+            .Err(_) -> false
+          if still_valid and target_js then
+            case cached.foreign_path of
+              .Some(fp) ->
+                case try Fs.stat(fp) of
+                  .Ok(jst) ->
+                    if not cached.foreign_present or jst.modified.ns != cached.foreign_mtime_ns or jst.changed.ns != cached.foreign_ctime_ns or jst.len != cached.foreign_size then
+                      still_valid = false
+                  .Err(_) ->
+                    if cached.foreign_present then
+                      still_valid = false
+              .None -> ()
+          if still_valid then .Some(move cached) else .None
+        .None -> .None
+    else
+      .None
+
+    case move reused_opt of
+      .Some(cached) ->
+        let updated = cached
+        updated.header_entry.source_id = SourceId(fi.to_u32())
+        new_files_map.insert(path.clone(), updated.clone())
+        scanned_files.push(move updated)
+      .None ->
+        changed_files += 1
+        let (cf_opt, cerrs) = daemon_scan_single_file(fi, path.clone(), target_js, frontend_flags)
+        for e in cerrs
+          early_errors.push(e.clone())
+        case move cf_opt of
+          .Some(cf) ->
+            new_files_map.insert(path.clone(), cf.clone())
+            scanned_files.push(move cf)
+          .None -> ()
+    fi += 1
+
+  let file_set_changed = (not has_ws) or (total_files != ws.cached_files.len()) or (not str_vecs_equal(files, ws.cached_files))
+
+  -- ULTRA-FAST DAEMON NO-OP PATH (<2 ms server time!):
+  -- Zero files changed, same flags & artifacts_fp, manifest untouched on disk!
+  if early_errors.is_empty() and flags_unchanged and changed_files == 0 and not file_set_changed and total_files > 0 then
+    let has_stock = case try has_stock_cache_db(flags.output_dir) of
+      .Ok(b)  -> b
+      .Err(_) -> false
+    if has_stock then
+      case try invalidate_stock_cache_db(flags.output_dir) of
+        .Ok(_)  -> ()
+        .Err(_) -> ()
+    ws.files_by_path = move new_files_map
+    ws.last_globs_file_stats = move new_gfs
+    let skipped = ws.last_module_count
+    state.workspaces.insert(out_key, move ws)
+    if flags.json_errors then
+      stdout.push_str("{\"warnings\":[],\"errors\":[]}\n")
+    return CompileRunOutput {
+      exit_code = 0u8,
+      total_files,
+      compiled_modules = 0,
+      skipped_modules = skipped,
+      error_count = 0u32,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
+
+  if not early_errors.is_empty() then
+    ws.files_by_path = move new_files_map
+    ws.warm_ready = false
+    state.workspaces.insert(out_key, move ws)
+    let err_cnt = early_errors.len().to_u32()
+    render_compile_diags_output(Vec.new(), early_errors, flags.json_errors, mut stdout, mut stderr)
+    return CompileRunOutput {
+      exit_code = 1u8,
+      total_files,
+      compiled_modules = 0,
+      skipped_modules = 0,
+      error_count = err_cnt,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
+
+  -- Load manifest from disk ONLY if `--no-cache` or in-memory manifest doesn't match disk.
+  let prev_manifest : BuildManifest = if flags.no_cache then
+    BuildManifest.empty()
+  else if has_ws and manifest_matches_disk then
+    ws.manifest.clone()
+  else
+    case load_manifest_or_empty(flags.output_dir) of
+      .Loaded { manifest } -> move manifest
+      .FreshMissing { manifest } -> move manifest
+      .RecoveredFromInvalid { manifest, .. } -> move manifest
+
+  let prev_by_mod : Map str u64 = Map.new()
+  let pmi : u64 = 0
+  while pmi < prev_manifest.modules.len()
+    prev_by_mod.insert(prev_manifest.modules[pmi].module_name.clone(), pmi)
+    pmi += 1
+
+  -- Build module dependency graph directly from cached + updated headers!
+  let header_entries : Vec GraphHeaderEntry = Vec.with_capacity(scanned_files.len())
+  for sc in scanned_files
+    header_entries.push(GraphHeaderEntry {
+      source_id = sc.header_entry.source_id,
+      module_name = sc.header_entry.module_name.clone(),
+      filename = sc.header_entry.filename.clone(),
+      header_span = sc.header_entry.header_span,
+      imports = sc.header_entry.imports.clone(),
+      import_spans = sc.header_entry.import_spans.clone()
+    })
+
+  let graph_diags = DiagBag.new(128u32, 128u32)
+  let graph = build_module_graph(header_entries, .CompileStrict, mut graph_diags)
+  if graph_diags.has_errors() then
+    let resolved_graph_errs : Vec CompileResolvedDiag = Vec.with_capacity(graph_diags.errors.len())
+    for d in graph_diags.errors
+      let matched = false
+      case d.span of
+        .Some(fs) ->
+          let fidx = fs.source.raw.to_u64()
+          if fidx < scanned_files.len() then
+            resolved_graph_errs.push(resolve_diag_item(d, scanned_files[fidx].content, scanned_files[fidx].line_index, scanned_files[fidx].abs_path))
+            matched = true
+        .None -> ()
+      if not matched then
+        resolved_graph_errs.push(CompileResolvedDiag {
+          severity = .Error,
+          code = d.code.clone(),
+          message = d.message.clone(),
+          filename = d.filename.clone(),
+          module_name = d.module_name.clone(),
+          primary = .None,
+          all_spans = Vec.new()
+        })
+    ws.files_by_path = move new_files_map
+    ws.warm_ready = false
+    state.workspaces.insert(out_key, move ws)
+    let err_cnt = resolved_graph_errs.len().to_u32()
+    render_compile_diags_output(Vec.new(), resolved_graph_errs, flags.json_errors, mut stdout, mut stderr)
+    return CompileRunOutput {
+      exit_code = 1u8,
+      total_files,
+      compiled_modules = 0,
+      skipped_modules = 0,
+      error_count = err_cnt,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
+
+  let n = graph.nodes.len()
+  let topo_rank : Vec u32 = Vec.with_capacity(n)
+  let tri : u64 = 0
+  while tri < n
+    topo_rank.push(0u32)
+    tri += 1
+  let pos : u64 = 0
+  while pos < graph.topo_order.len()
+    topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
+    pos += 1
+
+  let removed_modules : Vec str = Vec.new()
+  for pe in prev_manifest.modules
+    case graph.find_node(pe.module_name) of
+      .Some(_) -> ()
+      .None    -> removed_modules.push(pe.module_name.clone())
+
+  let direct_deps_all : Vec (Vec u64) = Vec.with_capacity(n)
+  let direct_names_all : Vec (Vec str) = Vec.with_capacity(n)
+  let prev_entries : Vec (Option ManifestModuleEntry) = Vec.with_capacity(n)
+  let disk_statuses : Vec DiskVerifyResult = Vec.with_capacity(n)
+  let force_rechecks : Vec bool = Vec.with_capacity(n)
+  let all_noop = not flags.no_cache
+  let trust_daemon_disk = has_ws and ws.warm_ready and manifest_matches_disk
+
+  let ni : u64 = 0
+  while ni < n
+    let gnode = graph.nodes[ni]
+    let sc = scanned_files[gnode.source_id.raw.to_u64()]
+    let ddeps : Vec u64 = Vec.with_capacity(gnode.dep_indices.len())
+    let dnames : Vec str = Vec.with_capacity(gnode.dep_indices.len())
+    for di in gnode.dep_indices
+      let du = di.to_u64()
+      ddeps.push(du)
+      dnames.push(graph.nodes[du].module_name.clone())
+    ddeps.sort_by \(a, b : u64) : Ordering -> topo_rank[a].cmp(topo_rank[b])
+    dnames.sort()
+
+    let pe_opt : Option ManifestModuleEntry = if flags.no_cache then .None
+    else
+      case prev_by_mod.lookup(gnode.module_name) of
+        .Some(mi) ->
+          let e = prev_manifest.modules[mi]
+          if e.source_path == sc.abs_path then .Some(e.clone()) else .None
+        .None -> .None
+
+    let force_rc = flags.no_cache
+    if not force_rc then
+      case pe_opt of
+        .Some(pe) ->
+          for dep_n in pe.direct_deps
+            if graph.find_node(dep_n) is .None then
+              force_rc = true
+              break
+        .None -> ()
+
+    -- When daemon already verified/wrote this manifest, skip re-hashing unchanged artifacts on disk!
+    let dstat : DiskVerifyResult = if force_rc or trust_daemon_disk then
+      .Valid
+    else
+      case pe_opt of
+        .Some(pe) ->
+          if pe.fingerprints.source == sc.source_fp then
+            verify_module_artifacts_on_disk(flags.output_dir, pe, cache_codegen, sc.foreign_present)
+          else
+            .Valid
+        .None -> .Valid
+
+    if all_noop then
+      if force_rc then
+        all_noop = false
+      else
+        let dec = evaluate_module_invalidation(EvalInput {
+          cached_entry = pe_opt.clone(),
+          current_source_fp = sc.source_fp,
+          current_foreign_fp = sc.foreign_fp,
+          current_artifacts_fp = artifacts_fp,
+          current_profile = cache_profile,
+          current_abi_mode = cache_abi,
+          current_fast_and_loose = flags.fast_and_loose,
+          requested_targets = cache_codegen,
+          current_has_foreign = sc.foreign_present,
+          dep_changes = DepFingerprintChange { semantic_changed = false, runtime_abi_changed = false },
+          recorded_opt_reads = Vec.new(),
+          current_opt_facts = Vec.new(),
+          disk_status = dstat.clone()
+        })
+        if dec.level != .Skip then
+          all_noop = false
+
+    direct_deps_all.push(move ddeps)
+    direct_names_all.push(move dnames)
+    prev_entries.push(move pe_opt)
+    disk_statuses.push(move dstat)
+    force_rechecks.push(force_rc)
+    ni += 1
+
+  if all_noop and n > 0 then
+    let has_stock = case try has_stock_cache_db(flags.output_dir) of
+      .Ok(b)  -> b
+      .Err(_) -> false
+    if has_stock then
+      case try invalidate_stock_cache_db(flags.output_dir) of
+        .Ok(_)  -> ()
+        .Err(_) -> ()
+    let _ = ensure_esm_package_json(flags.output_dir)
+    let updated_manifest = prev_manifest.clone()
+    if not removed_modules.is_empty() then
+      case try commit_partial_manifest(flags.output_dir, prev_manifest, Vec.new(), removed_modules) of
+        .Ok(m)  -> updated_manifest = move m
+        .Err(_) -> ()
+    let new_mstat = daemon_manifest_stat(flags.output_dir)
+    let (mt, sz, has_ms) = case new_mstat of
+      .Some((m, s)) -> (m, s, true)
+      .None         -> (0i64, 0u64, false)
+    ws.manifest = move updated_manifest
+    ws.manifest_mtime_ns = mt
+    ws.manifest_size = sz
+    ws.has_manifest_stat = has_ms
+    ws.last_globs = flags.globs.clone()
+    ws.last_globs_files = flags.source_globs_files.clone()
+    ws.last_excludes = flags.exclude_files.clone()
+    ws.last_globs_file_stats = move new_gfs
+    ws.has_wildcard_globs = has_wild
+    ws.cached_files = move files
+    ws.files_by_path = move new_files_map
+    ws.last_artifacts_fp = artifacts_fp
+    ws.last_frontend_flags = frontend_flags
+    ws.last_target_js = target_js
+    ws.last_module_count = n
+    ws.warm_ready = true
+    state.workspaces.insert(out_key, move ws)
+    if flags.json_errors then
+      stdout.push_str("{\"warnings\":[],\"errors\":[]}\n")
+    return CompileRunOutput {
+      exit_code = 0u8,
+      total_files,
+      compiled_modules = 0,
+      skipped_modules = n,
+      error_count = 0u32,
+      warning_count = 0u32,
+      elapsed_ms = timer.elapsed_ms(),
+      stdout_bytes = move stdout,
+      stderr_bytes = move stderr
+    }
+
+  -- Prepare output dir & package.json
+  case try prepare_output_dir(flags.output_dir) of
+    .Ok(_)  -> ()
+    .Err(_) -> ()
+  let _ = ensure_esm_package_json(flags.output_dir)
+
+  let trans_deps_all = compute_canonical_transitive_deps(n, direct_deps_all, topo_rank)
+  let compile_nodes : Vec CompileModuleNode = Vec.with_capacity(n)
+  let ci : u64 = 0
+  while ci < n
+    let gnode = graph.nodes[ci]
+    let sc = scanned_files[gnode.source_id.raw.to_u64()]
+    compile_nodes.push(CompileModuleNode {
+      mod_idx = ci,
+      module_name = gnode.module_name.clone(),
+      rel_path = sc.rel_path.clone(),
+      abs_path = sc.abs_path.clone(),
+      src_text = sc.content.clone(),
+      line_index = sc.line_index.clone(),
+      foreign_js = sc.foreign_js.clone(),
+      direct_deps = direct_deps_all[ci].clone(),
+      direct_names = direct_names_all[ci].clone(),
+      trans_deps = trans_deps_all[ci].clone(),
+      topo_rank = topo_rank[ci],
+      source_fp = sc.source_fp,
+      foreign_fp = sc.foreign_fp,
+      has_foreign = sc.foreign_present,
+      prev_entry = prev_entries[ci].clone(),
+      disk_status = disk_statuses[ci].clone(),
+      force_recheck = force_rechecks[ci]
+    })
+    ci += 1
+
+  let sched_cfg = CompileSchedConfig {
+    output_dir = flags.output_dir.clone(),
+    codegen = flags.codegen,
+    cache_codegen,
+    profile = cache_profile,
+    abi_mode = cache_abi,
+    fast_and_loose = flags.fast_and_loose,
+    tier2 = flags.tier2,
+    verify_ir = flags.verify_ir,
+    artifacts_fp,
+    no_prefix = flags.no_prefix,
+    comments = flags.comments,
+    need_sidecar,
+    workers = flags.jobs,
+    max_active_bytes = 268435456u64
+  }
+
+  -- Run parallel DAG scheduler backed by our warm in-memory `Shared<ModuleInterface>` store!
+  let dag_out = run_compile_dag_scheduler_with_warm(compile_nodes, sched_cfg, mut state.warm_ifaces, true)
+
+  -- Commit updated manifest atomically and cache it in RAM!
+  let updated_manifest = prev_manifest.clone()
+  if not dag_out.succeeded_entries.is_empty() or not removed_modules.is_empty() then
+    case try commit_partial_manifest(
+      flags.output_dir,
+      prev_manifest,
+      dag_out.succeeded_entries,
+      removed_modules
+    ) of
+      .Ok(m)  -> updated_manifest = move m
+      .Err(_) -> ()
+
+  let new_mstat = daemon_manifest_stat(flags.output_dir)
+  let (mt, sz, has_ms) = case new_mstat of
+    .Some((m, s)) -> (m, s, true)
+    .None         -> (0i64, 0u64, false)
+
+  ws.manifest = move updated_manifest
+  ws.manifest_mtime_ns = mt
+  ws.manifest_size = sz
+  ws.has_manifest_stat = has_ms
+  ws.last_globs = flags.globs.clone()
+  ws.last_globs_files = flags.source_globs_files.clone()
+  ws.last_excludes = flags.exclude_files.clone()
+  ws.last_globs_file_stats = move new_gfs
+  ws.has_wildcard_globs = has_wild
+  ws.cached_files = move files
+  ws.files_by_path = move new_files_map
+  ws.last_artifacts_fp = artifacts_fp
+  ws.last_frontend_flags = frontend_flags
+  ws.last_target_js = target_js
+  ws.last_module_count = n
+  ws.warm_ready = not dag_out.has_errors
+  state.workspaces.insert(out_key, move ws)
+
+  let compiled_total = dag_out.compiled_order.len()
+  let pi : u64 = 0
+  while pi < compiled_total
+    let mid = dag_out.compiled_order[pi]
+    stderr.push_str("[${pi + 1} of ${compiled_total}] Compiling ${graph.nodes[mid].module_name}\n")
+    pi += 1
+
+  let err_count = dag_out.errors.len().to_u32()
+  let warn_count = dag_out.warnings.len().to_u32()
+  let exit_code : u8 = if dag_out.has_errors then 1u8 else 0u8
+  render_compile_diags_output(dag_out.warnings, dag_out.errors, flags.json_errors, mut stdout, mut stderr)
+
+  CompileRunOutput {
+    exit_code,
+    total_files,
+    compiled_modules = dag_out.succeeded_entries.len(),
+    skipped_modules = dag_out.skipped_count,
+    error_count = err_count,
+    warning_count = warn_count,
+    elapsed_ms = timer.elapsed_ms(),
+    stdout_bytes = move stdout,
+    stderr_bytes = move stderr
+  }
+
+-- =============================================================================
+-- 3. Line-Delimited JSON Request / Response Protocol
+-- =============================================================================
+
+def daemon_json_field_str(v : Value, key : view str) -> str =
+  case v.get_view(key.to_owned()) of
+    .Some(sub) ->
+      case sub.as_str() of
+        .Some(s) -> move s
+        .None    -> ""
+    .None -> ""
+
+def daemon_encode_status_json(state : DaemonState) -> Bytes
+  needs Clock, Process =
+  let out = Bytes.with_capacity(256)
+  out.push_str("{\"ok\":true,\"status\":\"running\",\"pid\":")
+  out.push_u64(Process.pid().to_u64())
+  out.push_str(",\"port\":")
+  out.push_u64(state.bound_port.to_u64())
+  out.push_str(",\"uptime_ms\":")
+  out.push_u64(state.start_timer.elapsed_ms())
+  out.push_str(",\"requests_served\":")
+  out.push_u64(state.requests_served)
+  out.push_str(",\"cached_workspaces\":")
+  out.push_u64(state.workspaces.len())
+  out.push_str(",\"cached_modules\":")
+  out.push_u64(daemon_total_cached_modules(state.workspaces))
+  out.push_str(",\"cached_ifaces\":")
+  out.push_u64(state.warm_ifaces.count())
+  out.push_str("}\n")
+  out
+
+--- Handle a single JSON request line against `state`, returning `(should_stop, response_bytes)`.
+pub def handle_daemon_request_line(mut state : DaemonState, req_line : view str) -> (bool, Bytes)
+  needs Clock, Fs, Process, Tasks =
+  let trimmed = req_line.trim()
+  if trimmed.is_empty() then
+    let out = Bytes.with_capacity(64)
+    out.push_str("{\"ok\":false,\"error\":\"empty request\"}\n")
+    return (false, move out)
+
+  let root = case try Value.parse(trimmed) of
+    .Ok(v) -> move v
+    .Err(_) ->
+      let out = Bytes.with_capacity(64)
+      out.push_str("{\"ok\":false,\"error\":\"invalid JSON request\"}\n")
+      return (false, move out)
+
+  let cmd = daemon_json_field_str(root, "cmd")
+  state.requests_served += 1
+
+  case cmd of
+    "status" ->
+      (false, daemon_encode_status_json(state))
+    "stop" ->
+      let out = Bytes.with_capacity(128)
+      out.push_str("{\"ok\":true,\"status\":\"stopping\",\"requests_served\":")
+      out.push_u64(state.requests_served)
+      out.push_str("}\n")
+      (true, move out)
+    "compile" ->
+      let cwd = daemon_json_field_str(root, "cwd")
+      let cargs : Vec str = Vec.new()
+      case root.get_view("args") of
+        .Some(arr) ->
+          let ai : u64 = 0
+          while ai < arr.len()
+            case arr.at_view(ai) of
+              .Some(av) ->
+                case av.as_str() of
+                  .Some(s) -> cargs.push(move s)
+                  .None    -> ()
+              .None -> ()
+            ai += 1
+        .None -> ()
+      let cleaned = strip_rts_args(cargs)
+      let parsed_flags = case try parse_common_flags(cleaned.view_of()) of
+        .Ok(f) -> move f
+        .Err(err) ->
+          let out = Bytes.with_capacity(128)
+          out.push_str("{\"ok\":false,\"exit_code\":1,\"error\":")
+          p7_push_json_str(err.message, mut out)
+          out.push_str("}\n")
+          return (false, move out)
+      let resolved_flags = resolve_flags_against_cwd(move parsed_flags, cwd)
+      let res = daemon_execute_compile(mut state, resolved_flags)
+      let out_s = res.stdout_bytes.into_str_lossy()
+      let err_s = res.stderr_bytes.into_str_lossy()
+
+      let resp = Bytes.with_capacity(256 + out_s.len() + err_s.len())
+      resp.push_str("{\"ok\":")
+      resp.push_str(if res.exit_code == 0u8 then "true" else "false")
+      resp.push_str(",\"exit_code\":")
+      resp.push_u64(res.exit_code.to_u64())
+      resp.push_str(",\"compiled\":")
+      resp.push_u64(res.compiled_modules)
+      resp.push_str(",\"skipped\":")
+      resp.push_u64(res.skipped_modules)
+      resp.push_str(",\"errors\":")
+      resp.push_u64(res.error_count.to_u64())
+      resp.push_str(",\"warnings\":")
+      resp.push_u64(res.warning_count.to_u64())
+      resp.push_str(",\"server_ms\":")
+      resp.push_u64(res.elapsed_ms)
+      resp.push_str(",\"stdout\":")
+      p7_push_json_str(out_s, mut resp)
+      resp.push_str(",\"stderr\":")
+      p7_push_json_str(err_s, mut resp)
+      resp.push_str("}\n")
+      (false, move resp)
+    _ ->
+      let out = Bytes.with_capacity(128)
+      out.push_str("{\"ok\":false,\"error\":")
+      p7_push_json_str("unknown daemon command '${cmd}'", mut out)
+      out.push_str("}\n")
+      (false, move out)
+
+-- =============================================================================
+-- 4. TCP Server & Client Entry Points
+-- =============================================================================
+
+def daemon_addr_from_conn(conn : DaemonConnFlags, port : u16) -> SocketAddr =
+  if conn.addr.is_empty() or conn.addr == "127.0.0.1" or conn.addr == "localhost" then
+    SocketAddr.localhost(port)
+  else
+    case try Ipv4Addr.parse(conn.addr) of
+      .Ok(ip) -> SocketAddr.v4(ip, port)
+      .Err(_) -> SocketAddr.localhost(port)
+
+def run_daemon_start(conn : DaemonConnFlags) -> u8
+  needs Clock, Fs, Net, Process, Stdio, Tasks
+  fails IoError =
+  if conn.show_help then
+    Stdio.write_out(DAEMON_USAGE)?
+    return 0u8
+
+  Process.ignore_sigpipe()
+  let listen_port : u16 = if conn.has_port then conn.port
+  else if not conn.port_file.is_empty() then 0u16
+  else 4242u16
+  let bind_addr = daemon_addr_from_conn(conn, listen_port)
+  let listener = Net.listen(bind_addr, ListenOptions { reuse_addr = true, reuse_port = false, backlog = 128i32 })?
+  let actual_port = case try Net.local_port(listener) of
+    .Ok(p)  -> p
+    .Err(_) -> listen_port
+
+  if not conn.port_file.is_empty() then
+    let pb = Bytes.with_capacity(16)
+    pb.push_u64(actual_port.to_u64())
+    pb.push_byte(10u8)
+    case try Fs.write_atomic(conn.port_file, pb.view_of()) of
+      .Ok(()) -> ()
+      .Err(_) -> ()
+
+  case try Stdio.write_out("bpurs daemon listening on 127.0.0.1:${actual_port}\n") of
+    .Ok(()) -> ()
+    .Err(_) -> ()
+
+  let state = DaemonState.new(actual_port)
+  let stopping = false
+  while not stopping
+    let client_res = try Net.accept(listener)
+    case move client_res of
+      .Err(_) -> break
+      .Ok(client_fd) ->
+        let line_res = try net_read_line(client_fd)
+        case move line_res of
+          .Ok(req_line) ->
+            let (stop_now, resp) = handle_daemon_request_line(mut state, req_line)
+            case try net_write_line(client_fd, resp.view_of()) of
+              .Ok(()) -> ()
+              .Err(_) -> ()
+            if stop_now then stopping = true
+          .Err(_) -> ()
+        Net.close_quiet(move client_fd)
+    -- Periodically compact superseded `Shared<ModuleInterface>` slots if needed
+    let DaemonState { workspaces, warm_ifaces, requests_served, start_timer, bound_port } = move state
+    let compacted = WarmIfaceCache.compact_if_needed(move warm_ifaces)
+    state = DaemonState {
+      workspaces = move workspaces,
+      warm_ifaces = move compacted,
+      requests_served,
+      start_timer,
+      bound_port
+    }
+
+  Net.close_quiet(move listener)
+  if not conn.port_file.is_empty() then
+    case try Fs.remove(conn.port_file) of
+      .Ok(()) -> ()
+      .Err(_) -> ()
+  DaemonState.release(move state)
+  0u8
+
+def daemon_roundtrip(conn : DaemonConnFlags, req_bytes : [u8]) -> (bool, str)
+  needs Fs, Net =
+  let port = case try resolve_port_with_file(conn.port, conn.has_port, conn.port_file) of
+    .Ok(p)    -> p
+    .Err(err) -> return (false, err.message)
+  let addr = daemon_addr_from_conn(conn, port)
+  let fd = case try Net.connect(addr, .None) of
+    .Ok(f)    -> move f
+    .Err(err) -> return (false, "Failed to connect to bpurs daemon on 127.0.0.1:${port}: ${err.kind.message()}")
+  let send_res = try net_write_line(fd, req_bytes)
+  case send_res of
+    .Err(err) ->
+      Net.close_quiet(move fd)
+      return (false, "Failed to send request to bpurs daemon: ${err.kind.message()}")
+    .Ok(()) -> ()
+  case try Net.shutdown_write(fd) of
+    .Ok(()) -> ()
+    .Err(_) -> ()
+  let resp_res = try net_read_line(fd)
+  Net.close_quiet(move fd)
+  case move resp_res of
+    .Ok(line) -> (true, move line)
+    .Err(err) -> (false, "Failed to read response from bpurs daemon: ${err.kind.message()}")
+
+def run_daemon_status(conn : DaemonConnFlags) -> u8
+  needs Fs, Net, Stdio
+  fails IoError =
+  if conn.show_help then
+    Stdio.write_out(DAEMON_USAGE)?
+    return 0u8
+  let req = Bytes.with_capacity(32)
+  req.push_str("{\"cmd\":\"status\"}\n")
+  let (ok, resp) = daemon_roundtrip(conn, req.view_of())
+  if not ok then
+    Stdio.eprintln("bpurs daemon status: ${resp}")
+    return 1u8
+  Stdio.write_out("${resp}\n")?
+  0u8
+
+def run_daemon_stop(conn : DaemonConnFlags) -> u8
+  needs Fs, Net, Stdio
+  fails IoError =
+  if conn.show_help then
+    Stdio.write_out(DAEMON_USAGE)?
+    return 0u8
+  let req = Bytes.with_capacity(32)
+  req.push_str("{\"cmd\":\"stop\"}\n")
+  let (ok, resp) = daemon_roundtrip(conn, req.view_of())
+  if not ok then
+    Stdio.eprintln("bpurs daemon stop: ${resp}")
+    return 1u8
+  Stdio.write_out("${resp}\n")?
+  0u8
+
+def run_daemon_compile(conn : DaemonConnFlags, explicit_cwd : str, compile_args : Vec str) -> u8
+  needs Fs, Net, Stdio
+  fails IoError =
+  let cwd : str = if not explicit_cwd.is_empty() then
+    explicit_cwd
+  else
+    case try Fs.resolve(".") of
+      .Ok(p)  -> move p
+      .Err(_) -> ""
+
+  let req = Bytes.with_capacity(256 + compile_args.len() * 32)
+  req.push_str("{\"cmd\":\"compile\",\"cwd\":")
+  p7_push_json_str(cwd, mut req)
+  req.push_str(",\"args\":[")
+  let i : u64 = 0
+  while i < compile_args.len()
+    if i > 0 then req.push_byte(44u8)
+    p7_push_json_str(compile_args[i], mut req)
+    i += 1
+  req.push_str("]}\n")
+
+  let (ok, resp_line) = daemon_roundtrip(conn, req.view_of())
+  if not ok then
+    Stdio.eprintln("bpurs daemon compile: ${resp_line}")
+    return 1u8
+
+  let parsed = case try Value.parse(resp_line) of
+    .Ok(v) -> move v
+    .Err(_) ->
+      Stdio.eprintln("bpurs daemon compile: invalid JSON response from daemon")
+      return 1u8
+
+  let out_s = daemon_json_field_str(parsed, "stdout")
+  let err_s = daemon_json_field_str(parsed, "stderr")
+  let top_err = daemon_json_field_str(parsed, "error")
+  if not out_s.is_empty() then
+    let ob = Bytes.with_capacity(out_s.len())
+    ob.push_str(out_s)
+    Stdio.write_out(ob.view_of())?
+  if not err_s.is_empty() then
+    let eb = Bytes.with_capacity(err_s.len())
+    eb.push_str(err_s)
+    Stdio.write_err_bytes(eb.view_of())?
+  if not top_err.is_empty() then
+    Stdio.eprintln("bpurs daemon compile: ${top_err}")
+
+  let exit_code : u8 = case parsed.get_view("exit_code") of
+    .Some(ev) ->
+      case ev.as_u64() of
+        .Some(c) -> c.to_u8()
+        .None    -> 1u8
+    .None -> 1u8
+  exit_code
+
+--- Dispatch `bpurs daemon <start|compile|status|stop>`.
+pub def run_daemon_cmd(move cmd : DaemonCliCommand) -> u8
+  needs Clock, Fs, Net, Process, Stdio, Tasks
+  fails IoError =
+  case move cmd of
+    .DaemonHelp ->
+      Stdio.write_out(DAEMON_USAGE)?
+      0u8
+    .DaemonStart(conn) ->
+      run_daemon_start(conn)?
+    .DaemonStatus(conn) ->
+      run_daemon_status(conn)?
+    .DaemonStop(conn) ->
+      run_daemon_stop(conn)?
+    .DaemonCompile { conn, cwd, compile_args } ->
+      run_daemon_compile(conn, cwd, compile_args)?

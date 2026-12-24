@@ -153,6 +153,93 @@ pub record CompileDagOutput
   pub warnings : Vec CompileResolvedDiag
   pub has_errors : bool
 
+--- Persistent warm in-memory interface cache (`Shared<ModuleInterface>` + `ModuleExports` +
+--- `OptFactsSection`) kept alive across `bpurs daemon` builds for zero-`.psmi`-decode warm edits!
+pub linear record WarmIfaceCache
+  pub ifaces    : Vec (Shared ModuleInterface)
+  pub mod_slot  : Map str u64
+  pub mod_sem   : Map str Digest32
+  pub exports   : Map str ModuleExports
+  pub opt_facts : Map str OptFactsSection
+
+pub def WarmIfaceCache.new() -> WarmIfaceCache =
+  WarmIfaceCache {
+    ifaces = Vec.new_linear @(Shared ModuleInterface)(),
+    mod_slot = Map.new(),
+    mod_sem = Map.new(),
+    exports = Map.new(),
+    opt_facts = Map.new()
+  }
+
+pub def WarmIfaceCache.release(move cache : WarmIfaceCache) =
+  let WarmIfaceCache { ifaces, .. } = move cache
+  release_module_ifaces(move ifaces)
+
+pub def WarmIfaceCache.count(cache : WarmIfaceCache) -> u64 =
+  cache.mod_slot.len()
+
+def warm_cache_key(output_dir, mod_name : view str) -> str =
+  "${output_dir}\n${mod_name}"
+
+pub def WarmIfaceCache.put(
+  mut cache : WarmIfaceCache,
+  output_dir : view str,
+  mod_name : view str,
+  sem_fp : Digest32,
+  move iface : Shared ModuleInterface,
+  move exp : ModuleExports
+) =
+  let key = warm_cache_key(output_dir, mod_name)
+  -- If semantic fingerprint is unchanged and already cached, keep existing slot (zero growth!).
+  let unchanged = case cache.mod_sem.lookup(key) of
+    .Some(old_fp) -> old_fp == sem_fp and cache.mod_slot.contains(key)
+    .None         -> false
+  if unchanged then
+    Shared.release(move iface)
+    cache.exports.insert(key, move exp)
+    return ()
+  let slot = Vec.len_linear(cache.ifaces)
+  Vec.push_linear(mut cache.ifaces, move iface)
+  cache.mod_slot.insert(key.clone(), slot)
+  cache.mod_sem.insert(key.clone(), sem_fp)
+  cache.exports.insert(move key, move exp)
+
+pub def WarmIfaceCache.put_opt_facts(
+  mut cache : WarmIfaceCache,
+  output_dir : view str,
+  mod_name : view str,
+  move sec : OptFactsSection
+) =
+  let key = warm_cache_key(output_dir, mod_name)
+  cache.opt_facts.insert(move key, move sec)
+
+--- Compact stale `Shared<ModuleInterface>` slots when superseded entries accumulate.
+pub def WarmIfaceCache.compact_if_needed(move cache : WarmIfaceCache) -> WarmIfaceCache =
+  let total = Vec.len_linear(cache.ifaces)
+  let live = cache.mod_slot.len()
+  if total <= live * 2 + 64 then
+    return cache
+  let WarmIfaceCache { ifaces, mod_slot, mod_sem, exports, opt_facts } = move cache
+  let new_ifaces : Vec (Shared ModuleInterface) = Vec.new_linear @(Shared ModuleInterface)()
+  let new_slot : Map str u64 = Map.new()
+  let view_old = Vec.view_linear(ifaces)
+  for k in mod_slot.keys_view()
+    case mod_slot.lookup(k) of
+      .Some(old_idx) ->
+        if old_idx < view_old.len then
+          let ns = Vec.len_linear(new_ifaces)
+          Vec.push_linear(mut new_ifaces, Shared.share(view_old[old_idx]))
+          new_slot.insert(k.clone(), ns)
+      .None -> ()
+  release_module_ifaces(move ifaces)
+  WarmIfaceCache {
+    ifaces = move new_ifaces,
+    mod_slot = move new_slot,
+    mod_sem = move mod_sem,
+    exports = move exports,
+    opt_facts = move opt_facts
+  }
+
 -- =============================================================================
 -- Worker Payloads & Linear Channel Messages
 -- =============================================================================
@@ -884,15 +971,26 @@ def gather_direct_dep_opt_facts(
   direct_deps : Vec u64,
   nodes : Vec CompileModuleNode,
   output_dir : str,
-  mut mod_opt_facts : Vec (Option OptFactsSection)
+  mut mod_opt_facts : Vec (Option OptFactsSection),
+  warm_opt_facts : Map str OptFactsSection,
+  use_warm : bool
 ) -> Vec (str, OptFactsSection)
   needs Fs =
   let out : Vec (str, OptFactsSection) = Vec.with_capacity(direct_deps.len())
   for dep in direct_deps
     if mod_opt_facts[dep] is .None then
-      case load_cached_opt_facts(output_dir, nodes[dep].module_name) of
-        .Some(sec) -> mod_opt_facts[dep] = .Some(move sec)
-        .None      -> ()
+      let hit_warm = false
+      if use_warm then
+        let wk = warm_cache_key(output_dir, nodes[dep].module_name)
+        case warm_opt_facts.lookup(wk) of
+          .Some(sec) ->
+            mod_opt_facts[dep] = .Some(move sec)
+            hit_warm = true
+          .None -> ()
+      if not hit_warm then
+        case load_cached_opt_facts(output_dir, nodes[dep].module_name) of
+          .Some(sec) -> mod_opt_facts[dep] = .Some(move sec)
+          .None      -> ()
     case mod_opt_facts[dep] of
       .Some(sec) -> out.push((nodes[dep].module_name.clone(), sec.clone()))
       .None      -> ()
@@ -902,6 +1000,20 @@ def gather_direct_dep_opt_facts(
 pub def run_compile_dag_scheduler(
   nodes : Vec CompileModuleNode,
   config : CompileSchedConfig
+) -> CompileDagOutput
+  needs Fs, Tasks =
+  let empty_warm = WarmIfaceCache.new()
+  let out = run_compile_dag_scheduler_with_warm(nodes, config, mut empty_warm, false)
+  WarmIfaceCache.release(move empty_warm)
+  out
+
+--- Execute the incremental parallel two-stage compilation DAG backed by an optional persistent
+--- warm `WarmIfaceCache` (`Shared<ModuleInterface>`s kept resident across daemon requests).
+pub def run_compile_dag_scheduler_with_warm(
+  nodes : Vec CompileModuleNode,
+  config : CompileSchedConfig,
+  mut warm : WarmIfaceCache,
+  use_warm : bool
 ) -> CompileDagOutput
   needs Fs, Tasks =
   let cfg = config
@@ -1067,7 +1179,7 @@ pub def run_compile_dag_scheduler(
                 b_reserved[m] = 0
                 waiting_b[m] = false
                 let dep_opt_facts : Vec (str, OptFactsSection) = if cfg.profile == .Release then
-                  gather_direct_dep_opt_facts(nodes[m].direct_deps, nodes, cfg.output_dir, mut mod_opt_facts)
+                  gather_direct_dep_opt_facts(nodes[m].direct_deps, nodes, cfg.output_dir, mut mod_opt_facts, warm.opt_facts, use_warm)
                 else
                   Vec.new()
                 let bjob = CompileStageBJob {
@@ -1114,28 +1226,58 @@ pub def run_compile_dag_scheduler(
             or (ready_b.is_empty() and active_stage_b == 0 and in_flight == 0)
           if can_admit_a then
             -- Lazily load `.psmi` Semantic sections ONLY for skipped transitive deps of `m`!
+            -- Check persistent `WarmIfaceCache` first (zero disk I/O / zero `.psmi` decode!).
             let load_ok = for dep in nodes[m].trans_deps
               if is_skipped[dep] and iface_slot[dep] == COMPILE_NO_SLOT then
-                case load_cached_stage_a_iface(cfg.output_dir, nodes[dep].module_name) of
-                  .Some(loaded) ->
-                    let LoadedCachedStageA { exports, iface, .. } = move loaded
-                    let slot = Vec.len_linear(sem_ifaces)
-                    Vec.push_linear(mut sem_ifaces, move iface)
-                    iface_slot[dep] = slot
-                    mod_exports[dep] = .Some(move exports)
-                  .None ->
-                    -- Corrupt `.psmi` missed by manifest (e.g. concurrent external modification):
-                    -- report clean cache error so build fails safely instead of panicking.
-                    mod_errors[dep].push(CompileResolvedDiag {
-                      severity = .Error,
-                      code = .Custom("CacheCorrupt"),
-                      message = "  Failed to decode cached .psmi interface for module ${nodes[dep].module_name}.\n",
-                      filename = .Some(nodes[dep].abs_path.clone()),
-                      module_name = .Some(nodes[dep].module_name.clone()),
-                      primary = .None,
-                      all_spans = Vec.new()
-                    })
-                    break false
+                let hit_warm = false
+                if use_warm then
+                  let wkey = warm_cache_key(cfg.output_dir, nodes[dep].module_name)
+                  let expected_sem = case final_fps[dep] of
+                    .Some(fp) -> fp.semantic
+                    .None     -> Digest32.zero()
+                  let sem_matches = case warm.mod_sem.lookup(wkey) of
+                    .Some(wfp) -> wfp == expected_sem
+                    .None      -> false
+                  if sem_matches then
+                    case warm.mod_slot.lookup(wkey) of
+                      .Some(wslot) ->
+                        case warm.exports.get_view(wkey) of
+                          .Some(wexp) ->
+                            let wview = Vec.view_linear(warm.ifaces)
+                            if wslot < wview.len then
+                              let slot = Vec.len_linear(sem_ifaces)
+                              Vec.push_linear(mut sem_ifaces, Shared.share(wview[wslot]))
+                              iface_slot[dep] = slot
+                              mod_exports[dep] = .Some(wexp.clone_val())
+                              hit_warm = true
+                          .None -> ()
+                      .None -> ()
+                if not hit_warm then
+                  case load_cached_stage_a_iface(cfg.output_dir, nodes[dep].module_name) of
+                    .Some(loaded) ->
+                      let LoadedCachedStageA { exports, iface, .. } = move loaded
+                      if use_warm then
+                        let exp_sem = case final_fps[dep] of
+                          .Some(fp) -> fp.semantic
+                          .None     -> Digest32.zero()
+                        warm.put(cfg.output_dir, nodes[dep].module_name, exp_sem, Shared.share(iface), exports.clone_val())
+                      let slot = Vec.len_linear(sem_ifaces)
+                      Vec.push_linear(mut sem_ifaces, move iface)
+                      iface_slot[dep] = slot
+                      mod_exports[dep] = .Some(move exports)
+                    .None ->
+                      -- Corrupt `.psmi` missed by manifest (e.g. concurrent external modification):
+                      -- report clean cache error so build fails safely instead of panicking.
+                      mod_errors[dep].push(CompileResolvedDiag {
+                        severity = .Error,
+                        code = .Custom("CacheCorrupt"),
+                        message = "  Failed to decode cached .psmi interface for module ${nodes[dep].module_name}.\n",
+                        filename = .Some(nodes[dep].abs_path.clone()),
+                        module_name = .Some(nodes[dep].module_name.clone()),
+                        primary = .None,
+                        all_spans = Vec.new()
+                      })
+                      break false
             else true
 
             if not load_ok then
@@ -1217,6 +1359,8 @@ pub def run_compile_dag_scheduler(
             .StageAOk { iface, exports, fingerprints, artifacts, stage_b, warnings } ->
               for w in warnings
                 mod_warnings[m].push(w.clone())
+              if use_warm then
+                warm.put(cfg.output_dir, nodes[m].module_name, fingerprints.semantic, Shared.share(iface), exports.clone_val())
               let slot = Vec.len_linear(sem_ifaces)
               Vec.push_linear(mut sem_ifaces, move iface)
               iface_slot[m] = slot
@@ -1293,7 +1437,7 @@ pub def run_compile_dag_scheduler(
                     case move rec_reads of
                       .None -> lvl = .ReoptStageB
                       .Some(reads) ->
-                        let dep_facts = gather_direct_dep_opt_facts(nodes[dm].direct_deps, nodes, cfg.output_dir, mut mod_opt_facts)
+                        let dep_facts = gather_direct_dep_opt_facts(nodes[dm].direct_deps, nodes, cfg.output_dir, mut mod_opt_facts, warm.opt_facts, use_warm)
                         let cur_facts = collect_current_opt_facts(dep_facts)
                         lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm], move reads, move cur_facts)
                 if lvl == .Skip then
@@ -1327,8 +1471,11 @@ pub def run_compile_dag_scheduler(
               stage_b_done[m] = true
               remaining_mods -= 1
               case move b_opt of
-                .Some(opt_sec) -> mod_opt_facts[m] = .Some(move opt_sec)
-                .None          -> ()
+                .Some(opt_sec) ->
+                  if use_warm then
+                    warm.put_opt_facts(cfg.output_dir, nodes[m].module_name, opt_sec.clone())
+                  mod_opt_facts[m] = .Some(move opt_sec)
+                .None -> ()
               let b_abi_changed = false
               case move b_fps of
                 .Some(ff) ->
@@ -1382,7 +1529,7 @@ pub def run_compile_dag_scheduler(
                     case move rec_reads of
                       .None -> lvl = .ReoptStageB
                       .Some(reads) ->
-                        let dep_facts = gather_direct_dep_opt_facts(nodes[dm].direct_deps, nodes, cfg.output_dir, mut mod_opt_facts)
+                        let dep_facts = gather_direct_dep_opt_facts(nodes[dm].direct_deps, nodes, cfg.output_dir, mut mod_opt_facts, warm.opt_facts, use_warm)
                         let cur_facts = collect_current_opt_facts(dep_facts)
                         lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm], move reads, move cur_facts)
                 if lvl == .Skip then

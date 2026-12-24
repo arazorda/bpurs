@@ -1,0 +1,458 @@
+--- Interactive & Piped-Stdin PureScript REPL (`bpurs repl`).
+---
+--- Supports:
+--- - Expression evaluation (compiles tiny scratch module `$PSCI` incrementally via `bpurs`
+---   and evaluates the emitted ESM module via `node` or `bun`)
+--- - Session `let x = <expr>` bindings & `import <Mod>` statements
+--- - `:type <expr>` / `:t <expr>` (typechecks scratch module & prints formatted inferred type)
+--- - `:import <Mod>` (adds import to REPL session)
+--- - `:browse <Mod>` (prints all exported types, classes, and values of `<Mod>`)
+--- - `:clear` / `:reset` (clears session bindings and imports)
+--- - `:help` / `:?` (shows available REPL commands)
+--- - `:quit` / `:q` (exits cleanly)
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.path (host_flavor, join_in)
+import std.sync (Shared)
+import std.sys (Clock, Exit, Fs, IoError, Process, Stdio, command)
+import std.tasks (Tasks)
+
+const REPL_USAGE : str = """
+bpurs repl — interactive PureScript 0.15.17 REPL
+
+Usage:
+  bpurs repl [FLAGS] [GLOBS...]
+
+Options:
+  -o, --output DIR           Compiler output directory (default: temporary scratch dir)
+  --runtime node|bun         JavaScript runtime for expression evaluation (auto-detected)
+  --source-globs-file FILE   Read line-separated input .purs globs from FILE
+  -x, --exclude-files GLOB   Exclude matching .purs files
+  -h, --help                 Show this help text
+"""
+
+const REPL_HELP_TEXT : str = """
+The following commands are available:
+  <expr>          Evaluate a PureScript expression
+  let <x> = <e>   Bind a value in the current REPL session
+  import <Mod>    Import a module into the current REPL session
+  :type <expr>    Show the type of <expr> (alias :t)
+  :import <Mod>   Import a module into the current REPL session
+  :browse <Mod>   Browse all exported declarations of <Mod>
+  :clear          Reset session imports and bindings (alias :reset)
+  :help           Show this help message (alias :?)
+  :quit           Exit the REPL (alias :q)
+"""
+
+const REPL_SCRATCH_MOD : str = "BpursReplScratch"
+
+record ReplSession
+  globs : Vec str
+  source_globs_files : Vec str
+  exclude_files : Vec str
+  output_dir : str
+  scratch_dir : str
+  runtime_bin : str
+  imports : Vec str
+  bindings : Vec str
+
+def repl_join(a, b : view str) -> str =
+  if a.is_empty() then b.to_owned()
+  else join_in(host_flavor(), a.to_owned(), b.to_owned())
+
+def detect_js_runtime(preferred : view str) -> str
+  needs Process =
+  if not preferred.is_empty() then return preferred.to_owned()
+  let candidates : Vec str = ["node", "bun"]
+  for bin in candidates
+    let cmd = command(bin)
+    cmd.args = ["--version"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    case try Process.run_status(cmd) of
+      .Ok(out) ->
+        if out.status == Exit.Code { code = 0u8 } then
+          return bin.clone()
+      .Err(_) -> ()
+  "node"
+
+def build_repl_scratch_source(
+  imports : Vec str,
+  bindings : Vec str,
+  expr_opt : Option str
+) -> str =
+  let out = Bytes.with_capacity(512)
+  out.push_str("module ${REPL_SCRATCH_MOD} where\n\n")
+  for imp in imports
+    let trimmed = imp.trim()
+    if trimmed.starts_with("import ") then
+      out.push_str("${trimmed}\n")
+    else if not trimmed.is_empty() then
+      out.push_str("import ${trimmed}\n")
+  if not imports.is_empty() then out.push_byte(10u8)
+  for b in bindings
+    out.push_str("${b}\n")
+  case expr_opt of
+    .Some(expr) ->
+      out.push_str("\nit = ${expr}\n")
+    .None ->
+      out.push_str("\nreplOk = true\n")
+  out.into_str_lossy()
+
+def repl_remove_tree_quiet(path : view str)
+  needs Fs =
+  case try Fs.remove_tree(path.to_owned()) of
+    .Ok(()) -> ()
+    .Err(_) -> ()
+
+def compile_repl_scratch(sess : ReplSession, src : str, need_js : bool) -> (bool, str)
+  needs Clock, Fs, Tasks =
+  case try Fs.make_dir_all(sess.scratch_dir) of
+    .Ok(()) -> ()
+    .Err(_) -> ()
+  let scratch_file = repl_join(sess.scratch_dir, "${REPL_SCRATCH_MOD}.purs")
+  let sb = Bytes.with_capacity(src.len())
+  sb.push_str(src)
+  case try Fs.write_atomic(scratch_file, sb.view_of()) of
+    .Ok(())   -> ()
+    .Err(err) -> return (false, "Failed to write REPL scratch module: ${err.kind.message()}\n")
+
+  let cflags = CommonFlags.default()
+  cflags.globs = sess.globs.clone()
+  cflags.globs.push(scratch_file)
+  cflags.source_globs_files = sess.source_globs_files.clone()
+  cflags.exclude_files = sess.exclude_files.clone()
+  cflags.output_dir = sess.output_dir.clone()
+  cflags.codegen = CodegenTargets { js = need_js, sourcemaps = false, corefn = false, docs = false }
+  let res = execute_compile(cflags)
+  if res.exit_code != 0u8 then
+    let err_txt = res.stderr_bytes.into_str_lossy()
+    return (false, move err_txt)
+  (true, "")
+
+def lookup_repl_it_type(output_dir : str) -> Option str
+  needs Fs =
+  case load_cached_stage_a_iface(output_dir, REPL_SCRATCH_MOD) of
+    .None -> .None
+    .Some(loaded) ->
+      let LoadedCachedStageA { iface, .. } = move loaded
+      let found : Option str = .None
+      Shared.with(iface) \mi ->
+        let a = mi.arena
+        for v in a.values
+          if a.strings[v.name_ix.raw.to_u64()] == "it" then
+            found = .Some(format_promoted_type(a, v.scheme))
+            break
+      Shared.release(move iface)
+      found
+
+def format_browse_module(output_dir : str, mod_name : str) -> Option str
+  needs Fs =
+  case load_cached_stage_a_iface(output_dir, mod_name) of
+    .None -> .None
+    .Some(loaded) ->
+      let LoadedCachedStageA { iface, .. } = move loaded
+      let out = Bytes.with_capacity(512)
+      Shared.with(iface) \mi ->
+        let a = mi.arena
+        for td in a.type_decls
+          let tname = a.strings[td.name_ix.raw.to_u64()]
+          let ksig = format_promoted_type(a, td.kind)
+          out.push_str("data ${tname} :: ${ksig}\n")
+          let cstart = td.ctors.start.to_u64()
+          let ccount = td.ctors.len.to_u64()
+          let ci : u64 = 0
+          while ci < ccount and cstart + ci < a.ctors.len()
+            let ct = a.ctors[cstart + ci]
+            let cname = a.strings[ct.name_ix.raw.to_u64()]
+            let csig = format_promoted_type(a, ct.ty)
+            out.push_str("  ${cname} :: ${csig}\n")
+            ci += 1
+        for syn in a.synonyms
+          let sname = a.strings[syn.name_ix.raw.to_u64()]
+          let bsig = format_promoted_type(a, syn.body)
+          out.push_str("type ${sname} = ${bsig}\n")
+        for cls in a.classes
+          let cname = a.strings[cls.name_ix.raw.to_u64()]
+          out.push_str("class ${cname}\n")
+          let mstart = cls.members.start.to_u64()
+          let mcount = cls.members.len.to_u64()
+          let mi_i : u64 = 0
+          while mi_i < mcount and mstart + mi_i < a.class_members.len()
+            let cm = a.class_members[mstart + mi_i]
+            let mname = a.strings[cm.name_ix.raw.to_u64()]
+            let msig = format_promoted_type(a, cm.ty)
+            out.push_str("  ${mname} :: ${msig}\n")
+            mi_i += 1
+        for v in a.values
+          let vname = a.strings[v.name_ix.raw.to_u64()]
+          let vsig = format_promoted_type(a, v.scheme)
+          out.push_str("${vname} :: ${vsig}\n")
+      Shared.release(move iface)
+      .Some(out.into_str_lossy())
+
+def eval_repl_js_module(sess : ReplSession, is_effect : bool) -> (bool, str)
+  needs Fs, Process =
+  let js_rel = repl_join(repl_join(sess.output_dir, REPL_SCRATCH_MOD), "index.js")
+  let js_abs = case try Fs.resolve(js_rel) of
+    .Ok(p)  -> move p
+    .Err(_) -> js_rel
+  let runner_path = repl_join(sess.scratch_dir, "_eval_runner.mjs")
+  let script = Bytes.with_capacity(512)
+  script.push_str("import { pathToFileURL } from 'node:url';\n")
+  script.push_str("const m = await import(pathToFileURL(")
+  p7_push_json_str(js_abs, mut script)
+  script.push_str(").href + '?t=' + Date.now());\n")
+  if is_effect then
+    script.push_str("const r = m.it();\nif (r !== undefined) console.log(typeof r === 'string' ? JSON.stringify(r) : r);\n")
+  else
+    script.push_str("const v = m.it;\nfunction fmt(x) {\n  if (x === null) return 'null';\n  if (x === undefined) return 'unit';\n  if (typeof x === 'string') return JSON.stringify(x);\n  if (typeof x === 'boolean' || typeof x === 'number') return String(x);\n  if (Array.isArray(x)) return '[' + x.map(fmt).join(', ') + ']';\n  if (typeof x === 'function') return '<function>';\n  if (typeof x === 'object') {\n    if (x.constructor && x.constructor.name && x.constructor.name !== 'Object') {\n      const vals = Object.keys(x).filter(k => k.startsWith('value')).sort().map(k => fmt(x[k]));\n      return vals.length ? x.constructor.name + ' ' + vals.join(' ') : x.constructor.name;\n    }\n    return '{ ' + Object.entries(x).map(([k, val]) => k + ': ' + fmt(val)).join(', ') + ' }';\n  }\n  return String(x);\n}\nconsole.log(fmt(v));\n")
+  case try Fs.write_atomic(runner_path, script.view_of()) of
+    .Ok(())   -> ()
+    .Err(err) -> return (false, "Failed to write REPL runner: ${err.kind.message()}\n")
+
+  let cmd = command(sess.runtime_bin)
+  cmd.args = [runner_path]
+  cmd.stdout = .Capture
+  cmd.stderr = .Capture
+  case try Process.run_status(cmd) of
+    .Err(err) -> (false, "Failed to invoke JS runtime '${sess.runtime_bin}': ${err.kind.message()}\n")
+    .Ok(out) ->
+      if out.status == Exit.Code { code = 0u8 } then
+        (true, out.stdout)
+      else
+        (false, if not out.stderr.is_empty() then out.stderr else out.stdout)
+
+--- Process a single REPL input line, returning `(should_continue, output_text)`.
+def handle_repl_line(mut sess : ReplSession, raw_line : view str) -> (bool, str)
+  needs Clock, Fs, Process, Tasks =
+  let line = raw_line.trim()
+  if line.is_empty() then return (true, "")
+
+  if line == ":quit" or line == ":q" then
+    return (false, "")
+
+  if line == ":help" or line == ":?" then
+    return (true, REPL_HELP_TEXT)
+
+  if line == ":clear" or line == ":reset" then
+    sess.imports.clear()
+    sess.bindings.clear()
+    return (true, "Session cleared.\n")
+
+  if line.starts_with(":import ") then
+    let mod_spec = line[8..line.len()].trim()
+    if mod_spec.is_empty() then return (true, "Usage: :import <Module>\n")
+    let test_imports = sess.imports.clone()
+    test_imports.push(mod_spec.clone())
+    let src = build_repl_scratch_source(test_imports, sess.bindings, .None)
+    let (ok, err_s) = compile_repl_scratch(sess, src, false)
+    if ok then
+      sess.imports = move test_imports
+      return (true, "")
+    else
+      return (true, err_s)
+
+  if line.starts_with("import ") then
+    let test_imports = sess.imports.clone()
+    test_imports.push(line.clone())
+    let src = build_repl_scratch_source(test_imports, sess.bindings, .None)
+    let (ok, err_s) = compile_repl_scratch(sess, src, false)
+    if ok then
+      sess.imports = move test_imports
+      return (true, "")
+    else
+      return (true, err_s)
+
+  if line.starts_with(":browse ") then
+    let mod_name = line[8..line.len()].trim()
+    if mod_name.is_empty() then return (true, "Usage: :browse <Module>\n")
+    case format_browse_module(sess.output_dir, mod_name) of
+      .Some(txt) -> return (true, move txt)
+      .None      -> return (true, "Module '${mod_name}' is not loaded or compiled.\n")
+
+  if line.starts_with(":type ") or line.starts_with(":t ") then
+    let expr = if line.starts_with(":type ") then line[6..line.len()].trim() else line[3..line.len()].trim()
+    if expr.is_empty() then return (true, "Usage: :type <expr>\n")
+    let src = build_repl_scratch_source(sess.imports, sess.bindings, .Some(expr))
+    let (ok, err_s) = compile_repl_scratch(sess, src, false)
+    if not ok then return (true, err_s)
+    case lookup_repl_it_type(sess.output_dir) of
+      .Some(ty_s) -> return (true, "${ty_s}\n")
+      .None       -> return (true, "Unable to determine type.\n")
+
+  if line.starts_with("let ") then
+    let bind_decl = line[4..line.len()].trim()
+    if bind_decl.is_empty() then return (true, "Usage: let <name> = <expr>\n")
+    let test_bindings = sess.bindings.clone()
+    test_bindings.push(bind_decl.clone())
+    let src = build_repl_scratch_source(sess.imports, test_bindings, .None)
+    let (ok, err_s) = compile_repl_scratch(sess, src, false)
+    if ok then
+      sess.bindings = move test_bindings
+      return (true, "")
+    else
+      return (true, err_s)
+
+  if line.starts_with(":") then
+    return (true, "Unknown REPL command '${line}'. Type :help for available commands.\n")
+
+  -- Default: evaluate expression
+  let src = build_repl_scratch_source(sess.imports, sess.bindings, .Some(line))
+  let (ok, err_s) = compile_repl_scratch(sess, src, true)
+  if not ok then return (true, err_s)
+
+  let is_effect = case lookup_repl_it_type(sess.output_dir) of
+    .Some(ty_s) -> ty_s.starts_with("Effect ") or ty_s.starts_with("Effect.Effect ")
+    .None       -> false
+  let (_eok, eval_out) = eval_repl_js_module(sess, is_effect)
+  (true, move eval_out)
+
+--- Read all remaining input from `Stdio.read_in` split into lines.
+def read_stdin_all_lines() -> Vec str
+  needs Stdio
+  fails IoError =
+  let buf = Bytes.with_capacity(4096)
+  while Stdio.read_in(mut buf)? > 0
+    ()
+  let text = buf.into_str_lossy()
+  text.lines()
+
+--- Execute `bpurs repl` over an explicit sequence of input lines (testable without blocking TTY).
+pub def execute_repl_script(flags : ReplCliFlags, lines : Vec str) -> (u8, Bytes, Bytes)
+  needs Clock, Fs, Process, Tasks =
+  let stdout = Bytes.with_capacity(512)
+  let stderr = Bytes.with_capacity(256)
+
+  let pid = Process.pid()
+  let own_out_dir = flags.output_dir.is_empty()
+  let out_dir = if own_out_dir then ".bpurs-repl-${pid}-out" else flags.output_dir.clone()
+  let scratch_dir = repl_join(out_dir, ".repl-scratch")
+  let runtime_bin = detect_js_runtime(flags.runtime)
+
+  -- Pre-compile provided globs once so `:browse` works immediately and scratch compiles are fast!
+  if not flags.globs.is_empty() or not flags.source_globs_files.is_empty() then
+    let cflags = CommonFlags.default()
+    cflags.globs = flags.globs.clone()
+    cflags.source_globs_files = flags.source_globs_files.clone()
+    cflags.exclude_files = flags.exclude_files.clone()
+    cflags.output_dir = out_dir.clone()
+    cflags.codegen = CodegenTargets { js = true, sourcemaps = false, corefn = false, docs = false }
+    let init_res = execute_compile(cflags)
+    if init_res.exit_code != 0u8 then
+      stderr.push_bytes(init_res.stderr_bytes.view_of())
+      if own_out_dir then repl_remove_tree_quiet(out_dir)
+      return (1u8, move stdout, move stderr)
+
+  -- Auto-import Prelude if compiled into `out_dir`
+  let init_imports : Vec str = Vec.new()
+  let has_prelude = case try Fs.exists(repl_join(repl_join(out_dir, "Prelude"), "module.psmi")) of
+    .Ok(b)  -> b
+    .Err(_) -> false
+  if has_prelude then
+    init_imports.push("Prelude")
+
+  let sess = ReplSession {
+    globs = flags.globs.clone(),
+    source_globs_files = flags.source_globs_files.clone(),
+    exclude_files = flags.exclude_files.clone(),
+    output_dir = out_dir.clone(),
+    scratch_dir = scratch_dir.clone(),
+    runtime_bin = move runtime_bin,
+    imports = move init_imports,
+    bindings = Vec.new()
+  }
+
+  for line in lines
+    let (cont, resp) = handle_repl_line(mut sess, line)
+    if not resp.is_empty() then
+      stdout.push_str(resp)
+    if not cont then break
+
+  -- Clean up scratch files (and entire out_dir if owned by this REPL run)
+  repl_remove_tree_quiet(scratch_dir)
+  repl_remove_tree_quiet(repl_join(out_dir, REPL_SCRATCH_MOD))
+  if own_out_dir then
+    repl_remove_tree_quiet(out_dir)
+
+  (0u8, move stdout, move stderr)
+
+--- Run `bpurs repl` CLI subcommand (supports both interactive TTY and piped stdin).
+pub def run_repl_cmd(flags : ReplCliFlags) -> u8
+  needs Clock, Fs, Process, Stdio, Tasks
+  fails IoError =
+  if flags.show_help then
+    Stdio.write_out(REPL_USAGE)?
+    return 0u8
+
+  let is_tty = Stdio.is_tty(0i32)
+  if not is_tty then
+    let lines = read_stdin_all_lines()?
+    let (code, out_b, err_b) = execute_repl_script(flags, lines)
+    if not out_b.is_empty() then Stdio.write_out(out_b.view_of())?
+    if not err_b.is_empty() then Stdio.write_err_bytes(err_b.view_of())?
+    return code
+
+  -- Interactive TTY mode
+  let pid = Process.pid()
+  let own_out_dir = flags.output_dir.is_empty()
+  let out_dir = if own_out_dir then ".bpurs-repl-${pid}-out" else flags.output_dir.clone()
+  let scratch_dir = repl_join(out_dir, ".repl-scratch")
+  let runtime_bin = detect_js_runtime(flags.runtime)
+
+  if not flags.globs.is_empty() or not flags.source_globs_files.is_empty() then
+    let cflags = CommonFlags.default()
+    cflags.globs = flags.globs.clone()
+    cflags.source_globs_files = flags.source_globs_files.clone()
+    cflags.exclude_files = flags.exclude_files.clone()
+    cflags.output_dir = out_dir.clone()
+    cflags.codegen = CodegenTargets { js = true, sourcemaps = false, corefn = false, docs = false }
+    let init_res = execute_compile(cflags)
+    if init_res.exit_code != 0u8 then
+      Stdio.write_err_bytes(init_res.stderr_bytes.view_of())?
+      if own_out_dir then repl_remove_tree_quiet(out_dir)
+      return 1u8
+
+  let init_imports : Vec str = Vec.new()
+  let has_prelude = case try Fs.exists(repl_join(repl_join(out_dir, "Prelude"), "module.psmi")) of
+    .Ok(b)  -> b
+    .Err(_) -> false
+  if has_prelude then
+    init_imports.push("Prelude")
+
+  let sess = ReplSession {
+    globs = flags.globs.clone(),
+    source_globs_files = flags.source_globs_files.clone(),
+    exclude_files = flags.exclude_files.clone(),
+    output_dir = out_dir.clone(),
+    scratch_dir = scratch_dir.clone(),
+    runtime_bin = move runtime_bin,
+    imports = move init_imports,
+    bindings = Vec.new()
+  }
+
+  Stdio.write_out("bpurs ${BPURS_COMPAT_VERSION} REPL (type :help for commands, :quit to exit)\n")?
+  let line_buf = Bytes.with_capacity(256)
+  while true
+    Stdio.write_out("> ")?
+    line_buf.clear()
+    let n = Stdio.read_in(mut line_buf)?
+    if n == 0 then break
+    let txt = line_buf.to_str() ?? ""
+    let sub_lines = txt.lines()
+    let stop_now = for l in sub_lines
+      let (cont, resp) = handle_repl_line(mut sess, l)
+      if not resp.is_empty() then
+        Stdio.write_out(resp)?
+      if not cont then
+        break true
+    else
+      false
+    if stop_now then break
+
+  repl_remove_tree_quiet(scratch_dir)
+  repl_remove_tree_quiet(repl_join(out_dir, REPL_SCRATCH_MOD))
+  if own_out_dir then
+    repl_remove_tree_quiet(out_dir)
+  0u8

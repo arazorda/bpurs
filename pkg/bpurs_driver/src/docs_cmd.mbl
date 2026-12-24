@@ -1,0 +1,687 @@
+--- PureScript Documentation Generator (`bpurs docs`).
+---
+--- Generates clean Markdown, HTML5, or JSON module documentation from parsed/checked
+--- `ElabSourceMeta` (`docs.json`) enriched with live `ModuleInterface` type signatures
+--- (`.psmi`).
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.json (Value)
+import std.path (host_flavor, join_in)
+import std.sync (Shared)
+import std.sys (Clock, Fs, IoError, Stdio)
+import std.tasks (Tasks)
+
+const DOCS_USAGE : str = """
+bpurs docs — generate Markdown, HTML, or JSON documentation for PureScript modules
+
+Usage:
+  bpurs docs [FLAGS] [GLOBS...]
+
+Options:
+  -f, --format FORMAT        Output format: markdown (default), html, json
+  -o, --output DIR           Output directory for generated docs (default: generated-docs)
+  --compile-output DIR       Compiler output directory (default: temporary or ./output)
+  --source-globs-file FILE   Read line-separated input .purs globs from FILE
+  -x, --exclude-files GLOB   Exclude matching .purs files
+  -j, --jobs N               Override parallel worker count
+  -h, --help                 Show this help text
+"""
+
+--- Structured output of `bpurs docs`.
+pub record DocsRunOutput
+  pub exit_code     : u8
+  pub modules_count : u64
+  pub stdout_bytes  : Bytes
+  pub stderr_bytes  : Bytes
+
+record DocChildEntry
+  title    : str
+  kind     : str -- "dataConstructor" | "typeClassMember" | "instance"
+  sig      : str
+  comments : str
+
+record DocDeclEntry
+  title     : str
+  decl_type : str -- "value" | "data" | "newtype" | "typeSynonym" | "typeClass" | "externData"
+  sig       : str
+  type_args : Vec str
+  comments  : str
+  children  : Vec DocChildEntry
+
+record DocModuleEntry
+  name     : str
+  comments : str
+  raw_json : str
+  decls    : Vec DocDeclEntry
+
+def docs_join(a, b : view str) -> str =
+  if a.is_empty() then b.to_owned()
+  else join_in(host_flavor(), a.to_owned(), b.to_owned())
+
+def docs_val_str(v : Value) -> str =
+  case v.as_str() of
+    .Some(s) -> move s
+    .None    -> ""
+
+def docs_field_str(v : Value, key : view str) -> str =
+  case v.get_view(key.to_owned()) of
+    .Some(sub) ->
+      case sub.as_str() of
+        .Some(s) -> move s
+        .None    -> ""
+    .None -> ""
+
+--- Format a `docs.json` Type AST node (`TypeConstructor`, `TypeVar`, `TypeApp`, `ForAll`, `ConstrainedType`, etc.)
+--- back into readable PureScript type syntax.
+def render_docs_json_type(tv : Value, depth : u32) -> str =
+  if depth > 48u32 then return "..."
+  let tag = docs_field_str(tv, "tag")
+  case tag of
+    "TypeVar" ->
+      case tv.get_view("contents") of
+        .Some(c) -> docs_val_str(c)
+        .None    -> "_"
+    "TypeConstructor" ->
+      case tv.get_view("contents") of
+        .Some(c) ->
+          let ty_name = case c.at_view(1) of
+            .Some(n) -> docs_val_str(n)
+            .None    -> ""
+          let mod_prefix = case c.at_view(0) of
+            .Some(marr) ->
+              let parts = Bytes.with_capacity(32)
+              let mi : u64 = 0
+              while mi < marr.len()
+                if mi > 0 then parts.push_byte(46u8)
+                case marr.at_view(mi) of
+                  .Some(seg) -> parts.push_str(docs_val_str(seg))
+                  .None      -> ()
+                mi += 1
+              parts.into_str_lossy()
+            .None -> ""
+          if mod_prefix.is_empty() or mod_prefix == "Prim" then ty_name
+          else "${mod_prefix}.${ty_name}"
+        .None -> "_"
+    "TypeApp" ->
+      case tv.get_view("contents") of
+        .Some(pair) ->
+          -- Recognize `TypeApp(TypeApp(Prim.Function, A), B)` -> `A -> B`
+          let is_fn = case pair.at_view(0) of
+            .Some(lhs) ->
+              if docs_field_str(lhs, "tag") == "TypeApp" then
+                case lhs.get_view("contents") of
+                  .Some(lp) ->
+                    case lp.at_view(0) of
+                      .Some(fcon) ->
+                        docs_field_str(fcon, "tag") == "TypeConstructor" and render_docs_json_type(fcon, depth + 1u32) == "Function"
+                      .None -> false
+                  .None -> false
+              else false
+            .None -> false
+          if is_fn then
+            let dom_s = case pair.at_view(0) of
+              .Some(lhs) ->
+                case lhs.get_view("contents") of
+                  .Some(lp) ->
+                    case lp.at_view(1) of
+                      .Some(d) -> render_docs_json_type(d, depth + 1u32)
+                      .None    -> "_"
+                  .None -> "_"
+              .None -> "_"
+            let cod_s = case pair.at_view(1) of
+              .Some(c) -> render_docs_json_type(c, depth + 1u32)
+              .None    -> "_"
+            "${dom_s} -> ${cod_s}"
+          else
+            let f_s = case pair.at_view(0) of
+              .Some(f) -> render_docs_json_type(f, depth + 1u32)
+              .None    -> "_"
+            let a_s = case pair.at_view(1) of
+              .Some(a) -> render_docs_json_type(a, depth + 1u32)
+              .None    -> "_"
+            "${f_s} ${a_s}"
+        .None -> "_"
+    _ ->
+      case tv.get_view("contents") of
+        .Some(c) ->
+          case c.as_str() of
+            .Some(s) -> move s
+            .None    -> "_"
+        .None -> "_"
+
+--- Load a map of `name -> formatted PureScript type` from a module's compiled `module.psmi`
+--- to enrich documentation with exact inferred/checked signatures.
+def load_iface_sig_map(compile_out_dir : str, mod_name : str) -> Map str str
+  needs Fs =
+  let out : Map str str = Map.new()
+  case load_cached_stage_a_iface(compile_out_dir, mod_name) of
+    .None -> out
+    .Some(loaded) ->
+      let LoadedCachedStageA { iface, .. } = move loaded
+      Shared.with(iface) \mi ->
+        let a = mi.arena
+        for v in a.values
+          let nm = a.strings[v.name_ix.raw.to_u64()].clone()
+          let sig = format_promoted_type(a, v.scheme)
+          out.insert(move nm, move sig)
+        for cls in a.classes
+          let start = cls.members.start.to_u64()
+          let count = cls.members.len.to_u64()
+          let i : u64 = 0
+          while i < count and start + i < a.class_members.len()
+            let cm = a.class_members[start + i]
+            let nm = a.strings[cm.name_ix.raw.to_u64()].clone()
+            let sig = format_promoted_type(a, cm.ty)
+            out.insert(move nm, move sig)
+            i += 1
+        for td in a.type_decls
+          let nm = a.strings[td.name_ix.raw.to_u64()].clone()
+          let ksig = format_promoted_type(a, td.kind)
+          out.insert("type:${nm}", move ksig)
+          let cstart = td.ctors.start.to_u64()
+          let ccount = td.ctors.len.to_u64()
+          let ci : u64 = 0
+          while ci < ccount and cstart + ci < a.ctors.len()
+            let ct = a.ctors[cstart + ci]
+            let cnm = a.strings[ct.name_ix.raw.to_u64()].clone()
+            let csig = format_promoted_type(a, ct.ty)
+            out.insert("ctor:${cnm}", move csig)
+            ci += 1
+      Shared.release(move iface)
+      out
+
+def parse_docs_json_module(move raw : str, sig_map : Map str str) -> Option DocModuleEntry =
+  let root = case try Value.parse(raw) of
+    .Ok(v)  -> move v
+    .Err(_) -> return .None
+  let mod_name = docs_field_str(root, "name")
+  if mod_name.is_empty() then return .None
+  let mod_comments = docs_field_str(root, "comments")
+  let decls : Vec DocDeclEntry = Vec.new()
+
+  case root.get_view("declarations") of
+    .Some(darr) ->
+      let di : u64 = 0
+      while di < darr.len()
+        case darr.at_view(di) of
+          .Some(dv) ->
+            let title = docs_field_str(dv, "title")
+            let comments = docs_field_str(dv, "comments")
+            let decl_type = "value"
+            let sig = ""
+            let type_args : Vec str = Vec.new()
+            case dv.get_view("info") of
+              .Some(info) ->
+                let dt = docs_field_str(info, "declType")
+                if dt == "data" then
+                  let ddt = docs_field_str(info, "dataDeclType")
+                  decl_type = if ddt == "newtype" then "newtype" else "data"
+                  case info.get_view("typeArguments") of
+                    .Some(targs) ->
+                      let ti : u64 = 0
+                      while ti < targs.len()
+                        case targs.at_view(ti) of
+                          .Some(pair) ->
+                            case pair.at_view(0) of
+                              .Some(an) -> type_args.push(docs_val_str(an))
+                              .None     -> ()
+                          .None -> ()
+                        ti += 1
+                    .None -> ()
+                  case sig_map.lookup("type:${title}") of
+                    .Some(ks) -> sig = move ks
+                    .None     -> ()
+                else if dt == "typeSynonym" then
+                  decl_type = "typeSynonym"
+                  case info.get_view("arguments") of
+                    .Some(targs) ->
+                      let ti : u64 = 0
+                      while ti < targs.len()
+                        case targs.at_view(ti) of
+                          .Some(pair) ->
+                            case pair.at_view(0) of
+                              .Some(an) -> type_args.push(docs_val_str(an))
+                              .None     -> ()
+                          .None -> ()
+                        ti += 1
+                    .None -> ()
+                  case info.get_view("type") of
+                    .Some(tv) -> sig = render_docs_json_type(tv, 0u32)
+                    .None     -> ()
+                else if dt == "typeClass" then
+                  decl_type = "typeClass"
+                  case info.get_view("arguments") of
+                    .Some(targs) ->
+                      let ti : u64 = 0
+                      while ti < targs.len()
+                        case targs.at_view(ti) of
+                          .Some(pair) ->
+                            case pair.at_view(0) of
+                              .Some(an) -> type_args.push(docs_val_str(an))
+                              .None     -> ()
+                          .None -> ()
+                        ti += 1
+                    .None -> ()
+                else if dt == "externData" then
+                  decl_type = "externData"
+                  case info.get_view("kind") of
+                    .Some(kv) -> sig = render_docs_json_type(kv, 0u32)
+                    .None     -> ()
+                else
+                  decl_type = "value"
+                  case info.get_view("type") of
+                    .Some(tv) -> sig = render_docs_json_type(tv, 0u32)
+                    .None     -> ()
+                  -- Enrich from checked `ModuleInterface` when docs.json has empty/Unit fallback
+                  if sig.is_empty() or sig == "Unit" or sig == "_" then
+                    case sig_map.lookup(title) of
+                      .Some(isig) -> sig = move isig
+                      .None       -> ()
+              .None -> ()
+
+            let children : Vec DocChildEntry = Vec.new()
+            case dv.get_view("children") of
+              .Some(carr) ->
+                let ci : u64 = 0
+                while ci < carr.len()
+                  case carr.at_view(ci) of
+                    .Some(cv) ->
+                      let ctitle = docs_field_str(cv, "title")
+                      let ccomments = docs_field_str(cv, "comments")
+                      let ckind = ""
+                      let csig = ""
+                      case cv.get_view("info") of
+                        .Some(cinfo) ->
+                          ckind = docs_field_str(cinfo, "declType")
+                          if ckind == "dataConstructor" then
+                            let abuf = Bytes.with_capacity(64)
+                            abuf.push_str(ctitle)
+                            case cinfo.get_view("arguments") of
+                              .Some(aarr) ->
+                                let ai : u64 = 0
+                                while ai < aarr.len()
+                                  case aarr.at_view(ai) of
+                                    .Some(av) ->
+                                      abuf.push_byte(32u8)
+                                      abuf.push_str(render_docs_json_type(av, 0u32))
+                                    .None -> ()
+                                  ai += 1
+                              .None -> ()
+                            csig = abuf.into_str_lossy()
+                          else
+                            case cinfo.get_view("type") of
+                              .Some(tv) -> csig = render_docs_json_type(tv, 0u32)
+                              .None     -> ()
+                            if csig.is_empty() or csig == "Unit" then
+                              case sig_map.lookup(ctitle) of
+                                .Some(isig) -> csig = move isig
+                                .None       -> ()
+                        .None -> ()
+                      children.push(DocChildEntry {
+                        title = move ctitle,
+                        kind = move ckind,
+                        sig = move csig,
+                        comments = move ccomments
+                      })
+                    .None -> ()
+                  ci += 1
+              .None -> ()
+
+            decls.push(DocDeclEntry {
+              title = move title,
+              decl_type = move decl_type,
+              sig = move sig,
+              type_args = move type_args,
+              comments = move comments,
+              children = move children
+            })
+          .None -> ()
+        di += 1
+    .None -> ()
+
+  .Some(DocModuleEntry {
+    name = move mod_name,
+    comments = move mod_comments,
+    raw_json = move raw,
+    decls = move decls
+  })
+
+--- Render a module's documentation in Markdown format.
+def render_module_markdown(m : DocModuleEntry) -> Bytes =
+  let out = Bytes.with_capacity(2048)
+  out.push_str("# Module ${m.name}\n\n")
+  if not m.comments.is_empty() then
+    out.push_str(m.comments.trim())
+    out.push_str("\n\n")
+
+  for d in m.decls
+    let args_s = Bytes.with_capacity(32)
+    for ta in d.type_args
+      args_s.push_byte(32u8)
+      args_s.push_str(ta)
+    let args_str = args_s.into_str_lossy()
+
+    out.push_str("#### `${d.title}`\n\n")
+    out.push_str("```purescript\n")
+    case d.decl_type of
+      "data" ->
+        out.push_str("data ${d.title}${args_str}")
+        let first_ctor = true
+        for ch in d.children
+          if ch.kind == "dataConstructor" then
+            if first_ctor then
+              out.push_str("\n  = ${ch.sig}")
+              first_ctor = false
+            else
+              out.push_str("\n  | ${ch.sig}")
+        out.push_byte(10u8)
+      "newtype" ->
+        out.push_str("newtype ${d.title}${args_str}")
+        for ch in d.children
+          if ch.kind == "dataConstructor" then
+            out.push_str(" = ${ch.sig}")
+        out.push_byte(10u8)
+      "typeSynonym" ->
+        out.push_str("type ${d.title}${args_str} = ${d.sig}\n")
+      "typeClass" ->
+        out.push_str("class ${d.title}${args_str}")
+        let has_members = false
+        for ch in d.children
+          if ch.kind == "typeClassMember" then
+            if not has_members then
+              out.push_str(" where")
+              has_members = true
+            out.push_str("\n  ${ch.title} :: ${ch.sig}")
+        out.push_byte(10u8)
+      "externData" ->
+        out.push_str("foreign import data ${d.title} :: ${d.sig}\n")
+      _ ->
+        if d.sig.is_empty() then
+          out.push_str("${d.title}\n")
+        else
+          out.push_str("${d.title} :: ${d.sig}\n")
+    out.push_str("```\n\n")
+
+    if not d.comments.is_empty() then
+      out.push_str(d.comments.trim())
+      out.push_str("\n\n")
+
+    -- List instances under data types / classes
+    let has_inst = false
+    for ch in d.children
+      if ch.kind == "instance" then
+        if not has_inst then
+          out.push_str("##### Instances\n")
+          has_inst = true
+        out.push_str("- `${ch.title}`")
+        if not ch.sig.is_empty() then
+          out.push_str(" :: `${ch.sig}`")
+        out.push_byte(10u8)
+    if has_inst then out.push_byte(10u8)
+
+  out
+
+def push_html_escaped(s : view str, mut out : Bytes) =
+  let i : u64 = 0
+  let n = s.len()
+  while i < n
+    let b = s.byte(i)
+    if b == 38u8 then out.push_str("&amp;")
+    else if b == 60u8 then out.push_str("&lt;")
+    else if b == 62u8 then out.push_str("&gt;")
+    else if b == 34u8 then out.push_str("&quot;")
+    else out.push_byte(b)
+    i += 1
+
+--- Render a module's documentation as a clean standalone HTML5 document.
+def render_module_html(m : DocModuleEntry) -> Bytes =
+  let out = Bytes.with_capacity(4096)
+  out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>")
+  push_html_escaped(m.name, mut out)
+  out.push_str(" — bpurs docs</title>\n<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;line-height:1.5}pre{background:#f6f8fa;padding:.75rem;border-radius:6px;overflow-x:auto}code{font-family:ui-monospace,monospace}.decl{border-top:1px solid #e1e4e8;padding-top:1rem;margin-top:1rem}</style>\n</head>\n<body>\n<nav><a href=\"index.html\">All Modules</a></nav>\n<h1>Module ")
+  push_html_escaped(m.name, mut out)
+  out.push_str("</h1>\n")
+  if not m.comments.is_empty() then
+    out.push_str("<p class=\"module-doc\">")
+    push_html_escaped(m.comments.trim(), mut out)
+    out.push_str("</p>\n")
+
+  for d in m.decls
+    let args_s = Bytes.with_capacity(32)
+    for ta in d.type_args
+      args_s.push_byte(32u8)
+      args_s.push_str(ta)
+    let args_str = args_s.into_str_lossy()
+
+    out.push_str("<section class=\"decl\"><h2><code>")
+    push_html_escaped(d.title, mut out)
+    out.push_str("</code></h2>\n<pre><code>")
+    case d.decl_type of
+      "data" ->
+        out.push_str("data ")
+        push_html_escaped(d.title, mut out)
+        push_html_escaped(args_str, mut out)
+        let first_ctor = true
+        for ch in d.children
+          if ch.kind == "dataConstructor" then
+            out.push_str(if first_ctor then "\n  = " else "\n  | ")
+            first_ctor = false
+            push_html_escaped(ch.sig, mut out)
+      "newtype" ->
+        out.push_str("newtype ")
+        push_html_escaped(d.title, mut out)
+        push_html_escaped(args_str, mut out)
+        for ch in d.children
+          if ch.kind == "dataConstructor" then
+            out.push_str(" = ")
+            push_html_escaped(ch.sig, mut out)
+      "typeSynonym" ->
+        out.push_str("type ")
+        push_html_escaped(d.title, mut out)
+        push_html_escaped(args_str, mut out)
+        out.push_str(" = ")
+        push_html_escaped(d.sig, mut out)
+      "typeClass" ->
+        out.push_str("class ")
+        push_html_escaped(d.title, mut out)
+        push_html_escaped(args_str, mut out)
+        let has_m = false
+        for ch in d.children
+          if ch.kind == "typeClassMember" then
+            if not has_m then
+              out.push_str(" where")
+              has_m = true
+            out.push_str("\n  ")
+            push_html_escaped(ch.title, mut out)
+            out.push_str(" :: ")
+            push_html_escaped(ch.sig, mut out)
+      "externData" ->
+        out.push_str("foreign import data ")
+        push_html_escaped(d.title, mut out)
+        out.push_str(" :: ")
+        push_html_escaped(d.sig, mut out)
+      _ ->
+        push_html_escaped(d.title, mut out)
+        if not d.sig.is_empty() then
+          out.push_str(" :: ")
+          push_html_escaped(d.sig, mut out)
+    out.push_str("</code></pre>\n")
+    if not d.comments.is_empty() then
+      out.push_str("<p>")
+      push_html_escaped(d.comments.trim(), mut out)
+      out.push_str("</p>\n")
+    out.push_str("</section>\n")
+
+  out.push_str("</body>\n</html>\n")
+  out
+
+--- Execute `bpurs docs` (compile with `--codegen docs` if globs provided, then emit Markdown/HTML/JSON).
+pub def execute_docs(flags : DocsCliFlags) -> DocsRunOutput
+  needs Clock, Fs, Tasks =
+  let stdout = Bytes.with_capacity(256)
+  let stderr = Bytes.with_capacity(256)
+
+  let has_inputs = not flags.globs.is_empty() or not flags.source_globs_files.is_empty()
+  let used_temp_compile_dir = false
+  let compile_dir : str = if not flags.compile_output.is_empty() then
+    flags.compile_output.clone()
+  else if has_inputs then
+    used_temp_compile_dir = true
+    docs_join(flags.output_dir, ".bpurs-docs-cache")
+  else
+    "output"
+
+  if has_inputs then
+    let cflags = CommonFlags.default()
+    cflags.globs = flags.globs.clone()
+    cflags.source_globs_files = flags.source_globs_files.clone()
+    cflags.exclude_files = flags.exclude_files.clone()
+    cflags.output_dir = compile_dir.clone()
+    cflags.codegen = CodegenTargets { js = false, sourcemaps = false, corefn = false, docs = true }
+    cflags.extract_sidecar = true
+    cflags.jobs = flags.jobs
+    let cres = execute_compile(cflags)
+    if cres.exit_code != 0u8 then
+      stderr.push_bytes(cres.stderr_bytes.view_of())
+      if used_temp_compile_dir then
+        case try Fs.remove_tree(compile_dir) of
+          .Ok(()) -> ()
+          .Err(_) -> ()
+      return DocsRunOutput {
+        exit_code = cres.exit_code,
+        modules_count = 0,
+        stdout_bytes = move stdout,
+        stderr_bytes = move stderr
+      }
+
+  -- Discover all `<compile_dir>/<Mod>/docs.json` entries
+  let entries = case try Fs.list(compile_dir) of
+    .Ok(es) -> move es
+    .Err(err) ->
+      stderr.push_str("bpurs docs: failed to read compiled output directory '${compile_dir}': ${err.kind.message()}\n")
+      return DocsRunOutput { exit_code = 1u8, modules_count = 0, stdout_bytes = move stdout, stderr_bytes = move stderr }
+
+  let mod_names : Vec str = Vec.new()
+  for ent in entries
+    if ent.kind == .Dir then
+      let dj = docs_join(docs_join(compile_dir, ent.name), "docs.json")
+      let exists = case try Fs.exists(dj) of
+        .Ok(b)  -> b
+        .Err(_) -> false
+      if exists then
+        mod_names.push(ent.name.clone())
+  mod_names.sort()
+
+  if mod_names.is_empty() then
+    stderr.push_str("bpurs docs: no compiled docs.json files found in '${compile_dir}'.\n")
+    if used_temp_compile_dir then
+      case try Fs.remove_tree(compile_dir) of
+        .Ok(()) -> ()
+        .Err(_) -> ()
+    return DocsRunOutput { exit_code = 1u8, modules_count = 0, stdout_bytes = move stdout, stderr_bytes = move stderr }
+
+  let modules : Vec DocModuleEntry = Vec.with_capacity(mod_names.len())
+  for mn in mod_names
+    let dj_path = docs_join(docs_join(compile_dir, mn), "docs.json")
+    let raw_opt : Option str = try Fs.read_text(dj_path)
+    case move raw_opt of
+      .Some(raw) ->
+        let sig_map = load_iface_sig_map(compile_dir, mn)
+        case parse_docs_json_module(move raw, sig_map) of
+          .Some(entry) -> modules.push(move entry)
+          .None        -> ()
+      .None -> ()
+
+  case try Fs.make_dir_all(flags.output_dir) of
+    .Ok(()) -> ()
+    .Err(err) ->
+      stderr.push_str("bpurs docs: failed to create output directory '${flags.output_dir}': ${err.kind.message()}\n")
+      if used_temp_compile_dir then
+        case try Fs.remove_tree(compile_dir) of
+          .Ok(()) -> ()
+          .Err(_) -> ()
+      return DocsRunOutput { exit_code = 1u8, modules_count = 0, stdout_bytes = move stdout, stderr_bytes = move stderr }
+
+  case flags.format of
+    .DocsMarkdown ->
+      let idx = Bytes.with_capacity(1024)
+      idx.push_str("# Documentation Index\n\n")
+      for m in modules
+        let md = render_module_markdown(m)
+        let dest = docs_join(flags.output_dir, "${m.name}.md")
+        case try Fs.write_atomic(dest, md.view_of()) of
+          .Ok(()) -> ()
+          .Err(_) -> ()
+        idx.push_str("- [${m.name}](${m.name}.md)\n")
+      case try Fs.write_atomic(docs_join(flags.output_dir, "index.md"), idx.view_of()) of
+        .Ok(()) -> ()
+        .Err(_) -> ()
+    .DocsHtml ->
+      let idx = Bytes.with_capacity(2048)
+      idx.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Documentation Index — bpurs docs</title>\n</head>\n<body>\n<h1>Modules</h1>\n<ul>\n")
+      for m in modules
+        let html = render_module_html(m)
+        let dest = docs_join(flags.output_dir, "${m.name}.html")
+        case try Fs.write_atomic(dest, html.view_of()) of
+          .Ok(()) -> ()
+          .Err(_) -> ()
+        idx.push_str("<li><a href=\"")
+        push_html_escaped(m.name, mut idx)
+        idx.push_str(".html\">")
+        push_html_escaped(m.name, mut idx)
+        idx.push_str("</a></li>\n")
+      idx.push_str("</ul>\n</body>\n</html>\n")
+      case try Fs.write_atomic(docs_join(flags.output_dir, "index.html"), idx.view_of()) of
+        .Ok(()) -> ()
+        .Err(_) -> ()
+    .DocsJson ->
+      let idx = Bytes.with_capacity(4096)
+      idx.push_str("{\"modules\":[")
+      let mi : u64 = 0
+      while mi < modules.len()
+        if mi > 0 then idx.push_byte(44u8)
+        let raw_b = Bytes.with_capacity(modules[mi].raw_json.len())
+        raw_b.push_str(modules[mi].raw_json)
+        let dest = docs_join(flags.output_dir, "${modules[mi].name}.json")
+        case try Fs.write_atomic(dest, raw_b.view_of()) of
+          .Ok(()) -> ()
+          .Err(_) -> ()
+        idx.push_str(modules[mi].raw_json)
+        mi += 1
+      idx.push_str("]}\n")
+      case try Fs.write_atomic(docs_join(flags.output_dir, "index.json"), idx.view_of()) of
+        .Ok(()) -> ()
+        .Err(_) -> ()
+
+  if used_temp_compile_dir then
+    case try Fs.remove_tree(compile_dir) of
+      .Ok(()) -> ()
+      .Err(_) -> ()
+
+  let fmt_label = case flags.format of
+    .DocsMarkdown -> "markdown"
+    .DocsHtml     -> "html"
+    .DocsJson     -> "json"
+  stderr.push_str("Generated ${fmt_label} documentation for ${modules.len()} module(s) in ${flags.output_dir}\n")
+
+  DocsRunOutput {
+    exit_code = 0u8,
+    modules_count = modules.len(),
+    stdout_bytes = move stdout,
+    stderr_bytes = move stderr
+  }
+
+--- Run `bpurs docs` CLI subcommand writing to host `Stdio`.
+pub def run_docs_cmd(flags : DocsCliFlags) -> u8
+  needs Clock, Fs, Stdio, Tasks
+  fails IoError =
+  if flags.show_help then
+    Stdio.write_out(DOCS_USAGE)?
+    return 0u8
+  let res = execute_docs(flags)
+  if not res.stdout_bytes.is_empty() then
+    Stdio.write_out(res.stdout_bytes.view_of())?
+  if not res.stderr_bytes.is_empty() then
+    Stdio.write_err_bytes(res.stderr_bytes.view_of())?
+  res.exit_code
