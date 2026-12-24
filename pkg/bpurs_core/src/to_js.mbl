@@ -6,7 +6,7 @@
 ---   newtype identity fn `var Age = function (x) { return x; };` with NO `.create`,
 ---   `/* #__PURE__ */` annotations, `$runtime_lazy` guarded memoization).
 --- - Lowers `Join` / `Jump` directly into labeled blocks (non-recursive) and
----   `while (true)` loops with fresh per-iteration `let` bindings (recursive, closure-safe!).
+---   `while (true)` loops with fresh per-iteration `const` bindings (recursive, closure-safe!).
 --- - Emits `UncurriedLam` / `UncurriedApp` workers, `Materialize` currying wrappers,
 ---   closed-row direct object literals, open-row own-property copy loops, and exact
 ---   `0.15.17` `PrimOp` lowerings (`((a * b) | 0)`, `(a >>> b) | 0`, short-circuit `&&`/`||`).
@@ -18,14 +18,13 @@ import bpurs_base (Span, LineIndex, PsStrId, PsStrInterner, PrimOp, JsPrimLoweri
 
 import bpurs_js (
   JsArena, JsModule, JsExprId, JsStmtId, JsTextId, JsPropEntry, JsExportSpec,
-  JsEmitOptions, EmittedJs, NO_JS_SPAN, E_IDENT, E_INT_LIT, prop_ps,
+  JsEmitOptions, EmittedJs, NO_JS_SPAN, E_IDENT, E_INT_LIT, E_OBJECT_LIT, E_MEMBER, E_PS_MEMBER, E_CALL, E_NEW, E_IIFE, EFLAG_PURE, prop_ps,
   ident_to_js, proper_name_to_js, module_name_to_js, module_import_path, export_name_for_ps,
   build_adt_ctor_stmt, build_newtype_ctor_stmt, build_adt_nullary_ref, build_adt_new_expr,
   build_adt_create_ref, build_adt_instanceof, build_adt_field_get, build_dict_expr,
   build_dict_member_get, RecordFieldUpdate, build_closed_record_update_utf8,
   build_closed_record_update_ps, build_open_record_update_expr,
-  build_runtime_lazy_helper_stmt, build_lazy_thunk_stmt, build_lazy_force_expr,
-  build_lazy_value_stmt, build_prim_lowering_expr, emit_module_bytes, emit_module_with_sourcemap
+  build_runtime_lazy_helper_stmt, build_prim_lowering_expr, emit_module_bytes, emit_module_with_sourcemap
 )
 
 -- ============================================================================
@@ -86,6 +85,12 @@ record JoinEmitTarget
   slot_names  : Vec str
 
 record CoreJsCtx
+  direct_lazy : Vec bool
+  top_lams : Vec CoreExprId
+  uses : Vec u32
+  needs_fail : bool = false
+  unsafe_init : bool = false
+  excluded : Vec (u32, CoreAltPat)
   current_mod : CoreTextId
   current_mod_str : str
   abi_mode : CoreAbiMode
@@ -231,25 +236,109 @@ def emit_ctor_base_expr(
 def is_stmt_form_tag(tag : u8) -> bool =
   tag == CE_LET or tag == CE_LET_REC or tag == CE_JOIN or tag == CE_JUMP or tag == CE_CASE or tag == CE_FAIL
 
---- Check if `callee_eid` is `Data.Function.Uncurried.mkFn1..mkFn10`, returning `1..10`.
-def match_mk_fn_arity(core : CoreArena, callee_eid : CoreExprId) -> u64 =
-  let fn_cnode = core.exprs[callee_eid.raw.to_u64()]
-  if fn_cnode.tag != CE_VAR then return 0
-  let fv = core.vars[fn_cnode.a.to_u64()]
-  if fv.kind != .VarImported or fv.module_name == INVALID_CORE_TEXT then return 0
-  if core.resolve_text(fv.module_name) != "Data.Function.Uncurried" then return 0
-  let fname = core.resolve_text(fv.name)
-  if fname == "mkFn2" then 2
-  else if fname == "mkFn3" then 3
-  else if fname == "mkFn4" then 4
-  else if fname == "mkFn5" then 5
-  else if fname == "mkFn6" then 6
-  else if fname == "mkFn7" then 7
-  else if fname == "mkFn8" then 8
-  else if fname == "mkFn9" then 9
-  else if fname == "mkFn10" then 10
-  else if fname == "mkFn1" then 1
-  else 0
+-- Only recognize the actual library symbols, never same-named locals.
+def fn_arity(core : CoreArena, eid : CoreExprId, prefix : view str) -> Option u64 =
+  let n = core.exprs[eid.raw.to_u64()]
+  if n.tag != CE_VAR then return .None
+  let v = core.vars[n.a.to_u64()]
+  if v.kind != .VarImported or v.module_name == INVALID_CORE_TEXT then return .None
+  if core.resolve_text(v.module_name) != "Data.Function.Uncurried" then return .None
+  let name = core.resolve_text(v.name)
+  if not name.starts_with(prefix) then return .None
+  if name[prefix.len()..name.len()] == "10" then return .Some(10)
+  if name.len() != prefix.len() + 1 then return .None
+  let digit = name.byte(prefix.len())
+  if digit < 48u8 or digit > 57u8 then return .None
+  .Some((digit - 48u8).to_u64())
+
+def match_mk_fn_arity(core : CoreArena, eid : CoreExprId) -> u64 =
+  fn_arity(core, eid, "mkFn") ?? 0
+
+-- Bind non-local operands before generating a closure. In particular, a live
+-- ESM import is read once at the original call, and fn(...) never receives a
+-- namespace object as 'this'. Lexical SSA names are already stable.
+def capture_fn_operand(
+  core : CoreArena, m : CoreModule, ps : PsStrInterner, mut js : JsArena,
+  eid : CoreExprId, mut ctx : CoreJsCtx, mut out : Vec JsStmtId
+) -> JsExprId
+  fails InternalError =
+  let n = core.exprs[eid.raw.to_u64()]
+  let sp = core_span_to_js(n.span)
+  let value = emit_core_let_rhs(core, m, ps, mut js, eid, mut ctx, mut out)?
+  if n.tag == CE_VAR and core.vars[n.a.to_u64()].kind.is_lexical_binder() then return value
+  if n.tag <= CE_LIT_UNIT then return value
+  let tmp = ctx.fresh_ident(r"$captured")
+  out.push(js.stmt_const(tmp, value, sp)?)
+  js.expr_ident(tmp, sp)?
+
+-- Saturated runFnN calls become one bare JS call. Partial applications
+-- preserve their already-evaluated arguments and curry just the remainder.
+def emit_fn_adapter(
+  core : CoreArena, m : CoreModule, ps : PsStrInterner, mut js : JsArena,
+  target : CoreExprId, args : [CoreExprId], arity : u64, mk : bool,
+  sp : Span, mut ctx : CoreJsCtx, mut out : Vec JsStmtId
+) -> JsExprId
+  fails InternalError =
+  if arity == 1 and args.len == 0 then return emit_core_let_rhs(core, m, ps, mut js, target, mut ctx, mut out)?
+  let target_n = core.exprs[target.raw.to_u64()]
+  if not mk and args.len == arity and target_n.tag == CE_VAR and core.vars[target_n.a.to_u64()].kind == .VarForeign then ctx.unsafe_init = true
+  let fn_e = capture_fn_operand(core, m, ps, mut js, target, mut ctx, mut out)?
+  let values : Vec JsExprId = Vec.with_capacity(arity)
+  for arg in args
+    values.push(capture_fn_operand(core, m, ps, mut js, arg, mut ctx, mut out)?)
+  let params : Vec JsTextId = Vec.with_capacity(arity)
+  for _ in args.len..arity
+    let pid = js.intern_text(ctx.fresh_ident(r"$a"))?
+    params.push(pid)
+    values.push(js.expr_ident_id(pid, sp)?)
+  if mk then
+    let result = fn_e
+    if arity == 0 then result = js.expr_call(fn_e, [], false, sp)?
+    for arg in values
+      result = js.expr_call(result, [arg], false, sp)?
+    let ret = js.stmt_return(result, sp)?
+    return js.expr_fn(.None, params.view_of(), [ret], sp)?
+  let result = js.expr_call(fn_e, values.view_of(), false, sp)?
+  let i = params.len()
+  while i > 0
+    i -= 1
+    let ret = js.stmt_return(result, sp)?
+    result = js.expr_fn(.None, [params[i]], [ret], sp)?
+  result
+
+-- Recognize nested applications as well as the ANF form handled below.
+def try_emit_fn_call(
+  core : CoreArena, m : CoreModule, ps : PsStrInterner, mut js : JsArena,
+  eid : CoreExprId, mut ctx : CoreJsCtx, mut out : Vec JsStmtId
+) -> Option JsExprId
+  fails InternalError =
+  let n = core.exprs[eid.raw.to_u64()]
+  let sp = core_span_to_js(n.span)
+  let callee = CoreExprId(n.a)
+  let target = CoreExprId(n.b)
+  if fn_arity(core, callee, "mkFn") is .Some(arity) then
+    let arg = core.exprs[n.b.to_u64()]
+    let lam = target
+    if arg.tag == CE_VAR and ctx.top_lams[arg.a.to_u64()] != INVALID_CORE_EXPR then
+      lam = ctx.top_lams[arg.a.to_u64()]
+    if arity > 1 then
+      case try_emit_mk_fn_native(core, m, ps, mut js, lam, arity, sp, mut ctx)? of
+        .Some(native) -> return .Some(native)
+        .None         -> ()
+    return .Some(emit_fn_adapter(core, m, ps, mut js, target, [], arity, true, sp, mut ctx, mut out)?)
+  if core.exprs[n.a.to_u64()].tag == CE_VAR then
+    let arity = fn_arity(core, callee, "runFn") ?? return .None
+    return .Some(emit_fn_adapter(core, m, ps, mut js, target, [], arity, false, sp, mut ctx, mut out)?)
+  let args : Vec CoreExprId = Vec.new()
+  let cur = n
+  while cur.tag == CE_APP and args.len() <= 10
+    if fn_arity(core, CoreExprId(cur.a), "runFn") is .Some(arity) then
+      if args.len() > arity then return .None
+      args.reverse()
+      return .Some(emit_fn_adapter(core, m, ps, mut js, CoreExprId(cur.b), args.view_of(), arity, false, sp, mut ctx, mut out)?)
+    args.push(CoreExprId(cur.b))
+    cur = core.exprs[cur.a.to_u64()]
+  .None
 
 --- Emit a `CE_LAM` spine of length `mk_ar` as a direct native JS multi-arg function
 --- `function (p0, ..., p_{N-1}) { ... }` (matching stock `purs 0.15.17`'s `mkFnN` lowering!).
@@ -267,9 +356,19 @@ def try_emit_mk_fn_native(
   if mk_ar < 1 then return .None
   let pids : Vec JsTextId = Vec.with_capacity(mk_ar)
   let cur_e = lam_eid
+  let products : Vec CoreCaseDesc = Vec.new()
   let pi : u64 = 0
   while pi < mk_ar
     let cn = core.exprs[cur_e.raw.to_u64()]
+    if pi > 0 and cn.tag == CE_CASE then
+      let d = core.case_descs[cn.a.to_u64()]
+      if d.alts.len != 1u32 or d.default_branch != INVALID_CORE_EXPR or core.exprs[d.scrutinee.raw.to_u64()].tag != CE_VAR then return .None
+      let alt = core.alts[d.alts.start.to_u64()]
+      if alt.pat is .PatCtor { is_product = true, is_newtype = false, .. } then
+        products.push(d)
+        cur_e = alt.branch.body
+        continue
+      return .None
     if cn.tag == CE_LAM then
       let pv = CoreVarId(cn.a)
       pids.push(js.intern_text(ctx.var_js_names[pv.raw.to_u64()])?)
@@ -278,95 +377,17 @@ def try_emit_mk_fn_native(
       return .None
     pi += 1
   let saved_joins = take(mut ctx.join_targets)
+  let saved_init = ctx.unsafe_init
   let body_stmts : Vec JsStmtId = Vec.new()
+  for d in products
+    let scrut = emit_core_expr(core, core_mod, ps, mut js, d.scrutinee, mut ctx)?
+    let alt = core.alts[d.alts.start.to_u64()]
+    if alt.pat is .PatCtor { fields, .. } then
+      emit_ctor_fields(core, mut js, scrut, fields, ctx, mut body_stmts, core_span_to_js(alt.branch.span))?
   emit_core_return_stmts(core, core_mod, ps, mut js, cur_e, mut ctx, mut body_stmts)?
   ctx.join_targets = move saved_joins
+  ctx.unsafe_init = saved_init
   .Some(js.expr_fn(.None, pids.view_of(), body_stmts.view_of(), sp)?)
-
---- Conservative check whether `vid` is mentioned anywhere inside `eid` (for safe ANF `mkFnN` fusion).
-def core_expr_uses_var(core : CoreArena, eid : CoreExprId, target : CoreVarId, depth : u32) -> bool =
-  if depth > 64u32 or eid == INVALID_CORE_EXPR then return true
-  let node = core.exprs[eid.raw.to_u64()]
-  case node.tag of
-    6u8 -> CoreVarId(node.a) == target
-    7u8 ->
-      let d = core.prim_descs[node.a.to_u64()]
-      let i : u64 = 0
-      while i < d.args.len.to_u64()
-        if core_expr_uses_var(core, core.expr_lists[d.args.start.to_u64() + i], target, depth + 1u32) then return true
-        i += 1
-      false
-    8u8 ->
-      core_expr_uses_var(core, CoreExprId(node.a), target, depth + 1u32)
-        or core_expr_uses_var(core, CoreExprId(node.b), target, depth + 1u32)
-    9u8 ->
-      if core_expr_uses_var(core, CoreExprId(node.a), target, depth + 1u32) then return true
-      let i : u64 = 0
-      while i < node.c.to_u64()
-        if core_expr_uses_var(core, core.expr_lists[node.b.to_u64() + i], target, depth + 1u32) then return true
-        i += 1
-      false
-    10u8 -> core_expr_uses_var(core, CoreExprId(node.b), target, depth + 1u32)
-    11u8 -> core_expr_uses_var(core, CoreExprId(node.c), target, depth + 1u32)
-    12u8 ->
-      let b = core.binds[node.a.to_u64()]
-      core_expr_uses_var(core, b.expr, target, depth + 1u32)
-        or core_expr_uses_var(core, CoreExprId(node.b), target, depth + 1u32)
-    13u8 ->
-      let bs = node.a.to_u64()
-      let blen = node.b.to_u64()
-      let i : u64 = 0
-      while i < blen
-        if core_expr_uses_var(core, core.binds[bs + i].expr, target, depth + 1u32) then return true
-        i += 1
-      core_expr_uses_var(core, CoreExprId(node.c), target, depth + 1u32)
-    14u8 ->
-      let j = core.joins[node.a.to_u64()]
-      core_expr_uses_var(core, CoreExprId(node.b), target, depth + 1u32)
-        or (j.body != INVALID_CORE_EXPR and core_expr_uses_var(core, j.body, target, depth + 1u32))
-    15u8 ->
-      let i : u64 = 0
-      while i < node.c.to_u64()
-        if core_expr_uses_var(core, core.expr_lists[node.b.to_u64() + i], target, depth + 1u32) then return true
-        i += 1
-      false
-    16u8 ->
-      let d = core.case_descs[node.a.to_u64()]
-      if core_expr_uses_var(core, d.scrutinee, target, depth + 1u32) then return true
-      let i : u64 = 0
-      while i < d.alts.len.to_u64()
-        if core_expr_uses_var(core, core.alts[d.alts.start.to_u64() + i].branch.body, target, depth + 1u32) then return true
-        i += 1
-      d.default_branch != INVALID_CORE_EXPR and core_expr_uses_var(core, d.default_branch, target, depth + 1u32)
-    17u8 ->
-      let d = core.ctor_descs[node.a.to_u64()]
-      let i : u64 = 0
-      while i < d.args.len.to_u64()
-        if core_expr_uses_var(core, core.expr_lists[d.args.start.to_u64() + i], target, depth + 1u32) then return true
-        i += 1
-      false
-    18u8 ->
-      let i : u64 = 0
-      while i < node.b.to_u64()
-        if core_expr_uses_var(core, core.expr_lists[node.a.to_u64() + i], target, depth + 1u32) then return true
-        i += 1
-      false
-    19u8 ->
-      let i : u64 = 0
-      while i < node.b.to_u64()
-        if core_expr_uses_var(core, core.field_lists[node.a.to_u64() + i].value, target, depth + 1u32) then return true
-        i += 1
-      false
-    20u8 -> core_expr_uses_var(core, CoreExprId(node.a), target, depth + 1u32)
-    21u8 -> true
-    22u8 -> true
-    23u8 -> true
-    24u8 -> core_expr_uses_var(core, CoreExprId(node.a), target, depth + 1u32)
-    25u8 -> core_expr_uses_var(core, core.coerce_descs[node.a.to_u64()].expr, target, depth + 1u32)
-    26u8 -> core_expr_uses_var(core, core.mat_descs[node.a.to_u64()].expr, target, depth + 1u32)
-    27u8 -> core_expr_uses_var(core, core.lazy_descs[node.a.to_u64()].init_expr, target, depth + 1u32)
-    28u8 -> core.lazy_descs[node.a.to_u64()].var_id == target
-    _    -> false
 
 --- Emit a Core expression in JS expression position (wraps statement-oriented forms
 --- like `Let`, `Join`, `Case` in an IIFE if encountered outside return position).
@@ -376,13 +397,15 @@ def emit_core_expr(
   ps : PsStrInterner,
   mut js : JsArena,
   eid : CoreExprId,
-  allow_pure : bool,
   mut ctx : CoreJsCtx
 ) -> JsExprId
   fails InternalError =
   let node = core.exprs[eid.raw.to_u64()]
   let sp = core_span_to_js(node.span)
-  let mark_pure = allow_pure and node.effect.flags.is_pure()
+  if node.tag == CE_LAZY_THUNK or node.tag == CE_LAZY_FORCE then ctx.unsafe_init = true
+  if node.tag == CE_APP or node.tag == CE_UNCURRIED_APP or node.tag == CE_RECORD_PROJ or node.tag == CE_DICT_PROJ then
+    let target = core.exprs[node.a.to_u64()]
+    if target.tag == CE_VAR and core.vars[target.a.to_u64()].kind == .VarForeign then ctx.unsafe_init = true
 
   -- Fast path: `let $arg = \p0 -> ... in Data_Function_Uncurried.mkFnN($arg)` -> native JS fn (NO IIFE!)
   if node.tag == 12u8 then
@@ -399,7 +422,7 @@ def emit_core_expr(
   if is_stmt_form_tag(node.tag) then
     let stmts : Vec JsStmtId = Vec.new()
     emit_core_return_stmts(core, core_mod, ps, mut js, eid, mut ctx, mut stmts)?
-    return js.expr_iife(stmts.view_of(), mark_pure, sp)?
+    return js.expr_iife(stmts.view_of(), false, sp)?
 
   case node.tag of
     0u8 -> js.expr_int(node.a.to_i32(), sp)? -- CE_LIT_INT
@@ -416,7 +439,7 @@ def emit_core_expr(
       let jargs : Vec JsExprId = Vec.with_capacity(len)
       let i : u64 = 0
       while i < len
-        jargs.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[s + i], false, mut ctx)?)
+        jargs.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[s + i], mut ctx)?)
         i += 1
       if (node.flags & CEFLAG_NO_INT32_OR_ZERO) != 0u8 then
         case desc.op of
@@ -453,53 +476,43 @@ def emit_core_expr(
       let lowering = core_prim_op_to_js_lowering(desc.op)
       build_prim_lowering_expr(mut js, lowering, jargs.view_of(), sp)?
     8u8 -> -- CE_APP
-      -- Lower `Data.Function.Uncurried.mkFn1..10(\p0 -> ... -> body)` directly into a native
-      -- multi-arg JS function `function (p0, ..., p_{N-1}) { ... }` (matches stock purs 0.15.17!)
       let fn_cid = CoreExprId(node.a)
       let arg_cid = CoreExprId(node.b)
-      let mk_ar = match_mk_fn_arity(core, fn_cid)
-      if mk_ar >= 1 then
-        let target_lam = arg_cid
-        let tn = core.exprs[target_lam.raw.to_u64()]
-        if tn.tag == CE_VAR then
-          let tv = core.vars[tn.a.to_u64()]
-          if tv.kind == .VarTopLevel and not tv.is_exported then
-            let gi : u64 = 0
-            while gi < core_mod.bind_groups.len()
-              let grp = core_mod.bind_groups[gi]
-              let bi : u64 = 0
-              while bi < grp.binds.len.to_u64()
-                let b = core.binds[grp.binds.start.to_u64() + bi]
-                if b.var_id == CoreVarId(tn.a) then
-                  target_lam = b.expr
-                  gi = core_mod.bind_groups.len()
-                  break
-                bi += 1
-              gi += 1
-        case try_emit_mk_fn_native(core, core_mod, ps, mut js, target_lam, mk_ar, sp, mut ctx)? of
-          .Some(native_fn) -> return native_fn
-          .None -> ()
-      let fn_e = emit_core_expr(core, core_mod, ps, mut js, fn_cid, false, mut ctx)?
-      let arg_e = emit_core_expr(core, core_mod, ps, mut js, arg_cid, false, mut ctx)?
-      let is_p = mark_pure or ((node.flags & CEFLAG_PURE_ANNOT) != 0u8 and allow_pure)
-      js.expr_call(fn_e, [arg_e], is_p, sp)?
+      let prefix : Vec JsStmtId = Vec.new()
+      case try_emit_fn_call(core, core_mod, ps, mut js, eid, mut ctx, mut prefix)? of
+        .Some(value) ->
+          if prefix.is_empty() then return value
+          prefix.push(js.stmt_return(value, sp)?)
+          return js.expr_iife(prefix.view_of(), false, sp)?
+        .None -> ()
+      let fn_e = emit_core_expr(core, core_mod, ps, mut js, fn_cid, mut ctx)?
+      let arg_e = emit_core_expr(core, core_mod, ps, mut js, arg_cid, mut ctx)?
+      js.expr_call(fn_e, [arg_e], false, sp)?
     9u8 -> -- CE_UNCURRIED_APP
-      let fn_e = emit_core_expr(core, core_mod, ps, mut js, CoreExprId(node.a), false, mut ctx)?
+      if node.c > 0u32 and fn_arity(core, CoreExprId(node.a), "runFn") is .Some(arity) and node.c.to_u64() == arity + 1 then
+        let start = node.b.to_u64()
+        let prefix : Vec JsStmtId = Vec.new()
+        let value = emit_fn_adapter(core, core_mod, ps, mut js, core.expr_lists[start], core.expr_lists[start + 1..start + 1 + arity], arity, false, sp, mut ctx, mut prefix)?
+        if prefix.is_empty() then return value
+        prefix.push(js.stmt_return(value, sp)?)
+        return js.expr_iife(prefix.view_of(), false, sp)?
+      let fn_e = emit_core_expr(core, core_mod, ps, mut js, CoreExprId(node.a), mut ctx)?
       let s = node.b.to_u64()
       let len = node.c.to_u64()
       let jargs : Vec JsExprId = Vec.with_capacity(len)
       let i : u64 = 0
       while i < len
-        jargs.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[s + i], false, mut ctx)?)
+        jargs.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[s + i], mut ctx)?)
         i += 1
-      let is_p = mark_pure or ((node.flags & CEFLAG_PURE_ANNOT) != 0u8 and allow_pure)
-      js.expr_call(fn_e, jargs.view_of(), is_p, sp)?
+      js.expr_call(fn_e, jargs.view_of(), false, sp)?
     10u8 -> -- CE_LAM
       let pv = CoreVarId(node.a)
       let pid = js.intern_text(ctx.var_js_names[pv.raw.to_u64()])?
+      let saved_init = ctx.unsafe_init
       let saved_joins = take(mut ctx.join_targets)
       let body_stmts : Vec JsStmtId = Vec.new()
       emit_core_return_stmts(core, core_mod, ps, mut js, CoreExprId(node.b), mut ctx, mut body_stmts)?
+      ctx.unsafe_init = saved_init
       ctx.join_targets = move saved_joins
       js.expr_fn(.None, [pid], body_stmts.view_of(), sp)?
     11u8 -> -- CE_UNCURRIED_LAM
@@ -511,20 +524,22 @@ def emit_core_expr(
         let pv = core.var_lists[s + i]
         pids.push(js.intern_text(ctx.var_js_names[pv.raw.to_u64()])?)
         i += 1
+      let saved_init = ctx.unsafe_init
       let saved_joins = take(mut ctx.join_targets)
       let body_stmts : Vec JsStmtId = Vec.new()
       emit_core_return_stmts(core, core_mod, ps, mut js, CoreExprId(node.c), mut ctx, mut body_stmts)?
+      ctx.unsafe_init = saved_init
       ctx.join_targets = move saved_joins
       js.expr_fn(.None, pids.view_of(), body_stmts.view_of(), sp)?
     17u8 -> -- CE_CTOR_APP
-      emit_ctor_app_expr(core, core_mod, ps, mut js, node.a, node.repr, mark_pure, sp, mut ctx)?
+      emit_ctor_app_expr(core, core_mod, ps, mut js, node.a, node.repr, sp, mut ctx)?
     18u8 -> -- CE_ARRAY_LIT
       let s = node.a.to_u64()
       let len = node.b.to_u64()
       let elems : Vec JsExprId = Vec.with_capacity(len)
       let i : u64 = 0
       while i < len
-        elems.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[s + i], false, mut ctx)?)
+        elems.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[s + i], mut ctx)?)
         i += 1
       js.expr_array(elems.view_of(), sp)?
     19u8 -> -- CE_RECORD_LIT
@@ -534,31 +549,31 @@ def emit_core_expr(
       let i : u64 = 0
       while i < len
         let fe = core.field_lists[s + i]
-        let ve = emit_core_expr(core, core_mod, ps, mut js, fe.value, false, mut ctx)?
+        let ve = emit_core_expr(core, core_mod, ps, mut js, fe.value, mut ctx)?
         if fe.use_ps then props.push(prop_ps(fe.key_ps, ve))
         else props.push(js.prop_utf8(core.resolve_text(fe.key_text), ve)?)
         i += 1
       js.expr_object(props.view_of(), sp)?
     20u8 -> -- CE_RECORD_PROJ
-      let tgt = emit_core_expr(core, core_mod, ps, mut js, CoreExprId(node.a), false, mut ctx)?
+      let tgt = emit_core_expr(core, core_mod, ps, mut js, CoreExprId(node.a), mut ctx)?
       if (node.flags & CEFLAG_PS_KEY) != 0u8 then
         js.expr_ps_member(tgt, PsStrId(node.b), sp)?
       else
         js.expr_member(tgt, core.resolve_text(CoreTextId(node.b)), sp)?
     21u8 -> -- CE_RECORD_UPDATE_CLOSED
       let desc = core.update_descs[node.a.to_u64()]
-      let tgt = emit_core_expr(core, core_mod, ps, mut js, desc.target, false, mut ctx)?
+      let tgt = emit_core_expr(core, core_mod, ps, mut js, desc.target, mut ctx)?
       emit_closed_record_update(core, core_mod, ps, mut js, tgt, desc, sp, mut ctx)?
     22u8 -> -- CE_RECORD_UPDATE_OPEN
       let desc = core.update_descs[node.a.to_u64()]
-      let tgt = emit_core_expr(core, core_mod, ps, mut js, desc.target, false, mut ctx)?
+      let tgt = emit_core_expr(core, core_mod, ps, mut js, desc.target, mut ctx)?
       let us = desc.updates.start.to_u64()
       let ulen = desc.updates.len.to_u64()
       let updates : Vec RecordFieldUpdate = Vec.with_capacity(ulen)
       let i : u64 = 0
       while i < ulen
         let fe = core.field_lists[us + i]
-        let ve = emit_core_expr(core, core_mod, ps, mut js, fe.value, false, mut ctx)?
+        let ve = emit_core_expr(core, core_mod, ps, mut js, fe.value, mut ctx)?
         if fe.use_ps then updates.push(RecordFieldUpdate.ps(fe.key_ps, ve))
         else updates.push(RecordFieldUpdate.utf8(core.resolve_text(fe.key_text).to_owned(), ve))
         i += 1
@@ -581,33 +596,34 @@ def emit_core_expr(
       let mi : u64 = 0
       while mi < mlen
         let fe = core.field_lists[ms + mi]
-        let ve = emit_core_expr(core, core_mod, ps, mut js, fe.value, false, mut ctx)?
+        let ve = emit_core_expr(core, core_mod, ps, mut js, fe.value, mut ctx)?
         if fe.use_ps then props.push(prop_ps(fe.key_ps, ve))
         else props.push(js.prop_utf8(core.resolve_text(fe.key_text), ve)?)
         mi += 1
       build_dict_expr(mut js, pids.view_of(), props.view_of(), sp)?
     24u8 -> -- CE_DICT_PROJ
-      let de = emit_core_expr(core, core_mod, ps, mut js, CoreExprId(node.a), false, mut ctx)?
+      let de = emit_core_expr(core, core_mod, ps, mut js, CoreExprId(node.a), mut ctx)?
       let mname = core.resolve_text(CoreTextId(node.b))
       let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
       build_dict_member_get(mut js, de, mname, is_super, sp)?
     25u8 -> -- CE_COERCE (zero-cost runtime identity!)
       let desc = core.coerce_descs[node.a.to_u64()]
-      emit_core_expr(core, core_mod, ps, mut js, desc.expr, allow_pure, mut ctx)?
+      emit_core_expr(core, core_mod, ps, mut js, desc.expr, mut ctx)?
     26u8 -> -- CE_MATERIALIZE
       let desc = core.mat_descs[node.a.to_u64()]
-      let inner = emit_core_expr(core, core_mod, ps, mut js, desc.expr, allow_pure, mut ctx)?
+      let inner = emit_core_expr(core, core_mod, ps, mut js, desc.expr, mut ctx)?
       let has_typed = (node.flags & CEFLAG_MAT_TYPED) != 0u8
       let mat_type = if has_typed then CoreTextId(node.b) else INVALID_CORE_TEXT
       let mat_mod = if has_typed then CoreTextId(node.c) else INVALID_CORE_TEXT
       emit_materialize_expr(core, core_mod, mut js, inner, desc.from_repr, desc.to_repr, mat_type, mat_mod, sp, mut ctx)?
     27u8 -> -- CE_LAZY_THUNK (inline expression fallback)
       let desc = core.lazy_descs[node.a.to_u64()]
-      emit_core_expr(core, core_mod, ps, mut js, desc.init_expr, allow_pure, mut ctx)?
+      emit_core_expr(core, core_mod, ps, mut js, desc.init_expr, mut ctx)?
     28u8 -> -- CE_LAZY_FORCE
       let desc = core.lazy_descs[node.a.to_u64()]
-      let orig = core.resolve_text(desc.orig_name)
-      build_lazy_force_expr(mut js, orig, desc.line_number, allow_pure, sp)?
+      if ctx.direct_lazy[desc.var_id.raw.to_u64()] then
+        return js.expr_ident(ctx.var_js_names[desc.var_id.raw.to_u64()], sp)?
+      core_lazy_force(mut js, desc, ctx, sp)?
     _ ->
       js.expr_undefined(sp)?
 
@@ -618,7 +634,6 @@ def emit_ctor_app_expr(
   mut js : JsArena,
   desc_idx : u32,
   repr : ReprKind,
-  mark_pure : bool,
   sp : Span,
   mut ctx : CoreJsCtx
 ) -> JsExprId
@@ -629,7 +644,7 @@ def emit_ctor_app_expr(
   let jargs : Vec JsExprId = Vec.with_capacity(len)
   let i : u64 = 0
   while i < len
-    jargs.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[s + i], false, mut ctx)?)
+    jargs.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[s + i], mut ctx)?)
     i += 1
 
   -- Newtype constructor: saturated -> erased payload value; unsaturated -> identity function ref
@@ -667,12 +682,12 @@ def emit_ctor_app_expr(
   if desc.arity == 0u32 then
     build_adt_nullary_ref(mut js, base, sp)?
   else if jargs.len().to_u32() == desc.arity then
-    build_adt_new_expr(mut js, base, jargs.view_of(), mark_pure, sp)?
+    build_adt_new_expr(mut js, base, jargs.view_of(), false, sp)?
   else
     let cur = build_adt_create_ref(mut js, base, sp)?
     let ai : u64 = 0
     while ai < jargs.len()
-      cur = js.expr_call(cur, [jargs[ai]], mark_pure, sp)?
+      cur = js.expr_call(cur, [jargs[ai]], false, sp)?
       ai += 1
     cur
 
@@ -705,7 +720,7 @@ def emit_closed_record_update(
   let j : u64 = 0
   while j < ulen
     let fe = core.field_lists[us + j]
-    let ve = emit_core_expr(core, core_mod, ps, mut js, fe.value, false, mut ctx)?
+    let ve = emit_core_expr(core, core_mod, ps, mut js, fe.value, mut ctx)?
     if fe.use_ps then updates.push(RecordFieldUpdate.ps(fe.key_ps, ve))
     else updates.push(RecordFieldUpdate.utf8(core.resolve_text(fe.key_text).to_owned(), ve))
     j += 1
@@ -949,10 +964,16 @@ def emit_materialize_expr(
 -- 5. Statement / Return-Position Emission (`Let`, `Join`/`Jump`, `Case`, `Fail`)
 -- ============================================================================
 
---- Flatten nested `CE_LET` chains into the enclosing statement list `out` instead of
---- wrapping every ANF let-expression in a throwaway `(function () { ... })()` IIFE!
---- Safe because every `CoreVarId` has a globally unique `ctx.var_js_names[vid]` and
---- evaluation order stays strictly left-to-right.
+-- Result destinations are lexical. A new function always starts in return
+-- mode, even when it occurs inside a labelled value block.
+def emit_result(mut js : JsArena, mut out : Vec JsStmtId, dest : Option (JsExprId, JsTextId), value : JsExprId, sp : Span)
+  fails InternalError =
+  case dest of
+    .None -> out.push(js.stmt_return(value, sp)?)
+    .Some(pair) ->
+      out.push(js.stmt_assign(pair.0, value, sp)?)
+      out.push(js.stmt_break(.Some(pair.1), sp)?)
+
 def emit_core_let_rhs(
   core : CoreArena,
   core_mod : CoreModule,
@@ -963,46 +984,86 @@ def emit_core_let_rhs(
   mut out : Vec JsStmtId
 ) -> JsExprId
   fails InternalError =
-  let cur = eid
-  loop
-    let lnode = core.exprs[cur.raw.to_u64()]
-    if lnode.tag == 12u8 then
-      let b = core.binds[lnode.a.to_u64()]
-      let body_e = CoreExprId(lnode.b)
-      let body_n = core.exprs[body_e.raw.to_u64()]
-      -- Fuse ANF `let $arg = \p0 -> ... in Data_Function_Uncurried.mkFnN($arg)` into native JS fn!
-      if core.exprs[b.expr.raw.to_u64()].tag == CE_LAM then
-        if body_n.tag == CE_APP then
-          let mk_ar = match_mk_fn_arity(core, CoreExprId(body_n.a))
-          let arg_n = core.exprs[body_n.b.to_u64()]
-          if mk_ar >= 1 and arg_n.tag == CE_VAR and CoreVarId(arg_n.a) == b.var_id then
-            case try_emit_mk_fn_native(core, core_mod, ps, mut js, b.expr, mk_ar, core_span_to_js(body_n.span), mut ctx)? of
-              .Some(native_fn) -> return native_fn
-              .None -> ()
-        else if body_n.tag == 12u8 then
-          let b2 = core.binds[body_n.a.to_u64()]
-          let b2_rhs = core.exprs[b2.expr.raw.to_u64()]
-          let rest_e = CoreExprId(body_n.b)
-          if b2_rhs.tag == CE_APP then
-            let mk_ar = match_mk_fn_arity(core, CoreExprId(b2_rhs.a))
-            let arg_n = core.exprs[b2_rhs.b.to_u64()]
-            if mk_ar >= 1 and arg_n.tag == CE_VAR and CoreVarId(arg_n.a) == b.var_id and not core_expr_uses_var(core, rest_e, b.var_id, 0u32) then
-              case try_emit_mk_fn_native(core, core_mod, ps, mut js, b.expr, mk_ar, core_span_to_js(b2.span), mut ctx)? of
-                .Some(native_fn) ->
-                  let vname2 = ctx.var_js_names[b2.var_id.raw.to_u64()]
-                  out.push(js.stmt_var(vname2, native_fn, core_span_to_js(b2.span))?)
-                  cur = rest_e
-                  continue
-                .None -> ()
-      let rhs = emit_core_let_rhs(core, core_mod, ps, mut js, b.expr, mut ctx, mut out)?
-      let vname = ctx.var_js_names[b.var_id.raw.to_u64()]
-      out.push(js.stmt_var(vname, rhs, core_span_to_js(b.span))?)
-      cur = body_e
-    else
-      break
-  emit_core_expr(core, core_mod, ps, mut js, cur, false, mut ctx)?
+  let (cur, result) = emit_let_chain(core, core_mod, ps, mut js, eid, mut ctx, mut out)?
+  if result is .Some(value) then return value
+  let node = core.exprs[cur.raw.to_u64()]
+  let sp = core_span_to_js(node.span)
+  if node.tag == CE_COERCE then
+    return emit_core_let_rhs(core, core_mod, ps, mut js, core.coerce_descs[node.a.to_u64()].expr, mut ctx, mut out)?
+  if node.tag == CE_APP then
+    case try_emit_fn_call(core, core_mod, ps, mut js, cur, mut ctx, mut out)? of
+      .Some(value) -> return value
+      .None        -> ()
+    let fn_n = core.exprs[node.a.to_u64()]
+    if is_stmt_form_tag(fn_n.tag) then
+      let callee = emit_core_let_rhs(core, core_mod, ps, mut js, CoreExprId(node.a), mut ctx, mut out)?
+      let tmp = ctx.fresh_ident(r"$callee")
+      out.push(js.stmt_const(tmp, callee, sp)?)
+      let fn_e = js.expr_ident(tmp, sp)?
+      let arg_e = emit_core_let_rhs(core, core_mod, ps, mut js, CoreExprId(node.b), mut ctx, mut out)?
+      return js.expr_call(fn_e, [arg_e], false, sp)?
+    if fn_n.tag == CE_VAR and core.vars[fn_n.a.to_u64()].kind.is_lexical_binder() and is_stmt_form_tag(core.exprs[node.b.to_u64()].tag) then
+      let fn_e = emit_core_var_expr(core, mut js, CoreVarId(fn_n.a), ctx, sp)?
+      let arg_e = emit_core_let_rhs(core, core_mod, ps, mut js, CoreExprId(node.b), mut ctx, mut out)?
+      return js.expr_call(fn_e, [arg_e], false, sp)?
+  if is_stmt_form_tag(node.tag) then
+    let name = js.intern_text(ctx.fresh_ident(r"$result"))?
+    let value = js.expr_ident_id(name, sp)?
+    out.push(js.stmt_var_decl(.Let, name, .None, sp)?)
+    let body : Vec JsStmtId = Vec.new()
+    emit_core_return_stmts(core, core_mod, ps, mut js, cur, mut ctx, mut body, .Some((value, name)))?
+    let block = js.stmt_block(body.view_of(), sp)?
+    out.push(js.stmt_labeled(name, block, sp)?)
+    return value
+  -- Materializations can test and reuse their operand. Bind it once here,
+  -- where statements are available, so even a complex operand needs no IIFE.
+  if node.tag == CE_MATERIALIZE then
+    let d = core.mat_descs[node.a.to_u64()]
+    if d.from_repr == .EnumSmi or d.from_repr == .NullableUnboxed then
+      let inner = emit_core_let_rhs(core, core_mod, ps, mut js, d.expr, mut ctx, mut out)?
+      if not js_expr_is_simple_atom(js, inner) then
+        let tmp = ctx.fresh_ident(r"$mat")
+        out.push(js.stmt_const(tmp, inner, sp)?)
+        inner = js.expr_ident(tmp, sp)?
+      let typed = (node.flags & CEFLAG_MAT_TYPED) != 0u8
+      let mt = if typed then CoreTextId(node.b) else INVALID_CORE_TEXT
+      let mm = if typed then CoreTextId(node.c) else INVALID_CORE_TEXT
+      return emit_materialize_expr(core, core_mod, mut js, inner, d.from_repr, d.to_repr, mt, mm, sp, mut ctx)?
+  emit_core_expr(core, core_mod, ps, mut js, cur, mut ctx)?
 
---- Emit a Core expression in tail/return position, appending JS statements to `out`.
+def emit_match_failure(mut js : JsArena, mut ctx : CoreJsCtx, mut out : Vec JsStmtId, message : view str, sp : Span)
+  fails InternalError =
+  ctx.needs_fail = true
+  let helper = js.expr_ident(r"$fail", sp)?
+  let msg = js.expr_str(message, sp)?
+  let call = js.expr_call(helper, [msg], false, sp)?
+  out.push(js.stmt_expr(call, sp)?)
+
+-- The JS identifier is SSA-unique even for two local groups with the same
+-- source name. Diagnostics still receive the exact original spelling.
+def core_lazy_force(mut js : JsArena, desc : CoreLazyDesc, ctx : CoreJsCtx, sp : Span) -> JsExprId
+  fails InternalError =
+  let fn_e = js.expr_ident("$$lazy_${ctx.var_js_names[desc.var_id.raw.to_u64()]}", sp)?
+  let line = js.expr_int(desc.line_number.to_i32())?
+  js.expr_call(fn_e, [line], false, sp)?
+
+def core_lazy_thunk(
+  core : CoreArena, m : CoreModule, ps : PsStrInterner, mut js : JsArena,
+  desc : CoreLazyDesc, mut ctx : CoreJsCtx, local : bool, sp : Span
+) -> JsStmtId
+  fails InternalError =
+  let rt = js.expr_ident(r"$runtime_lazy")?
+  let name = js.expr_str(core.resolve_text(desc.orig_name))?
+  let mod_s = js.expr_str(ctx.current_mod_str)?
+  let saved = take(mut ctx.join_targets)
+  let body : Vec JsStmtId = Vec.new()
+  emit_core_return_stmts(core, m, ps, mut js, desc.init_expr, mut ctx, mut body)?
+  ctx.join_targets = move saved
+  let thunk = js.expr_fn(.None, [], body.view_of(), sp)?
+  let call = js.expr_call(rt, [name, mod_s, thunk], false, sp)?
+  let tid = js.intern_text("$$lazy_${ctx.var_js_names[desc.var_id.raw.to_u64()]}")?
+  js.stmt_var_decl(if local then .Const else .Var, tid, .Some(call), sp)?
+
 --- Check whether `eid` contains any `CE_JUMP` targeting `jid` (used to elide redundant
 --- labeled blocks `j<id>: { if (...) { return ...; }; break j<id>; };` in pattern matches!).
 def core_expr_jumps_to_join(core : CoreArena, eid : CoreExprId, jid : CoreJoinId, depth : u32) -> bool =
@@ -1036,7 +1097,68 @@ def core_expr_jumps_to_join(core : CoreArena, eid : CoreExprId, jid : CoreJoinId
       desc.default_branch != INVALID_CORE_EXPR and core_expr_jumps_to_join(core, desc.default_branch, jid, depth + 1u32)
     _ -> false
 
-def emit_core_return_stmts(
+-- Exclusions are only propagated along failure edges for a known SSA
+-- scrutinee. Guard failures that jump to the same join are not exclusions.
+def final_pattern(core : CoreArena, m : CoreModule, ctx : CoreJsCtx, scrut : CoreExprNode, pat : CoreAltPat) -> bool =
+  if pat is .PatDefault or pat is .PatRecord { .. } then return true
+  if scrut.tag != CE_VAR then return false
+  case pat of
+    .PatLitBool(value) ->
+      for prev in ctx.excluded
+        if prev.0 == scrut.a and prev.1 == .PatLitBool(not value) then return true
+    .PatCtor { module_name, type_name, ctor_name, is_product, is_newtype, .. } ->
+      if is_product or is_newtype then return true
+      if type_name == INVALID_CORE_TEXT then return false
+      if module_name == INVALID_CORE_TEXT or module_name == m.name then
+        for dt in m.data_types
+          if dt.name == type_name and not dt.ctors.is_empty() then
+            for c in dt.ctors
+              if c.name == ctor_name then continue
+              let seen = false
+              for prev in ctx.excluded
+                if prev.0 == scrut.a and prev.1 is .PatCtor { module_name = pm, type_name = pt, ctor_name = pc, .. } then
+                  if pm == module_name and pt == type_name and pc == c.name then seen = true
+              if not seen then return false
+            return true
+    _ -> ()
+  false
+
+def emit_case_chain(
+  core : CoreArena,
+  core_mod : CoreModule,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  desc : CoreCaseDesc,
+  fallback : CoreExprId,
+  mut ctx : CoreJsCtx,
+  mut out : Vec JsStmtId,
+  dest : Option (JsExprId, JsTextId),
+  sp : Span
+)
+  fails InternalError =
+  let mark = ctx.excluded.len()
+  let scrut = core.exprs[desc.scrutinee.raw.to_u64()]
+  let value = emit_core_let_rhs(core, core_mod, ps, mut js, desc.scrutinee, mut ctx, mut out)?
+  if not js_expr_is_simple_atom(js, value) then
+    let tmp = ctx.fresh_ident(r"$scrut")
+    out.push(js.stmt_const(tmp, value, sp)?)
+    value = js.expr_ident(tmp, sp)?
+  let covered = false
+  let start = desc.alts.start.to_u64()
+  for i in start..start + desc.alts.len.to_u64()
+    let alt = core.alts[i]
+    covered = final_pattern(core, core_mod, ctx, scrut, alt.pat)
+    emit_case_alt_stmt(core, core_mod, ps, mut js, value, scrut.repr, alt, mut ctx, mut out, dest, covered)?
+    if covered then break
+    if scrut.tag == CE_VAR then ctx.excluded.push((scrut.a, alt.pat))
+  if not covered then
+    if fallback != INVALID_CORE_EXPR then
+      emit_core_return_stmts(core, core_mod, ps, mut js, fallback, mut ctx, mut out, dest)?
+    else if desc.is_partial then
+      emit_match_failure(mut js, mut ctx, mut out, "Failed pattern match", sp)?
+  ctx.excluded.truncate(mark)
+
+def emit_let_chain(
   core : CoreArena,
   core_mod : CoreModule,
   ps : PsStrInterner,
@@ -1044,7 +1166,7 @@ def emit_core_return_stmts(
   eid : CoreExprId,
   mut ctx : CoreJsCtx,
   mut out : Vec JsStmtId
-)
+) -> (CoreExprId, Option JsExprId)
   fails InternalError =
   -- Iteratively peel linear `CE_LET` / `CE_LET_REC` chains so large ANF array/record
   -- literals (e.g. 6,000+ lets in `Data.CodePoint.Unicode.Internal`) emit in O(1) stack depth!
@@ -1055,16 +1177,43 @@ def emit_core_return_stmts(
       let b = core.binds[lnode.a.to_u64()]
       let body_e = CoreExprId(lnode.b)
       let body_n = core.exprs[body_e.raw.to_u64()]
+      -- Fuse consecutive single-use ANF applications without moving
+      -- arguments across intervening lets or duplicating partial functions.
+      let rhs_n = core.exprs[b.expr.raw.to_u64()]
+      if rhs_n.tag == CE_APP and fn_arity(core, CoreExprId(rhs_n.a), "runFn") is .Some(arity) then
+        let args : Vec CoreExprId = Vec.new()
+        let last = b
+        let rest = body_e
+        let tail = false
+        while args.len() < arity and ctx.uses[last.var_id.raw.to_u64()] == 1u32
+          let next = core.exprs[rest.raw.to_u64()]
+          let app = if next.tag == CE_LET then core.exprs[core.binds[next.a.to_u64()].expr.raw.to_u64()] else next
+          if app.tag != CE_APP then break
+          let f = core.exprs[app.a.to_u64()]
+          if f.tag != CE_VAR or CoreVarId(f.a) != last.var_id then break
+          args.push(CoreExprId(app.b))
+          if next.tag != CE_LET then
+            tail = true
+            break
+          last = core.binds[next.a.to_u64()]
+          rest = CoreExprId(next.b)
+        let sp = core_span_to_js(last.span)
+        let value = emit_fn_adapter(core, core_mod, ps, mut js, CoreExprId(rhs_n.b), args.view_of(), arity, false, sp, mut ctx, mut out)?
+        if tail then
+          return (cur, .Some(value))
+        out.push(js.stmt_const(ctx.var_js_names[last.var_id.raw.to_u64()], value, sp)?)
+        cur = rest
+        continue
       -- Fuse ANF `let $arg = \p0 -> ... in Data_Function_Uncurried.mkFnN($arg)` into native JS fn!
-      if core.exprs[b.expr.raw.to_u64()].tag == CE_LAM then
+      let target = if rhs_n.tag == CE_VAR then ctx.top_lams[rhs_n.a.to_u64()] else b.expr
+      if target != INVALID_CORE_EXPR and core.exprs[target.raw.to_u64()].tag == CE_LAM then
         if body_n.tag == CE_APP then
           let mk_ar = match_mk_fn_arity(core, CoreExprId(body_n.a))
           let arg_n = core.exprs[body_n.b.to_u64()]
-          if mk_ar >= 1 and arg_n.tag == CE_VAR and CoreVarId(arg_n.a) == b.var_id then
-            case try_emit_mk_fn_native(core, core_mod, ps, mut js, b.expr, mk_ar, core_span_to_js(body_n.span), mut ctx)? of
+          if mk_ar > 1 and arg_n.tag == CE_VAR and CoreVarId(arg_n.a) == b.var_id then
+            case try_emit_mk_fn_native(core, core_mod, ps, mut js, target, mk_ar, core_span_to_js(body_n.span), mut ctx)? of
               .Some(native_fn) ->
-                out.push(js.stmt_return(native_fn, core_span_to_js(body_n.span))?)
-                return
+                return (cur, .Some(native_fn))
               .None -> ()
         else if body_n.tag == 12u8 then
           let b2 = core.binds[body_n.a.to_u64()]
@@ -1073,17 +1222,17 @@ def emit_core_return_stmts(
           if b2_rhs.tag == CE_APP then
             let mk_ar = match_mk_fn_arity(core, CoreExprId(b2_rhs.a))
             let arg_n = core.exprs[b2_rhs.b.to_u64()]
-            if mk_ar >= 1 and arg_n.tag == CE_VAR and CoreVarId(arg_n.a) == b.var_id and not core_expr_uses_var(core, rest_e, b.var_id, 0u32) then
-              case try_emit_mk_fn_native(core, core_mod, ps, mut js, b.expr, mk_ar, core_span_to_js(b2.span), mut ctx)? of
+            if mk_ar > 1 and arg_n.tag == CE_VAR and CoreVarId(arg_n.a) == b.var_id and ctx.uses[b.var_id.raw.to_u64()] == 1u32 then
+              case try_emit_mk_fn_native(core, core_mod, ps, mut js, target, mk_ar, core_span_to_js(b2.span), mut ctx)? of
                 .Some(native_fn) ->
                   let vname2 = ctx.var_js_names[b2.var_id.raw.to_u64()]
-                  out.push(js.stmt_var(vname2, native_fn, core_span_to_js(b2.span))?)
+                  out.push(js.stmt_const(vname2, native_fn, core_span_to_js(b2.span))?)
                   cur = rest_e
                   continue
                 .None -> ()
       let rhs = emit_core_let_rhs(core, core_mod, ps, mut js, b.expr, mut ctx, mut out)?
       let vname = ctx.var_js_names[b.var_id.raw.to_u64()]
-      out.push(js.stmt_var(vname, rhs, core_span_to_js(b.span))?)
+      out.push(js.stmt_const(vname, rhs, core_span_to_js(b.span))?)
       cur = body_e
     else if lnode.tag == 13u8 then -- CE_LET_REC
       let bs = lnode.a.to_u64()
@@ -1094,10 +1243,9 @@ def emit_core_return_stmts(
         let b = core.binds[bs + i0]
         let rhs_node = core.exprs[b.expr.raw.to_u64()]
         if rhs_node.tag == CE_LAZY_THUNK then
+          ctx.unsafe_init = true
           let ldesc = core.lazy_descs[rhs_node.a.to_u64()]
-          let init_e = emit_core_expr(core, core_mod, ps, mut js, ldesc.init_expr, false, mut ctx)?
-          let orig = core.resolve_text(ldesc.orig_name).to_owned()
-          out.push(build_lazy_thunk_stmt(mut js, orig, ctx.current_mod_str, init_e, core_span_to_js(b.span))?)
+          out.push(core_lazy_thunk(core, core_mod, ps, mut js, ldesc, mut ctx, true, core_span_to_js(b.span))?)
         i0 += 1
       -- Pass 2: emit all non-lazy bindings
       let i1 : u64 = 0
@@ -1107,7 +1255,7 @@ def emit_core_return_stmts(
         if rhs_node.tag != CE_LAZY_THUNK then
           let rhs = emit_core_let_rhs(core, core_mod, ps, mut js, b.expr, mut ctx, mut out)?
           let vname = ctx.var_js_names[b.var_id.raw.to_u64()]
-          out.push(js.stmt_var(vname, rhs, core_span_to_js(b.span))?)
+          out.push(js.stmt_const(vname, rhs, core_span_to_js(b.span))?)
         i1 += 1
       -- Pass 3: force all lazy bindings into their local vars
       let i2 : u64 = 0
@@ -1115,16 +1263,33 @@ def emit_core_return_stmts(
         let b = core.binds[bs + i2]
         let rhs_node = core.exprs[b.expr.raw.to_u64()]
         if rhs_node.tag == CE_LAZY_THUNK then
+          ctx.unsafe_init = true
           let ldesc = core.lazy_descs[rhs_node.a.to_u64()]
-          let orig = core.resolve_text(ldesc.orig_name).to_owned()
           let vname = ctx.var_js_names[b.var_id.raw.to_u64()]
-          let forced = build_lazy_force_expr(mut js, orig, ldesc.line_number, true, core_span_to_js(b.span))?
-          out.push(js.stmt_var(vname, forced, core_span_to_js(b.span))?)
+          let forced = core_lazy_force(mut js, ldesc, ctx, core_span_to_js(b.span))?
+          out.push(js.stmt_const(vname, forced, core_span_to_js(b.span))?)
         i2 += 1
       cur = CoreExprId(lnode.c)
     else
       break
 
+  (cur, .None)
+
+def emit_core_return_stmts(
+  core : CoreArena,
+  core_mod : CoreModule,
+  ps : PsStrInterner,
+  mut js : JsArena,
+  eid : CoreExprId,
+  mut ctx : CoreJsCtx,
+  mut out : Vec JsStmtId,
+  dest : Option (JsExprId, JsTextId) = .None
+)
+  fails InternalError =
+  let (cur, result) = emit_let_chain(core, core_mod, ps, mut js, eid, mut ctx, mut out)?
+  if result is .Some(value) then
+    emit_result(mut js, mut out, dest, value, core_span_to_js(core.exprs[cur.raw.to_u64()].span))?
+    return
   let node = core.exprs[cur.raw.to_u64()]
   let sp = core_span_to_js(node.span)
   case node.tag of
@@ -1140,7 +1305,8 @@ def emit_core_return_stmts(
       let pi : u64 = 0
       while pi < plen
         let sname = "$$jp_${jid.raw}_${pi}"
-        out.push(js.stmt_var_uninit(sname, sp)?)
+        let slot_id = js.intern_text(sname)?
+        out.push(js.stmt_var_decl(.Let, slot_id, .None, sp)?)
         slot_names.push(move sname)
         pi += 1
 
@@ -1166,35 +1332,26 @@ def emit_core_return_stmts(
                 if not any_alt_jump then flat_case_ok = true
         if flat_case_ok then
           let cdesc = core.case_descs[cont_n.a.to_u64()]
-          let scrut_e = emit_core_let_rhs(core, core_mod, ps, mut js, cdesc.scrutinee, mut ctx, mut out)?
-          let scrut_repr = core.exprs[cdesc.scrutinee.raw.to_u64()].repr
-          let as_ = cdesc.alts.start.to_u64()
-          let alen = cdesc.alts.len.to_u64()
-          let ai : u64 = 0
-          while ai < alen
-            let alt = core.alts[as_ + ai]
-            emit_case_alt_stmt(core, core_mod, ps, mut js, scrut_e, scrut_repr, alt, mut ctx, mut out)?
-            ai += 1
-          emit_core_return_stmts(core, core_mod, ps, mut js, jinfo.body, mut ctx, mut out)?
+          emit_case_chain(core, core_mod, ps, mut js, cdesc, jinfo.body, mut ctx, mut out, dest, sp)?
         else
           -- General Non-recursive Join: `j<id>: { <cont> }; let p_i = $jp_i; <j_body>`
           let lbl = "j${jid.raw}"
           let lbl_id = js.intern_text(lbl)?
           ctx.join_targets.push(JoinEmitTarget { join_id = jid, label = lbl.clone(), is_continue = false, slot_names = slot_names.clone() })
           let cont_stmts : Vec JsStmtId = Vec.new()
-          emit_core_return_stmts(core, core_mod, ps, mut js, cont, mut ctx, mut cont_stmts)?
+          emit_core_return_stmts(core, core_mod, ps, mut js, cont, mut ctx, mut cont_stmts, dest)?
           let _ = ctx.join_targets.try_pop()
           let blk = js.stmt_block(cont_stmts.view_of(), sp)?
           out.push(js.stmt_labeled(lbl_id, blk, sp)?)
-          -- Fresh `let` bindings for join params (closure-safe)
+          -- Fresh immutable bindings for join params (closure-safe)
           let k : u64 = 0
           while k < plen
             let pvar = core.var_lists[ps_ + k]
             let pjs = ctx.var_js_names[pvar.raw.to_u64()]
             let slot_e = js.expr_ident(slot_names[k], sp)?
-            out.push(js.stmt_let(pjs, slot_e, sp)?)
+            out.push(js.stmt_const(pjs, slot_e, sp)?)
             k += 1
-          emit_core_return_stmts(core, core_mod, ps, mut js, jinfo.body, mut ctx, mut out)?
+          emit_core_return_stmts(core, core_mod, ps, mut js, jinfo.body, mut ctx, mut out, dest)?
       else
         -- Recursive Join (Loopification!):
         -- Fast path: if `cont` is a direct `Jump(jid, init_args)`, skip init labeled block!
@@ -1204,7 +1361,7 @@ def emit_core_return_stmts(
           let alen = cont_node.c.to_u64()
           let ai : u64 = 0
           while ai < alen and ai < slot_names.len()
-            let arg_e = emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[as_ + ai], false, mut ctx)?
+            let arg_e = emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[as_ + ai], mut ctx)?
             let slot_e = js.expr_ident(slot_names[ai], sp)?
             out.push(js.stmt_assign(slot_e, arg_e, sp)?)
             ai += 1
@@ -1213,12 +1370,12 @@ def emit_core_return_stmts(
           let init_lbl_id = js.intern_text(init_lbl)?
           ctx.join_targets.push(JoinEmitTarget { join_id = jid, label = init_lbl.clone(), is_continue = false, slot_names = slot_names.clone() })
           let cont_stmts : Vec JsStmtId = Vec.new()
-          emit_core_return_stmts(core, core_mod, ps, mut js, cont, mut ctx, mut cont_stmts)?
+          emit_core_return_stmts(core, core_mod, ps, mut js, cont, mut ctx, mut cont_stmts, dest)?
           let _ = ctx.join_targets.try_pop()
           let init_blk = js.stmt_block(cont_stmts.view_of(), sp)?
           out.push(js.stmt_labeled(init_lbl_id, init_blk, sp)?)
 
-        -- Emit `j<id>: while (true) { let p0 = $jp_0; ... <j_body> }`
+        -- Emit `j<id>: while (true) { const p0 = $jp_0; ... <j_body> }`
         let loop_lbl = "j${jid.raw}"
         let loop_lbl_id = js.intern_text(loop_lbl)?
         let loop_stmts : Vec JsStmtId = Vec.with_capacity(plen + 4)
@@ -1227,10 +1384,10 @@ def emit_core_return_stmts(
           let pvar = core.var_lists[ps_ + k]
           let pjs = ctx.var_js_names[pvar.raw.to_u64()]
           let slot_e = js.expr_ident(slot_names[k], sp)?
-          loop_stmts.push(js.stmt_let(pjs, slot_e, sp)?)
+          loop_stmts.push(js.stmt_const(pjs, slot_e, sp)?)
           k += 1
         ctx.join_targets.push(JoinEmitTarget { join_id = jid, label = loop_lbl.clone(), is_continue = true, slot_names = slot_names.clone() })
-        emit_core_return_stmts(core, core_mod, ps, mut js, jinfo.body, mut ctx, mut loop_stmts)?
+        emit_core_return_stmts(core, core_mod, ps, mut js, jinfo.body, mut ctx, mut loop_stmts, dest)?
         let _ = ctx.join_targets.try_pop()
         out.push(js.stmt_while_true(.Some(loop_lbl_id), loop_stmts.view_of(), sp)?)
     15u8 -> -- CE_JUMP
@@ -1244,7 +1401,7 @@ def emit_core_return_stmts(
           let eval_args : Vec JsExprId = Vec.with_capacity(alen)
           let ai : u64 = 0
           while ai < alen
-            eval_args.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[as_ + ai], false, mut ctx)?)
+            eval_args.push(emit_core_expr(core, core_mod, ps, mut js, core.expr_lists[as_ + ai], mut ctx)?)
             ai += 1
           let si : u64 = 0
           while si < eval_args.len() and si < tgt.slot_names.len()
@@ -1261,31 +1418,20 @@ def emit_core_return_stmts(
           out.push(js.stmt_throw(new_e, sp)?)
     16u8 -> -- CE_CASE
       let desc = core.case_descs[node.a.to_u64()]
-      let scrut_e = emit_core_let_rhs(core, core_mod, ps, mut js, desc.scrutinee, mut ctx, mut out)?
-      let scrut_repr = core.exprs[desc.scrutinee.raw.to_u64()].repr
-      let as_ = desc.alts.start.to_u64()
-      let alen = desc.alts.len.to_u64()
-      let ai : u64 = 0
-      while ai < alen
-        let alt = core.alts[as_ + ai]
-        emit_case_alt_stmt(core, core_mod, ps, mut js, scrut_e, scrut_repr, alt, mut ctx, mut out)?
-        ai += 1
-      if desc.default_branch != INVALID_CORE_EXPR then
-        emit_core_return_stmts(core, core_mod, ps, mut js, desc.default_branch, mut ctx, mut out)?
-      else if desc.is_partial then
-        let err_id = js.expr_ident("Error", sp)?
-        let msg = js.expr_str("Failed pattern match", sp)?
-        let new_e = js.expr_new(err_id, [msg], false, sp)?
-        out.push(js.stmt_throw(new_e, sp)?)
+      emit_case_chain(core, core_mod, ps, mut js, desc, desc.default_branch, mut ctx, mut out, dest, sp)?
     29u8 -> -- CE_FAIL
-      let msg_s = core.resolve_text(CoreTextId(node.a))
-      let err_id = js.expr_ident("Error", sp)?
-      let msg = js.expr_str(msg_s, sp)?
-      let new_e = js.expr_new(err_id, [msg], false, sp)?
-      out.push(js.stmt_throw(new_e, sp)?)
+      emit_match_failure(mut js, mut ctx, mut out, core.resolve_text(CoreTextId(node.a)), sp)?
     _ ->
-      let val_e = emit_core_expr(core, core_mod, ps, mut js, cur, false, mut ctx)?
-      out.push(js.stmt_return(val_e, sp)?)
+      let val_e = emit_core_let_rhs(core, core_mod, ps, mut js, cur, mut ctx, mut out)?
+      emit_result(mut js, mut out, dest, val_e, sp)?
+
+def emit_ctor_fields(core : CoreArena, mut js : JsArena, scrut : JsExprId, fields : bpurs_base.SliceRange, ctx : CoreJsCtx, mut out : Vec JsStmtId, sp : Span)
+  fails InternalError =
+  for i in 0u64..fields.len.to_u64()
+    let v = core.var_lists[fields.start.to_u64() + i]
+    if ctx.uses[v.raw.to_u64()] == 0u32 then continue
+    let field = build_adt_field_get(mut js, scrut, i.to_u32(), sp)?
+    out.push(js.stmt_const(ctx.var_js_names[v.raw.to_u64()], field, sp)?)
 
 def emit_case_alt_stmt(
   core : CoreArena,
@@ -1296,60 +1442,71 @@ def emit_case_alt_stmt(
   scrut_repr : ReprKind,
   alt : CoreAlt,
   mut ctx : CoreJsCtx,
-  mut out : Vec JsStmtId
+  mut out : Vec JsStmtId,
+  dest : Option (JsExprId, JsTextId),
+  covered : bool
 )
   fails InternalError =
   let sp = core_span_to_js(alt.branch.span)
   case alt.pat of
     .PatDefault ->
-      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut out)?
+      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut out, dest)?
     .PatLitInt(v) ->
       let lit = js.expr_int(v, sp)?
       let cond = js.expr_binary(.BinStrictEq, scrut_e, lit, sp)?
       let body : Vec JsStmtId = Vec.new()
-      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
       out.push(js.stmt_if(cond, body.view_of(), [], sp)?)
     .PatLitNum(fidx) ->
       let lit = js.expr_num(core.f64s[fidx.to_u64()], sp)?
       let cond = js.expr_binary(.BinStrictEq, scrut_e, lit, sp)?
       let body : Vec JsStmtId = Vec.new()
-      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
       out.push(js.stmt_if(cond, body.view_of(), [], sp)?)
     .PatLitChar(cp) ->
       let lit = js.expr_str(core_char_cp_to_str(cp), sp)?
       let cond = js.expr_binary(.BinStrictEq, scrut_e, lit, sp)?
       let body : Vec JsStmtId = Vec.new()
-      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
       out.push(js.stmt_if(cond, body.view_of(), [], sp)?)
     .PatLitStr(ps_id) ->
       let lit = js.expr_ps_str(ps_id, sp)?
       let cond = js.expr_binary(.BinStrictEq, scrut_e, lit, sp)?
       let body : Vec JsStmtId = Vec.new()
-      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
       out.push(js.stmt_if(cond, body.view_of(), [], sp)?)
     .PatLitBool(bv) ->
+      if covered then
+        emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut out, dest)?
+        return
       let lit = js.expr_bool(bv, sp)?
       let cond = js.expr_binary(.BinStrictEq, scrut_e, lit, sp)?
       let body : Vec JsStmtId = Vec.new()
-      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
       out.push(js.stmt_if(cond, body.view_of(), [], sp)?)
     .PatCtor { module_name, ctor_name, tag, arity, is_newtype, is_product, fields, .. } ->
       let body : Vec JsStmtId = Vec.new()
       let fs = fields.start.to_u64()
       let flen = fields.len.to_u64()
       if is_newtype then
-        if flen >= 1 then
+        if flen >= 1 and ctx.uses[core.var_lists[fs].raw.to_u64()] != 0u32 then
           let fv = core.var_lists[fs]
-          body.push(js.stmt_var(ctx.var_js_names[fv.raw.to_u64()], scrut_e, sp)?)
-        emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+          body.push(js.stmt_const(ctx.var_js_names[fv.raw.to_u64()], scrut_e, sp)?)
+        emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
         let bi : u64 = 0
         while bi < body.len()
           out.push(body[bi])
           bi += 1
         return
       -- Phase 6 Tier-2: `EnumSmi` integer tag check (`scrut === tag`, zero `instanceof`!)
+      if covered and (scrut_repr == .EnumSmi or scrut_repr == .NullableUnboxed) then
+        if flen >= 1 and ctx.uses[core.var_lists[fs].raw.to_u64()] != 0u32 then
+          let fv = core.var_lists[fs]
+          out.push(js.stmt_const(ctx.var_js_names[fv.raw.to_u64()], scrut_e, sp)?)
+        emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut out, dest)?
+        return
       if scrut_repr == .EnumSmi then
-        emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+        emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
         let tag_lit = js.expr_int(tag.to_i32(), sp)?
         let cond = js.expr_binary(.BinStrictEq, scrut_e, tag_lit, sp)?
         out.push(js.stmt_if(cond, body.view_of(), [], sp)?)
@@ -1358,25 +1515,20 @@ def emit_case_alt_stmt(
       if scrut_repr == .NullableUnboxed then
         let null_e = js.expr_null(sp)?
         if arity == 0u32 then
-          emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+          emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
           let cond = js.expr_binary(.BinStrictEq, scrut_e, null_e, sp)?
           out.push(js.stmt_if(cond, body.view_of(), [], sp)?)
         else
-          if flen >= 1 then
+          if flen >= 1 and ctx.uses[core.var_lists[fs].raw.to_u64()] != 0u32 then
             let fv = core.var_lists[fs]
-            body.push(js.stmt_var(ctx.var_js_names[fv.raw.to_u64()], scrut_e, sp)?)
-          emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+            body.push(js.stmt_const(ctx.var_js_names[fv.raw.to_u64()], scrut_e, sp)?)
+          emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
           let cond = js.expr_binary(.BinStrictNotEq, scrut_e, null_e, sp)?
           out.push(js.stmt_if(cond, body.view_of(), [], sp)?)
         return
-      let fi : u64 = 0
-      while fi < flen
-        let fv = core.var_lists[fs + fi]
-        let fld_e = build_adt_field_get(mut js, scrut_e, fi.to_u32(), sp)?
-        body.push(js.stmt_var(ctx.var_js_names[fv.raw.to_u64()], fld_e, sp)?)
-        fi += 1
-      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
-      if is_product then
+      emit_ctor_fields(core, mut js, scrut_e, fields, ctx, mut body, sp)?
+      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
+      if is_product or covered then
         let bi : u64 = 0
         while bi < body.len()
           out.push(body[bi])
@@ -1405,11 +1557,14 @@ def emit_case_alt_stmt(
       let i : u64 = 0
       while i < elen
         let ev = core.var_lists[es + i]
+        if ctx.uses[ev.raw.to_u64()] == 0u32 then
+          i += 1
+          continue
         let idx_e = js.expr_int(i.to_i32(), sp)?
         let elem_e = js.expr_index(scrut_e, idx_e, sp)?
-        body.push(js.stmt_var(ctx.var_js_names[ev.raw.to_u64()], elem_e, sp)?)
+        body.push(js.stmt_const(ctx.var_js_names[ev.raw.to_u64()], elem_e, sp)?)
         i += 1
-      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body)?
+      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut body, dest)?
       out.push(js.stmt_if(cond, body.view_of(), [], sp)?)
     .PatRecord { fields } ->
       let fs = fields.start.to_u64()
@@ -1417,15 +1572,56 @@ def emit_case_alt_stmt(
       let i : u64 = 0
       while i < flen
         let rpf = core.record_pat_fields[fs + i]
+        if ctx.uses[rpf.var_id.raw.to_u64()] == 0u32 then
+          i += 1
+          continue
         let fld_e = if rpf.use_ps then js.expr_ps_member(scrut_e, rpf.key_ps, sp)?
         else js.expr_member(scrut_e, core.resolve_text(rpf.key_text), sp)?
-        out.push(js.stmt_var(ctx.var_js_names[rpf.var_id.raw.to_u64()], fld_e, sp)?)
+        out.push(js.stmt_const(ctx.var_js_names[rpf.var_id.raw.to_u64()], fld_e, sp)?)
         i += 1
-      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut out)?
+      emit_core_return_stmts(core, core_mod, ps, mut js, alt.branch.body, mut ctx, mut out, dest)?
 
 -- ============================================================================
 -- 6. Module-Level Core -> `bpurs_js` Lowering & Emission Entry Points
 -- ============================================================================
+
+-- An all-guarded SCC cannot force itself during initialization. Its members
+-- only allocate functions or records of functions and existing values. JS
+-- closures capture the corresponding top-level bindings directly. Any eager
+-- application, projection, force or foreign access keeps the whole lazy SCC.
+def guarded_value(core : CoreArena, eid : CoreExprId, depth : u32 = 0u32) -> bool =
+  if depth > 16u32 then return false
+  let n = core.exprs[eid.raw.to_u64()]
+  if n.tag == CE_LAM or n.tag == CE_UNCURRIED_LAM then return true
+  -- ANF wraps a recursive mkFnN lambda in a single-use binding. The
+  -- adapter allocates a closure and cannot invoke the lambda at this point.
+  if n.tag == CE_LET then
+    let b = core.binds[n.a.to_u64()]
+    let body = core.exprs[n.b.to_u64()]
+    if body.tag == CE_APP and match_mk_fn_arity(core, CoreExprId(body.a)) > 1 then
+      let arg = core.exprs[body.b.to_u64()]
+      let rhs = core.exprs[b.expr.raw.to_u64()]
+      let stable = rhs.tag == CE_LAM or (rhs.tag == CE_VAR and core.vars[rhs.a.to_u64()].kind == .VarTopLevel and not core.vars[rhs.a.to_u64()].is_lazy)
+      return arg.tag == CE_VAR and CoreVarId(arg.a) == b.var_id and stable
+    return guarded_value(core, b.expr, depth + 1u32) and guarded_value(core, CoreExprId(n.b), depth + 1u32)
+  let start : u64 = 0
+  let len : u64 = 0
+  if n.tag == CE_DICT_LIT then
+    let d = core.dict_descs[n.a.to_u64()]
+    if d.dict_params.len > 0u32 then return true
+    start = d.members.start.to_u64()
+    len = d.members.len.to_u64()
+  else if n.tag == CE_RECORD_LIT then
+    start = n.a.to_u64()
+    len = n.b.to_u64()
+  else
+    return false
+  for i in start..start + len
+    let field = core.exprs[core.field_lists[i].value.raw.to_u64()]
+    if field.tag <= CE_LIT_UNIT or field.tag == CE_LAM or field.tag == CE_UNCURRIED_LAM then continue
+    if field.tag == CE_VAR and core.vars[field.a.to_u64()].kind == .VarTopLevel and not core.vars[field.a.to_u64()].is_lazy then continue
+    return false
+  true
 
 def module_uses_lazy_thunk(core : CoreArena) -> bool =
   let i : u64 = 0
@@ -1483,7 +1679,31 @@ pub def lower_core_to_js_module(
       lbi += 1
     lgi += 1
 
+  let uses : Vec u32 = Vec.with_capacity(core_arena.vars.len())
+  case scan_core_scope(core_arena, core_mod, mut uses) of
+    .Err(msg) -> fail InternalError.new("bpurs_core.to_js", msg)
+    .Ok(_)    -> ()
+  let top_lams : Vec CoreExprId = Vec.with_capacity(core_arena.vars.len())
+  for _ in core_arena.vars
+    top_lams.push(INVALID_CORE_EXPR)
+  let direct_lazy : Vec bool = Vec.with_capacity(core_arena.vars.len())
+  for _ in core_arena.vars
+    direct_lazy.push(false)
+  for group in core_mod.bind_groups
+    let start = group.binds.start.to_u64()
+    let end = start + group.binds.len.to_u64()
+    let safe = for i in start..end
+      let n = core_arena.exprs[core_arena.binds[i].expr.raw.to_u64()]
+      if n.tag != CE_LAZY_THUNK or not guarded_value(core_arena, core_arena.lazy_descs[n.a.to_u64()].init_expr) then break false
+    else true
+    if safe then
+      for i in start..end
+        direct_lazy[core_arena.binds[i].var_id.raw.to_u64()] = true
   let ctx = CoreJsCtx {
+    direct_lazy = move direct_lazy,
+    top_lams = move top_lams,
+    uses = move uses,
+    excluded = Vec.new(),
     current_mod = core_mod.name,
     current_mod_str = mod_str.clone(),
     abi_mode = core_mod.abi_mode,
@@ -1574,21 +1794,38 @@ pub def lower_core_to_js_module(
     while bi0 < blen
       let b = core_arena.binds[bs + bi0]
       let rnode = core_arena.exprs[b.expr.raw.to_u64()]
-      if rnode.tag == CE_LAZY_THUNK then
+      if rnode.tag == CE_LAZY_THUNK and not ctx.direct_lazy[b.var_id.raw.to_u64()] then
         let ldesc = core_arena.lazy_descs[rnode.a.to_u64()]
-        let init_e = emit_core_expr(core_arena, core_mod, ps, mut js, ldesc.init_expr, false, mut ctx)?
-        let orig = core_arena.resolve_text(ldesc.orig_name).to_owned()
-        jmod.add_stmt(build_lazy_thunk_stmt(mut js, orig, ctx.current_mod_str, init_e, core_span_to_js(b.span))?)
+        jmod.add_stmt(core_lazy_thunk(core_arena, core_mod, ps, mut js, ldesc, mut ctx, false, core_span_to_js(b.span))?)
       bi0 += 1
 
     -- Second pass: emit non-lazy bindings (with `/* #__PURE__ */` on pure top-level calls/ctors)
     let bi1 : u64 = 0
     while bi1 < blen
       let b = core_arena.binds[bs + bi1]
-      let rnode = core_arena.exprs[b.expr.raw.to_u64()]
+      let rhs = if ctx.direct_lazy[b.var_id.raw.to_u64()] then
+        core_arena.lazy_descs[core_arena.exprs[b.expr.raw.to_u64()].a.to_u64()].init_expr
+      else b.expr
+      let rnode = core_arena.exprs[rhs.raw.to_u64()]
       if rnode.tag != CE_LAZY_THUNK then
-        let allow_pure = b.effect.flags.is_pure()
-        let init_e = emit_core_expr(core_arena, core_mod, ps, mut js, b.expr, allow_pure, mut ctx)?
+        let allow_pure = ctx.direct_lazy[b.var_id.raw.to_u64()] or (b.effect.flags.is_pure() and rnode.effect.flags.is_pure())
+        ctx.unsafe_init = false
+        let init_e = if not allow_pure and is_stmt_form_tag(rnode.tag) then
+          emit_core_let_rhs(core_arena, core_mod, ps, mut js, rhs, mut ctx, mut jmod.body)?
+        else
+          emit_core_expr(core_arena, core_mod, ps, mut js, rhs, mut ctx)?
+        if allow_pure and not ctx.unsafe_init then
+          let tag = js.exprs[init_e.raw.to_u64()].tag
+          if tag == E_CALL or tag == E_NEW or tag == E_IIFE then
+            js.exprs[init_e.raw.to_u64()].flags |= EFLAG_PURE
+          else if tag == E_OBJECT_LIT or tag == E_MEMBER or tag == E_PS_MEMBER then
+            -- Bundlers only attach PURE to calls/new. A single return preserves
+            -- both eager evaluation and identity when this export is retained.
+            if rnode.tag != CE_VAR or core_arena.vars[rnode.a.to_u64()].kind == .VarAdtCtor then
+              let ret = js.stmt_return(init_e, core_span_to_js(b.span))?
+              init_e = js.expr_iife([ret], true, core_span_to_js(b.span))?
+        if rnode.tag == CE_LAM and not grp.is_rec and not b.is_exported then
+          ctx.top_lams[b.var_id.raw.to_u64()] = b.expr
         let jname = ctx.var_js_names[b.var_id.raw.to_u64()]
         jmod.add_stmt(js.stmt_var(jname, init_e, core_span_to_js(b.span))?)
       bi1 += 1
@@ -1598,12 +1835,21 @@ pub def lower_core_to_js_module(
     while bi2 < blen
       let b = core_arena.binds[bs + bi2]
       let rnode = core_arena.exprs[b.expr.raw.to_u64()]
-      if rnode.tag == CE_LAZY_THUNK then
+      if rnode.tag == CE_LAZY_THUNK and not ctx.direct_lazy[b.var_id.raw.to_u64()] then
         let ldesc = core_arena.lazy_descs[rnode.a.to_u64()]
-        let orig = core_arena.resolve_text(ldesc.orig_name).to_owned()
-        jmod.add_stmt(build_lazy_value_stmt(mut js, orig, ldesc.line_number, core_span_to_js(b.span))?)
+        let forced = core_lazy_force(mut js, ldesc, ctx, core_span_to_js(b.span))?
+        jmod.add_stmt(js.stmt_var(ctx.var_js_names[b.var_id.raw.to_u64()], forced, core_span_to_js(b.span))?)
       bi2 += 1
     gi += 1
+
+  if ctx.needs_fail then
+    let fn_id = js.intern_text(r"$fail")?
+    let param = js.intern_text("message")?
+    let msg = js.expr_ident_id(param)?
+    let error = js.expr_ident("Error")?
+    let err = js.expr_new(error, [msg], false)?
+    let throw_s = js.stmt_throw(err)?
+    jmod.add_stmt(js.stmt_fn_decl(fn_id, [param], [throw_s])?)
 
   -- Add `Data.EuclideanRing` import if `.IntDiv`/`.IntMod` lowering required it
   if ctx.needs_euclidean_ring_imp and not has_euclidean_ring_imp and mod_str != "Data.EuclideanRing" then
