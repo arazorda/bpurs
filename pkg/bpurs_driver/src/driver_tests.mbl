@@ -710,3 +710,136 @@ test "phase4 crash-repair corrupted artifacts, partial-commit recovery, cache-db
         Fs.read_into("${out_j1}/${m}/${f}", mut b1)?
         Fs.read_into("${out_j4}/${m}/${f}", mut b4)?
         assert b1.view_of() == b4.view_of()
+
+test "phase56 release optimizer CLI flags, artifact fingerprints, Stage-B psmi OptFacts, and mode-switch invalidation" =
+  provide std.sys.Host, PoolTasks
+    -- 1. CLI flag parsing on both `compile` and `graph` (`--release`, `--tier2`, `--verify-ir`, `--fast-and-loose`, `--abi=...`)
+    let c1 = parse_cli_args(["compile", "--release", "--tier2", "--verify-ir", "--fast-and-loose", "--abi=tagged-int", "src/**/*.purs"])?
+    case c1 of
+      .CmdCompile(f) ->
+        assert f.mode == .ModeRelease
+        assert f.tier2
+        assert f.verify_ir
+        assert f.fast_and_loose
+        assert f.abi == .AbiTaggedInt
+      _ -> assert false
+
+    let g1 = parse_cli_args(["graph", "--release", "--tier2", "--verify-ir", "--abi=tagged-str", "+RTS", "-N4", "-RTS", "src/**/*.purs"])?
+    case g1 of
+      .CmdGraph(f) ->
+        assert f.mode == .ModeRelease
+        assert f.tier2
+        assert f.verify_ir
+        assert f.abi == .AbiTaggedStr
+      _ -> assert false
+
+    -- 2. Distinct Artifact fingerprints across every optimizer/ABI mode combination
+    let f_dev = CommonFlags.default()
+    let f_rel = CommonFlags.default()
+    f_rel.mode = .ModeRelease
+    let f_t2 = CommonFlags.default()
+    f_t2.mode = .ModeRelease
+    f_t2.tier2 = true
+    let f_fnl = CommonFlags.default()
+    f_fnl.mode = .ModeRelease
+    f_fnl.fast_and_loose = true
+    f_fnl.abi = .AbiTaggedInt
+    let f_str = CommonFlags.default()
+    f_str.mode = .ModeRelease
+    f_str.abi = .AbiTaggedStr
+
+    let fp_dev = bpurs_cache.fingerprint_artifacts(build_artifact_config(f_dev))
+    let fp_rel = bpurs_cache.fingerprint_artifacts(build_artifact_config(f_rel))
+    let fp_t2 = bpurs_cache.fingerprint_artifacts(build_artifact_config(f_t2))
+    let fp_fnl = bpurs_cache.fingerprint_artifacts(build_artifact_config(f_fnl))
+    let fp_str = bpurs_cache.fingerprint_artifacts(build_artifact_config(f_str))
+    assert fp_dev != fp_rel
+    assert fp_rel != fp_t2
+    assert fp_rel != fp_fnl
+    assert fp_fnl != fp_str
+    assert fp_t2 != fp_fnl
+
+    -- 3. End-to-end `--dev` -> `--release --verify-ir` -> no-op -> `--tier2` -> `--fast-and-loose --abi=tagged-int` -> `--dev`
+    let tmp = std.test.TempDir.with_prefix("bpurs_p56_wire_")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    Fs.make_dir_all("${root}/src")?
+
+    std.sys.write_text(
+      "${root}/src/Lib.purs",
+      "module Lib (Box(..), unwrap, addPair) where\n-- | Unicode doc comment: «α → β»\ndata Box a = Empty | Full a\n-- @inline always\naddPair :: Int -> Int -> Int\naddPair x y = x\nunwrap :: Int -> Box Int -> Int\nunwrap d b = case b of\n  Empty -> d\n  Full v -> v\n"
+    )?
+    std.sys.write_text(
+      "${root}/src/Main.purs",
+      "module Main (ans) where\nimport Lib (Box(..), unwrap, addPair)\nans :: Int\nans = addPair (unwrap 0 (Full 42)) 1\n"
+    )?
+
+    let out_dir = "${root}/output"
+    let flags = CommonFlags.default()
+    flags.globs = ["${root}/src/**/*.purs"]
+    flags.output_dir = out_dir.clone()
+    flags.jobs = 2
+
+    -- Build 1: `--dev` baseline
+    let r_dev = execute_compile(flags)
+    assert r_dev.exit_code == 0u8
+    assert r_dev.compiled_modules == 2
+
+    -- Build 2: Switch to `--release --verify-ir` -> MUST recompile both modules (never reuse `--dev` JS!)
+    flags.mode = .ModeRelease
+    flags.verify_ir = true
+    let r_rel = execute_compile(flags)
+    assert r_rel.exit_code == 0u8
+    assert r_rel.compiled_modules == 2
+    assert r_rel.skipped_modules == 0
+
+    -- Verify Stage-B `.psmi` `OptFactsSection` is populated with bindings AND dep_reads!
+    let lib_opt = load_cached_opt_facts(out_dir, "Lib")
+    case move lib_opt of
+      .Some(sec) ->
+        assert sec.bindings.len() >= 2
+      .None -> assert false
+    let main_opt = load_cached_opt_facts(out_dir, "Main")
+    case move main_opt of
+      .Some(sec) ->
+        assert sec.bindings.len() >= 1
+        assert sec.dep_reads.len() >= 1
+      .None -> assert false
+
+    -- Build 3: No-op rebuild in `--release --verify-ir` -> 0 modules compiled!
+    let r_rel_noop = execute_compile(flags)
+    assert r_rel_noop.exit_code == 0u8
+    assert r_rel_noop.compiled_modules == 0
+    assert r_rel_noop.skipped_modules == 2
+
+    -- Build 4: Switch to `--release --tier2 --verify-ir` -> MUST invalidate and recompile both!
+    flags.tier2 = true
+    let r_t2 = execute_compile(flags)
+    assert r_t2.exit_code == 0u8
+    assert r_t2.compiled_modules == 2
+    assert r_t2.skipped_modules == 0
+
+    -- Build 5: Switch to `--release --fast-and-loose --abi=tagged-int --verify-ir` -> MUST invalidate!
+    flags.tier2 = false
+    flags.fast_and_loose = true
+    flags.abi = .AbiTaggedInt
+    let r_fnl = execute_compile(flags)
+    assert r_fnl.exit_code == 0u8
+    assert r_fnl.compiled_modules == 2
+    let lib_js = std.bytes.Bytes.new()
+    Fs.read_into("${out_dir}/Lib/index.js", mut lib_js)?
+    let lib_js_s = lib_js.to_str() ?? ""
+    assert lib_js_s.contains(r".$tag =")
+
+    -- Build 6: Switch back to `--dev` -> MUST invalidate and regenerate Canonical JS!
+    flags.mode = .ModeDev
+    flags.fast_and_loose = false
+    flags.abi = .AbiCanonical
+    flags.verify_ir = false
+    let r_back = execute_compile(flags)
+    assert r_back.exit_code == 0u8
+    assert r_back.compiled_modules == 2
+    let lib_js_dev = std.bytes.Bytes.new()
+    Fs.read_into("${out_dir}/Lib/index.js", mut lib_js_dev)?
+    let lib_js_dev_s = lib_js_dev.to_str() ?? ""
+    assert not lib_js_dev_s.contains(r".$tag =")
