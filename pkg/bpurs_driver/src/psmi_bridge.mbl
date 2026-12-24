@@ -84,6 +84,16 @@ import bpurs_typecheck (
   PromotedTypeNode
 )
 
+import bpurs_core (
+  CoreAbiMode,
+  CoreArena,
+  CoreModule,
+  FastAndLooseMode,
+  INVALID_CORE_TEXT,
+  encode_opt_fact_summary_bytes,
+  opt_fact_digest32
+)
+
 import bpurs_cache (
   AbiDictLayout,
   AbiExport,
@@ -93,12 +103,15 @@ import bpurs_cache (
   BuildProfile,
   CanonicalHasher,
   CodegenTargets as CacheCodegenTargets,
+  CurrentOptFact,
   DepSemanticHash,
   Digest32,
   Fingerprints6,
   FrontendFlags,
   OptBindingFact,
+  OptDepRead,
   OptFactsSection,
+  OptReadOutcome,
   PSMI_SCHEMA_VERSION,
   PsmiHeader,
   PsmiModule,
@@ -109,6 +122,8 @@ import bpurs_cache (
   SemanticInstance,
   SemanticReexport,
   SemanticSection,
+  decode_header,
+  decode_opt_facts,
   decode_semantic_only,
   default_compiler_id,
   fingerprint_opt_facts,
@@ -144,6 +159,21 @@ pub def driver_to_cache_abi(a : AbiMode) -> CacheAbiMode =
     .AbiTaggedStr -> .TaggedStr
     .AbiTaggedInt -> .TaggedInt
 
+pub def driver_to_core_abi(a : AbiMode) -> CoreAbiMode =
+  case a of
+    .AbiCanonical -> .AbiCanonical
+    .AbiTaggedStr -> .AbiTaggedStr
+    .AbiTaggedInt -> .AbiTaggedInt
+
+pub def cache_to_core_abi(a : CacheAbiMode) -> CoreAbiMode =
+  case a of
+    .Canonical -> .AbiCanonical
+    .TaggedStr -> .AbiTaggedStr
+    .TaggedInt -> .AbiTaggedInt
+
+pub def driver_to_core_fast_and_loose(fnl : bool) -> FastAndLooseMode =
+  if fnl then .FastAndLoose else .StrictCompat
+
 pub def build_frontend_flags(flags : CommonFlags) -> FrontendFlags =
   FrontendFlags {
     strict_exports = flags.strict,
@@ -152,6 +182,9 @@ pub def build_frontend_flags(flags : CommonFlags) -> FrontendFlags =
   }
 
 pub def build_artifact_config(flags : CommonFlags) -> ArtifactConfig =
+  let dirs : Vec str = Vec.new()
+  if flags.tier2 then
+    dirs.push("opt:tier2")
   ArtifactConfig {
     compiler_version = BPURS_COMPILER_VERSION,
     schema_version = PSMI_SCHEMA_VERSION,
@@ -159,7 +192,7 @@ pub def build_artifact_config(flags : CommonFlags) -> ArtifactConfig =
     abi_mode = driver_to_cache_abi(flags.abi),
     fast_and_loose = flags.fast_and_loose,
     targets = driver_to_cache_codegen(flags.codegen),
-    directives = Vec.new(),
+    directives = move dirs,
     emit_comments = flags.comments,
     no_prefix = flags.no_prefix
   }
@@ -2358,3 +2391,173 @@ pub def load_cached_stage_a_iface(
         .None -> return .None
     i += 1
   .None
+
+-- =============================================================================
+-- Stage B Optimization Facts & Lazy `.psmi` Stage-B Loader (PLAN.md §4.1 & §4.5)
+-- =============================================================================
+
+def is_prim_dep_mod(mod_name : view str) -> bool =
+  if mod_name == "Prim" then return true
+  mod_name.len() > 5 and mod_name[0..5] == "Prim."
+
+def lookup_dep_opt_binding(
+  dep_opt_facts : Vec (str, OptFactsSection),
+  dep_mod, dep_sym : view str
+) -> Option OptBindingFact =
+  let i : u64 = 0
+  while i < dep_opt_facts.len()
+    if dep_opt_facts[i].0 == dep_mod then
+      let sec = dep_opt_facts[i].1
+      let j : u64 = 0
+      while j < sec.bindings.len()
+        if sec.bindings[j].name == dep_sym then
+          return .Some(sec.bindings[j].clone())
+        j += 1
+      return .None
+    i += 1
+  .None
+
+def dep_reads_contains(reads : Vec OptDepRead, dep_mod, dep_sym : view str) -> bool =
+  let i : u64 = 0
+  while i < reads.len()
+    if reads[i].dep_module == dep_mod and reads[i].dep_symbol == dep_sym then
+      return true
+    i += 1
+  false
+
+--- Build finalized Stage-B `OptFactsSection` from post-optimization `CoreModule.opt_facts`
+--- (per-binding `OptFactSummary` digests + positive AND negative dependency read records).
+pub def build_stage_b_opt_facts_section(
+  core : CoreArena,
+  cmod : CoreModule,
+  dep_opt_facts : Vec (str, OptFactsSection)
+) -> OptFactsSection =
+  let bindings : Vec OptBindingFact = Vec.with_capacity(cmod.opt_facts.len())
+  let fi : u64 = 0
+  while fi < cmod.opt_facts.len()
+    let fact = cmod.opt_facts[fi]
+    let bname = core.resolve_text(fact.name).to_owned()
+    let arity : u8 = if fact.arity > 255u16 then 255u8 else fact.arity.to_u8()
+    let effect_flags = fact.effect.flags.bits()
+    let rep_tag = fact.repr.to_tag()
+    let inline_cost = fact.inline_cost
+    let fact_hash = Digest32.from_bytes(opt_fact_digest32(core, fact))
+    let unfolding_bytes : Vec u8 = Vec.new()
+    if fact.unfolding_candidate is .Some(_) then
+      let enc = encode_opt_fact_summary_bytes(core, fact)
+      let ev = enc.view_of()
+      let ei : u64 = 0
+      while ei < ev.len
+        unfolding_bytes.push(ev[ei])
+        ei += 1
+    bindings.push(OptBindingFact {
+      name = move bname,
+      arity,
+      effect_flags,
+      rep_tag,
+      inline_cost,
+      fact_hash,
+      unfolding_bytes = move unfolding_bytes
+    })
+    fi += 1
+
+  let dep_reads : Vec OptDepRead = Vec.new()
+  let vi : u64 = 0
+  while vi < core.vars.len()
+    let v = core.vars[vi]
+    if v.kind == .VarImported and v.module_name != INVALID_CORE_TEXT and v.module_name != cmod.name then
+      let dep_mod = core.resolve_text(v.module_name)
+      if not is_prim_dep_mod(dep_mod) then
+        let dep_sym = core.resolve_text(v.name)
+        if not dep_reads_contains(dep_reads, dep_mod, dep_sym) then
+          let outcome : OptReadOutcome = case lookup_dep_opt_binding(dep_opt_facts, dep_mod, dep_sym) of
+            .Some(b) ->
+              if not b.unfolding_bytes.is_empty() then
+                .Present { fact_hash = b.fact_hash }
+              else
+                .Absent { reason = .OverInlineThreshold }
+            .None ->
+              .Absent { reason = .MissingUnfolding }
+          dep_reads.push(OptDepRead {
+            dep_module = dep_mod.to_owned(),
+            dep_symbol = dep_sym.to_owned(),
+            outcome
+          })
+    vi += 1
+
+  OptFactsSection {
+    bindings = move bindings,
+    dep_reads = move dep_reads
+  }
+
+--- Update a Stage-A `PsmiModule` with finalized Stage-B `RuntimeAbiSection` worker arities,
+--- `OptFactsSection` summaries & positive/negative dep reads, and recomputed digests.
+pub def finalize_psmi_stage_b(
+  psmi : PsmiModule,
+  core : CoreArena,
+  cmod : CoreModule,
+  dep_opt_facts : Vec (str, OptFactsSection)
+) -> (PsmiModule, Fingerprints6) =
+  let updated = psmi.clone()
+  let ei : u64 = 0
+  while ei < updated.runtime_abi.js_exports.len()
+    if updated.runtime_abi.js_exports[ei].ctor_kind == 0u8 then
+      let pname = updated.runtime_abi.js_exports[ei].ps_name
+      let fi : u64 = 0
+      while fi < cmod.opt_facts.len()
+        if core.resolve_text(cmod.opt_facts[fi].name) == pname then
+          let ar = cmod.opt_facts[fi].arity
+          updated.runtime_abi.js_exports[ei].worker_arity = if ar > 255u16 then 255u8 else ar.to_u8()
+          break
+        fi += 1
+    ei += 1
+
+  let runtime_abi_fp = fingerprint_runtime_abi(updated.runtime_abi)
+  let opt_sec = build_stage_b_opt_facts_section(core, cmod, dep_opt_facts)
+  let opt_facts_fp = fingerprint_opt_facts(opt_sec)
+  updated.opt_facts = move opt_sec
+  updated.fingerprints.runtime_abi = runtime_abi_fp
+  updated.fingerprints.opt_facts = opt_facts_fp
+  let final_fps = updated.fingerprints.clone()
+  (move updated, move final_fps)
+
+--- Lazily decode ONLY the `OptFactsSection` from `<output_dir>/<module_name>/module.psmi`.
+pub def load_cached_opt_facts(
+  output_dir : str,
+  module_name : str
+) -> Option OptFactsSection
+  needs Fs =
+  let rel = "${module_name}/module.psmi"
+  let full = if output_dir.is_empty() then rel else join_in(host_flavor(), output_dir, rel)
+  let bytes = case try read_psmi_bytes(full) of
+    .Ok(b)  -> move b
+    .Err(_) -> return .None
+  let hdr = case try decode_header(bytes.view_of()) of
+    .Ok(h)  -> move h
+    .Err(_) -> return .None
+  case try decode_opt_facts(bytes.view_of(), hdr) of
+    .Ok(sec) -> .Some(move sec)
+    .Err(_)  -> .None
+
+--- Convert direct dependencies' `OptFactsSection`s into `CurrentOptFact` lookup entries
+--- for `bpurs_cache.evaluate_module_invalidation`.
+pub def collect_current_opt_facts(
+  dep_opt_facts : Vec (str, OptFactsSection)
+) -> Vec CurrentOptFact =
+  let out : Vec CurrentOptFact = Vec.new()
+  let i : u64 = 0
+  while i < dep_opt_facts.len()
+    let mod_name = dep_opt_facts[i].0
+    let sec = dep_opt_facts[i].1
+    let j : u64 = 0
+    while j < sec.bindings.len()
+      let b = sec.bindings[j]
+      let fh : Option Digest32 = if not b.unfolding_bytes.is_empty() then .Some(b.fact_hash) else .None
+      out.push(CurrentOptFact {
+        dep_module = mod_name.clone(),
+        dep_symbol = b.name.clone(),
+        fact_hash = fh
+      })
+      j += 1
+    i += 1
+  out

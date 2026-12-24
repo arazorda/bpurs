@@ -54,6 +54,19 @@ import bpurs_elab (
   lower_module_to_js
 )
 
+import bpurs_core (
+  emit_core_to_js,
+  emit_core_to_js_with_sourcemap,
+  lower_elab_to_core
+)
+
+import bpurs_opt (
+  OptConfig,
+  optimize_tier1,
+  optimize_tier2,
+  parse_inline_directives_from_source
+)
+
 import bpurs_js (
   JsEmitOptions,
   emit_module_bytes,
@@ -66,6 +79,7 @@ import bpurs_cache (
   ArtifactRecord,
   BuildProfile,
   CodegenTargets as CacheCodegenTargets,
+  CurrentOptFact,
   DepFingerprintChange,
   DepSemanticHash,
   Digest32,
@@ -73,6 +87,9 @@ import bpurs_cache (
   EvalInput,
   Fingerprints6,
   ManifestModuleEntry,
+  OptDepRead,
+  OptFactsSection,
+  PsmiModule,
   RebuildLevel,
   encode_psmi,
   evaluate_module_invalidation
@@ -112,17 +129,19 @@ pub record CompileModuleNode
 
 --- Shared compile configuration for all workers.
 pub record CompileSchedConfig
-  pub output_dir       : str
-  pub codegen          : CodegenTargets
-  pub cache_codegen    : CacheCodegenTargets
-  pub profile          : BuildProfile
-  pub abi_mode         : CacheAbiMode
-  pub fast_and_loose   : bool
-  pub artifacts_fp     : Digest32
-  pub no_prefix        : bool
-  pub comments         : bool
-  pub need_sidecar     : bool
-  pub workers          : u64
+  pub output_dir : str
+  pub codegen : CodegenTargets
+  pub cache_codegen : CacheCodegenTargets
+  pub profile : BuildProfile
+  pub abi_mode : CacheAbiMode
+  pub fast_and_loose : bool
+  pub tier2 : bool
+  pub verify_ir : bool
+  pub artifacts_fp : Digest32
+  pub no_prefix : bool
+  pub comments : bool
+  pub need_sidecar : bool
+  pub workers : u64
   pub max_active_bytes : u64
 
 --- Final output of `run_compile_dag_scheduler`.
@@ -145,6 +164,7 @@ record StageBElabBundle
   src_text   : str
   src_rel    : str
   foreign_js : Option str
+  psmi       : Option PsmiModule
   byte_est   : u64
 
 linear record CompileStageAJob
@@ -160,6 +180,7 @@ linear record CompileStageAJob
   artifacts_fp : Digest32
   output_dir : str
   codegen : CodegenTargets
+  profile : BuildProfile
   abi_mode : CacheAbiMode
   need_sidecar : bool
   needs_stage_b : bool
@@ -168,13 +189,19 @@ linear record CompileStageAJob
   direct_dep_sem_fps : Vec DepSemanticHash
 
 record CompileStageBJob
-  mod_idx     : u64
-  module_name : str
-  output_dir  : str
-  codegen     : CodegenTargets
-  no_prefix   : bool
-  comments    : bool
-  bundle      : StageBElabBundle
+  mod_idx        : u64
+  module_name    : str
+  output_dir     : str
+  codegen        : CodegenTargets
+  profile        : BuildProfile
+  abi_mode       : CacheAbiMode
+  fast_and_loose : bool
+  tier2          : bool
+  verify_ir      : bool
+  no_prefix      : bool
+  comments       : bool
+  dep_opt_facts  : Vec (str, OptFactsSection)
+  bundle         : StageBElabBundle
 
 linear data CompileJob
   = JobStageA { job : CompileStageAJob, reserved_bytes : u64 }
@@ -191,6 +218,8 @@ linear data CompileJobOutcome
   }
   | StageBOk {
     artifacts : Vec ArtifactRecord,
+    final_fps : Option Fingerprints6,
+    opt_facts : Option OptFactsSection,
     warnings : Vec CompileResolvedDiag
   }
   | StageFailed {
@@ -310,6 +339,7 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
     artifacts_fp,
     output_dir,
     codegen,
+    profile,
     abi_mode,
     need_sidecar,
     needs_stage_b,
@@ -467,23 +497,26 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
       return .StageFailed { errors = move errs, warnings = move warns }
 
   let artifacts : Vec ArtifactRecord = Vec.with_capacity(6u64)
+  let defer_psmi_to_stage_b = needs_stage_b and profile == .Release
 
-  -- Write `module.psmi` atomically.
-  let psmi_bytes_res = try encode_psmi(psmi)
-  case move psmi_bytes_res of
-    .Ok(pbytes) ->
-      let rel = "${rm.module_name}/module.psmi"
-      case write_file_record(output_dir, rel, .ModulePsmi, pbytes.view_of(), rm.module_name, mut diags) of
-        .Some(rec) -> artifacts.push(move rec)
-        .None      -> ()
-    .Err(_) ->
-      diags.push(Diagnostic.error(
-        .Custom("CacheEncodeError"),
-        .None,
-        "  Failed to encode .psmi interface for module ${rm.module_name}.\n",
-        .Some(rm.module_name.clone()),
-        .Some(abs_path.clone())
-      ))
+  -- Write `module.psmi` atomically in Stage A for `--dev` or non-JS builds;
+  -- in `--release` with JS codegen, Stage B finalizes `RuntimeAbi` + `OptFacts` and writes once!
+  if not defer_psmi_to_stage_b then
+    let psmi_bytes_res = try encode_psmi(psmi)
+    case move psmi_bytes_res of
+      .Ok(pbytes) ->
+        let rel = "${rm.module_name}/module.psmi"
+        case write_file_record(output_dir, rel, .ModulePsmi, pbytes.view_of(), rm.module_name, mut diags) of
+          .Some(rec) -> artifacts.push(move rec)
+          .None      -> ()
+      .Err(_) ->
+        diags.push(Diagnostic.error(
+          .Custom("CacheEncodeError"),
+          .None,
+          "  Failed to encode .psmi interface for module ${rm.module_name}.\n",
+          .Some(rm.module_name.clone()),
+          .Some(abs_path.clone())
+        ))
 
   -- Stream requested Stage A compatibility artifacts (`corefn.json`, `docs.json`).
   if codegen.corefn and not diags.has_errors() then
@@ -518,6 +551,7 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
   let shared_iface = Shared.new(move compacted.iface)
   let stage_b_opt : Option StageBElabBundle = if needs_stage_b then
     let byte_est = src_text.len() * 4 + 4096
+    let psmi_for_b : Option PsmiModule = if defer_psmi_to_stage_b then .Some(move psmi) else .None
     .Some(StageBElabBundle {
       elab = move elab,
       strs = move strs,
@@ -525,6 +559,7 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
       src_text = move src_text,
       src_rel = move rel_path,
       foreign_js = move foreign_js,
+      psmi = move psmi_for_b,
       byte_est
     })
   else
@@ -541,56 +576,171 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
 
 def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
   needs Fs =
-  let CompileStageBJob { module_name, output_dir, codegen, no_prefix, comments, bundle, .. } = move job
+  let CompileStageBJob {
+    module_name,
+    output_dir,
+    codegen,
+    profile,
+    abi_mode,
+    fast_and_loose,
+    tier2,
+    verify_ir,
+    no_prefix,
+    comments,
+    dep_opt_facts,
+    bundle,
+    ..
+  } = move job
   let diags = DiagBag.new(64u32, 64u32)
-  let artifacts : Vec ArtifactRecord = Vec.with_capacity(3u64)
+  let artifacts : Vec ArtifactRecord = Vec.with_capacity(4u64)
+  let final_fps_opt : Option Fingerprints6 = .None
+  let opt_facts_opt : Option OptFactsSection = .None
 
   let js_opts = JsEmitOptions {
     no_prefix,
     emit_comments = comments,
     sourcemap_url = if codegen.sourcemaps then .Some("index.js.map") else .None
   }
-  let js_res = try lower_module_to_js(
-    bundle.elab.arena,
-    bundle.strs,
-    bundle.elab.module_,
-    bundle.elab.lazy_plan,
-    bundle.elab.tco_plan,
-    .Some(bundle.line_index.clone()),
-    bundle.src_text
-  )
-  case move js_res of
-    .Err(ie) ->
-      diags.push_internal(ie)
-    .Ok((js_arena, js_mod)) ->
-      if codegen.sourcemaps then
-        let emitted = emit_module_with_sourcemap(
-          js_arena,
-          bundle.strs,
-          js_mod,
-          "index.js",
-          bundle.src_rel,
-          bundle.line_index,
-          bundle.src_text,
-          js_opts
-        )
-        let js_rel = "${module_name}/index.js"
-        case write_file_record(output_dir, js_rel, .IndexJs, emitted.js.view_of(), module_name, mut diags) of
-          .Some(rec) -> artifacts.push(move rec)
-          .None      -> ()
-        case emitted.sourcemap of
-          .Some(sm_bytes) ->
-            let map_rel = "${module_name}/index.js.map"
-            case write_file_record(output_dir, map_rel, .IndexJsMap, sm_bytes.view_of(), module_name, mut diags) of
-              .Some(rec) -> artifacts.push(move rec)
-              .None      -> ()
-          .None -> ()
-      else
-        let js_bytes = emit_module_bytes(js_arena, bundle.strs, js_mod, js_opts)
-        let js_rel = "${module_name}/index.js"
-        case write_file_record(output_dir, js_rel, .IndexJs, js_bytes.view_of(), module_name, mut diags) of
-          .Some(rec) -> artifacts.push(move rec)
-          .None      -> ()
+
+  if profile == .Release then
+    -- Phase 5 / Phase 6 Stage-B Optimizer Pipeline (`Elaborated IR -> Typed Core -> bpurs_opt -> JS`).
+    let directives = parse_inline_directives_from_source(bundle.src_text)
+    let core_abi = cache_to_core_abi(abi_mode)
+    let core_fnl = driver_to_core_fast_and_loose(fast_and_loose)
+    let opt_cfg = OptConfig {
+      abi_mode = core_abi,
+      fast_and_loose = core_fnl,
+      verify_each_pass = verify_ir,
+      enable_tier2 = tier2
+    }
+    let lowered_res = try lower_elab_to_core(bundle.elab.arena, bundle.elab.module_, core_abi, core_fnl)
+    case move lowered_res of
+      .Err(ie) ->
+        diags.push_internal(ie)
+      .Ok((core, cmod)) ->
+        let opt_res_try = if tier2 then
+          try optimize_tier2(mut core, mut cmod, opt_cfg, directives)
+        else
+          try optimize_tier1(mut core, mut cmod, opt_cfg, directives)
+        case move opt_res_try of
+          .Err(ie) ->
+            diags.push_internal(ie)
+          .Ok(opt_res) ->
+            if verify_ir and not opt_res.ok then
+              for fail_item in opt_res.verify_failures
+                let details = Bytes.with_capacity(128u64)
+                details.push_str("  Core IR verification failed after pass '${fail_item.pass_name}' in module ${module_name}:\n")
+                let shown : u64 = 0
+                for verr in fail_item.verify_result.errors
+                  if shown >= 8 then break
+                  details.push_str("    - ${verr.message}\n")
+                  shown += 1
+                diags.push(Diagnostic.error(
+                  .InternalCompilerError,
+                  .None,
+                  details.into_str_lossy(),
+                  .Some(module_name.clone()),
+                  .Some(bundle.src_rel.clone())
+                ))
+            else
+              if codegen.sourcemaps then
+                case try emit_core_to_js_with_sourcemap(
+                  core,
+                  cmod,
+                  bundle.strs,
+                  "index.js",
+                  bundle.src_rel,
+                  bundle.line_index,
+                  bundle.src_text,
+                  js_opts
+                ) of
+                  .Err(ie) -> diags.push_internal(ie)
+                  .Ok(emitted) ->
+                    let js_rel = "${module_name}/index.js"
+                    case write_file_record(output_dir, js_rel, .IndexJs, emitted.js.view_of(), module_name, mut diags) of
+                      .Some(rec) -> artifacts.push(move rec)
+                      .None      -> ()
+                    case emitted.sourcemap of
+                      .Some(sm_bytes) ->
+                        let map_rel = "${module_name}/index.js.map"
+                        case write_file_record(output_dir, map_rel, .IndexJsMap, sm_bytes.view_of(), module_name, mut diags) of
+                          .Some(rec) -> artifacts.push(move rec)
+                          .None      -> ()
+                      .None -> ()
+              else
+                case try emit_core_to_js(core, cmod, bundle.strs, js_opts) of
+                  .Err(ie) -> diags.push_internal(ie)
+                  .Ok(js_bytes) ->
+                    let js_rel = "${module_name}/index.js"
+                    case write_file_record(output_dir, js_rel, .IndexJs, js_bytes.view_of(), module_name, mut diags) of
+                      .Some(rec) -> artifacts.push(move rec)
+                      .None      -> ()
+
+              -- Finalize Stage-B `.psmi` (`RuntimeAbi` worker arities + `OptFacts` positive/negative reads).
+              if not diags.has_errors() then
+                case bundle.psmi of
+                  .Some(base_psmi) ->
+                    let (final_psmi, final_fps) = finalize_psmi_stage_b(base_psmi, core, cmod, dep_opt_facts)
+                    let saved_opt = final_psmi.opt_facts.clone()
+                    case try encode_psmi(final_psmi) of
+                      .Ok(pbytes) ->
+                        let rel = "${module_name}/module.psmi"
+                        case write_file_record(output_dir, rel, .ModulePsmi, pbytes.view_of(), module_name, mut diags) of
+                          .Some(rec) -> artifacts.push(move rec)
+                          .None      -> ()
+                        final_fps_opt = .Some(move final_fps)
+                        opt_facts_opt = .Some(move saved_opt)
+                      .Err(_) ->
+                        diags.push(Diagnostic.error(
+                          .Custom("CacheEncodeError"),
+                          .None,
+                          "  Failed to encode Stage-B .psmi interface for module ${module_name}.\n",
+                          .Some(module_name.clone()),
+                          .Some(bundle.src_rel.clone())
+                        ))
+                  .None -> ()
+  else
+    let js_res = try lower_module_to_js(
+      bundle.elab.arena,
+      bundle.strs,
+      bundle.elab.module_,
+      bundle.elab.lazy_plan,
+      bundle.elab.tco_plan,
+      .Some(bundle.line_index.clone()),
+      bundle.src_text
+    )
+    case move js_res of
+      .Err(ie) ->
+        diags.push_internal(ie)
+      .Ok((js_arena, js_mod)) ->
+        if codegen.sourcemaps then
+          let emitted = emit_module_with_sourcemap(
+            js_arena,
+            bundle.strs,
+            js_mod,
+            "index.js",
+            bundle.src_rel,
+            bundle.line_index,
+            bundle.src_text,
+            js_opts
+          )
+          let js_rel = "${module_name}/index.js"
+          case write_file_record(output_dir, js_rel, .IndexJs, emitted.js.view_of(), module_name, mut diags) of
+            .Some(rec) -> artifacts.push(move rec)
+            .None      -> ()
+          case emitted.sourcemap of
+            .Some(sm_bytes) ->
+              let map_rel = "${module_name}/index.js.map"
+              case write_file_record(output_dir, map_rel, .IndexJsMap, sm_bytes.view_of(), module_name, mut diags) of
+                .Some(rec) -> artifacts.push(move rec)
+                .None      -> ()
+            .None -> ()
+        else
+          let js_bytes = emit_module_bytes(js_arena, bundle.strs, js_mod, js_opts)
+          let js_rel = "${module_name}/index.js"
+          case write_file_record(output_dir, js_rel, .IndexJs, js_bytes.view_of(), module_name, mut diags) of
+            .Some(rec) -> artifacts.push(move rec)
+            .None      -> ()
 
   -- Copy `foreign.js` verbatim if present, or remove stale `foreign.js` if removed!
   if not diags.has_errors() then
@@ -615,7 +765,12 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
   let (errs, warns) = resolve_bag_diags(diags, bundle.src_text, bundle.line_index, bundle.src_rel)
   if not errs.is_empty() then
     return .StageFailed { errors = move errs, warnings = move warns }
-  .StageBOk { artifacts = move artifacts, warnings = move warns }
+  .StageBOk {
+    artifacts = move artifacts,
+    final_fps = move final_fps_opt,
+    opt_facts = move opt_facts_opt,
+    warnings = move warns
+  }
 
 def compile_worker_loop(
   work : Channel CompileJob,
@@ -700,7 +855,9 @@ def eval_node_invalidation(
   node : CompileModuleNode,
   cfg : CompileSchedConfig,
   sem_changed : bool,
-  abi_changed : bool
+  abi_changed : bool,
+  move recorded_opt_reads : Vec OptDepRead = Vec.new(),
+  move current_opt_facts : Vec CurrentOptFact = Vec.new()
 ) -> RebuildLevel =
   if node.force_recheck then return .RecheckStageA
   let dec = evaluate_module_invalidation(EvalInput {
@@ -717,11 +874,29 @@ def eval_node_invalidation(
       semantic_changed = sem_changed,
       runtime_abi_changed = abi_changed
     },
-    recorded_opt_reads = Vec.new(),
-    current_opt_facts = Vec.new(),
+    recorded_opt_reads = move recorded_opt_reads,
+    current_opt_facts = move current_opt_facts,
     disk_status = node.disk_status.clone()
   })
   dec.level
+
+def gather_direct_dep_opt_facts(
+  direct_deps : Vec u64,
+  nodes : Vec CompileModuleNode,
+  output_dir : str,
+  mut mod_opt_facts : Vec (Option OptFactsSection)
+) -> Vec (str, OptFactsSection)
+  needs Fs =
+  let out : Vec (str, OptFactsSection) = Vec.with_capacity(direct_deps.len())
+  for dep in direct_deps
+    if mod_opt_facts[dep] is .None then
+      case load_cached_opt_facts(output_dir, nodes[dep].module_name) of
+        .Some(sec) -> mod_opt_facts[dep] = .Some(move sec)
+        .None      -> ()
+    case mod_opt_facts[dep] of
+      .Some(sec) -> out.push((nodes[dep].module_name.clone(), sec.clone()))
+      .None      -> ()
+  out
 
 --- Execute the incremental parallel two-stage compilation DAG (PLAN.md §4.1, §4.2, §4.5).
 pub def run_compile_dag_scheduler(
@@ -749,6 +924,8 @@ pub def run_compile_dag_scheduler(
   let stage_b_rem : Vec u32 = Vec.with_capacity(n)
   let dep_sem_changed : Vec bool = Vec.with_capacity(n)
   let dep_abi_changed : Vec bool = Vec.with_capacity(n)
+  let dep_ran_stage_b : Vec bool = Vec.with_capacity(n)
+  let deferred_release_eval : Vec bool = Vec.with_capacity(n)
   let is_skipped : Vec bool = Vec.with_capacity(n)
   let stage_a_done : Vec bool = Vec.with_capacity(n)
   let stage_b_done : Vec bool = Vec.with_capacity(n)
@@ -756,6 +933,7 @@ pub def run_compile_dag_scheduler(
   let was_compiled : Vec bool = Vec.with_capacity(n)
   let iface_slot : Vec u64 = Vec.with_capacity(n)
   let mod_exports : Vec (Option ModuleExports) = Vec.with_capacity(n)
+  let mod_opt_facts : Vec (Option OptFactsSection) = Vec.with_capacity(n)
   let final_fps : Vec (Option Fingerprints6) = Vec.with_capacity(n)
   let stage_a_arts : Vec (Vec ArtifactRecord) = Vec.with_capacity(n)
   let held_b_bundles : Vec (Option StageBElabBundle) = Vec.with_capacity(n)
@@ -771,6 +949,8 @@ pub def run_compile_dag_scheduler(
     stage_b_rem.push(if needs_stage_b then dlen else 0u32)
     dep_sem_changed.push(false)
     dep_abi_changed.push(false)
+    dep_ran_stage_b.push(false)
+    deferred_release_eval.push(false)
     is_skipped.push(false)
     stage_a_done.push(false)
     stage_b_done.push(false)
@@ -778,6 +958,7 @@ pub def run_compile_dag_scheduler(
     was_compiled.push(false)
     iface_slot.push(COMPILE_NO_SLOT)
     mod_exports.push(.None)
+    mod_opt_facts.push(.None)
     final_fps.push(.None)
     stage_a_arts.push(Vec.new())
     held_b_bundles.push(.None)
@@ -885,13 +1066,23 @@ pub def run_compile_dag_scheduler(
                 reserved_bytes = projected
                 b_reserved[m] = 0
                 waiting_b[m] = false
+                let dep_opt_facts : Vec (str, OptFactsSection) = if cfg.profile == .Release then
+                  gather_direct_dep_opt_facts(nodes[m].direct_deps, nodes, cfg.output_dir, mut mod_opt_facts)
+                else
+                  Vec.new()
                 let bjob = CompileStageBJob {
                   mod_idx = m,
                   module_name = nodes[m].module_name.clone(),
                   output_dir = cfg.output_dir.clone(),
                   codegen = cfg.codegen,
+                  profile = cfg.profile,
+                  abi_mode = cfg.abi_mode,
+                  fast_and_loose = cfg.fast_and_loose,
+                  tier2 = cfg.tier2,
+                  verify_ir = cfg.verify_ir,
                   no_prefix = cfg.no_prefix,
                   comments = cfg.comments,
+                  dep_opt_facts = move dep_opt_facts,
                   bundle = move bundle
                 }
                 case work.try_send(.JobStageB { job = move bjob, reserved_bytes = b_bytes }) of
@@ -987,6 +1178,7 @@ pub def run_compile_dag_scheduler(
               artifacts_fp = cfg.artifacts_fp,
               output_dir = cfg.output_dir.clone(),
               codegen = cfg.codegen,
+              profile = cfg.profile,
               abi_mode = cfg.abi_mode,
               need_sidecar = cfg.need_sidecar,
               needs_stage_b,
@@ -1031,12 +1223,17 @@ pub def run_compile_dag_scheduler(
               mod_exports[m] = .Some(move exports)
 
               -- Early-cutoff check against previous manifest entry!
+              -- Note: in `--release` with JS codegen, `runtime_abi` is finalized in Stage B,
+              -- so Stage B (not Stage A) checks `runtime_abi` change!
               let sem_changed = case nodes[m].prev_entry of
                 .Some(pe) -> fingerprints.semantic != pe.fingerprints.semantic
                 .None     -> true
-              let abi_changed = case nodes[m].prev_entry of
-                .Some(pe) -> fingerprints.runtime_abi != pe.fingerprints.runtime_abi
-                .None     -> true
+              let abi_changed = if cfg.profile == .Release and needs_stage_b then
+                false
+              else
+                case nodes[m].prev_entry of
+                  .Some(pe) -> fingerprints.runtime_abi != pe.fingerprints.runtime_abi
+                  .None     -> true
 
               final_fps[m] = .Some(fingerprints.clone())
               stage_a_arts[m] = move artifacts
@@ -1085,6 +1282,20 @@ pub def run_compile_dag_scheduler(
                 let dm = eval_queue[qi]
                 qi += 1
                 let lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm])
+                if lvl == .Skip and cfg.profile == .Release and needs_stage_b then
+                  if stage_b_rem[dm] > 0u32 then
+                    deferred_release_eval[dm] = true
+                    continue
+                  else if dep_ran_stage_b[dm] then
+                    let rec_reads : Option (Vec OptDepRead) = case load_cached_opt_facts(cfg.output_dir, nodes[dm].module_name) of
+                      .Some(sec) -> .Some(move sec.dep_reads)
+                      .None      -> .None
+                    case move rec_reads of
+                      .None -> lvl = .ReoptStageB
+                      .Some(reads) ->
+                        let dep_facts = gather_direct_dep_opt_facts(nodes[dm].direct_deps, nodes, cfg.output_dir, mut mod_opt_facts)
+                        let cur_facts = collect_current_opt_facts(dep_facts)
+                        lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm], move reads, move cur_facts)
                 if lvl == .Skip then
                   is_skipped[dm] = true
                   stage_a_done[dm] = true
@@ -1098,19 +1309,34 @@ pub def run_compile_dag_scheduler(
                     stage_a_rem[gk] -= 1u32
                     if needs_stage_b and stage_b_rem[gk] > 0u32 then
                       stage_b_rem[gk] -= 1u32
-                      if stage_b_rem[gk] == 0u32 and waiting_b[gk] then
-                        ready_b.push(gk)
+                      if stage_b_rem[gk] == 0u32 then
+                        if waiting_b[gk] then
+                          ready_b.push(gk)
+                        else if deferred_release_eval[gk] then
+                          deferred_release_eval[gk] = false
+                          eval_queue.push(gk)
                     if stage_a_rem[gk] == 0u32 then
                       eval_queue.push(gk)
                 else
                   ready_a.push(dm)
               eval_queue.clear()
 
-            .StageBOk { artifacts, warnings } ->
+            .StageBOk { artifacts, final_fps = b_fps, opt_facts = b_opt, warnings } ->
               for w in warnings
                 mod_warnings[m].push(w.clone())
               stage_b_done[m] = true
               remaining_mods -= 1
+              case move b_opt of
+                .Some(opt_sec) -> mod_opt_facts[m] = .Some(move opt_sec)
+                .None          -> ()
+              let b_abi_changed = false
+              case move b_fps of
+                .Some(ff) ->
+                  b_abi_changed = case nodes[m].prev_entry of
+                    .Some(pe) -> ff.runtime_abi != pe.fingerprints.runtime_abi
+                    .None     -> true
+                  final_fps[m] = .Some(move ff)
+                .None -> ()
               let all_arts = stage_a_arts[m].clone()
               for a in artifacts
                 all_arts.push(a.clone())
@@ -1130,10 +1356,59 @@ pub def run_compile_dag_scheduler(
                 artifacts = move all_arts
               })
               for kid in dependents[m]
+                dep_ran_stage_b[kid] = true
+                if b_abi_changed then dep_abi_changed[kid] = true
                 if stage_b_rem[kid] > 0u32 then
                   stage_b_rem[kid] -= 1u32
-                  if stage_b_rem[kid] == 0u32 and waiting_b[kid] then
-                    ready_b.push(kid)
+                  if stage_b_rem[kid] == 0u32 then
+                    if waiting_b[kid] then
+                      ready_b.push(kid)
+                    else if deferred_release_eval[kid] then
+                      deferred_release_eval[kid] = false
+                      eval_queue.push(kid)
+              let qi2 : u64 = 0
+              while qi2 < eval_queue.len()
+                let dm = eval_queue[qi2]
+                qi2 += 1
+                let lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm])
+                if lvl == .Skip and cfg.profile == .Release and needs_stage_b then
+                  if stage_b_rem[dm] > 0u32 then
+                    deferred_release_eval[dm] = true
+                    continue
+                  else if dep_ran_stage_b[dm] then
+                    let rec_reads : Option (Vec OptDepRead) = case load_cached_opt_facts(cfg.output_dir, nodes[dm].module_name) of
+                      .Some(sec) -> .Some(move sec.dep_reads)
+                      .None      -> .None
+                    case move rec_reads of
+                      .None -> lvl = .ReoptStageB
+                      .Some(reads) ->
+                        let dep_facts = gather_direct_dep_opt_facts(nodes[dm].direct_deps, nodes, cfg.output_dir, mut mod_opt_facts)
+                        let cur_facts = collect_current_opt_facts(dep_facts)
+                        lvl = eval_node_invalidation(nodes[dm], cfg, dep_sem_changed[dm], dep_abi_changed[dm], move reads, move cur_facts)
+                if lvl == .Skip then
+                  is_skipped[dm] = true
+                  stage_a_done[dm] = true
+                  stage_b_done[dm] = true
+                  skipped_count += 1
+                  remaining_mods -= 1
+                  case nodes[dm].prev_entry of
+                    .Some(pe) -> final_fps[dm] = .Some(pe.fingerprints.clone())
+                    .None     -> ()
+                  for gk in dependents[dm]
+                    stage_a_rem[gk] -= 1u32
+                    if needs_stage_b and stage_b_rem[gk] > 0u32 then
+                      stage_b_rem[gk] -= 1u32
+                      if stage_b_rem[gk] == 0u32 then
+                        if waiting_b[gk] then
+                          ready_b.push(gk)
+                        else if deferred_release_eval[gk] then
+                          deferred_release_eval[gk] = false
+                          eval_queue.push(gk)
+                    if stage_a_rem[gk] == 0u32 then
+                      eval_queue.push(gk)
+                else
+                  ready_a.push(dm)
+              eval_queue.clear()
 
             .StageFailed { errors, warnings } ->
               for w in warnings
@@ -1193,9 +1468,12 @@ pub def run_compile_dag_scheduler(
                   has_foreign = nodes[m].has_foreign,
                   artifacts = move artifacts
                 })
-            .StageBOk { artifacts, warnings } ->
+            .StageBOk { artifacts, final_fps = b_fps, warnings, .. } ->
               for w in warnings
                 mod_warnings[m].push(w.clone())
+              case move b_fps of
+                .Some(ff) -> final_fps[m] = .Some(move ff)
+                .None     -> ()
               let all_arts = stage_a_arts[m].clone()
               for a in artifacts
                 all_arts.push(a.clone())
