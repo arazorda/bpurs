@@ -490,7 +490,8 @@ try {
         params: { module: "Greeter", identifier: "greetUser", namespace: "value" },
       });
       assert.strictEqual(rUse.resultType, "success");
-      assert.ok(rUse.result.some((u) => u.name.endsWith("Greeter.purs")));
+      // As in purs ide, the declaration itself is not a usage.
+      assert.ok(!rUse.result.some((u) => u.name.endsWith("Greeter.purs")));
       assert.ok(rUse.result.some((u) => u.name.endsWith("App.purs")));
 
       // list loadedModules + imports

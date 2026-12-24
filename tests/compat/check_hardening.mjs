@@ -324,8 +324,7 @@ function differential(tmp, deps) {
     fs.writeFileSync(path.join(name === "LongCode" ? tmp : src, name + ".purs"), `module ${name} where\nimport Prelude\n${body}\n`);
   }
   function execute(bin, flags, out, reference) {
-    // P0-6 exercises ordinary builds. Its 400 binds exceed the current IR verifier depth.
-    const longCode = !flags.includes("--verify-ir") && !flags.includes("--fast-and-loose");
+    const longCode = !flags.includes("--fast-and-loose");
     const names = Object.keys(programs).filter(name => longCode || name !== "LongCode");
     const inputs = longCode ? ["src/*.purs", "LongCode.purs"] : ["src/*.purs"];
     const evaluate = `
@@ -407,6 +406,53 @@ function diagnostics(tmp, deps) {
 }
 
 // Use the pinned workspace lockfile instead of invoking Spago in its read-only checkout.
+// Long but legal code compiles in every mode; code past the limit is an error, not a crash.
+function nesting(tmp, deps) {
+  const list = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join("");
+  const programs = {
+    DoBlock: n => [`import Effect (Effect)\nresult :: Effect Int\nresult = do\n  x0 <- pure 1\n${
+      list(n, i => `  x${i + 1} <- pure (x${i} + 1)\n`)}  pure x${n}\n`, n + 1],
+    ElseIf: n => [`result :: Int\nresult = pick ${n - 1}\npick :: Int -> Int\npick n = ${
+      list(n, i => `if n == ${i} then ${i * 2} else `)}0\n`, (n - 1) * 2],
+    Guards: n => [`result :: Int\nresult = pick ${n - 1}\npick :: Int -> Int\npick n\n${
+      list(n, i => `  | n == ${i} = ${i * 2}\n`)}  | otherwise = 0\n`, (n - 1) * 2],
+    Operators: n => [`result :: Int\nresult = 1${list(n - 1, () => " + 1")}\n`, n],
+    Where: n => [`result :: Int\nresult = x0\n  where\n${
+      list(n, i => `  x${i} = x${i + 1} + 1\n`)}  x${n} = 0\n`, n],
+  };
+  const sizes = { DoBlock: 900, ElseIf: 450, Guards: 4000, Operators: 1000, Where: 2000 };
+  const write = (name, n) => {
+    const [body, expected] = programs[name](n);
+    fs.writeFileSync(path.join(tmp, name + ".purs"), `module ${name} where\nimport Prelude\n${body}`);
+    return expected;
+  };
+  const names = Object.keys(programs), files = names.map(name => name + ".purs");
+  const expected = names.map(name => write(name, sizes[name]));
+  const flagSets = [["--dev"], ["--release", "--verify-ir"], ["--release", "--tier2", "--verify-ir"]];
+  flagSets.forEach((flags, id) => {
+    const out = "nesting" + id;
+    run(tmp, compiler, ["compile", ...flags, "-o", out, ...files, ...deps]);
+    fs.writeFileSync(path.join(tmp, out, "run.mjs"), `
+      const results = [];
+      for (const name of ${JSON.stringify(names)}) {
+        const { result } = await import("./" + name + "/index.js");
+        results.push(typeof result === "function" ? result() : result);
+      }
+      process.stdout.write(JSON.stringify(results));
+    `);
+    assert.deepEqual(JSON.parse(run(tmp, "node", ["--stack-size=4000", out + "/run.mjs"]).stdout), expected);
+  });
+  for (const name of names) write(name, 20_000);
+  for (const flags of flagSets) {
+    for (const name of names) {
+      const r = run(tmp, compiler, ["compile", "--json-errors", ...flags, "-o", "too-deep", name + ".purs", ...deps], 1);
+      const { errors } = JSON.parse(r.stdout);
+      assert(errors.length && errors.every(e => e.moduleName === name), `${name}: ${r.stdout.slice(0, 400)}`);
+    }
+  }
+  console.log(`PASS long code: ${names.length} shapes up to 4000 parts in 3 modes; 20000 parts are errors`);
+}
+
 function spagoSources(root) {
   const lock = JSON.parse(fs.readFileSync(path.join(root, "spago.lock"), "utf8"));
   const globs = [".spago/BuildInfo.purs"];
@@ -515,6 +561,7 @@ try {
   const deps = libraries(tmp);
   diagnostics(tmp, deps);
   differential(tmp, deps);
+  nesting(tmp, deps);
   if (values["spago-self"]) spagoSelf(tmp);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
