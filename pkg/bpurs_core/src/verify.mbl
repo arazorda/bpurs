@@ -17,7 +17,7 @@ module bpurs_core
 import std.mem (take)
 import bpurs_base (Span, SliceRange, PrimOp)
 
-const MAX_VERIFY_DEPTH : u32 = 512u32
+const MAX_VERIFY_DEPTH : u32 = 1024u32
 
 -- ============================================================================
 -- 1. Structured Verification Diagnostics (`VerifyError`, `VerifyResult`)
@@ -440,17 +440,156 @@ def is_diverging_terminal(arena : CoreArena, eid : CoreExprId) -> bool =
   let tag = arena.exprs[idx].tag
   tag == CE_JUMP or tag == CE_FAIL
 
+data VerifySpineFrame
+  = VsLet { eid : CoreExprId, var_id : CoreVarId, ok : bool, prev : bool }
+  | VsLam { param : CoreVarId, ok : bool, prev : bool, saved_joins : Vec ActiveJoin }
+  | VsTail { saved_tail : Vec bool }
+
+def is_verify_spine_tag(arena : CoreArena, eid : CoreExprId) -> bool =
+  let idx = eid.raw.to_u64()
+  if idx >= arena.exprs.len() then return false
+  let tag = arena.exprs[idx].tag
+  tag == CE_LET or tag == CE_LAM or tag == CE_APP or tag == CE_UNCURRIED_APP
+
 def verify_expr(
+  arena : CoreArena,
+  m : CoreModule,
+  root_eid : CoreExprId,
+  depth : u32,
+  mut st : VerifyState
+) =
+  if depth > MAX_VERIFY_DEPTH then
+    st.push_err(.VerificationDepthExceeded { expr_id = root_eid }, "verification depth limit exceeded at CoreExprId(${root_eid.raw})", NO_CORE_SPAN)
+    return
+  let cur = root_eid
+  let frames : Vec VerifySpineFrame = Vec.new()
+  let should_check_cur = true
+  loop
+    if not st.check_expr_bounds(arena, cur, NO_CORE_SPAN) then
+      should_check_cur = false
+      break
+    let node = arena.exprs[cur.raw.to_u64()]
+    let sp = node.span
+    if node.tag == CE_LET then
+      if node.region != PUBLIC_REGION and node.region.raw.to_u64() >= m.regions.len() then
+        st.push_err(.OutOfBoundsDesc { pool = "regions", index = node.region.raw, pool_len = m.regions.len() }, "RegionId(${node.region.raw}) out of bounds", sp)
+      if not st.check_desc_bounds("binds", node.a, arena.binds.len(), sp) then
+        should_check_cur = false
+        break
+      let b = arena.binds[node.a.to_u64()]
+      let saved = st.enter_non_tail()
+      verify_expr(arena, m, b.expr, depth + 1u32, mut st)
+      st.restore_tail(saved)
+      if b.expr.raw.to_u64() < arena.exprs.len() then
+        let rhs_node = arena.exprs[b.expr.raw.to_u64()]
+        if not reprs_agree(b.repr, rhs_node.repr) then
+          st.push_err(.ReprMismatch { context = "Let.rhs", expected = b.repr, actual = rhs_node.repr }, "Let binding repr disagrees with RHS repr", b.span)
+        if b.is_lazy or rhs_node.tag == CE_LAZY_THUNK then
+          if b.var_id.raw.to_u64() < st.lazy_vars.len() then
+            st.lazy_vars[b.var_id.raw.to_u64()] = true
+      let (ok_b, prev_b) = st.bind_var(arena, b.var_id, b.span)
+      frames.push(.VsLet { eid = cur, var_id = b.var_id, ok = ok_b, prev = prev_b })
+      cur = CoreExprId(node.b)
+      continue
+    if node.tag == CE_LAM then
+      if node.region != PUBLIC_REGION and node.region.raw.to_u64() >= m.regions.len() then
+        st.push_err(.OutOfBoundsDesc { pool = "regions", index = node.region.raw, pool_len = m.regions.len() }, "RegionId(${node.region.raw}) out of bounds", sp)
+      let param = CoreVarId(node.a)
+      let body = CoreExprId(node.b)
+      if not reprs_agree(.Canonical, node.repr) then
+        st.push_err(.ReprMismatch { context = "Lam", expected = .Canonical, actual = node.repr }, "curried Lam must have Canonical repr", sp)
+      let saved_joins = take(mut st.active_joins)
+      let (ok_p, prev_p) = st.bind_var(arena, param, sp)
+      frames.push(.VsLam { param, ok = ok_p, prev = prev_p, saved_joins = move saved_joins })
+      cur = body
+      continue
+    if node.tag == CE_APP then
+      if node.region != PUBLIC_REGION and node.region.raw.to_u64() >= m.regions.len() then
+        st.push_err(.OutOfBoundsDesc { pool = "regions", index = node.region.raw, pool_len = m.regions.len() }, "RegionId(${node.region.raw}) out of bounds", sp)
+      let fn_e = CoreExprId(node.a)
+      let arg_e = CoreExprId(node.b)
+      let saved = st.enter_non_tail()
+      st.check_anf_operand(arena, "App.fn", fn_e, sp)
+      st.check_anf_operand(arena, "App.arg", arg_e, sp)
+      if fn_e.raw.to_u64() < arena.exprs.len() then
+        case arena.exprs[fn_e.raw.to_u64()].repr of
+          .UncurriedFn { arity } ->
+            if arity != 1u16 then
+              st.push_err(.ReprMismatch { context = "App.fn", expected = .Canonical, actual = .UncurriedFn { arity } }, "curried App applied to unmaterialized UncurriedFn(arity=${arity})", sp)
+          _ -> ()
+      frames.push(.VsTail { saved_tail = move saved })
+      if is_verify_spine_tag(arena, fn_e) and not is_verify_spine_tag(arena, arg_e) then
+        verify_expr(arena, m, arg_e, depth + 1u32, mut st)
+        cur = fn_e
+      else
+        verify_expr(arena, m, fn_e, depth + 1u32, mut st)
+        cur = arg_e
+      continue
+    if node.tag == CE_UNCURRIED_APP then
+      if node.region != PUBLIC_REGION and node.region.raw.to_u64() >= m.regions.len() then
+        st.push_err(.OutOfBoundsDesc { pool = "regions", index = node.region.raw, pool_len = m.regions.len() }, "RegionId(${node.region.raw}) out of bounds", sp)
+      let fn_e = CoreExprId(node.a)
+      let args_r = SliceRange { start = node.b, len = node.c }
+      if node.aux.to_u32() != args_r.len then
+        st.push_err(.UncurriedArityMismatch { expected = node.aux, actual = args_r.len }, "UncurriedApp arity ${node.aux} != arg count ${args_r.len}", sp)
+      if st.check_slice("expr_lists", args_r, arena.expr_lists.len(), sp) then
+        if fn_e.raw.to_u64() < arena.exprs.len() then
+          case arena.exprs[fn_e.raw.to_u64()].repr of
+            .UncurriedFn { arity } ->
+              if arity != node.aux then
+                st.push_err(.UncurriedArityMismatch { expected = arity, actual = args_r.len }, "UncurriedApp calls UncurriedFn(arity=${arity}) with ${args_r.len} args", sp)
+            _ -> ()
+        let saved = st.enter_non_tail()
+        verify_expr(arena, m, fn_e, depth + 1u32, mut st)
+        st.check_anf_operand(arena, "UncurriedApp.fn", fn_e, sp)
+        let s = args_r.start.to_u64()
+        let len = args_r.len.to_u64()
+        if len > 0 then
+          let i : u64 = 0
+          while i + 1 < len
+            let ae = arena.expr_lists[s + i]
+            verify_expr(arena, m, ae, depth + 1u32, mut st)
+            st.check_anf_operand(arena, "UncurriedApp.arg", ae, sp)
+            i += 1
+          let last_ae = arena.expr_lists[s + len - 1]
+          st.check_anf_operand(arena, "UncurriedApp.arg", last_ae, sp)
+          frames.push(.VsTail { saved_tail = move saved })
+          cur = last_ae
+          continue
+        st.restore_tail(saved)
+      should_check_cur = false
+      break
+    break
+
+  if should_check_cur then
+    verify_expr_non_spine(arena, m, cur, depth, mut st)
+
+  while not frames.is_empty()
+    case frames.try_pop() of
+      .None -> break
+      .Some(frame) ->
+        case move frame of
+          .VsLet { eid = leid, var_id = lvid, ok = ok_b, prev = prev_b } ->
+            if ok_b then st.restore_var(lvid, prev_b)
+            let ln = arena.exprs[leid.raw.to_u64()]
+            let body = CoreExprId(ln.b)
+            if body.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, body) then
+              let bnode = arena.exprs[body.raw.to_u64()]
+              if not reprs_agree(ln.repr, bnode.repr) then
+                st.push_err(.ReprMismatch { context = "Let.body", expected = ln.repr, actual = bnode.repr }, "Let result repr disagrees with body repr", ln.span)
+          .VsLam { param, ok = ok_p, prev = prev_p, saved_joins } ->
+            if ok_p then st.restore_var(param, prev_p)
+            st.active_joins = move saved_joins
+          .VsTail { saved_tail } ->
+            st.restore_tail(saved_tail)
+
+def verify_expr_non_spine(
   arena : CoreArena,
   m : CoreModule,
   eid : CoreExprId,
   depth : u32,
   mut st : VerifyState
 ) =
-  if depth > MAX_VERIFY_DEPTH then
-    st.push_err(.VerificationDepthExceeded { expr_id = eid }, "verification depth limit exceeded at CoreExprId(${eid.raw})", NO_CORE_SPAN)
-    return
-  if not st.check_expr_bounds(arena, eid, NO_CORE_SPAN) then return
   let node = arena.exprs[eid.raw.to_u64()]
   let sp = node.span
 
