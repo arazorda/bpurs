@@ -1,0 +1,1118 @@
+--- JS IR -> JS IR simplification for optimized builds.
+---
+--- The Core emitter names every intermediate value and every join point. This pass folds that
+--- back into the JavaScript a person would write:
+--- - a `const` with one use moves into that use, when nothing evaluated in between can tell,
+--- - labelled blocks become `if`/`else`, and an `if`/`else` that only picks a value becomes `?:`,
+--- - loop parameters live in one variable instead of a slot and a per-iteration copy,
+--- - unreferenced locals, private top-level bindings and imports disappear,
+--- - every top-level initializer is marked so that bundlers can drop it when it is unused.
+---
+--- The input must come from the Core emitter, which guarantees that local names are unique
+--- within a module and that an uninitialized `let` is written before it is read.
+module bpurs_js
+
+import std.mem (take)
+import bpurs_base (SliceRange, InternalError)
+
+-- What running an expression can observe or change. The order matters: a larger class commutes
+-- with fewer others.
+const CLASS_STABLE : u8 = 0u8 -- the same value whenever it runs; PureScript data never mutates
+const CLASS_READ : u8 = 1u8 -- reads a local that is assigned somewhere
+const CLASS_EFFECT : u8 = 2u8 -- calls unknown code
+
+-- Work limit for placing one `const`. It also bounds how deep substitution can nest expressions.
+const SCAN_BUDGET : u32 = 300u32
+
+-- `else` nesting is recursive here and in the emitter, so long alternatives keep their labels.
+const MAX_BLOCK_IFS : u64 = 64
+
+-- A module-level name for a member of an import costs a wrapped initializer, about three reads.
+const MAX_PATH_COPIES : u32 = 2u32
+
+const MAX_REPEATS : u32 = 4u32
+
+data ScanResult
+  = ScanNext
+  | ScanFound
+  | ScanBlocked
+  deriving Copy, Eq
+
+--- State of the search for the one use of `name` along the evaluation order.
+record UseScan
+  name        : u32
+  class       : u8 -- class of the value to place
+  barrier     : u8 -- strongest class evaluated so far
+  conditional : bool -- the current position may not run
+  budget      : u32
+  site        : JsExprId
+  called      : bool -- the site is what a call applies
+  deriving Copy
+
+--- A name that a module-level initializer reads.
+record DirectRead
+  name   : u32
+  site   : JsExprId
+  called : bool
+  deriving Copy
+
+record Simplifier
+  uses           : Vec u32 -- reads per `JsTextId`
+  writes         : Vec u32 -- assignments per `JsTextId`
+  aliases        : Vec u32 -- `JsTextId` -> atom that replaces it, or `INVALID_JS_EXPR`
+  import_aliases : Vec u32
+  top_level      : Vec bool -- per `JsTextId`
+  fail_name      : u32
+  runtime_lazy   : u32
+  again          : bool -- a function literal was placed where it is applied
+
+def Simplifier.is_written(self : Simplifier, name : u32) -> bool = self.writes[name.to_u64()] != 0u32
+
+def range_of(start, len : u32) -> SliceRange = SliceRange { start, len }
+
+def list_ids(js : JsArena, r : SliceRange) -> Vec JsStmtId = js.stmt_lists[r.start.to_u64()..r.start.to_u64() + r.len.to_u64()].to_vec()
+
+def if_then_range(n : JsStmtNode) -> SliceRange = range_of(n.b, n.c)
+
+def if_else_range(n : JsStmtNode) -> SliceRange = range_of(n.b + n.c, n.d)
+
+-- ============================================================================
+-- Reference counting
+-- ============================================================================
+
+--- Add (`sign` true) or remove the references made by `e`.
+def count_expr(js : JsArena, mut cx : Simplifier, e : JsExprId, add : bool) =
+  if e == INVALID_JS_EXPR then return
+  let n = js.exprs[e.raw.to_u64()]
+  case n.tag of
+    8u8 -> -- E_IDENT
+      let i = n.a.to_u64()
+      if add then cx.uses[i] += 1u32
+      else if cx.uses[i] > 0u32 then cx.uses[i] -= 1u32
+    9u8 -> -- E_ARRAY_LIT
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        count_expr(js, mut cx, js.expr_lists[i], add)
+    10u8 -> -- E_OBJECT_LIT
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        count_expr(js, mut cx, js.prop_lists[i].value, add)
+    11u8 | 12u8 | 14u8 | 22u8 -> count_expr(js, mut cx, JsExprId(n.a), add) -- members, unary, paren
+    13u8 | 15u8 -> -- E_INDEX, E_BINARY
+      count_expr(js, mut cx, JsExprId(n.a), add)
+      count_expr(js, mut cx, JsExprId(n.b), add)
+    16u8 -> -- E_TERNARY
+      count_expr(js, mut cx, JsExprId(n.a), add)
+      count_expr(js, mut cx, JsExprId(n.b), add)
+      count_expr(js, mut cx, JsExprId(n.c), add)
+    17u8 -> count_assign(js, mut cx, JsExprId(n.a), JsExprId(n.b), add) -- E_ASSIGN
+    18u8 | 19u8 -> -- E_CALL, E_NEW
+      count_expr(js, mut cx, JsExprId(n.a), add)
+      for i in n.b.to_u64()..n.b.to_u64() + n.c.to_u64()
+        count_expr(js, mut cx, js.expr_lists[i], add)
+    20u8 -> count_list(js, mut cx, js.fn_descs[n.a.to_u64()].body, add) -- E_FUNCTION
+    21u8 -> count_list(js, mut cx, range_of(n.a, n.b), add) -- E_IIFE
+    _    -> ()
+
+def count_assign(js : JsArena, mut cx : Simplifier, lhs, rhs : JsExprId, add : bool) =
+  let l = js.exprs[lhs.raw.to_u64()]
+  if l.tag == E_IDENT then
+    let i = l.a.to_u64()
+    if add then cx.writes[i] += 1u32
+    else if cx.writes[i] > 0u32 then cx.writes[i] -= 1u32
+  else count_expr(js, mut cx, lhs, add)
+  count_expr(js, mut cx, rhs, add)
+
+def count_list(js : JsArena, mut cx : Simplifier, r : SliceRange, add : bool) =
+  for i in r.start.to_u64()..r.start.to_u64() + r.len.to_u64()
+    count_stmt(js, mut cx, js.stmt_lists[i], add)
+
+def count_stmt(js : JsArena, mut cx : Simplifier, s : JsStmtId, add : bool) =
+  let n = js.stmts[s.raw.to_u64()]
+  case n.tag of
+    0u8 -> count_expr(js, mut cx, JsExprId(n.b), add) -- S_VAR_DECL
+    1u8 | 3u8 | 4u8 -> count_expr(js, mut cx, JsExprId(n.a), add) -- S_EXPR, S_RETURN, S_THROW
+    2u8 -> count_assign(js, mut cx, JsExprId(n.a), JsExprId(n.b), add) -- S_ASSIGN
+    5u8 -> count_list(js, mut cx, range_of(n.a, n.b), add) -- S_BLOCK
+    6u8 -> -- S_IF
+      count_expr(js, mut cx, JsExprId(n.a), add)
+      count_list(js, mut cx, range_of(n.b, n.c + n.d), add)
+    7u8 -> -- S_WHILE
+      count_expr(js, mut cx, JsExprId(n.a), add)
+      count_list(js, mut cx, range_of(n.b, n.c), add)
+    8u8 -> count_list(js, mut cx, range_of(n.b, n.c), add) -- S_WHILE_TRUE
+    9u8 -> -- S_FOR_IN
+      count_expr(js, mut cx, JsExprId(n.b), add)
+      count_list(js, mut cx, range_of(n.c, n.d), add)
+    12u8 -> count_list(js, mut cx, js.fn_descs[n.a.to_u64()].body, add) -- S_FN_DECL
+    14u8 -> count_stmt(js, mut cx, JsStmtId(n.b), add) -- S_LABELED
+    _    -> ()
+
+-- ============================================================================
+-- Evaluation order
+-- ============================================================================
+
+def max_class(a, b : u8) -> u8 = if a >= b then a else b
+
+def class_of_list(js : JsArena, cx : Simplifier, start, len : u32) -> u8 =
+  let c = CLASS_STABLE
+  for i in start.to_u64()..start.to_u64() + len.to_u64()
+    c = max_class(c, class_of(js, cx, js.expr_lists[i]))
+    if c == CLASS_EFFECT then return c
+  c
+
+def class_of(js : JsArena, cx : Simplifier, e : JsExprId) -> u8 =
+  let n = js.exprs[e.raw.to_u64()]
+  case n.tag of
+    8u8 -> if cx.is_written(n.a) then CLASS_READ else CLASS_STABLE
+    9u8 -> class_of_list(js, cx, n.a, n.b)
+    10u8 ->
+      let c = CLASS_STABLE
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        c = max_class(c, class_of(js, cx, js.prop_lists[i].value))
+      c
+    11u8 | 12u8 | 14u8 | 22u8 -> class_of(js, cx, JsExprId(n.a))
+    13u8 | 15u8 -> max_class(class_of(js, cx, JsExprId(n.a)), class_of(js, cx, JsExprId(n.b)))
+    16u8 ->
+      let c = max_class(class_of(js, cx, JsExprId(n.a)), class_of(js, cx, JsExprId(n.b)))
+      max_class(c, class_of(js, cx, JsExprId(n.c)))
+    17u8 | 18u8 | 21u8 | 23u8 -> CLASS_EFFECT
+    19u8 -> class_of_list(js, cx, n.b, n.c) -- constructors only store their arguments
+    _ -> CLASS_STABLE
+
+def UseScan.saw(mut self : UseScan, class : u8) =
+  self.barrier = max_class(self.barrier, class)
+
+def UseScan.accepts(self : UseScan) -> bool =
+  case self.class of
+    0u8 -> true
+    1u8 -> self.barrier <= CLASS_READ
+    _   -> self.barrier == CLASS_STABLE and not self.conditional
+
+def scan_exprs(js : JsArena, cx : Simplifier, start, len : u32, mut s : UseScan) -> ScanResult =
+  for i in start.to_u64()..start.to_u64() + len.to_u64()
+    let r = scan_expr(js, cx, js.expr_lists[i], mut s)
+    if r != .ScanNext then return r
+  .ScanNext
+
+def scan_maybe(js : JsArena, cx : Simplifier, e : JsExprId, mut s : UseScan) -> ScanResult =
+  let outer = s.conditional
+  s.conditional = true
+  let r = scan_expr(js, cx, e, mut s)
+  s.conditional = outer
+  r
+
+--- Follow the evaluation order of `e` up to the use of `s.name`.
+def scan_expr(js : JsArena, cx : Simplifier, e : JsExprId, mut s : UseScan) -> ScanResult =
+  if s.budget == 0u32 then return .ScanBlocked
+  s.budget -= 1u32
+  let n = js.exprs[e.raw.to_u64()]
+  case n.tag of
+    8u8 ->
+      if n.a == s.name then
+        if not s.accepts() then return .ScanBlocked
+        s.site = e
+        return .ScanFound
+      if cx.is_written(n.a) then s.saw(CLASS_READ)
+      .ScanNext
+    9u8 -> scan_exprs(js, cx, n.a, n.b, mut s)
+    10u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        let r = scan_expr(js, cx, js.prop_lists[i].value, mut s)
+        if r != .ScanNext then return r
+      .ScanNext
+    11u8 | 12u8 | 14u8 | 22u8 -> scan_expr(js, cx, JsExprId(n.a), mut s)
+    13u8 | 15u8 ->
+      let r = scan_expr(js, cx, JsExprId(n.a), mut s)
+      if r != .ScanNext then return r
+      let op = js_binary_op_from_u8(n.op)
+      if n.tag == E_BINARY and (op == .BinAnd or op == .BinOr) then scan_maybe(js, cx, JsExprId(n.b), mut s)
+      else scan_expr(js, cx, JsExprId(n.b), mut s)
+    16u8 ->
+      let r = scan_expr(js, cx, JsExprId(n.a), mut s)
+      if r != .ScanNext then return r
+      let t = scan_maybe(js, cx, JsExprId(n.b), mut s)
+      if t != .ScanNext then return t
+      scan_maybe(js, cx, JsExprId(n.c), mut s)
+    17u8 -> scan_assign(js, cx, JsExprId(n.a), JsExprId(n.b), mut s)
+    18u8 ->
+      let r = scan_expr(js, cx, JsExprId(n.a), mut s)
+      if r == .ScanFound and s.site.raw == n.a then s.called = true
+      if r != .ScanNext then return r
+      let a = scan_exprs(js, cx, n.b, n.c, mut s)
+      if a != .ScanNext then return a
+      s.saw(CLASS_EFFECT)
+      .ScanNext
+    19u8 ->
+      let r = scan_expr(js, cx, JsExprId(n.a), mut s)
+      if r != .ScanNext then return r
+      scan_exprs(js, cx, n.b, n.c, mut s)
+    21u8 | 23u8 ->
+      s.saw(CLASS_EFFECT)
+      .ScanNext
+    _ -> .ScanNext -- atoms, and functions, whose bodies run later
+
+def scan_assign(js : JsArena, cx : Simplifier, lhs, rhs : JsExprId, mut s : UseScan) -> ScanResult =
+  if js.exprs[lhs.raw.to_u64()].tag != E_IDENT then
+    let l = scan_expr(js, cx, lhs, mut s)
+    if l != .ScanNext then return l
+  let r = scan_expr(js, cx, rhs, mut s)
+  if r != .ScanNext then return r
+  s.saw(CLASS_EFFECT)
+  .ScanNext
+
+def scan_list(js : JsArena, cx : Simplifier, r : SliceRange, mut s : UseScan) -> ScanResult =
+  for i in r.start.to_u64()..r.start.to_u64() + r.len.to_u64()
+    let res = scan_stmt(js, cx, js.stmt_lists[i], mut s)
+    if res != .ScanNext then return res
+  .ScanNext
+
+def scan_stmt(js : JsArena, cx : Simplifier, id : JsStmtId, mut s : UseScan) -> ScanResult =
+  if s.budget == 0u32 then return .ScanBlocked
+  s.budget -= 1u32
+  let n = js.stmts[id.raw.to_u64()]
+  case n.tag of
+    0u8 -> if n.b == INVALID_JS_EXPR.raw then .ScanNext else scan_expr(js, cx, JsExprId(n.b), mut s)
+    1u8 | 3u8 | 4u8 -> if n.a == INVALID_JS_EXPR.raw then .ScanNext else scan_expr(js, cx, JsExprId(n.a), mut s)
+    2u8 -> scan_assign(js, cx, JsExprId(n.a), JsExprId(n.b), mut s)
+    5u8 -> scan_list(js, cx, range_of(n.a, n.b), mut s)
+    6u8 ->
+      let c = scan_expr(js, cx, JsExprId(n.a), mut s)
+      if c != .ScanNext then return c
+      let outer = s.conditional
+      s.conditional = true
+      let r = scan_list(js, cx, range_of(n.b, n.c + n.d), mut s)
+      s.conditional = outer
+      r
+    -- A loop body runs again, and control may leave a labelled block early.
+    7u8 | 8u8 | 9u8 ->
+      s.saw(CLASS_EFFECT)
+      .ScanNext
+    14u8 ->
+      let outer = s.conditional
+      s.conditional = true
+      let r = scan_stmt(js, cx, JsStmtId(n.b), mut s)
+      s.conditional = outer
+      r
+    _ -> .ScanNext
+
+-- ============================================================================
+-- Control flow
+-- ============================================================================
+
+def is_fail_call(js : JsArena, cx : Simplifier, e : u32) -> bool =
+  let n = js.exprs[e.to_u64()]
+  if n.tag != E_CALL then return false
+  let f = js.exprs[n.a.to_u64()]
+  f.tag == E_IDENT and f.a == cx.fail_name
+
+--- Whether control never reaches the statement after `s`.
+def ends_control(js : JsArena, cx : Simplifier, s : JsStmtId) -> bool =
+  let n = js.stmts[s.raw.to_u64()]
+  case n.tag of
+    1u8 -> is_fail_call(js, cx, n.a)
+    3u8 | 4u8 | 10u8 | 11u8 -> true
+    6u8 -> n.d != 0u32 and list_ends(js, cx, if_then_range(n)) and list_ends(js, cx, if_else_range(n))
+    _ -> false
+
+def list_ends(js : JsArena, cx : Simplifier, r : SliceRange) -> bool =
+  r.len != 0u32 and ends_control(js, cx, js.stmt_lists[(r.start + r.len - 1u32).to_u64()])
+
+--- Whether `s` can leave the block called `label`. Functions can't.
+def breaks_to(js : JsArena, s : JsStmtId, label : u32) -> bool =
+  let n = js.stmts[s.raw.to_u64()]
+  case n.tag of
+    10u8      -> n.a == label
+    5u8       -> list_breaks_to(js, range_of(n.a, n.b), label)
+    6u8       -> list_breaks_to(js, range_of(n.b, n.c + n.d), label)
+    7u8 | 8u8 -> list_breaks_to(js, range_of(n.b, n.c), label)
+    9u8       -> list_breaks_to(js, range_of(n.c, n.d), label)
+    14u8      -> breaks_to(js, JsStmtId(n.b), label)
+    _         -> false
+
+def list_breaks_to(js : JsArena, r : SliceRange, label : u32) -> bool =
+  for i in r.start.to_u64()..r.start.to_u64() + r.len.to_u64()
+    if breaks_to(js, js.stmt_lists[i], label) then return true
+  false
+
+--- Rewrite the body of the block `label` so that every `break label` falls off its end instead.
+--- Answers none when some break is out of reach of `if`/`else`.
+def unlabel(mut js : JsArena, mut cx : Simplifier, body : Vec JsStmtId, label : u32) -> Option (Vec JsStmtId)
+  fails InternalError =
+  let out : Vec JsStmtId = Vec.with_capacity(body.len())
+  for i in 0u64..body.len()
+    let s = body[i]
+    if not breaks_to(js, s, label) then
+      out.push(s)
+      continue
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_BREAK then return .Some(move out)
+    if n.tag != S_IF or not list_ends(js, cx, if_then_range(n)) then return .None
+    -- The `then` part never reaches the rest, so the rest belongs to the `else` part.
+    let other = list_ids(js, if_else_range(n))
+    if other.is_empty() or not ends_control(js, cx, other[other.len() - 1]) then
+      for j in i + 1..body.len()
+        other.push(body[j])
+    let chosen = unlabel(mut js, mut cx, list_ids(js, if_then_range(n)), label)? ?? return .None
+    let rest = unlabel(mut js, mut cx, other, label)? ?? return .None
+    push_if(mut js, mut cx, n, move chosen, move rest, mut out)?
+    return .Some(move out)
+  .Some(move out)
+
+--- `if (c) return x; return y;` is `return c ? x : y`, and just `return y` when they are the same.
+def join_returns(mut js : JsArena, mut cx : Simplifier, value : JsExprId, mut out : Vec JsStmtId) -> JsExprId
+  fails InternalError =
+  let cur = value
+  for _ in 0u32..MAX_BLOCK_IFS.to_u32()
+    if out.is_empty() then break
+    let n = js.stmts[out[out.len() - 1].raw.to_u64()]
+    if n.tag != S_IF or n.c != 1u32 or n.d != 0u32 then break
+    let only = js.stmts[js.stmt_lists[n.b.to_u64()].raw.to_u64()]
+    if only.tag != S_RETURN or only.a == INVALID_JS_EXPR.raw then break
+    let _ = out.try_pop()
+    if same_atom(js, JsExprId(only.a), cur) and class_of(js, cx, JsExprId(n.a)) != CLASS_EFFECT then
+      count_expr(js, mut cx, JsExprId(n.a), false)
+      count_expr(js, mut cx, JsExprId(only.a), false)
+      continue
+    cur = js.expr_ternary(JsExprId(n.a), JsExprId(only.a), cur, n.span)?
+    fold_ternary(mut js, cur.raw.to_u64())?
+  cur
+
+--- Append `if (cond) chosen else rest` in its shortest form. `node` supplies the condition.
+def push_if(
+  mut js : JsArena,
+  mut cx : Simplifier,
+  node : JsStmtNode,
+  move chosen : Vec JsStmtId,
+  move rest : Vec JsStmtId,
+  mut out : Vec JsStmtId
+)
+  fails InternalError =
+  let cond = JsExprId(node.a)
+  if chosen.is_empty() and rest.is_empty() then
+    if class_of(js, cx, cond) == CLASS_EFFECT then out.push(js.stmt_expr(cond, node.span)?)
+    else count_expr(js, mut cx, cond, false)
+    return ()
+  if chosen.is_empty() then
+    let negated = js.expr_unary(.UnaryNot, cond, node.span)?
+    out.push(js.stmt_if(negated, rest.view_of(), [], node.span)?)
+    return ()
+  if not rest.is_empty() and ends_control(js, cx, chosen[chosen.len() - 1]) then
+    out.push(js.stmt_if(cond, chosen.view_of(), [], node.span)?)
+    out.append_move(rest)
+    return ()
+  if rest.is_empty() and chosen.len() == 1 then
+    let inner = js.stmts[chosen[0].raw.to_u64()]
+    if inner.tag == S_IF and inner.d == 0u32 then
+      let both = js.expr_binary(.BinAnd, cond, JsExprId(inner.a), node.span)?
+      out.push(js.stmt_if(both, list_ids(js, if_then_range(inner)).view_of(), [], node.span)?)
+      return ()
+  out.push(js.stmt_if(cond, chosen.view_of(), rest.view_of(), node.span)?)
+
+--- The value `r` stores into `name`, when storing it is all that `r` does.
+def stored_value(mut js : JsArena, cx : Simplifier, r : SliceRange, name : u32) -> Option JsExprId
+  fails InternalError =
+  if r.len != 1u32 then return .None
+  let n = js.stmts[js.stmt_lists[r.start.to_u64()].raw.to_u64()]
+  case n.tag of
+    1u8 -> if is_fail_call(js, cx, n.a) then .Some(JsExprId(n.a)) else .None
+    2u8 ->
+      let lhs = js.exprs[n.a.to_u64()]
+      if lhs.tag == E_IDENT and lhs.a == name then .Some(JsExprId(n.b)) else .None
+    6u8 ->
+      let a = stored_value(mut js, cx, if_then_range(n), name)? ?? return .None
+      let b = stored_value(mut js, cx, if_else_range(n), name)? ?? return .None
+      let picked = js.expr_ternary(JsExprId(n.a), a, b, n.span)?
+      fold_ternary(mut js, picked.raw.to_u64())?
+      .Some(picked)
+    _ -> .None
+
+--- The variable that `s` stores into on its first straight path.
+def stored_name(js : JsArena, s : JsStmtId) -> Option u32 =
+  let cur = s
+  loop
+    let n = js.stmts[cur.raw.to_u64()]
+    if n.tag == S_ASSIGN then
+      let lhs = js.exprs[n.a.to_u64()]
+      return if lhs.tag == E_IDENT then .Some(lhs.a) else .None
+    if n.tag != S_IF or n.c != 1u32 or n.d == 0u32 then return .None
+    let first = js.stmt_lists[n.b.to_u64()]
+    -- A failing first branch leaves the name to the other one.
+    cur = if js.stmts[first.raw.to_u64()].tag == S_EXPR then js.stmt_lists[(n.b + n.c).to_u64()] else first
+
+--- Append `s`. When it is the first store into a `let` declared in this same list, the store
+--- becomes the declaration.
+def push_store(mut js : JsArena, mut cx : Simplifier, s : JsStmtId, mut out : Vec JsStmtId)
+  fails InternalError =
+  let name = case stored_name(js, s) of
+    .Some(t) -> t
+    .None ->
+      out.push(s)
+      return ()
+  let decl : Option u64 = .None
+  for i in 0u64..out.len()
+    let d = js.stmts[out[i].raw.to_u64()]
+    if d.tag == S_VAR_DECL and d.a == name and d.b == INVALID_JS_EXPR.raw then decl = .Some(i)
+  let at = case decl of
+    .Some(i) -> i
+    .None ->
+      out.push(s)
+      return ()
+  let one = js.push_stmt_list([s])?
+  let stores = cx.writes[name.to_u64()]
+  count_list(js, mut cx, one, false)
+  let inside = stores - cx.writes[name.to_u64()]
+  count_list(js, mut cx, one, true)
+  let value = case stored_value(mut js, cx, one, name)? of
+    .Some(v) -> v
+    .None ->
+      out.push(s)
+      return ()
+  cx.writes[name.to_u64()] = stores - inside
+  let kind : JsVarKind = if stores == inside then .Const else .Let
+  let _ = out.try_remove(at)
+  out.push(js.stmt_var_decl(kind, JsTextId(name), .Some(value), js.stmts[s.raw.to_u64()].span)?)
+
+-- ============================================================================
+-- Loops
+-- ============================================================================
+
+--- The `const param = $slot` copies that open a loop body, and what the body does with them.
+record LoopCopies
+  params  : Vec u32
+  slots   : Vec u32
+  stale   : Vec bool -- the slot already holds the next iteration's value here
+  keep    : Vec bool -- the copy is observable
+  closure : bool
+
+--- A copy is redundant unless a closure outlives the iteration with it, or the body reads it
+--- after storing the next value.
+def find_live_copies(js : JsArena, r : SliceRange, mut lc : LoopCopies) =
+  let outer = lc.stale.clone()
+  for i in r.start.to_u64()..r.start.to_u64() + r.len.to_u64()
+    let n = js.stmts[js.stmt_lists[i].raw.to_u64()]
+    case n.tag of
+      0u8 -> live_copies_expr(js, JsExprId(n.b), mut lc)
+      1u8 | 3u8 | 4u8 -> live_copies_expr(js, JsExprId(n.a), mut lc)
+      2u8 ->
+        live_copies_expr(js, JsExprId(n.b), mut lc)
+        let lhs = js.exprs[n.a.to_u64()]
+        if lhs.tag != E_IDENT then live_copies_expr(js, JsExprId(n.a), mut lc)
+        else
+          for k in 0u64..lc.slots.len()
+            if lc.slots[k] == lhs.a then lc.stale[k] = true
+      5u8 -> find_live_copies(js, range_of(n.a, n.b), mut lc)
+      6u8 ->
+        live_copies_expr(js, JsExprId(n.a), mut lc)
+        find_live_copies(js, if_then_range(n), mut lc)
+        find_live_copies(js, if_else_range(n), mut lc)
+      7u8 ->
+        live_copies_expr(js, JsExprId(n.a), mut lc)
+        find_live_copies(js, range_of(n.b, n.c), mut lc)
+      8u8 -> find_live_copies(js, range_of(n.b, n.c), mut lc)
+      9u8 ->
+        live_copies_expr(js, JsExprId(n.b), mut lc)
+        find_live_copies(js, range_of(n.c, n.d), mut lc)
+      14u8 -> find_live_copies_stmt(js, JsStmtId(n.b), mut lc)
+      _    -> ()
+  lc.stale = move outer
+
+def find_live_copies_stmt(js : JsArena, s : JsStmtId, mut lc : LoopCopies) =
+  let n = js.stmts[s.raw.to_u64()]
+  if n.tag == S_BLOCK then find_live_copies(js, range_of(n.a, n.b), mut lc)
+  else if n.tag == S_WHILE_TRUE then find_live_copies(js, range_of(n.b, n.c), mut lc)
+
+def live_copies_expr(js : JsArena, e : JsExprId, mut lc : LoopCopies) =
+  if e == INVALID_JS_EXPR then return
+  let n = js.exprs[e.raw.to_u64()]
+  case n.tag of
+    8u8 ->
+      for k in 0u64..lc.params.len()
+        if lc.params[k] == n.a and (lc.closure or lc.stale[k]) then lc.keep[k] = true
+    9u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        live_copies_expr(js, js.expr_lists[i], mut lc)
+    10u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        live_copies_expr(js, js.prop_lists[i].value, mut lc)
+    11u8 | 12u8 | 14u8 | 22u8 -> live_copies_expr(js, JsExprId(n.a), mut lc)
+    13u8 | 15u8 | 17u8 ->
+      live_copies_expr(js, JsExprId(n.a), mut lc)
+      live_copies_expr(js, JsExprId(n.b), mut lc)
+    16u8 ->
+      live_copies_expr(js, JsExprId(n.a), mut lc)
+      live_copies_expr(js, JsExprId(n.b), mut lc)
+      live_copies_expr(js, JsExprId(n.c), mut lc)
+    18u8 | 19u8 ->
+      live_copies_expr(js, JsExprId(n.a), mut lc)
+      for i in n.b.to_u64()..n.b.to_u64() + n.c.to_u64()
+        live_copies_expr(js, js.expr_lists[i], mut lc)
+    20u8 | 21u8 ->
+      let outer = lc.closure
+      lc.closure = true
+      find_live_copies(js, if n.tag == E_IIFE then range_of(n.a, n.b) else js.fn_descs[n.a.to_u64()].body, mut lc)
+      lc.closure = outer
+    _ -> ()
+
+--- Let the slot stand in for every redundant copy at the start of the loop body `r`.
+def merge_loop_copies(js : JsArena, mut cx : Simplifier, r : SliceRange) =
+  let lc = LoopCopies { params = Vec.new(), slots = Vec.new(), stale = Vec.new(), keep = Vec.new(), closure = false }
+  let inits : Vec JsExprId = Vec.new()
+  for i in r.start.to_u64()..r.start.to_u64() + r.len.to_u64()
+    let n = js.stmts[js.stmt_lists[i].raw.to_u64()]
+    if n.tag != S_VAR_DECL or n.b == INVALID_JS_EXPR.raw then break
+    let v = js.exprs[n.b.to_u64()]
+    if v.tag != E_IDENT or not cx.is_written(v.a) then break
+    lc.params.push(n.a)
+    lc.slots.push(v.a)
+    lc.stale.push(false)
+    lc.keep.push(false)
+    inits.push(JsExprId(n.b))
+  if lc.params.is_empty() then return
+  find_live_copies(js, range_of(r.start + lc.params.len().to_u32(), r.len - lc.params.len().to_u32()), mut lc)
+  for k in 0u64..lc.params.len()
+    if not lc.keep[k] then cx.add_alias(js, lc.params[k], inits[k])
+
+-- ============================================================================
+-- Statements and expressions
+-- ============================================================================
+
+--- An expression that is no longer than a name and means the same everywhere.
+def is_atom(js : JsArena, cx : Simplifier, e : JsExprId) -> bool =
+  let n = js.exprs[e.raw.to_u64()]
+  case n.tag of
+    0u8 | 1u8 | 2u8 | 3u8 | 4u8 -> true
+    8u8 -> not cx.is_written(n.a)
+    11u8 ->
+      let base = js.exprs[n.a.to_u64()]
+      base.tag == E_IDENT and cx.import_aliases.contains(base.a)
+    _ -> false
+
+--- A member of a module-level value, such as `Data_Maybe.Nothing.value`. Those never change, so
+--- the read can move anywhere. Repeating it costs more than a name, though.
+def is_static_path(js : JsArena, cx : Simplifier, e : JsExprId) -> bool =
+  let cur = e
+  loop
+    let n = js.exprs[cur.raw.to_u64()]
+    if n.tag == E_IDENT then return not cx.is_written(n.a) and (cx.top_level[n.a.to_u64()] or cx.import_aliases.contains(n.a))
+    if n.tag != E_MEMBER then return false
+    cur = JsExprId(n.a)
+
+--- Whether `x` and `y` are the same name, literal or member of a name.
+def same_atom(js : JsArena, x, y : JsExprId) -> bool =
+  let a = js.exprs[x.raw.to_u64()]
+  let b = js.exprs[y.raw.to_u64()]
+  if a.tag != b.tag then return false
+  case a.tag of
+    0u8 | 1u8 | 2u8 | 3u8 | 4u8 | 6u8 | 7u8 | 8u8 -> a.a == b.a and a.b == b.b
+    11u8 -> a.b == b.b and same_atom(js, JsExprId(a.a), JsExprId(b.a))
+    _ -> false
+
+--- Whether the JavaScript value of `e` is certainly `true` or `false`.
+def is_boolean(js : JsArena, e : JsExprId) -> bool =
+  let n = js.exprs[e.raw.to_u64()]
+  case n.tag of
+    2u8  -> true
+    14u8 -> js_unary_op_from_u8(n.op) == .UnaryNot
+    15u8 ->
+      case js_binary_op_from_u8(n.op) of
+        .BinAnd | .BinOr -> is_boolean(js, JsExprId(n.a)) and is_boolean(js, JsExprId(n.b))
+        .BinStrictEq | .BinStrictNotEq | .BinLt | .BinLte | .BinGt | .BinGte | .BinInstanceOf -> true
+        _ -> false
+    _ -> false
+
+--- `c ? d : false` is `c && d`, and `c ? true : d` is `c || d`.
+def fold_ternary(mut js : JsArena, at : u64)
+  fails InternalError =
+  let n = js.exprs[at]
+  let cond = JsExprId(n.a)
+  if not is_boolean(js, cond) then return ()
+  let t = js.exprs[n.b.to_u64()]
+  let f = js.exprs[n.c.to_u64()]
+  if t.tag == E_BOOL_LIT and f.tag == E_BOOL_LIT and t.a != f.a then
+    if t.a != 0u32 then js.exprs[at] = js.exprs[cond.raw.to_u64()]
+    else
+      let e = js.expr_unary(.UnaryNot, cond, n.span)?
+      js.exprs[at] = js.exprs[e.raw.to_u64()]
+  else if f.tag == E_BOOL_LIT and f.a == 0u32 then
+    let e = js.expr_binary(.BinAnd, cond, JsExprId(n.b), n.span)?
+    js.exprs[at] = js.exprs[e.raw.to_u64()]
+  else if t.tag == E_BOOL_LIT and t.a != 0u32 then
+    let e = js.expr_binary(.BinOr, cond, JsExprId(n.c), n.span)?
+    js.exprs[at] = js.exprs[e.raw.to_u64()]
+
+--- Rewrite the immediately applied function at `at` as a block that declares its parameters.
+--- Usually the declarations then move into their uses and nothing but an expression is left.
+def beta_reduce(mut js : JsArena, mut cx : Simplifier, at : u64)
+  fails InternalError =
+  let n = js.exprs[at]
+  let desc = js.fn_descs[js.exprs[n.a.to_u64()].a.to_u64()]
+  let stmts : Vec JsStmtId = Vec.new()
+  for i in 0u64..desc.params.len.to_u64()
+    let p = js.text_lists[desc.params.start.to_u64() + i]
+    let kind : JsVarKind = if cx.is_written(p.raw) then .Let else .Const
+    stmts.push(js.stmt_var_decl(kind, p, .Some(js.expr_lists[n.b.to_u64() + i]), n.span)?)
+  stmts.append_move(list_ids(js, desc.body))
+  let r = js.push_stmt_list(stmts.view_of())?
+  js.exprs[at] = JsExprNode {
+    tag = E_IIFE,
+    flags = (n.flags & EFLAG_PURE) | EFLAG_ARROW,
+    op = 0u8,
+    pad = 0u8,
+    a = r.start,
+    b = r.len,
+    c = 0u32,
+    span = n.span
+  }
+  simplify_expr(mut js, mut cx, JsExprId(at.to_u32()))?
+
+--- Whether `n` calls a function literal with exactly the arguments it names.
+def applies_literal(js : JsArena, n : JsExprNode) -> bool =
+  let f = js.exprs[n.a.to_u64()]
+  if f.tag != E_FUNCTION then return false
+  let desc = js.fn_descs[f.a.to_u64()]
+  desc.name == INVALID_JS_TEXT and desc.params.len == n.c
+
+--- Every later reference to `name` becomes `atom`, and the declaration goes away.
+def Simplifier.add_alias(mut self : Simplifier, js : JsArena, name : u32, atom : JsExprId) =
+  self.aliases[name.to_u64()] = atom.raw
+  let refs = self.uses[name.to_u64()]
+  self.uses[name.to_u64()] = 0u32
+  let base = js.exprs[atom.raw.to_u64()]
+  while base.tag == E_MEMBER
+    base = js.exprs[base.a.to_u64()]
+  if base.tag == E_IDENT then self.uses[base.a.to_u64()] = self.uses[base.a.to_u64()] + refs - 1u32
+
+def simplify_expr(mut js : JsArena, mut cx : Simplifier, e : JsExprId)
+  fails InternalError =
+  if e == INVALID_JS_EXPR then return ()
+  let at = e.raw.to_u64()
+  let n = js.exprs[at]
+  case n.tag of
+    8u8 ->
+      let atom = cx.aliases[n.a.to_u64()]
+      if atom != INVALID_JS_EXPR.raw then
+        js.exprs[at] = js.exprs[atom.to_u64()]
+        js.exprs[at].span = n.span
+    9u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        simplify_expr(mut js, mut cx, js.expr_lists[i])?
+    10u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        simplify_expr(mut js, mut cx, js.prop_lists[i].value)?
+    11u8 | 12u8 | 14u8 -> simplify_expr(mut js, mut cx, JsExprId(n.a))?
+    22u8 ->
+      simplify_expr(mut js, mut cx, JsExprId(n.a))?
+      js.exprs[at] = js.exprs[n.a.to_u64()]
+    13u8 | 15u8 ->
+      simplify_expr(mut js, mut cx, JsExprId(n.a))?
+      simplify_expr(mut js, mut cx, JsExprId(n.b))?
+    16u8 ->
+      simplify_expr(mut js, mut cx, JsExprId(n.a))?
+      simplify_expr(mut js, mut cx, JsExprId(n.b))?
+      simplify_expr(mut js, mut cx, JsExprId(n.c))?
+      fold_ternary(mut js, at)?
+    17u8 ->
+      if js.exprs[n.a.to_u64()].tag != E_IDENT then simplify_expr(mut js, mut cx, JsExprId(n.a))?
+      simplify_expr(mut js, mut cx, JsExprId(n.b))?
+    18u8 | 19u8 ->
+      if n.tag == E_CALL and applies_literal(js, n) then return beta_reduce(mut js, mut cx, at)?
+      simplify_expr(mut js, mut cx, JsExprId(n.a))?
+      if n.tag == E_CALL and applies_literal(js, n) then return beta_reduce(mut js, mut cx, at)?
+      for i in n.b.to_u64()..n.b.to_u64() + n.c.to_u64()
+        simplify_expr(mut js, mut cx, js.expr_lists[i])?
+    20u8 ->
+      let body = simplify_list(mut js, mut cx, js.fn_descs[n.a.to_u64()].body)?
+      let r = js.push_stmt_list(body.view_of())?
+      js.fn_descs[n.a.to_u64()].body = r
+      -- Compiled PureScript never uses `this` or `new` on a function value.
+      if js.fn_descs[n.a.to_u64()].name == INVALID_JS_TEXT then js.exprs[at].flags = n.flags | EFLAG_ARROW
+    21u8 ->
+      let body = simplify_list(mut js, mut cx, range_of(n.a, n.b))?
+      if body.len() == 1 then
+        let only = js.stmts[body[0].raw.to_u64()]
+        if only.tag == S_RETURN and only.a != INVALID_JS_EXPR.raw then
+          js.exprs[at] = js.exprs[only.a.to_u64()]
+          return ()
+      let r = js.push_stmt_list(body.view_of())?
+      js.exprs[at].a = r.start
+      js.exprs[at].b = r.len
+      js.exprs[at].flags = n.flags | EFLAG_ARROW
+    _ -> ()
+
+def simplify_list(mut js : JsArena, mut cx : Simplifier, r : SliceRange) -> Vec JsStmtId
+  fails InternalError =
+  let out : Vec JsStmtId = Vec.with_capacity(r.len.to_u64())
+  let dead = false
+  for s in list_ids(js, r)
+    if dead then
+      count_stmt(js, mut cx, s, false)
+      continue
+    simplify_stmt(mut js, mut cx, s, mut out)?
+    dead = not out.is_empty() and ends_control(js, cx, out[out.len() - 1])
+  let placed = place_consts(mut js, mut cx, out)?
+  if not placed.is_empty() then
+    let last = placed[placed.len() - 1]
+    let n = js.stmts[last.raw.to_u64()]
+    if n.tag == S_RETURN and n.a != INVALID_JS_EXPR.raw then
+      let _ = placed.try_pop()
+      let joined = join_returns(mut js, mut cx, JsExprId(n.a), mut placed)?
+      js.stmts[last.raw.to_u64()].a = joined.raw
+      placed.push(last)
+  placed
+
+--- The statements of a block-valued expression whose control always ends in a `return`.
+def returning_body(js : JsArena, cx : Simplifier, e : JsExprId) -> Option (Vec JsStmtId) =
+  if e == INVALID_JS_EXPR then return .None
+  let n = js.exprs[e.raw.to_u64()]
+  if n.tag != E_IIFE or not list_ends(js, cx, range_of(n.a, n.b)) then return .None
+  .Some(list_ids(js, range_of(n.a, n.b)))
+
+--- Whether `s` can return from the function around it.
+def may_return(js : JsArena, s : JsStmtId) -> bool =
+  let n = js.stmts[s.raw.to_u64()]
+  case n.tag of
+    0u8 | 1u8 | 2u8 | 12u8 -> false
+    5u8 -> list_ids(js, range_of(n.a, n.b)).any(\t -> may_return(js, t))
+    6u8 -> list_ids(js, range_of(n.b, n.c + n.d)).any(\t -> may_return(js, t))
+    14u8 -> may_return(js, JsStmtId(n.b))
+    _ -> true
+
+--- Turn `(() => { a; return b; })()` into the statements `a` and the value `b`.
+def split_block_value(js : JsArena, cx : Simplifier, e : JsExprId, mut out : Vec JsStmtId) -> Option JsExprId =
+  let body = returning_body(js, cx, e) ?? return .None
+  let last = js.stmts[body[body.len() - 1].raw.to_u64()]
+  if last.tag != S_RETURN or last.a == INVALID_JS_EXPR.raw then return .None
+  for i in 0u64..body.len() - 1
+    if may_return(js, body[i]) then return .None
+  for i in 0u64..body.len() - 1
+    out.push(body[i])
+  .Some(JsExprId(last.a))
+
+def simplify_stmt(mut js : JsArena, mut cx : Simplifier, s : JsStmtId, mut out : Vec JsStmtId)
+  fails InternalError =
+  let at = s.raw.to_u64()
+  let n = js.stmts[at]
+  case n.tag of
+    0u8 -> -- S_VAR_DECL
+      simplify_expr(mut js, mut cx, JsExprId(n.b))?
+      if split_block_value(js, cx, JsExprId(n.b), mut out) is .Some(value) then
+        n.b = value.raw
+        js.stmts[at].b = value.raw
+      if n.aux == 1u8 and n.b != INVALID_JS_EXPR.raw and (is_atom(js, cx, JsExprId(n.b)) or (cx.uses[n.a.to_u64()] == 1u32 and is_static_path(js, cx, JsExprId(n.b)))) then
+        cx.add_alias(js, n.a, JsExprId(n.b))
+      else out.push(s)
+    1u8 -> -- S_EXPR
+      simplify_expr(mut js, mut cx, JsExprId(n.a))?
+      if split_block_value(js, cx, JsExprId(n.a), mut out) is .Some(value) then
+        n.a = value.raw
+        js.stmts[at].a = value.raw
+      if class_of(js, cx, JsExprId(n.a)) == CLASS_EFFECT then out.push(s)
+      else count_expr(js, mut cx, JsExprId(n.a), false)
+    2u8 -> -- S_ASSIGN
+      if js.exprs[n.a.to_u64()].tag != E_IDENT then simplify_expr(mut js, mut cx, JsExprId(n.a))?
+      simplify_expr(mut js, mut cx, JsExprId(n.b))?
+      let lhs = js.exprs[n.a.to_u64()]
+      let rhs = js.exprs[n.b.to_u64()]
+      if lhs.tag == E_IDENT and rhs.tag == E_IDENT and lhs.a == rhs.a then count_stmt(js, mut cx, s, false)
+      else push_store(mut js, mut cx, s, mut out)?
+    3u8 | 4u8 -> -- S_RETURN, S_THROW
+      simplify_expr(mut js, mut cx, JsExprId(n.a))?
+      if n.tag == S_RETURN and returning_body(js, cx, JsExprId(n.a)) is .Some(body) then
+        out.append_move(body)
+        return ()
+      out.push(s)
+    5u8 -> out.append_move(simplify_list(mut js, mut cx, range_of(n.a, n.b))?) -- S_BLOCK
+    6u8 -> -- S_IF
+      simplify_expr(mut js, mut cx, JsExprId(n.a))?
+      let chosen = simplify_list(mut js, mut cx, if_then_range(n))?
+      let rest = simplify_list(mut js, mut cx, if_else_range(n))?
+      push_if(mut js, mut cx, n, move chosen, move rest, mut out)?
+    8u8 -> -- S_WHILE_TRUE
+      merge_loop_copies(js, mut cx, range_of(n.b, n.c))
+      let body = simplify_list(mut js, mut cx, range_of(n.b, n.c))?
+      let r = js.push_stmt_list(body.view_of())?
+      js.stmts[at].b = r.start
+      js.stmts[at].c = r.len
+      out.push(s)
+    14u8 -> -- S_LABELED
+      let inner = js.stmts[n.b.to_u64()]
+      if inner.tag != S_BLOCK then
+        out.push(s)
+        return ()
+      let body = simplify_list(mut js, mut cx, range_of(inner.a, inner.b))?
+      if body.len() <= MAX_BLOCK_IFS then
+        case unlabel(mut js, mut cx, body, n.a)? of
+          .Some(flat) ->
+            for t in flat
+              push_store(mut js, mut cx, t, mut out)?
+            return ()
+          .None -> ()
+      let r = js.push_stmt_list(body.view_of())?
+      js.stmts[n.b.to_u64()].a = r.start
+      js.stmts[n.b.to_u64()].b = r.len
+      out.push(s)
+    _ -> out.push(s)
+
+--- Move every single-use `const` of a list into its use, last one first so that a chain of
+--- them collapses, and drop the unused ones.
+def place_consts(mut js : JsArena, mut cx : Simplifier, stmts : Vec JsStmtId) -> Vec JsStmtId
+  fails InternalError =
+  let tail : Vec JsStmtId = Vec.with_capacity(stmts.len()) -- the statements after this one, reversed
+  let i = stmts.len()
+  while i > 0
+    i -= 1
+    let n = js.stmts[stmts[i].raw.to_u64()]
+    if n.tag != S_VAR_DECL or n.aux != 1u8 then
+      tail.push(stmts[i])
+      continue
+    let init = JsExprId(n.b)
+    let refs = cx.uses[n.a.to_u64()]
+    let class = if refs <= 1u32 then class_of(js, cx, init) else CLASS_EFFECT
+    if refs == 0u32 then
+      if class == CLASS_EFFECT then tail.push(js.stmt_expr(init, n.span)?)
+      else count_expr(js, mut cx, init, false)
+      continue
+    if refs == 1u32 then
+      let scan = UseScan {
+        name = n.a,
+        class,
+        barrier = CLASS_STABLE,
+        conditional = false,
+        budget = SCAN_BUDGET,
+        site = INVALID_JS_EXPR,
+        called = false
+      }
+      let k = tail.len()
+      let found = ScanResult.ScanNext
+      while k > 0 and found == .ScanNext
+        k -= 1
+        found = scan_stmt(js, cx, tail[k], mut scan)
+      if found == .ScanFound then
+        js.exprs[scan.site.raw.to_u64()] = js.exprs[init.raw.to_u64()]
+        cx.uses[n.a.to_u64()] = 0u32
+        if scan.called and js.exprs[init.raw.to_u64()].tag == E_FUNCTION then cx.again = true
+        continue
+    tail.push(stmts[i])
+  tail.reverse()
+  tail
+
+-- ============================================================================
+-- Module level
+-- ============================================================================
+
+--- Whether bundlers can see that evaluating `e` has no effect, given PURE marks on its calls.
+--- They don't trust property reads, except on a module namespace.
+def looks_pure(js : JsArena, cx : Simplifier, e : JsExprId) -> bool =
+  let n = js.exprs[e.raw.to_u64()]
+  case n.tag of
+    0u8 | 1u8 | 2u8 | 3u8 | 4u8 | 6u8 | 7u8 | 8u8 | 20u8 | 21u8 -> true
+    9u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        if not looks_pure(js, cx, js.expr_lists[i]) then return false
+      true
+    10u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        if not looks_pure(js, cx, js.prop_lists[i].value) then return false
+      true
+    11u8 -> is_atom(js, cx, e)
+    16u8 -> looks_pure(js, cx, JsExprId(n.a)) and looks_pure(js, cx, JsExprId(n.b)) and looks_pure(js, cx, JsExprId(n.c))
+    18u8 | 19u8 ->
+      for i in n.b.to_u64()..n.b.to_u64() + n.c.to_u64()
+        if not looks_pure(js, cx, js.expr_lists[i]) then return false
+      true
+    _ -> false
+
+def mark_pure(mut js : JsArena, e : JsExprId) =
+  let n = js.exprs[e.raw.to_u64()]
+  case n.tag of
+    9u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        mark_pure(mut js, js.expr_lists[i])
+    10u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        mark_pure(mut js, js.prop_lists[i].value)
+    16u8 ->
+      mark_pure(mut js, JsExprId(n.a))
+      mark_pure(mut js, JsExprId(n.b))
+      mark_pure(mut js, JsExprId(n.c))
+    18u8 | 19u8 ->
+      js.exprs[e.raw.to_u64()].flags = n.flags | EFLAG_PURE
+      -- The mark covers the callee, but not the arguments.
+      for i in n.b.to_u64()..n.b.to_u64() + n.c.to_u64()
+        mark_pure(mut js, js.expr_lists[i])
+    21u8 -> js.exprs[e.raw.to_u64()].flags = n.flags | EFLAG_PURE
+    _    -> ()
+
+--- PureScript evaluates modules for their bindings only, so an unused initializer may go, as
+--- stock `purs` also tells bundlers.
+def mark_initializer(mut js : JsArena, cx : Simplifier, e : JsExprId)
+  fails InternalError =
+  if not looks_pure(js, cx, e) then
+    let span = js.exprs[e.raw.to_u64()].span
+    let inner = js.copy_expr(e)?
+    let ret = js.stmt_return(inner, span)?
+    let wrapped = js.expr_iife([ret], true, span)?
+    js.exprs[wrapped.raw.to_u64()].flags = EFLAG_PURE | EFLAG_ARROW
+    js.exprs[e.raw.to_u64()] = js.exprs[wrapped.raw.to_u64()]
+  mark_pure(mut js, e)
+
+--- Remove private bindings nothing refers to. Dropping one can orphan the ones it used, which
+--- mostly precede it.
+def drop_unused(js : JsArena, mut cx : Simplifier, exported : Vec bool, move body : Vec JsStmtId) -> Vec JsStmtId =
+  loop
+    let kept : Vec JsStmtId = Vec.with_capacity(body.len())
+    let i = body.len()
+    while i > 0
+      i -= 1
+      let n = js.stmts[body[i].raw.to_u64()]
+      let name = if n.tag == S_FN_DECL then js.fn_descs[n.a.to_u64()].name.raw else n.a
+      if (n.tag == S_VAR_DECL or n.tag == S_FN_DECL) and cx.uses[name.to_u64()] == 0u32 and not exported[name.to_u64()] then
+        count_stmt(js, mut cx, body[i], false)
+      else kept.push(body[i])
+    kept.reverse()
+    let settled = kept.len() == body.len()
+    body = move kept
+    if settled then return body
+
+--- Collect the names that `e` reads while it is evaluated, not in a function that runs later.
+def direct_reads(js : JsArena, e : JsExprId, mut sites : Vec DirectRead) =
+  let n = js.exprs[e.raw.to_u64()]
+  case n.tag of
+    8u8 -> sites.push(DirectRead { name = n.a, site = e, called = false })
+    9u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        direct_reads(js, js.expr_lists[i], mut sites)
+    10u8 ->
+      for i in n.a.to_u64()..n.a.to_u64() + n.b.to_u64()
+        direct_reads(js, js.prop_lists[i].value, mut sites)
+    18u8 | 19u8 ->
+      direct_reads(js, JsExprId(n.a), mut sites)
+      if n.tag == E_CALL and js.exprs[n.a.to_u64()].tag == E_IDENT then sites[sites.len() - 1].called = true
+      for i in n.b.to_u64()..n.b.to_u64() + n.c.to_u64()
+        direct_reads(js, js.expr_lists[i], mut sites)
+    _ -> ()
+
+--- Write a private function in the place of its one use, if that place runs only once.
+def place_functions(mut js : JsArena, mut cx : Simplifier, exported : Vec bool, mut body : Vec JsStmtId)
+  fails InternalError =
+  let sites : Vec DirectRead = Vec.new()
+  let owners : Vec u32 = Vec.new() -- the initializer each site is in
+  for s in body
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_VAR_DECL and n.b != INVALID_JS_EXPR.raw then
+      direct_reads(js, JsExprId(n.b), mut sites)
+      while owners.len() < sites.len()
+        owners.push(n.b)
+  let single : Vec u32 = Vec.filled(cx.uses.len(), INVALID_JS_EXPR.raw)
+  for i in 0u64..sites.len()
+    let name = sites[i].name.to_u64()
+    if cx.uses[name] == 1u32 and not exported[name] and sites[i].name != cx.runtime_lazy then single[name] = i.to_u32()
+  let kept : Vec JsStmtId = Vec.with_capacity(body.len())
+  let applied : Vec u32 = Vec.new()
+  for s in body
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_VAR_DECL and n.b != INVALID_JS_EXPR.raw and js.exprs[n.b.to_u64()].tag == E_FUNCTION and single[n.a.to_u64()] != INVALID_JS_EXPR.raw then
+      let at = single[n.a.to_u64()].to_u64()
+      js.exprs[sites[at].site.raw.to_u64()] = js.exprs[n.b.to_u64()]
+      cx.uses[n.a.to_u64()] = 0u32
+      if sites[at].called then applied.push(owners[at])
+    else kept.push(s)
+  body = move kept
+  for e in applied
+    simplify_fully(mut js, mut cx, JsExprId(e))?
+
+--- Simplify `e`, and once more while that applies a function literal.
+def simplify_fully(mut js : JsArena, mut cx : Simplifier, e : JsExprId)
+  fails InternalError =
+  for _ in 0u32..MAX_REPEATS
+    cx.again = false
+    simplify_expr(mut js, mut cx, e)?
+    if not cx.again then return ()
+
+--- `var C = (() => { function C(..) {..}; C.create = ..; return C; })()` of a private constructor
+--- becomes the function alone when nothing reads `C.create`.
+def flatten_constructors(js : JsArena, cx : Simplifier, exported : Vec bool, mut body : Vec JsStmtId) =
+  let reads : Vec u32 = Vec.filled(cx.uses.len(), 0u32)
+  for n in js.exprs
+    if n.tag == E_MEMBER and js.exprs[n.a.to_u64()].tag == E_IDENT and js.resolve_text(JsTextId(n.b)) == "create" then
+      reads[js.exprs[n.a.to_u64()].a.to_u64()] += 1u32
+  for i in 0u64..body.len()
+    let n = js.stmts[body[i].raw.to_u64()]
+    if n.tag != S_VAR_DECL or n.b == INVALID_JS_EXPR.raw or exported[n.a.to_u64()] or reads[n.a.to_u64()] != 1u32 then continue
+    let init = js.exprs[n.b.to_u64()]
+    if init.tag != E_IIFE or init.b != 3u32 then continue
+    let stmts = list_ids(js, range_of(init.a, init.b))
+    let f = js.stmts[stmts[0].raw.to_u64()]
+    let set = js.stmts[stmts[1].raw.to_u64()]
+    if f.tag == S_FN_DECL and set.tag == S_ASSIGN and js.fn_descs[f.a.to_u64()].name.raw == n.a and is_create_of(js, set.a, n.a) then body[i] = stmts[0]
+
+def is_create_of(js : JsArena, target, name : u32) -> bool =
+  let m = js.exprs[target.to_u64()]
+  if m.tag != E_MEMBER then return false
+  let o = js.exprs[m.a.to_u64()]
+  o.tag == E_IDENT and o.a == name and js.resolve_text(JsTextId(m.b)) == "create"
+
+pub def simplify_module(mut js : JsArena, mut m : JsModule)
+  fails InternalError =
+  let fail_name = js.intern_text(r"$fail")?.raw
+  let runtime_lazy = js.intern_text(r"$runtime_lazy")?.raw
+  let foreign_ns = js.intern_text(r"$foreign")?
+  let n_texts = js.text_count()
+  let cx = Simplifier {
+    uses = Vec.filled(n_texts, 0u32),
+    writes = Vec.filled(n_texts, 0u32),
+    aliases = Vec.filled(n_texts, INVALID_JS_EXPR.raw),
+    import_aliases = Vec.new(),
+    top_level = Vec.filled(n_texts, false),
+    fail_name,
+    runtime_lazy,
+    again = false
+  }
+  for imp in m.imports
+    if imp is .NamespaceImport { alias, .. } then cx.import_aliases.push(alias.raw)
+  for s in m.body
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_VAR_DECL then cx.top_level[n.a.to_u64()] = true
+    else if n.tag == S_FN_DECL then cx.top_level[js.fn_descs[n.a.to_u64()].name.raw.to_u64()] = true
+  let exported : Vec bool = Vec.filled(n_texts, false)
+  for group in m.exports
+    if group is .LocalExports { specs } then
+      for i in specs.start.to_u64()..specs.start.to_u64() + specs.len.to_u64()
+        exported[js.spec_lists[i].local.raw.to_u64()] = true
+  for s in m.body
+    count_stmt(js, mut cx, s, true)
+
+  -- A private name for another name disappears. References may precede it, so this comes first.
+  let live = drop_unused(js, mut cx, exported, take(mut m.body))
+  let body : Vec JsStmtId = Vec.with_capacity(live.len())
+  for s in live
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_VAR_DECL and n.b != INVALID_JS_EXPR.raw and not exported[n.a.to_u64()] then
+      if js.exprs[n.b.to_u64()].tag == E_IDENT then simplify_expr(mut js, mut cx, JsExprId(n.b))?
+      let few_uses = cx.uses[n.a.to_u64()] <= MAX_PATH_COPIES
+      if is_atom(js, cx, JsExprId(n.b)) or (few_uses and is_static_path(js, cx, JsExprId(n.b))) then
+        cx.add_alias(js, n.a, JsExprId(n.b))
+        continue
+    body.push(s)
+
+  for s in body
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_VAR_DECL and n.a != runtime_lazy then simplify_fully(mut js, mut cx, JsExprId(n.b))?
+
+  body = drop_unused(js, mut cx, exported, body)
+  place_functions(mut js, mut cx, exported, mut body)?
+  flatten_constructors(js, cx, exported, mut body)
+
+  -- Placing a value can complete a pattern in the expression around it.
+  for at in 0u64..js.exprs.len()
+    if js.exprs[at].tag == E_TERNARY then fold_ternary(mut js, at)?
+
+  for s in body
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_VAR_DECL and n.a != runtime_lazy then mark_initializer(mut js, cx, JsExprId(n.b))?
+  m.body = move body
+
+  let imports : Vec JsImport = Vec.with_capacity(m.imports.len())
+  for imp in m.imports
+    if imp is .NamespaceImport { alias, .. } and alias != foreign_ns and cx.uses[alias.raw.to_u64()] == 0u32 then continue
+    imports.push(imp)
+  m.imports = move imports

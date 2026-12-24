@@ -14,7 +14,7 @@
 module bpurs_opt
 
 import bpurs_base (
-  Span, PrimOp, PrimOpSpec, InternalError, lookup_prim_op,
+  NO_ROW, Span, PrimOp, PrimOpSpec, InternalError, lookup_prim_op,
   eval_int_add, eval_int_sub, eval_int_mul, eval_int_neg, eval_int_div, eval_int_mod,
   eval_int_shl, eval_int_shr, eval_int_zshr_saturated,
   is_f64_nan
@@ -31,7 +31,7 @@ import bpurs_core (
   CE_CTOR_APP, CE_RECORD_LIT, CE_RECORD_PROJ, CE_RECORD_UPDATE_CLOSED, CE_DICT_PROJ,
   CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY,
   can_dce, can_inline, can_inline_adjacent_once, should_inline_with_directive,
-  compute_expr_cost, reprs_agree,
+  compute_expr_cost, core_expr_arity, reprs_agree,
   query_dep_opt_fact, query_dep_opt_fact_by_worker, materialize_unfolding_expr
 )
 
@@ -476,14 +476,24 @@ record InlineCandidate
   effect    : EffectSummary
   directive : InlineDirective
   cost      : u16
+  missing   : u16 -- a partial application of atoms needs this many more arguments; 0 for anything else
   deriving Copy, Eq
 
-def lookup_inline_cand(cands : Vec InlineCandidate, vid : CoreVarId) -> Option InlineCandidate =
-  let i : u64 = 0
-  while i < cands.len()
-    if cands[i].var_id == vid then return .Some(cands[i])
-    i += 1
-  .None
+record InlineCandidates
+  rows  : Vec InlineCandidate
+  slots : Vec u32 -- `CoreVarId` -> row, or `NO_ROW`
+
+def InlineCandidates.new(n_vars : u64) -> InlineCandidates =
+  InlineCandidates { rows = Vec.new(), slots = Vec.filled(n_vars, NO_ROW) }
+
+def InlineCandidates.push(mut self : InlineCandidates, cand : InlineCandidate) =
+  self.slots[cand.var_id.raw.to_u64()] = self.rows.len().to_u32()
+  self.rows.push(cand)
+
+def lookup_inline_cand(cands : InlineCandidates, vid : CoreVarId) -> Option InlineCandidate =
+  let at = vid.raw.to_u64()
+  if at >= cands.slots.len() or cands.slots[at] == NO_ROW then return .None
+  .Some(cands.rows[cands.slots[at].to_u64()])
 
 --- Whether evaluating `eid` allocates a new array, record or non-nullary constructor.
 --- Repeating such a constant at each use costs an allocation and loses its identity.
@@ -502,7 +512,7 @@ pub def builds_shared_value(arena : CoreArena, eid : CoreExprId) -> bool =
 
 --- Expose a small top-level record/constructor constant to projection and `case` folding
 --- at one site, without copying the constant itself there. Returns the env mark to restore.
-def push_known_top(arena : CoreArena, eid : CoreExprId, top_cands : Vec InlineCandidate, cfg : OptConfig, mut env : Vec VarExprMap) =
+def push_known_top(arena : CoreArena, eid : CoreExprId, top_cands : InlineCandidates, cfg : OptConfig, mut env : Vec VarExprMap) =
   let node = arena.exprs[eid.raw.to_u64()]
   if node.tag != CE_VAR then return
   if lookup_var_expr(env, CoreVarId(node.a)) is .Some(_) then return
@@ -628,6 +638,80 @@ def may_copy_local_lam(
   let cost = compute_expr_cost(arena, lam, cfg.max_inline_cost + 1u16)
   cost <= cfg.max_inline_cost and fuel.can_grow(cost.to_u32())
 
+--- How many arguments `eid` still lacks when it applies a function of known arity to too few.
+--- Such an application only builds a closure, even though calls in general count as unknown code.
+def partial_app_missing(
+  arena : CoreArena,
+  mut m : CoreModule,
+  eid : CoreExprId,
+  top_cands : InlineCandidates,
+  dep_facts : DepOptFacts,
+  mode : FastAndLooseMode
+) -> u16 =
+  let (head, args, _) = collect_core_app_spine(arena, eid)
+  let hnode = arena.exprs[head.raw.to_u64()]
+  if hnode.tag != CE_VAR or args.is_empty() then return 0u16
+  for a in args
+    if not can_inline(arena.exprs[a.raw.to_u64()].effect, 1u32, false, mode) then return 0u16
+  let v = arena.vars[hnode.a.to_u64()]
+  let arity = if v.kind == .VarImported then
+    if v.module_name == INVALID_CORE_TEXT or v.module_name == m.name then return 0u16
+    let dmod = arena.resolve_text(v.module_name).to_owned()
+    let dsym = arena.resolve_text(v.name).to_owned()
+    case query_dep_opt_fact(dep_facts, dmod, dsym, mut m.opt_dep_reads) of
+      .Some(at) -> if dep_facts.facts[at].is_dict then 0u16 else dep_facts.facts[at].arity
+      .None     -> 0u16
+  else
+    case lookup_inline_cand(top_cands, CoreVarId(hnode.a)) of
+      .Some(cand) -> core_expr_arity(arena, cand.expr)
+      .None       -> 0u16
+  let given = args.len().to_u16()
+  if arity > given then arity - given else 0u16
+
+--- A call that passes a concrete imported instance shrinks once its members are known.
+def inline_limit(arena : CoreArena, mut m : CoreModule, args : Vec CoreExprId, env : Vec VarExprMap, dep_facts : DepOptFacts, cfg : OptConfig) -> u16 =
+  for a in args
+    let n = arena.exprs[resolve_known(arena, a, env).raw.to_u64()]
+    if n.tag != CE_VAR then continue
+    let v = arena.vars[n.a.to_u64()]
+    if v.kind != .VarImported or v.module_name == INVALID_CORE_TEXT or v.module_name == m.name then continue
+    let dmod = arena.resolve_text(v.module_name).to_owned()
+    let dsym = arena.resolve_text(v.name).to_owned()
+    case query_dep_opt_fact(dep_facts, dmod, dsym, mut m.opt_dep_reads) of
+      .Some(at) -> if not dep_facts.facts[at].dict_fields.is_empty() then return cfg.max_inline_cost + cfg.max_inline_cost / 2u16
+      .None     -> ()
+  cfg.max_inline_cost
+
+--- `t(b)` with `let t = f(a)` in scope: answer `f(a)(b)`, so that the whole call is visible.
+def join_partial_app(mut arena : CoreArena, head : CoreExprId, args, apps : Vec CoreExprId, env : Vec VarExprMap, top_cands : InlineCandidates) -> Option CoreExprId
+  fails InternalError =
+  let hnode = arena.exprs[head.raw.to_u64()]
+  if hnode.tag != CE_VAR then return .None
+  let bound = case lookup_var_expr(env, CoreVarId(hnode.a)) of
+    .Some(e) -> e
+    .None ->
+      let cand = lookup_inline_cand(top_cands, CoreVarId(hnode.a)) ?? return .None
+      if cand.missing == 0u16 or args.len() < cand.missing.to_u64() then return .None
+      cand.expr
+  if arena.exprs[bound.raw.to_u64()].tag != CE_APP or not can_clone_expr(arena, bound) then return .None
+  let cur = clone_expr_alpha(mut arena, bound, Vec.new(), Vec.new())?
+  for i in 0u64..args.len()
+    let n = arena.exprs[apps[i].raw.to_u64()]
+    cur = arena.expr_app(cur, args[i], n.effect, n.repr, n.region, (n.flags & CEFLAG_PURE_ANNOT) != 0u8, n.span)?
+  .Some(cur)
+
+--- The application is about to be repeated, and its lambda arguments with it.
+def share_app_args(arena : CoreArena, eid : CoreExprId, mut env : Vec VarExprMap) =
+  let (_, args, _) = collect_core_app_spine(arena, eid)
+  for a in args
+    case find_env_lam(arena, a, env) of
+      .Some(at) -> env[at].shared = true
+      .None     -> ()
+
+def app_args_are_atoms(arena : CoreArena, eid : CoreExprId) -> bool =
+  let (_, args, _) = collect_core_app_spine(arena, eid)
+  args.all \a -> arena.is_atom(a)
+
 def expr_mentions_any_rec_var(arena : CoreArena, eid : CoreExprId, rec_vars : Vec CoreVarId) -> bool =
   let i : u64 = 0
   while i < rec_vars.len()
@@ -641,7 +725,7 @@ def peval_expr(
   eid : CoreExprId,
   mut env : Vec VarExprMap,
   mut rec_vars : Vec CoreVarId,
-  top_cands : Vec InlineCandidate,
+  top_cands : InlineCandidates,
   dep_facts : DepOptFacts,
   use_stats : VarUseStats,
   cfg : OptConfig,
@@ -730,6 +814,23 @@ def peval_expr(
     8u8 -> -- CE_APP: beta reduction, exposed PrimOps, & local/cross-module function inlining!
       -- Check full application spine for exposed saturated PrimOps & cross-module unfolding!
       let (sp_head, sp_args, sp_apps) = collect_core_app_spine(arena, eid)
+      case join_partial_app(mut arena, sp_head, sp_args, sp_apps, env, top_cands)? of
+        .Some(joined) ->
+          if fuel.consume() then
+            stats.inlines += 1u32
+            changed = true
+            return peval_expr(mut arena, mut m, joined, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        .None -> ()
+      let head_node = arena.exprs[sp_head.raw.to_u64()]
+      if head_node.tag == CE_VAR then
+        let v = arena.vars[head_node.a.to_u64()]
+        if v.kind == .VarAdtCtor and sp_args.len().to_u16() == v.arity and sp_args.all(\a -> arena.is_atom(a)) then
+          let args : Vec CoreExprId = Vec.with_capacity(sp_args.len())
+          for a in sp_args
+            args.push(peval_expr(mut arena, mut m, a, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?)
+          let shape : bpurs_core.CoreCtorShape = if v.is_product_ctor then .CoreCtorProduct else .CoreCtorSum
+          changed = true
+          return arena.expr_ctor_app(v.module_name, INVALID_CORE_TEXT, v.name, 0u32, v.arity.to_u32(), shape, args.view_of(), node.repr, node.region, sp)?
       if sp_args.len() >= 1 then
         -- 1. Check exposed saturated PrimOp on spine (e.g. `semiringInt.mul(a)(b)`, `eq(eqInt)(a)(b)`)
         -- Match cheaply BEFORE recursing on args so non-matching calls pay zero redundant work!
@@ -769,7 +870,7 @@ def peval_expr(
                 if not fact.unfolding_bytes.is_empty() and not fact.is_dict and arity_ok then
                   let uc = if hvid.raw.to_u64() < use_stats.counts.len() then use_stats.counts[hvid.raw.to_u64()] else 2u32
                   let ul = in_lam or (hvid.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[hvid.raw.to_u64()])
-                  if should_inline_with_directive(fact.effect, fact.directive, uc, ul, applied_args, fact.inline_cost, cfg.max_inline_cost, cfg.fast_and_loose) then
+                  if should_inline_with_directive(fact.effect, fact.directive, uc, ul, applied_args, fact.inline_cost, inline_limit(arena, mut m, sp_args, env, dep_facts, cfg), cfg.fast_and_loose) then
                     if fuel.can_grow(fact.inline_cost.to_u32()) and fuel.consume() then
                       let sp_nargs2 : Vec CoreExprId = Vec.with_capacity(sp_args.len())
                       let ai : u64 = 0
@@ -861,6 +962,12 @@ def peval_expr(
       let oarg = CoreExprId(node.b)
       let nfn = peval_expr(mut arena, mut m, ofn, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
       let narg = peval_expr(mut arena, mut m, oarg, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+
+      -- A newtype constructor is the identity function, which inlining can apply after erasure ran.
+      let newtype_head = arena.exprs[nfn.raw.to_u64()]
+      if newtype_head.tag == CE_VAR and arena.vars[newtype_head.a.to_u64()].kind == .VarNewtypeCtor and reprs_agree(node.repr, arena.exprs[narg.raw.to_u64()].repr) and fuel.consume() then
+        changed = true
+        return narg
 
       -- Resolve function head through local env or top-level inline candidates when applied!
       let fn_resolved = resolve_known(arena, nfn, env)
@@ -971,7 +1078,7 @@ def peval_expr(
               if not fact.unfolding_bytes.is_empty() and not fact.is_dict and w_arity_ok then
                 let uc = if fvid.raw.to_u64() < use_stats.counts.len() then use_stats.counts[fvid.raw.to_u64()] else 2u32
                 let ul = in_lam or (fvid.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[fvid.raw.to_u64()])
-                if should_inline_with_directive(fact.effect, fact.directive, uc, ul, applied_args, fact.inline_cost, cfg.max_inline_cost, cfg.fast_and_loose) then
+                if should_inline_with_directive(fact.effect, fact.directive, uc, ul, applied_args, fact.inline_cost, inline_limit(arena, mut m, new_args, env, dep_facts, cfg), cfg.fast_and_loose) then
                   if fuel.can_grow(fact.inline_cost.to_u32()) and fuel.consume() then
                     case materialize_unfolding_expr(mut arena, mut m, fact.unfolding_bytes.view_of(), sp)? of
                       .Some(unfolded) ->
@@ -1006,6 +1113,23 @@ def peval_expr(
                               return cur
                       .None -> ()
             .None -> ()
+
+      -- A small private worker of this module unfolds like any other function. An exported one
+      -- stays, because its curried wrapper and other modules call it.
+      if fnode.tag == CE_VAR and not m.worker_exports.any(\w -> w.var_id == CoreVarId(fnode.a)) then
+        let fvid = CoreVarId(fnode.a)
+        case lookup_inline_cand(top_cands, fvid) of
+          .Some(cand) ->
+            let cnode = arena.exprs[cand.expr.raw.to_u64()]
+            if cnode.tag == CE_UNCURRIED_LAM and cnode.b == node.c then
+              let uc = if fvid.raw.to_u64() < use_stats.counts.len() then use_stats.counts[fvid.raw.to_u64()] else 2u32
+              if should_inline_with_directive(cand.effect, cand.directive, uc, true, node.c.to_u16(), cand.cost, cfg.max_inline_cost, cfg.fast_and_loose) and fuel.can_grow(cand.cost.to_u32()) then
+                fn_resolved = clone_expr_alpha(mut arena, cand.expr, Vec.new(), Vec.new())?
+                fnode = arena.exprs[fn_resolved.raw.to_u64()]
+                nfn = fn_resolved
+                sub_ch = true
+                stats.inlines += 1u32
+          .None -> ()
 
       -- Beta reduce `UncurriedApp(UncurriedLam(params, body), args)`
       if fnode.tag == CE_UNCURRIED_LAM and fnode.b == new_args.len().to_u32() then
@@ -1103,7 +1227,6 @@ def peval_expr(
         let cost = compute_expr_cost(arena, nrhs, cfg.max_inline_cost + 1u16)
         let single_use_lam = (rnode.tag == CE_LAM or rnode.tag == CE_UNCURRIED_LAM)
           and uc == 1u32
-          and not ul
           and b.directive != .Never
           and can_inline(rnode.effect, uc, ul, cfg.fast_and_loose)
         if rnode.tag <= CE_VAR or single_use_lam or should_inline_with_directive(rnode.effect, b.directive, uc, ul, 0u16, cost, cfg.max_inline_cost, cfg.fast_and_loose) then
@@ -1114,6 +1237,15 @@ def peval_expr(
               .None     -> ()
           env.push(VarExprMap { var_id = b.var_id, expr = nrhs, shared = not single_use_lam })
           env_exposed = true
+      let partial = rnode.tag == CE_APP and not b.is_exported and b.directive != .Never and partial_app_missing(arena, mut m, nrhs, top_cands, dep_facts, cfg.fast_and_loose) != 0u16
+      if partial then
+        let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() then use_stats.counts[b.var_id.raw.to_u64()] else 2u32
+        let ul = b.var_id.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[b.var_id.raw.to_u64()]
+        -- Repeating the application at each use must not repeat work.
+        let once = uc == 1u32 and not ul
+        if once or app_args_are_atoms(arena, nrhs) then
+          if not once then share_app_args(arena, nrhs, mut env)
+          env.push(VarExprMap { var_id = b.var_id, expr = nrhs, shared = true })
 
       let nbody = peval_expr(mut arena, mut m, obody, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
       env.truncate(mark)
@@ -1124,6 +1256,10 @@ def peval_expr(
         if not expr_references_var(arena, nbody, b.var_id) then
           changed = true
           return nbody
+
+      if partial and not expr_references_var(arena, nbody, b.var_id) then
+        changed = true
+        return nbody
 
       -- Expose lambdas and hoisted dictionary projections after substituting
       -- their atomic aliases. Effect fusion can then recognize the member.
@@ -1391,6 +1527,20 @@ def peval_expr(
 -- 6. Pass Entry Point (Bounded Fixed-Point with Conservative Fuel Exhaustion)
 -- ============================================================================
 
+--- Whether `root` refers to a variable marked in `vars`.
+def mentions_any(arena : CoreArena, root : CoreExprId, vars : Vec bool, mut work : Vec CoreExprId) -> bool =
+  work.clear()
+  work.push(root)
+  while work.try_pop() is .Some(eid)
+    let node = arena.exprs[eid.raw.to_u64()]
+    let vid = case node.tag of
+      6u8  -> node.a
+      28u8 -> arena.lazy_descs[node.a.to_u64()].var_id.raw
+      _    -> 0xFFFFFFFFu32
+    if vid.to_u64() < vars.len() and vars[vid.to_u64()] then return true
+    push_opt_children(arena, node, mut work)
+  false
+
 pub def run_peval_pass(
   mut arena : CoreArena,
   mut m : CoreModule,
@@ -1402,11 +1552,23 @@ pub def run_peval_pass(
   let stats = PevalStats {}
   let max_rounds = if config.max_peval_rounds == 0u8 then 1u8 else config.max_peval_rounds
   let round : u8 = 0u8
+  let use_stats = VarUseStats.new(0)
+  let rewritten : Vec bool = Vec.new() -- the variables whose binding the last round changed
+  let work : Vec CoreExprId = Vec.new()
   while round < max_rounds and not fuel.exhausted
     stats.rounds_run += 1u32
-    let use_stats = count_module_uses(arena, m)
+    let last_stats = move use_stats
+    use_stats = count_module_uses(arena, m)
+    -- After the first round, a binding is worth another look only if it changed, or something
+    -- it mentions changed or is used differently.
+    let news = move rewritten
+    while news.len() < arena.vars.len()
+      news.push(false)
+    for v in 0u64..last_stats.counts.len()
+      if use_stats.counts[v] != last_stats.counts[v] or use_stats.under_lambda[v] != last_stats.under_lambda[v] then news[v] = true
+    rewritten = Vec.filled(arena.vars.len(), false)
     -- Gather non-recursive top-level inlining candidates
-    let top_cands : Vec InlineCandidate = Vec.new()
+    let top_cands = InlineCandidates.new(arena.vars.len())
     let gi0 : u64 = 0
     while gi0 < m.bind_groups.len()
       let grp = m.bind_groups[gi0]
@@ -1414,14 +1576,15 @@ pub def run_peval_pass(
         let bi0 : u64 = 0
         while bi0 < grp.binds.len.to_u64()
           let b = arena.binds[grp.binds.start.to_u64() + bi0]
-          if not b.is_lazy and not b.is_dict and b.directive != .Never then
+          if not b.is_lazy and b.directive != .Never and (not b.is_dict or arena.exprs[b.expr.raw.to_u64()].tag == CE_APP or is_plain_function(arena, b.expr)) then
             let cost = compute_expr_cost(arena, b.expr, 256u16)
             top_cands.push(InlineCandidate {
               var_id = b.var_id,
               expr = b.expr,
-              effect = b.effect,
+              effect = arena.exprs[b.expr.raw.to_u64()].effect, -- other passes may have replaced the expression
               directive = b.directive,
-              cost
+              cost,
+              missing = if arena.exprs[b.expr.raw.to_u64()].tag == CE_APP and app_args_are_atoms(arena, b.expr) then partial_app_missing(arena, mut m, b.expr, top_cands, dep_facts, config.fast_and_loose) else 0u16
             })
           bi0 += 1
       gi0 += 1
@@ -1441,8 +1604,14 @@ pub def run_peval_pass(
       let bi : u64 = 0
       while bi < blen and not fuel.exhausted
         let b = arena.binds[bs + bi]
+        if round > 0u8 and not news[b.var_id.raw.to_u64()] and not mentions_any(arena, b.expr, news, mut work) then
+          bi += 1
+          continue
         let env : Vec VarExprMap = Vec.new()
-        let nrhs = peval_expr(mut arena, mut m, b.expr, mut env, mut rec_vars, top_cands, dep_facts, use_stats, config, mut fuel, mut stats, mut changed, false, 0u32)?
+        let bind_changed = false
+        let nrhs = peval_expr(mut arena, mut m, b.expr, mut env, mut rec_vars, top_cands, dep_facts, use_stats, config, mut fuel, mut stats, mut bind_changed, false, 0u32)?
+        if bind_changed then changed = true
+        if bind_changed or nrhs != b.expr then rewritten[b.var_id.raw.to_u64()] = true
         let rnode = arena.exprs[nrhs.raw.to_u64()]
         arena.binds[bs + bi].expr = nrhs
         arena.binds[bs + bi].effect = rnode.effect
