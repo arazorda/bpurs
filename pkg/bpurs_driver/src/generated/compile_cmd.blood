@@ -83,6 +83,90 @@ priv fn parse_header_for_file(file_idx: u64, abs_path: str, content: str) -> (Op
     }
 }
 
+priv struct ScanItem {
+    priv file_idx: u64
+    priv path: str
+}
+
+priv struct ScanOutcome {
+    priv file: Option<ScannedSourceFile>
+    priv errors: Vec<CompileResolvedDiag>
+}
+
+priv fn scan_io_error(move path: str, message: view str) -> CompileResolvedDiag {
+    CompileResolvedDiag { severity: .Error, code: .ErrorParsingModule, message: "  ${message}\n", filename: .Some(path), module_name: .None, primary: .None, all_spans: Vec.new() }
+}
+
+/// Snapshot one source file and its FFI sibling, fingerprint both, and header-parse the
+/// module unless the manifest already knows this exact source. Files are independent, so
+/// `execute_compile` runs this on every worker and merges the outcomes in file order.
+priv fn scan_source_file(item: ScanItem, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags, no_cache: bool, prev_manifest: bpurs_cache.BuildManifest, prev_by_path: Map<str, u64>) -> ScanOutcome needs { std.sys.Fs } {
+    let errors: Vec<CompileResolvedDiag> = Vec.new()
+    let snap = match (try snapshot_source_file(item.path)) {
+        .Ok(s) => move s,
+        .Err(err) => {
+            return ScanOutcome { file: .None, errors: [scan_io_error(item.path.clone(), err.message())] }
+        }
+    }
+    let source_view: [u8] = snap.content
+    let source_fp = bpurs_cache.fingerprint_source(source_view, frontend_flags)
+    let foreign_js: Option<str> = .None
+    if target_js {
+        match sibling_js_path(item.path) {
+            .Some(js_path) => {
+                match (try std.sys.Fs.stat(js_path)) {
+                    .Ok(st) => {
+                        if st.kind == .File || st.kind == .Symlink {
+                            match (try snapshot_source_file(js_path)) {
+                                .Ok(js_snap) => { foreign_js = .Some(move js_snap.content) }
+                                .Err(jerr) => errors.push(scan_io_error(move js_path, jerr.message())),
+                            }
+                        }
+                    }
+                    .Err(_) => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    let has_foreign = foreign_js is .Some(_)
+    let foreign_fp = match foreign_js {
+        .Some(text) => {
+            let bytes: [u8] = text
+            bpurs_cache.fingerprint_foreign_bytes(target_js, true, bytes, bpurs_cache.FfiMode.EsmOnly)
+        }
+        .None => {
+            let bytes: [u8] = ""
+            bpurs_cache.fingerprint_foreign_bytes(target_js, false, bytes, bpurs_cache.FfiMode.EsmOnly)
+        }
+    }
+    if !no_cache {
+        match prev_by_path.lookup(snap.abs_path) {
+            .Some(idx) => {
+                if prev_manifest.modules[idx].fingerprints.source == source_fp {
+                    let entry = prev_manifest.modules[idx]
+                    let empty_spans: Vec<bpurs_base.Span> = Vec.with_capacity(entry.direct_deps.len())
+                    for _ in entry.direct_deps {
+                        empty_spans.push(bpurs_base.Span.empty())
+                    }
+                    let ghe = bpurs_resolve.GraphHeaderEntry { source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() }, module_name: entry.module_name.clone(), filename: snap.abs_path.clone(), header_span: bpurs_base.Span.empty(), imports: entry.direct_deps.clone(), import_spans: move empty_spans }
+                    return ScanOutcome { file: .Some(ScannedSourceFile { file_idx: item.file_idx, rel_path: move snap.path, abs_path: move snap.abs_path, content: move snap.content, foreign_js: move foreign_js, source_fp, foreign_fp, has_foreign, header_cached: true, header_entry: move ghe, line_index_opt: .None }), errors: move errors }
+                }
+            }
+            .None => (),
+        }
+    }
+    let (hdr_opt, li_opt, herrs) = parse_header_for_file(item.file_idx, snap.abs_path, snap.content)
+    errors.append_move(move herrs)
+    let file: Option<ScannedSourceFile> = match move hdr_opt {
+        .Some(ghe) => {
+            .Some(ScannedSourceFile { file_idx: item.file_idx, rel_path: move snap.path, abs_path: move snap.abs_path, content: move snap.content, foreign_js: move foreign_js, source_fp, foreign_fp, has_foreign, header_cached: false, header_entry: move ghe, line_index_opt: move li_opt })
+        }
+        .None => .None,
+    }
+    ScanOutcome { file: move file, errors: move errors }
+}
+
 priv fn format_resolved_compile_diags_text(label: view str, items: Vec<CompileResolvedDiag>, mut out: std.bytes.Bytes) {
     let shown: u64 = 0
     let total = items.len()
@@ -266,91 +350,23 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
         prev_by_mod.insert(prev_manifest.modules[pmi].module_name.clone(), pmi)
         pmi += 1
     }
-    let scanned: Vec<ScannedSourceFile> = Vec.with_capacity(total_files)
-    let early_errors: Vec<CompileResolvedDiag> = Vec.new()
+    let scan_items: Vec<ScanItem> = Vec.with_capacity(total_files)
     let fi: u64 = 0
     while fi < total_files {
-        let path = files[fi]
-        let snap = match (try snapshot_source_file(path)) {
-            .Ok(s) => move s,
-            .Err(err) => {
-                early_errors.push(CompileResolvedDiag { severity: .Error, code: .ErrorParsingModule, message: "  ${err.message()}\n", filename: .Some(path.clone()), module_name: .None, primary: .None, all_spans: Vec.new() })
-                fi += 1
-                continue
-            }
-        }
-        let src_bytes_buf = std.bytes.Bytes.with_capacity(snap.content.len())
-        src_bytes_buf.push_str(snap.content)
-        let source_fp = bpurs_cache.fingerprint_source(src_bytes_buf.view_of(), frontend_flags)
-        let foreign_js_opt: Option<str> = .None
-        let foreign_bytes: Vec<u8> = Vec.new()
-        let has_foreign = false
-        if target_js {
-            match sibling_js_path(path) {
-                .Some(js_path) => {
-                    match (try std.sys.Fs.stat(js_path)) {
-                        .Ok(st) => {
-                            if st.kind == .File || st.kind == .Symlink {
-                                match (try snapshot_source_file(js_path)) {
-                                    .Ok(js_snap) => {
-                                        has_foreign = true
-                                        let fb = std.bytes.Bytes.with_capacity(js_snap.content.len())
-                                        fb.push_str(js_snap.content)
-                                        let fv = fb.view_of()
-                                        let fvi: u64 = 0
-                                        while fvi < fv.len {
-                                            foreign_bytes.push(fv[fvi])
-                                            fvi += 1
-                                        }
-                                        foreign_js_opt = .Some(move js_snap.content)
-                                    }
-                                    .Err(jerr) => {
-                                        early_errors.push(CompileResolvedDiag { severity: .Error, code: .ErrorParsingModule, message: "  ${jerr.message()}\n", filename: .Some(js_path), module_name: .None, primary: .None, all_spans: Vec.new() })
-                                    }
-                                }
-                            }
-                        }
-                        .Err(_) => (),
-                    }
-                }
-                .None => (),
-            }
-        }
-        let foreign_fp = bpurs_cache.fingerprint_foreign(bpurs_cache.ForeignInput { js_target_active: target_js, present: has_foreign, foreign_bytes: move foreign_bytes, ffi_mode: bpurs_cache.FfiMode.EsmOnly })
-        let cached_hit: Option<u64> = if flags.no_cache { .None } else {
-            match prev_by_path.lookup(snap.abs_path) {
-                .Some(idx) => {
-                    if prev_manifest.modules[idx].fingerprints.source == source_fp { .Some(idx) } else { .None }
-                }
-                .None => .None,
-            }
-        }
-        match cached_hit {
-            .Some(idx) => {
-                let entry = prev_manifest.modules[idx]
-                let empty_spans: Vec<bpurs_base.Span> = Vec.with_capacity(entry.direct_deps.len())
-                let dsi: u64 = 0
-                while dsi < entry.direct_deps.len() {
-                    empty_spans.push(bpurs_base.Span.empty())
-                    dsi += 1
-                }
-                let ghe = bpurs_resolve.GraphHeaderEntry { source_id: bpurs_base.SourceId { raw: fi.to_u32() }, module_name: entry.module_name.clone(), filename: snap.abs_path.clone(), header_span: bpurs_base.Span.empty(), imports: entry.direct_deps.clone(), import_spans: move empty_spans }
-                scanned.push(ScannedSourceFile { file_idx: fi, rel_path: move snap.path, abs_path: move snap.abs_path, content: move snap.content, foreign_js: move foreign_js_opt, source_fp, foreign_fp, has_foreign, header_cached: true, header_entry: move ghe, line_index_opt: .None })
-            }
-            .None => {
-                let (hdr_opt, li_opt, herrs) = parse_header_for_file(fi, snap.abs_path.clone(), snap.content.clone())
-                for e in herrs {
-                    early_errors.push(e.clone())
-                }
-                match move hdr_opt {
-                    .Some(ghe) => {
-                        scanned.push(ScannedSourceFile { file_idx: fi, rel_path: move snap.path, abs_path: move snap.abs_path, content: move snap.content, foreign_js: move foreign_js_opt, source_fp, foreign_fp, has_foreign, header_cached: false, header_entry: move ghe, line_index_opt: move li_opt })
-                    }
-                    .None => (),
-                }
-            }
-        }
+        scan_items.push(ScanItem { file_idx: fi, path: files[fi].clone() })
         fi += 1
+    }
+    let no_cache = flags.no_cache
+    let outcomes = std.tasks.par_map_dynamic(scan_items, 8u64, { item => scan_source_file(item, target_js, frontend_flags, no_cache, prev_manifest, prev_by_path) })
+    let scanned: Vec<ScannedSourceFile> = Vec.with_capacity(total_files)
+    let early_errors: Vec<CompileResolvedDiag> = Vec.new()
+    for oc in move outcomes {
+        let ScanOutcome { file, errors } = move oc
+        early_errors.append_move(move errors)
+        match move file {
+            .Some(sc) => scanned.push(move sc),
+            .None => (),
+        }
     }
     if !early_errors.is_empty() {
         let err_cnt = early_errors.len().to_u32()
@@ -457,9 +473,7 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
     let direct_deps_all: Vec<Vec<u64>> = Vec.with_capacity(n)
     let direct_names_all: Vec<Vec<str>> = Vec.with_capacity(n)
     let prev_entries: Vec<Option<bpurs_cache.ManifestModuleEntry>> = Vec.with_capacity(n)
-    let disk_statuses: Vec<bpurs_cache.DiskVerifyResult> = Vec.with_capacity(n)
     let force_rechecks: Vec<bool> = Vec.with_capacity(n)
-    let all_noop = !flags.no_cache
     let ni: u64 = 0
     while ni < n {
         let gnode = graph.nodes[ni]
@@ -498,36 +512,51 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
                 .None => (),
             }
         }
-        let dstat: bpurs_cache.DiskVerifyResult = if !force_rc {
-            match pe_opt {
+        direct_deps_all.push(move ddeps)
+        direct_names_all.push(move dnames)
+        prev_entries.push(move pe_opt)
+        force_rechecks.push(force_rc)
+        ni += 1
+    }
+    let verify_items: Vec<u64> = Vec.with_capacity(n)
+    let vi: u64 = 0
+    while vi < n {
+        verify_items.push(vi)
+        vi += 1
+    }
+    let out_dir = flags.output_dir.clone()
+    let disk_statuses: Vec<bpurs_cache.DiskVerifyResult> = if no_cache {
+        let all_valid: Vec<bpurs_cache.DiskVerifyResult> = Vec.with_capacity(n)
+        for _ in verify_items {
+            all_valid.push(.Valid)
+        }
+        move all_valid
+    } else {
+        std.tasks.par_map_dynamic(verify_items, 8u64, { m =>
+            let sc = scanned[file_to_scan[graph.nodes[m].source_id.raw.to_u64()]]
+            match prev_entries[m] {
                 .Some(pe) => {
-                    if pe.fingerprints.source == sc.source_fp {
-                        bpurs_cache.verify_module_artifacts_on_disk(flags.output_dir, pe, cache_codegen, sc.has_foreign)
+                    if !force_rechecks[m] && pe.fingerprints.source == sc.source_fp {
+                        bpurs_cache.verify_module_artifacts_on_disk(out_dir, pe, cache_codegen, sc.has_foreign)
                     } else {
                         .Valid
                     }
                 }
                 .None => .Valid,
             }
+        })
+    }
+    let all_noop = !no_cache
+    let nni: u64 = 0
+    while nni < n && all_noop {
+        if force_rechecks[nni] {
+            all_noop = false
         } else {
-            .Valid
+            let sc = scanned[file_to_scan[graph.nodes[nni].source_id.raw.to_u64()]]
+            let dec = bpurs_cache.evaluate_module_invalidation(bpurs_cache.EvalInput { cached_entry: prev_entries[nni].clone(), current_source_fp: sc.source_fp, current_foreign_fp: sc.foreign_fp, current_artifacts_fp: artifacts_fp, current_profile: cache_profile, current_abi_mode: cache_abi, current_fast_and_loose: flags.fast_and_loose, requested_targets: cache_codegen, current_has_foreign: sc.has_foreign, dep_changes: bpurs_cache.DepFingerprintChange { semantic_changed: false, runtime_abi_changed: false }, recorded_opt_reads: Vec.new(), current_opt_facts: Vec.new(), disk_status: disk_statuses[nni].clone() })
+            if dec.level != .Skip { all_noop = false }
         }
-        if all_noop {
-            if force_rc {
-                all_noop = false
-            } else {
-                let dec = bpurs_cache.evaluate_module_invalidation(bpurs_cache.EvalInput { cached_entry: pe_opt.clone(), current_source_fp: sc.source_fp, current_foreign_fp: sc.foreign_fp, current_artifacts_fp: artifacts_fp, current_profile: cache_profile, current_abi_mode: cache_abi, current_fast_and_loose: flags.fast_and_loose, requested_targets: cache_codegen, current_has_foreign: sc.has_foreign, dep_changes: bpurs_cache.DepFingerprintChange { semantic_changed: false, runtime_abi_changed: false }, recorded_opt_reads: Vec.new(), current_opt_facts: Vec.new(), disk_status: dstat.clone() })
-                if dec.level != .Skip {
-                    all_noop = false
-                }
-            }
-        }
-        direct_deps_all.push(move ddeps)
-        direct_names_all.push(move dnames)
-        prev_entries.push(move pe_opt)
-        disk_statuses.push(move dstat)
-        force_rechecks.push(force_rc)
-        ni += 1
+        nni += 1
     }
     if all_noop && n > 0 {
         let has_stock = match (try bpurs_cache.has_stock_cache_db(flags.output_dir)) {

@@ -3,8 +3,8 @@
 --- Upholds every PLAN.md §4.2 & §4.5 invariant on real PureScript compilation jobs:
 --- 1. Strict credit invariant: `in_flight <= results_cap` at all times so workers NEVER block
 ---    returning results.
---- 2. Stage B earliest-admission deadlock freedom: always admits the topologically earliest
----    pending Stage B job (`active_stage_b == 0`) regardless of `max_active_bytes`.
+--- 2. Stage B deadlock freedom: a ready Stage B job depends on finished work only, so one is
+---    always admitted while none is running (`active_stage_b == 0`), whatever the memory budget.
 --- 3. Dynamic early cutoff: a consumer can skip only after its recorded
 ---    semantic, ABI and optimization inputs match the finalized producers.
 --- 4. Lazy Stage A `.psmi` loading: cached `.Skip` modules are ONLY decoded via
@@ -272,6 +272,7 @@ linear record CompileStageAJob
   abi_mode : CacheAbiMode
   need_sidecar : bool
   needs_stage_b : bool
+  expect_new : bool
   dep_exports : Vec ModuleExports
   dep_ifaces : Vec (Shared ModuleInterface)
   direct_dep_sem_fps : Vec DepSemanticHash
@@ -288,6 +289,7 @@ record CompileStageBJob
   verify_ir      : bool
   no_prefix      : bool
   comments       : bool
+  expect_new     : bool
   dep_opt_facts  : Vec (str, OptFactsSection)
   bundle         : StageBElabBundle
 
@@ -372,27 +374,17 @@ def resolve_bag_diags(
     warns.push(resolve_diag_item(d, src, line_idx, abs_path))
   (move errs, move warns)
 
-def write_file_record(
-  output_dir : view str,
-  rel_path : str,
-  kind : ArtifactKind,
-  data : [u8],
+--- Queue one artifact of the current stage and record its hash for the manifest.
+def stage_artifact(
+  mut files : Vec ArtifactFile,
+  mut artifacts : Vec ArtifactRecord,
   module_name : view str,
-  mut diags : DiagBag
-) -> Option ArtifactRecord
-  needs Fs =
-  let dest = sched_join_path(output_dir, rel_path)
-  case try Fs.write_atomic(dest, data) of
-    .Ok(()) -> .Some(ArtifactRecord.from_bytes(kind, rel_path, data))
-    .Err(err) ->
-      diags.push(Diagnostic.error(
-        .Custom("FileIOError"),
-        .None,
-        "  Failed to write '${dest}': ${err.kind.message()}\n",
-        .Some(module_name.to_owned()),
-        .Some(move dest)
-      ))
-      .None
+  kind : ArtifactKind,
+  move data : Bytes
+) =
+  let rel_path = "${module_name}/${kind.default_filename()}"
+  artifacts.push(ArtifactRecord.from_bytes(kind, rel_path, data.view_of()))
+  files.push(ArtifactFile { rel_path = move rel_path, data = move data })
 
 def dispose_compile_job(move job : CompileJob) =
   case move job of
@@ -413,10 +405,15 @@ def dispose_compile_result(move res : CompileJobResult) =
 -- Stage A & Stage B Worker Execution
 -- =============================================================================
 
-def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
-  needs Fs =
+--- The queue closes only after every worker is done, so the send can't be refused.
+def queue_artifacts(writes : Channel ArtifactBatch, move batch : ArtifactBatch) =
+  let _ = writes.send(move batch)
+
+def execute_stage_a_job(move job : CompileStageAJob, writes : Channel ArtifactBatch) -> CompileJobOutcome =
   let CompileStageAJob {
+    mod_idx,
     module_name,
+    expect_new,
     rel_path,
     abs_path,
     src_text,
@@ -579,21 +576,8 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
     direct_dep_sem_fps
   )
 
-  let mod_dir = sched_join_path(output_dir, rm.module_name)
-  case try Fs.make_dir_all(mod_dir) of
-    .Ok(()) -> ()
-    .Err(err) ->
-      diags.push(Diagnostic.error(
-        .Custom("FileIOError"),
-        .None,
-        "  Failed to create output directory '${mod_dir}': ${err.kind.message()}\n",
-        .Some(rm.module_name.clone()),
-        .Some(move mod_dir)
-      ))
-      let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, abs_path)
-      return .StageFailed { errors = move errs, warnings = move warns }
-
   let artifacts : Vec ArtifactRecord = Vec.with_capacity(6u64)
+  let files : Vec ArtifactFile = Vec.with_capacity(4u64)
   let defer_psmi_to_stage_b = needs_stage_b and profile == .Release
 
   -- Write `module.psmi` atomically in Stage A for `--dev` or non-JS builds;
@@ -602,10 +586,7 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
     let psmi_bytes_res = try encode_psmi(psmi)
     case move psmi_bytes_res of
       .Ok(pbytes) ->
-        let rel = "${rm.module_name}/module.psmi"
-        case write_file_record(output_dir, rel, .ModulePsmi, pbytes.view_of(), rm.module_name, mut diags) of
-          .Some(rec) -> artifacts.push(move rec)
-          .None      -> ()
+        stage_artifact(mut files, mut artifacts, rm.module_name, .ModulePsmi, move pbytes)
       .Err(_) ->
         diags.push(Diagnostic.error(
           .Custom("CacheEncodeError"),
@@ -624,10 +605,7 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
       .Some(rm.line_index.clone()),
       src_text
     )
-    let rel = "${rm.module_name}/corefn.json"
-    case write_file_record(output_dir, rel, .CoreFnJson, cfn_bytes.view_of(), rm.module_name, mut diags) of
-      .Some(rec) -> artifacts.push(move rec)
-      .None      -> ()
+    stage_artifact(mut files, mut artifacts, rm.module_name, .CoreFnJson, move cfn_bytes)
 
   if codegen.docs and not diags.has_errors() then
     let docs_bytes = emit_docs_json_bytes(
@@ -636,14 +614,20 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
       .Some(rm.line_index.clone()),
       src_text
     )
-    let rel = "${rm.module_name}/docs.json"
-    case write_file_record(output_dir, rel, .DocsJson, docs_bytes.view_of(), rm.module_name, mut diags) of
-      .Some(rec) -> artifacts.push(move rec)
-      .None      -> ()
+    stage_artifact(mut files, mut artifacts, rm.module_name, .DocsJson, move docs_bytes)
 
   let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, abs_path)
   if not errs.is_empty() then
     return .StageFailed { errors = move errs, warnings = move warns }
+  if not files.is_empty() then
+    queue_artifacts(writes, ArtifactBatch {
+      mod_idx,
+      output_dir = move output_dir,
+      module_name = rm.module_name.clone(),
+      files = move files,
+      expect_new,
+      drop_foreign = false
+    })
 
   let shared_iface = Shared.new(move compacted.iface)
   let stage_b_opt : Option StageBElabBundle = if needs_stage_b then
@@ -671,10 +655,11 @@ def execute_stage_a_job(move job : CompileStageAJob) -> CompileJobOutcome
     warnings = move warns
   }
 
-def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
-  needs Fs =
+def execute_stage_b_job(move job : CompileStageBJob, writes : Channel ArtifactBatch) -> CompileJobOutcome =
   let CompileStageBJob {
+    mod_idx,
     module_name,
+    expect_new,
     output_dir,
     codegen,
     profile,
@@ -690,6 +675,7 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
   } = move job
   let diags = DiagBag.new(64u32, 64u32)
   let artifacts : Vec ArtifactRecord = Vec.with_capacity(4u64)
+  let files : Vec ArtifactFile = Vec.with_capacity(4u64)
   let final_fps_opt : Option Fingerprints6 = .None
   let opt_facts_opt : Option OptFactsSection = .None
 
@@ -778,25 +764,16 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
                 ) of
                   .Err(ie) -> diags.push_internal(ie)
                   .Ok(emitted) ->
-                    let js_rel = "${module_name}/index.js"
-                    case write_file_record(output_dir, js_rel, .IndexJs, emitted.js.view_of(), module_name, mut diags) of
-                      .Some(rec) -> artifacts.push(move rec)
-                      .None      -> ()
+                    stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move emitted.js)
                     case emitted.sourcemap of
                       .Some(sm_bytes) ->
-                        let map_rel = "${module_name}/index.js.map"
-                        case write_file_record(output_dir, map_rel, .IndexJsMap, sm_bytes.view_of(), module_name, mut diags) of
-                          .Some(rec) -> artifacts.push(move rec)
-                          .None      -> ()
+                        stage_artifact(mut files, mut artifacts, module_name, .IndexJsMap, move sm_bytes)
                       .None -> ()
               else
                 case try emit_core_to_js(core, cmod, bundle.strs, js_opts) of
                   .Err(ie) -> diags.push_internal(ie)
                   .Ok(js_bytes) ->
-                    let js_rel = "${module_name}/index.js"
-                    case write_file_record(output_dir, js_rel, .IndexJs, js_bytes.view_of(), module_name, mut diags) of
-                      .Some(rec) -> artifacts.push(move rec)
-                      .None      -> ()
+                    stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move js_bytes)
 
               -- Finalize Stage-B `.psmi` (`RuntimeAbi` worker arities + `OptFacts` positive/negative reads).
               if not diags.has_errors() then
@@ -806,10 +783,7 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
                     let saved_opt = final_psmi.opt_facts.clone()
                     case try encode_psmi(final_psmi) of
                       .Ok(pbytes) ->
-                        let rel = "${module_name}/module.psmi"
-                        case write_file_record(output_dir, rel, .ModulePsmi, pbytes.view_of(), module_name, mut diags) of
-                          .Some(rec) -> artifacts.push(move rec)
-                          .None      -> ()
+                        stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
                         final_fps_opt = .Some(move final_fps)
                         opt_facts_opt = .Some(move saved_opt)
                       .Err(_) ->
@@ -826,9 +800,7 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
       .Some(base) ->
         case try encode_psmi(base) of
           .Ok(pbytes) ->
-            case write_file_record(output_dir, "${module_name}/module.psmi", .ModulePsmi, pbytes.view_of(), module_name, mut diags) of
-              .Some(rec) -> artifacts.push(move rec)
-              .None      -> ()
+            stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
             final_fps_opt = .Some(base.fingerprints.clone())
             opt_facts_opt = .Some(base.opt_facts.clone())
           .Err(_) ->
@@ -858,47 +830,35 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
             bundle.src_text,
             js_opts
           )
-          let js_rel = "${module_name}/index.js"
-          case write_file_record(output_dir, js_rel, .IndexJs, emitted.js.view_of(), module_name, mut diags) of
-            .Some(rec) -> artifacts.push(move rec)
-            .None      -> ()
+          stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move emitted.js)
           case emitted.sourcemap of
             .Some(sm_bytes) ->
-              let map_rel = "${module_name}/index.js.map"
-              case write_file_record(output_dir, map_rel, .IndexJsMap, sm_bytes.view_of(), module_name, mut diags) of
-                .Some(rec) -> artifacts.push(move rec)
-                .None      -> ()
+              stage_artifact(mut files, mut artifacts, module_name, .IndexJsMap, move sm_bytes)
             .None -> ()
         else
           let js_bytes = emit_module_bytes(js_arena, bundle.strs, js_mod, js_opts)
-          let js_rel = "${module_name}/index.js"
-          case write_file_record(output_dir, js_rel, .IndexJs, js_bytes.view_of(), module_name, mut diags) of
-            .Some(rec) -> artifacts.push(move rec)
-            .None      -> ()
+          stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move js_bytes)
 
-  -- Copy `foreign.js` verbatim if present, or remove stale `foreign.js` if removed!
-  if not diags.has_errors() then
-    let frel = "${module_name}/foreign.js"
-    case bundle.foreign_js of
-      .Some(raw_fjs) ->
-        let fbuf = Bytes.with_capacity(raw_fjs.len())
-        fbuf.push_str(raw_fjs)
-        case write_file_record(output_dir, frel, .ForeignJs, fbuf.view_of(), module_name, mut diags) of
-          .Some(rec) -> artifacts.push(move rec)
-          .None      -> ()
-      .None ->
-        let fdest = sched_join_path(output_dir, frel)
-        let fexists = case try Fs.exists(fdest) of
-          .Ok(b)  -> b
-          .Err(_) -> false
-        if fexists then
-          case try Fs.remove(fdest) of
-            .Ok(()) -> ()
-            .Err(_) -> ()
+  -- Copy `foreign.js` verbatim if present. The writer removes a stale one.
+  let has_foreign = bundle.foreign_js is .Some(_)
+  case bundle.foreign_js of
+    .Some(raw_fjs) ->
+      let fbuf = Bytes.with_capacity(raw_fjs.len())
+      fbuf.push_str(raw_fjs)
+      stage_artifact(mut files, mut artifacts, module_name, .ForeignJs, move fbuf)
+    .None -> ()
 
   let (errs, warns) = resolve_bag_diags(diags, bundle.src_text, bundle.line_index, bundle.src_rel)
   if not errs.is_empty() then
     return .StageFailed { errors = move errs, warnings = move warns }
+  queue_artifacts(writes, ArtifactBatch {
+    mod_idx,
+    output_dir = move output_dir,
+    module_name = move module_name,
+    files = move files,
+    expect_new,
+    drop_foreign = not has_foreign
+  })
   .StageBOk {
     artifacts = move artifacts,
     final_fps = move final_fps_opt,
@@ -909,9 +869,9 @@ def execute_stage_b_job(move job : CompileStageBJob) -> CompileJobOutcome
 def compile_worker_loop(
   work : Channel CompileJob,
   results : Channel CompileJobResult,
+  writes : Channel ArtifactBatch,
   cancelled : Atomic bool
-)
-  needs Fs =
+) =
   loop
     let job_res = try work.recv()
     case job_res of
@@ -938,7 +898,7 @@ def compile_worker_loop(
           case move job of
             .JobStageA { job = aj, reserved_bytes } ->
               let mid = aj.mod_idx
-              let out = execute_stage_a_job(move aj)
+              let out = execute_stage_a_job(move aj, writes)
               let res = CompileJobResult {
                 mod_idx = mid,
                 is_stage_b = false,
@@ -950,7 +910,7 @@ def compile_worker_loop(
                 .Err(.Closed { item }) | .Err(.Full { item }) -> dispose_compile_result(move item)
             .JobStageB { job = bj, reserved_bytes } ->
               let mid = bj.mod_idx
-              let out = execute_stage_b_job(move bj)
+              let out = execute_stage_b_job(move bj, writes)
               let res = CompileJobResult {
                 mod_idx = mid,
                 is_stage_b = true,
@@ -973,17 +933,52 @@ def sched_swap_remove_u64(mut v : Vec u64, idx : u64) -> u64 =
   let _ = v.pop() ?? 0
   val
 
-def sched_min_rank_idx(ready : Vec u64, nodes : Vec CompileModuleNode) -> u64 =
+--- Position of the ready module with the most work left behind it. Ties go to the earliest
+--- module in topological order. Order only affects speed: outputs never depend on it.
+def sched_max_priority_idx(ready : Vec u64, priority : Vec u64, nodes : Vec CompileModuleNode) -> u64 =
   let best_idx : u64 = 0
-  let best_rank : u32 = nodes[ready[0]].topo_rank
   let i : u64 = 1
   while i < ready.len()
-    let r = nodes[ready[i]].topo_rank
-    if r < best_rank then
+    let a = ready[i]
+    let b = ready[best_idx]
+    if priority[a] > priority[b] or (priority[a] == priority[b] and nodes[a].topo_rank < nodes[b].topo_rank) then
       best_idx = i
-      best_rank = r
     i += 1
   best_idx
+
+--- Longest remaining path from each module's Stage A and Stage B to the end of the build,
+--- with source size as the cost estimate. A late start of a long chain is the main reason
+--- cores sit idle at the end, so ready jobs are taken in this order.
+def critical_path_priorities(
+  nodes : Vec CompileModuleNode,
+  dependents : Vec (Vec u64),
+  needs_stage_b : bool,
+  release : bool
+) -> (Vec u64, Vec u64) =
+  let n = nodes.len()
+  let order : Vec u64 = Vec.with_capacity(n)
+  let pri_a : Vec u64 = Vec.with_capacity(n)
+  let pri_b : Vec u64 = Vec.with_capacity(n)
+  let i : u64 = 0
+  while i < n
+    order.push(i)
+    pri_a.push(0)
+    pri_b.push(0)
+    i += 1
+  order.sort_by \(a, b : u64) : std.Ordering -> nodes[b].topo_rank.cmp(nodes[a].topo_rank)
+  for m in order
+    let cost = nodes[m].src_text.len() + 1024
+    let after_a : u64 = 0
+    let after_b : u64 = 0
+    for kid in dependents[m]
+      if pri_a[kid] > after_a then after_a = pri_a[kid]
+      -- Only release code generation reads its dependencies' Stage B results.
+      if release and pri_b[kid] > after_b then after_b = pri_b[kid]
+    if needs_stage_b then
+      pri_b[m] = after_b + cost / 2
+      if pri_b[m] > after_a then after_a = pri_b[m]
+    pri_a[m] = after_a + cost
+  (pri_a, pri_b)
 
 def eval_node_invalidation(
   node : CompileModuleNode,
@@ -1232,6 +1227,7 @@ pub def run_compile_dag_scheduler_with_warm(
     ui += 1
 
   let sem_ifaces : Vec (Shared ModuleInterface) = Vec.new_linear @(Shared ModuleInterface)()
+  let (pri_a, pri_b) = critical_path_priorities(nodes, dependents, needs_stage_b, cfg.profile == .Release)
   let ready_a : Vec u64 = Vec.with_capacity(n)
   let ready_b : Vec u64 = Vec.with_capacity(n)
   let eval_queue : Vec u64 = Vec.with_capacity(n)
@@ -1286,6 +1282,8 @@ pub def run_compile_dag_scheduler_with_warm(
   let cap = if workers * 2 < 4 then 4 else workers * 2
   let work : Channel CompileJob = Channel.new(cap)
   let results : Channel CompileJobResult = Channel.new(cap)
+  let writes : Channel ArtifactBatch = Channel.new(WRITE_QUEUE_CAP)
+  let write_failures : Vec ArtifactWriteFailure = Vec.new()
   let cancelled : Atomic bool = Atomic.new(false)
 
   let in_flight : u64 = 0
@@ -1295,9 +1293,14 @@ pub def run_compile_dag_scheduler_with_warm(
 
   scope
     let worker_handles : Vec (Task () NoError) = Vec.new_linear @(Task () NoError)()
+    let writer_handles : Vec (Task (Vec ArtifactWriteFailure) NoError) = Vec.new_linear @(Task (Vec ArtifactWriteFailure) NoError)()
+    let wri : u64 = 0
+    while wri < artifact_writer_count(workers)
+      Vec.push_linear(mut writer_handles, fork artifact_writer_loop(writes))
+      wri += 1
     let wi : u64 = 0
     while wi < workers
-      let h = fork compile_worker_loop(work, results, cancelled)
+      let h = fork compile_worker_loop(work, results, writes, cancelled)
       Vec.push_linear(mut worker_handles, move h)
       wi += 1
 
@@ -1306,9 +1309,15 @@ pub def run_compile_dag_scheduler_with_warm(
       while in_flight < cap and not aborting
         let dispatched = false
 
-        -- Prefer topologically earliest Stage B job (guarantees Stage B deadlock freedom!).
-        if not ready_b.is_empty() then
-          let best_bi = sched_min_rank_idx(ready_b, nodes)
+        -- Take whichever ready job has the longest path behind it. Once retained Stage B
+        -- bundles fill the memory budget, Stage B always goes first.
+        let best_ai = if ready_a.is_empty() then 0 else sched_max_priority_idx(ready_a, pri_a, nodes)
+        let best_bi = if ready_b.is_empty() then 0 else sched_max_priority_idx(ready_b, pri_b, nodes)
+        let a_first = not ready_a.is_empty()
+          and not ready_b.is_empty()
+          and pri_a[ready_a[best_ai]] > pri_b[ready_b[best_bi]]
+          and reserved_bytes + nodes[ready_a[best_ai]].src_text.len() * 4 + 8192 <= cfg.max_active_bytes
+        if not ready_b.is_empty() and not a_first then
           let m = ready_b[best_bi]
           let b_res_cur = b_reserved[m]
           let b_bytes = b_res_cur + 4096
@@ -1337,6 +1346,7 @@ pub def run_compile_dag_scheduler_with_warm(
                   verify_ir = cfg.verify_ir,
                   no_prefix = cfg.no_prefix,
                   comments = cfg.comments,
+                  expect_new = nodes[m].prev_entry is .None,
                   dep_opt_facts = move dep_opt_facts,
                   bundle = move bundle
                 }
@@ -1360,9 +1370,8 @@ pub def run_compile_dag_scheduler_with_warm(
               .None ->
                 let _ = sched_swap_remove_u64(mut ready_b, best_bi)
 
-        -- Otherwise admit topologically earliest Stage A job.
+        -- Otherwise admit the Stage A job.
         if not dispatched and not ready_a.is_empty() then
-          let best_ai = sched_min_rank_idx(ready_a, nodes)
           let m = ready_a[best_ai]
           if blocked[m] then
             let _ = sched_swap_remove_u64(mut ready_a, best_ai)
@@ -1470,6 +1479,7 @@ pub def run_compile_dag_scheduler_with_warm(
               abi_mode = cfg.abi_mode,
               need_sidecar = cfg.need_sidecar,
               needs_stage_b,
+              expect_new = nodes[m].prev_entry is .None,
               dep_exports = move dep_exports_vec,
               dep_ifaces = move dep_ifaces_vec,
               direct_dep_sem_fps = move direct_sem_fps
@@ -1671,11 +1681,33 @@ pub def run_compile_dag_scheduler_with_warm(
 
     Vec.drain_with(move worker_handles) \(move h) ->
       Task.join_ok(move h)
+    Channel.close(writes)
+    Vec.drain_with(move writer_handles) \(move h) ->
+      write_failures.append_move(Task.join_ok(move h))
+
+  -- A module whose output never reached the disk did not succeed. Its dependents compiled
+  -- against the in-memory interface and stay valid, but the next build rechecks them because
+  -- the manifest no longer lists this producer.
+  for wf in write_failures
+    let m = wf.mod_idx
+    if not blocked[m] then blocked[m] = true
+    mod_errors[m].push(CompileResolvedDiag {
+      severity = .Error,
+      code = .Custom("FileIOError"),
+      message = "  Failed to write '${wf.dest}': ${wf.reason}\n",
+      filename = .Some(wf.dest.clone()),
+      module_name = .Some(nodes[m].module_name.clone()),
+      primary = .None,
+      all_spans = Vec.new()
+    })
+  if not write_failures.is_empty() then
+    succeeded_entries.retain \e -> not write_failures.any(\wf -> nodes[wf.mod_idx].module_name == e.module_name)
 
   -- 4. Release all remaining linear resources cleanly (zero leaks under ASan/TSan!).
   release_module_ifaces(move sem_ifaces)
   Channel.close_drain(move work) \(move job) -> dispose_compile_job(move job)
   Channel.close_drain(move results) \(move res) -> dispose_compile_result(move res)
+  Channel.release(move writes)
 
   -- 5. Assemble deterministic topological ordering of compiled modules, warnings, and errors!
   let rank_order : Vec u64 = Vec.with_capacity(n)

@@ -169,6 +169,7 @@ priv linear struct CompileStageAJob {
     priv abi_mode: bpurs_cache.AbiMode
     priv need_sidecar: bool
     priv needs_stage_b: bool
+    priv expect_new: bool
     priv dep_exports: Vec<bpurs_resolve.ModuleExports>
     priv dep_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>
     priv direct_dep_sem_fps: Vec<bpurs_cache.DepSemanticHash>
@@ -186,6 +187,7 @@ priv struct CompileStageBJob {
     priv verify_ir: bool
     priv no_prefix: bool
     priv comments: bool
+    priv expect_new: bool
     priv dep_opt_facts: Vec<(str, bpurs_cache.OptFactsSection)>
     priv bundle: StageBElabBundle
 }
@@ -245,15 +247,11 @@ priv fn resolve_bag_diags(bag: bpurs_base.DiagBag, src: view str, line_idx: bpur
     (move errs, move warns)
 }
 
-priv fn write_file_record(output_dir: view str, rel_path: str, kind: bpurs_cache.ArtifactKind, data: [u8], module_name: view str, mut diags: bpurs_base.DiagBag) -> Option<bpurs_cache.ArtifactRecord> needs { std.sys.Fs } {
-    let dest = sched_join_path(output_dir, rel_path)
-    match (try std.sys.Fs.write_atomic(dest, data)) {
-        .Ok(()) => .Some(bpurs_cache.ArtifactRecord.from_bytes(kind, rel_path, data)),
-        .Err(err) => {
-            diags.push(bpurs_base.Diagnostic.error(.Custom("FileIOError"), .None, "  Failed to write '${dest}': ${err.kind.message()}\n", .Some(module_name.to_owned()), .Some(move dest)));
-            .None
-        }
-    }
+/// Queue one artifact of the current stage and record its hash for the manifest.
+priv fn stage_artifact(mut files: Vec<ArtifactFile>, mut artifacts: Vec<bpurs_cache.ArtifactRecord>, module_name: view str, kind: bpurs_cache.ArtifactKind, move data: std.bytes.Bytes) {
+    let rel_path = "${module_name}/${kind.default_filename()}"
+    artifacts.push(bpurs_cache.ArtifactRecord.from_bytes(kind, rel_path, data.view_of()))
+    files.push(ArtifactFile { rel_path: move rel_path, data: move data })
 }
 
 priv fn dispose_compile_job(move job: CompileJob) {
@@ -276,8 +274,13 @@ priv fn dispose_compile_result(move res: CompileJobResult) {
     }
 }
 
-priv fn execute_stage_a_job(move job: CompileStageAJob) -> CompileJobOutcome needs { std.sys.Fs } {
-    let CompileStageAJob { module_name, rel_path, abs_path, src_text, line_index, foreign_js, source_fp, foreign_fp, artifacts_fp, output_dir, codegen, profile, abi_mode, need_sidecar, needs_stage_b, dep_exports, dep_ifaces, direct_dep_sem_fps, .. } = move job
+/// The queue closes only after every worker is done, so the send can't be refused.
+priv fn queue_artifacts(writes: std.sync.Channel<ArtifactBatch>, move batch: ArtifactBatch) {
+    let _ = writes.send(move batch)
+}
+
+priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel<ArtifactBatch>) -> CompileJobOutcome {
+    let CompileStageAJob { mod_idx, module_name, expect_new, rel_path, abs_path, src_text, line_index, foreign_js, source_fp, foreign_fp, artifacts_fp, output_dir, codegen, profile, abi_mode, need_sidecar, needs_stage_b, dep_exports, dep_ifaces, direct_dep_sem_fps, .. } = move job
     let syms = bpurs_base.SymInterner.new()
     let strs = bpurs_base.PsStrInterner.new()
     let diags = bpurs_base.DiagBag.new(500u32, 500u32)
@@ -369,26 +372,14 @@ priv fn execute_stage_a_job(move job: CompileStageAJob) -> CompileJobOutcome nee
     std.sync.Shared.release(move raw_iface_sh)
     bpurs_typecheck.release_module_ifaces(move dep_ifaces)
     let (psmi, fps) = build_psmi_module(rm.exports, compacted, source_fp, foreign_fp, artifacts_fp, abi_mode, direct_dep_sem_fps)
-    let mod_dir = sched_join_path(output_dir, rm.module_name)
-    match (try std.sys.Fs.make_dir_all(mod_dir)) {
-        .Ok(()) => (),
-        .Err(err) => {
-            diags.push(bpurs_base.Diagnostic.error(.Custom("FileIOError"), .None, "  Failed to create output directory '${mod_dir}': ${err.kind.message()}\n", .Some(rm.module_name.clone()), .Some(move mod_dir)))
-            let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, abs_path)
-            return .StageFailed { errors: move errs, warnings: move warns }
-        }
-    }
     let artifacts: Vec<bpurs_cache.ArtifactRecord> = Vec.with_capacity(6u64)
+    let files: Vec<ArtifactFile> = Vec.with_capacity(4u64)
     let defer_psmi_to_stage_b = needs_stage_b && profile == .Release
     if !defer_psmi_to_stage_b {
         let psmi_bytes_res = try bpurs_cache.encode_psmi(psmi)
         match move psmi_bytes_res {
             .Ok(pbytes) => {
-                let rel = "${rm.module_name}/module.psmi"
-                match write_file_record(output_dir, rel, .ModulePsmi, pbytes.view_of(), rm.module_name, mut diags) {
-                    .Some(rec) => artifacts.push(move rec),
-                    .None => (),
-                }
+                stage_artifact(mut files, mut artifacts, rm.module_name, .ModulePsmi, move pbytes)
             }
             .Err(_) => {
                 diags.push(bpurs_base.Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode .psmi interface for module ${rm.module_name}.\n", .Some(rm.module_name.clone()), .Some(abs_path.clone())))
@@ -397,23 +388,18 @@ priv fn execute_stage_a_job(move job: CompileStageAJob) -> CompileJobOutcome nee
     }
     if codegen.corefn && !diags.has_errors() {
         let cfn_bytes = bpurs_elab.emit_corefn_json_bytes(elab.arena, strs, elab.module_, .Some(rm.line_index.clone()), src_text)
-        let rel = "${rm.module_name}/corefn.json"
-        match write_file_record(output_dir, rel, .CoreFnJson, cfn_bytes.view_of(), rm.module_name, mut diags) {
-            .Some(rec) => artifacts.push(move rec),
-            .None => (),
-        }
+        stage_artifact(mut files, mut artifacts, rm.module_name, .CoreFnJson, move cfn_bytes)
     }
     if codegen.docs && !diags.has_errors() {
         let docs_bytes = bpurs_elab.emit_docs_json_bytes(elab.arena, elab.module_, .Some(rm.line_index.clone()), src_text)
-        let rel = "${rm.module_name}/docs.json"
-        match write_file_record(output_dir, rel, .DocsJson, docs_bytes.view_of(), rm.module_name, mut diags) {
-            .Some(rec) => artifacts.push(move rec),
-            .None => (),
-        }
+        stage_artifact(mut files, mut artifacts, rm.module_name, .DocsJson, move docs_bytes)
     }
     let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, abs_path)
     if !errs.is_empty() {
         return .StageFailed { errors: move errs, warnings: move warns }
+    }
+    if !files.is_empty() {
+        queue_artifacts(writes, ArtifactBatch { mod_idx, output_dir: move output_dir, module_name: rm.module_name.clone(), files: move files, expect_new, drop_foreign: false })
     }
     let shared_iface = std.sync.Shared.new(move compacted.iface)
     let stage_b_opt: Option<StageBElabBundle> = if needs_stage_b {
@@ -426,10 +412,11 @@ priv fn execute_stage_a_job(move job: CompileStageAJob) -> CompileJobOutcome nee
     .StageAOk { iface: move shared_iface, exports: move rm.exports, fingerprints: move fps, artifacts: move artifacts, stage_b: move stage_b_opt, warnings: move warns }
 }
 
-priv fn execute_stage_b_job(move job: CompileStageBJob) -> CompileJobOutcome needs { std.sys.Fs } {
-    let CompileStageBJob { module_name, output_dir, codegen, profile, abi_mode, fast_and_loose, tier2, verify_ir, no_prefix, comments, dep_opt_facts, bundle, .. } = move job
+priv fn execute_stage_b_job(move job: CompileStageBJob, writes: std.sync.Channel<ArtifactBatch>) -> CompileJobOutcome {
+    let CompileStageBJob { mod_idx, module_name, expect_new, output_dir, codegen, profile, abi_mode, fast_and_loose, tier2, verify_ir, no_prefix, comments, dep_opt_facts, bundle, .. } = move job
     let diags = bpurs_base.DiagBag.new(64u32, 64u32)
     let artifacts: Vec<bpurs_cache.ArtifactRecord> = Vec.with_capacity(4u64)
+    let files: Vec<ArtifactFile> = Vec.with_capacity(4u64)
     let final_fps_opt: Option<bpurs_cache.Fingerprints6> = .None
     let opt_facts_opt: Option<bpurs_cache.OptFactsSection> = .None
     let js_opts = bpurs_js.JsEmitOptions { no_prefix, emit_comments: comments, sourcemap_url: if codegen.sourcemaps { .Some("index.js.map") } else { .None } }
@@ -491,18 +478,10 @@ priv fn execute_stage_b_job(move job: CompileStageBJob) -> CompileJobOutcome nee
                                 match (try bpurs_core.emit_core_to_js_with_sourcemap(core, cmod, bundle.strs, "index.js", bundle.src_rel, bundle.line_index, bundle.src_text, js_opts)) {
                                     .Err(ie) => diags.push_internal(ie),
                                     .Ok(emitted) => {
-                                        let js_rel = "${module_name}/index.js"
-                                        match write_file_record(output_dir, js_rel, .IndexJs, emitted.js.view_of(), module_name, mut diags) {
-                                            .Some(rec) => artifacts.push(move rec),
-                                            .None => (),
-                                        }
+                                        stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move emitted.js)
                                         match emitted.sourcemap {
                                             .Some(sm_bytes) => {
-                                                let map_rel = "${module_name}/index.js.map"
-                                                match write_file_record(output_dir, map_rel, .IndexJsMap, sm_bytes.view_of(), module_name, mut diags) {
-                                                    .Some(rec) => artifacts.push(move rec),
-                                                    .None => (),
-                                                }
+                                                stage_artifact(mut files, mut artifacts, module_name, .IndexJsMap, move sm_bytes)
                                             }
                                             .None => (),
                                         }
@@ -512,11 +491,7 @@ priv fn execute_stage_b_job(move job: CompileStageBJob) -> CompileJobOutcome nee
                                 match (try bpurs_core.emit_core_to_js(core, cmod, bundle.strs, js_opts)) {
                                     .Err(ie) => diags.push_internal(ie),
                                     .Ok(js_bytes) => {
-                                        let js_rel = "${module_name}/index.js"
-                                        match write_file_record(output_dir, js_rel, .IndexJs, js_bytes.view_of(), module_name, mut diags) {
-                                            .Some(rec) => artifacts.push(move rec),
-                                            .None => (),
-                                        }
+                                        stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move js_bytes)
                                     }
                                 }
                             }
@@ -527,11 +502,7 @@ priv fn execute_stage_b_job(move job: CompileStageBJob) -> CompileJobOutcome nee
                                         let saved_opt = final_psmi.opt_facts.clone()
                                         match (try bpurs_cache.encode_psmi(final_psmi)) {
                                             .Ok(pbytes) => {
-                                                let rel = "${module_name}/module.psmi"
-                                                match write_file_record(output_dir, rel, .ModulePsmi, pbytes.view_of(), module_name, mut diags) {
-                                                    .Some(rec) => artifacts.push(move rec),
-                                                    .None => (),
-                                                }
+                                                stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
                                                 final_fps_opt = .Some(move final_fps)
                                                 opt_facts_opt = .Some(move saved_opt)
                                             }
@@ -554,10 +525,7 @@ priv fn execute_stage_b_job(move job: CompileStageBJob) -> CompileJobOutcome nee
             .Some(base) => {
                 match (try bpurs_cache.encode_psmi(base)) {
                     .Ok(pbytes) => {
-                        match (write_file_record(output_dir, "${module_name}/module.psmi", .ModulePsmi, pbytes.view_of(), module_name, mut diags)) {
-                            .Some(rec) => artifacts.push(move rec),
-                            .None => (),
-                        }
+                        stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
                         final_fps_opt = .Some(base.fingerprints.clone())
                         opt_facts_opt = .Some(base.opt_facts.clone())
                     }
@@ -576,66 +544,38 @@ priv fn execute_stage_b_job(move job: CompileStageBJob) -> CompileJobOutcome nee
             .Ok((js_arena, js_mod)) => {
                 if codegen.sourcemaps {
                     let emitted = bpurs_js.emit_module_with_sourcemap(js_arena, bundle.strs, js_mod, "index.js", bundle.src_rel, bundle.line_index, bundle.src_text, js_opts)
-                    let js_rel = "${module_name}/index.js"
-                    match write_file_record(output_dir, js_rel, .IndexJs, emitted.js.view_of(), module_name, mut diags) {
-                        .Some(rec) => artifacts.push(move rec),
-                        .None => (),
-                    }
+                    stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move emitted.js)
                     match emitted.sourcemap {
                         .Some(sm_bytes) => {
-                            let map_rel = "${module_name}/index.js.map"
-                            match write_file_record(output_dir, map_rel, .IndexJsMap, sm_bytes.view_of(), module_name, mut diags) {
-                                .Some(rec) => artifacts.push(move rec),
-                                .None => (),
-                            }
+                            stage_artifact(mut files, mut artifacts, module_name, .IndexJsMap, move sm_bytes)
                         }
                         .None => (),
                     }
                 } else {
                     let js_bytes = bpurs_js.emit_module_bytes(js_arena, bundle.strs, js_mod, js_opts)
-                    let js_rel = "${module_name}/index.js"
-                    match write_file_record(output_dir, js_rel, .IndexJs, js_bytes.view_of(), module_name, mut diags) {
-                        .Some(rec) => artifacts.push(move rec),
-                        .None => (),
-                    }
+                    stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move js_bytes)
                 }
             }
         }
     }
-    if !diags.has_errors() {
-        let frel = "${module_name}/foreign.js"
-        match bundle.foreign_js {
-            .Some(raw_fjs) => {
-                let fbuf = std.bytes.Bytes.with_capacity(raw_fjs.len())
-                fbuf.push_str(raw_fjs)
-                match write_file_record(output_dir, frel, .ForeignJs, fbuf.view_of(), module_name, mut diags) {
-                    .Some(rec) => artifacts.push(move rec),
-                    .None => (),
-                }
-            }
-            .None => {
-                let fdest = sched_join_path(output_dir, frel)
-                let fexists = match (try std.sys.Fs.exists(fdest)) {
-                    .Ok(b) => b,
-                    .Err(_) => false,
-                }
-                if fexists {
-                    match (try std.sys.Fs.remove(fdest)) {
-                        .Ok(()) => (),
-                        .Err(_) => (),
-                    }
-                }
-            }
+    let has_foreign = bundle.foreign_js is .Some(_)
+    match bundle.foreign_js {
+        .Some(raw_fjs) => {
+            let fbuf = std.bytes.Bytes.with_capacity(raw_fjs.len())
+            fbuf.push_str(raw_fjs)
+            stage_artifact(mut files, mut artifacts, module_name, .ForeignJs, move fbuf)
         }
+        .None => (),
     }
     let (errs, warns) = resolve_bag_diags(diags, bundle.src_text, bundle.line_index, bundle.src_rel)
     if !errs.is_empty() {
         return .StageFailed { errors: move errs, warnings: move warns }
-    };
+    }
+    queue_artifacts(writes, ArtifactBatch { mod_idx, output_dir: move output_dir, module_name: move module_name, files: move files, expect_new, drop_foreign: !has_foreign });
     .StageBOk { artifacts: move artifacts, final_fps: move final_fps_opt, opt_facts: move opt_facts_opt, warnings: move warns }
 }
 
-priv fn compile_worker_loop(work: std.sync.Channel<CompileJob>, results: std.sync.Channel<CompileJobResult>, cancelled: std.sync.Atomic<bool>) needs { std.sys.Fs } {
+priv fn compile_worker_loop(work: std.sync.Channel<CompileJob>, results: std.sync.Channel<CompileJobResult>, writes: std.sync.Channel<ArtifactBatch>, cancelled: std.sync.Atomic<bool>) {
     loop {
         let job_res = try work.recv()
         match job_res {
@@ -661,7 +601,7 @@ priv fn compile_worker_loop(work: std.sync.Channel<CompileJob>, results: std.syn
                     match move job {
                         .JobStageA { job: aj, reserved_bytes } => {
                             let mid = aj.mod_idx
-                            let out = execute_stage_a_job(move aj)
+                            let out = execute_stage_a_job(move aj, writes)
                             let res = CompileJobResult { mod_idx: mid, is_stage_b: false, reserved_bytes, outcome: move out }
                             match results.send(move res) {
                                 .Ok(_) => (),
@@ -670,7 +610,7 @@ priv fn compile_worker_loop(work: std.sync.Channel<CompileJob>, results: std.syn
                         }
                         .JobStageB { job: bj, reserved_bytes } => {
                             let mid = bj.mod_idx
-                            let out = execute_stage_b_job(move bj)
+                            let out = execute_stage_b_job(move bj, writes)
                             let res = CompileJobResult { mod_idx: mid, is_stage_b: true, reserved_bytes, outcome: move out }
                             match results.send(move res) {
                                 .Ok(_) => (),
@@ -694,19 +634,53 @@ priv fn sched_swap_remove_u64(mut v: Vec<u64>, idx: u64) -> u64 {
     val
 }
 
-priv fn sched_min_rank_idx(ready: Vec<u64>, nodes: Vec<CompileModuleNode>) -> u64 {
+/// Position of the ready module with the most work left behind it. Ties go to the earliest
+/// module in topological order. Order only affects speed: outputs never depend on it.
+priv fn sched_max_priority_idx(ready: Vec<u64>, priority: Vec<u64>, nodes: Vec<CompileModuleNode>) -> u64 {
     let best_idx: u64 = 0
-    let best_rank: u32 = nodes[ready[0]].topo_rank
     let i: u64 = 1
     while i < ready.len() {
-        let r = nodes[ready[i]].topo_rank
-        if r < best_rank {
+        let a = ready[i]
+        let b = ready[best_idx]
+        if priority[a] > priority[b] || priority[a] == priority[b] && nodes[a].topo_rank < nodes[b].topo_rank {
             best_idx = i
-            best_rank = r
         }
         i += 1
     }
     best_idx
+}
+
+/// Longest remaining path from each module's Stage A and Stage B to the end of the build,
+/// with source size as the cost estimate. A late start of a long chain is the main reason
+/// cores sit idle at the end, so ready jobs are taken in this order.
+priv fn critical_path_priorities(nodes: Vec<CompileModuleNode>, dependents: Vec<Vec<u64>>, needs_stage_b: bool, release: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = nodes.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let pri_a: Vec<u64> = Vec.with_capacity(n)
+    let pri_b: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        order.push(i)
+        pri_a.push(0)
+        pri_b.push(0)
+        i += 1
+    }
+    order.sort_by({ (a, b: u64) -> std.Ordering => nodes[b].topo_rank.cmp(nodes[a].topo_rank) })
+    for m in order {
+        let cost = nodes[m].src_text.len() + 1024
+        let after_a: u64 = 0
+        let after_b: u64 = 0
+        for kid in dependents[m] {
+            if pri_a[kid] > after_a { after_a = pri_a[kid] }
+            if release && pri_b[kid] > after_b { after_b = pri_b[kid] }
+        }
+        if needs_stage_b {
+            pri_b[m] = after_b + cost / 2
+            if pri_b[m] > after_a { after_a = pri_b[m] }
+        }
+        pri_a[m] = after_a + cost
+    };
+    (pri_a, pri_b)
 }
 
 priv fn eval_node_invalidation(node: CompileModuleNode, cfg: CompileSchedConfig, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, finalized: bool) -> bpurs_cache.RebuildLevel {
@@ -911,6 +885,7 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
         ui += 1
     }
     let sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>> = Vec.new_linear<std.sync.Shared<bpurs_typecheck.ModuleInterface>>()
+    let (pri_a, pri_b) = critical_path_priorities(nodes, dependents, needs_stage_b, cfg.profile == .Release)
     let ready_a: Vec<u64> = Vec.with_capacity(n)
     let ready_b: Vec<u64> = Vec.with_capacity(n)
     let eval_queue: Vec<u64> = Vec.with_capacity(n)
@@ -961,6 +936,8 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
     let cap = if workers * 2 < 4 { 4 } else { workers * 2 }
     let work: std.sync.Channel<CompileJob> = std.sync.Channel.new(cap)
     let results: std.sync.Channel<CompileJobResult> = std.sync.Channel.new(cap)
+    let writes: std.sync.Channel<ArtifactBatch> = std.sync.Channel.new(WRITE_QUEUE_CAP)
+    let write_failures: Vec<ArtifactWriteFailure> = Vec.new()
     let cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let in_flight: u64 = 0
     let reserved_bytes: u64 = 0
@@ -968,17 +945,25 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
     let aborting = false
     scope {
         let worker_handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let writer_handles: Vec<std.tasks.Task<Vec<ArtifactWriteFailure>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Vec<ArtifactWriteFailure>, std.tasks.NoError>>()
+        let wri: u64 = 0
+        while wri < artifact_writer_count(workers) {
+            Vec.push_linear(mut writer_handles, fork { artifact_writer_loop(writes) })
+            wri += 1
+        }
         let wi: u64 = 0
         while wi < workers {
-            let h = fork { compile_worker_loop(work, results, cancelled) }
+            let h = fork { compile_worker_loop(work, results, writes, cancelled) }
             Vec.push_linear(mut worker_handles, move h)
             wi += 1
         }
         while (remaining_mods > 0 || in_flight > 0) && !aborting {
             while in_flight < cap && !aborting {
                 let dispatched = false
-                if !ready_b.is_empty() {
-                    let best_bi = sched_min_rank_idx(ready_b, nodes)
+                let best_ai = if ready_a.is_empty() { 0 } else { sched_max_priority_idx(ready_a, pri_a, nodes) }
+                let best_bi = if ready_b.is_empty() { 0 } else { sched_max_priority_idx(ready_b, pri_b, nodes) }
+                let a_first = !ready_a.is_empty() && !ready_b.is_empty() && pri_a[ready_a[best_ai]] > pri_b[ready_b[best_bi]] && reserved_bytes + nodes[ready_a[best_ai]].src_text.len() * 4 + 8192 <= cfg.max_active_bytes
+                if !ready_b.is_empty() && !a_first {
                     let m = ready_b[best_bi]
                     let b_res_cur = b_reserved[m]
                     let b_bytes = b_res_cur + 4096
@@ -996,7 +981,7 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
                                 } else {
                                     Vec.new()
                                 }
-                                let bjob = CompileStageBJob { mod_idx: m, module_name: nodes[m].module_name.clone(), output_dir: cfg.output_dir.clone(), codegen: cfg.codegen, profile: cfg.profile, abi_mode: cfg.abi_mode, fast_and_loose: cfg.fast_and_loose, tier2: cfg.tier2, verify_ir: cfg.verify_ir, no_prefix: cfg.no_prefix, comments: cfg.comments, dep_opt_facts: move dep_opt_facts, bundle: move bundle }
+                                let bjob = CompileStageBJob { mod_idx: m, module_name: nodes[m].module_name.clone(), output_dir: cfg.output_dir.clone(), codegen: cfg.codegen, profile: cfg.profile, abi_mode: cfg.abi_mode, fast_and_loose: cfg.fast_and_loose, tier2: cfg.tier2, verify_ir: cfg.verify_ir, no_prefix: cfg.no_prefix, comments: cfg.comments, expect_new: nodes[m].prev_entry is .None, dep_opt_facts: move dep_opt_facts, bundle: move bundle }
                                 match (work.try_send(.JobStageB { job: move bjob, reserved_bytes: b_bytes })) {
                                     .Ok(_) => {
                                         let _ = sched_swap_remove_u64(mut ready_b, best_bi)
@@ -1028,7 +1013,6 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
                     }
                 }
                 if !dispatched && !ready_a.is_empty() {
-                    let best_ai = sched_min_rank_idx(ready_a, nodes)
                     let m = ready_a[best_ai]
                     if blocked[m] {
                         let _ = sched_swap_remove_u64(mut ready_a, best_ai)
@@ -1120,7 +1104,7 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
                                 Vec.push_linear(mut dep_ifaces_vec, std.sync.Shared.share(sem_view[sl]))
                             }
                         }
-                        let ajob = CompileStageAJob { mod_idx: m, module_name: nodes[m].module_name.clone(), rel_path: nodes[m].rel_path.clone(), abs_path: nodes[m].abs_path.clone(), src_text: nodes[m].src_text.clone(), line_index: nodes[m].line_index.clone(), foreign_js: nodes[m].foreign_js.clone(), source_fp: nodes[m].source_fp, foreign_fp: nodes[m].foreign_fp, artifacts_fp: cfg.artifacts_fp, output_dir: cfg.output_dir.clone(), codegen: cfg.codegen, profile: cfg.profile, abi_mode: cfg.abi_mode, need_sidecar: cfg.need_sidecar, needs_stage_b, dep_exports: move dep_exports_vec, dep_ifaces: move dep_ifaces_vec, direct_dep_sem_fps: move direct_sem_fps }
+                        let ajob = CompileStageAJob { mod_idx: m, module_name: nodes[m].module_name.clone(), rel_path: nodes[m].rel_path.clone(), abs_path: nodes[m].abs_path.clone(), src_text: nodes[m].src_text.clone(), line_index: nodes[m].line_index.clone(), foreign_js: nodes[m].foreign_js.clone(), source_fp: nodes[m].source_fp, foreign_fp: nodes[m].foreign_fp, artifacts_fp: cfg.artifacts_fp, output_dir: cfg.output_dir.clone(), codegen: cfg.codegen, profile: cfg.profile, abi_mode: cfg.abi_mode, need_sidecar: cfg.need_sidecar, needs_stage_b, expect_new: nodes[m].prev_entry is .None, dep_exports: move dep_exports_vec, dep_ifaces: move dep_ifaces_vec, direct_dep_sem_fps: move direct_sem_fps }
                         reserved_bytes += a_bytes
                         match (work.try_send(.JobStageA { job: move ajob, reserved_bytes: a_bytes })) {
                             .Ok(_) => {
@@ -1363,10 +1347,23 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
         Vec.drain_with(move worker_handles, { move h =>
             std.tasks.Task.join_ok(move h)
         })
+        std.sync.Channel.close(writes)
+        Vec.drain_with(move writer_handles, { move h =>
+            write_failures.append_move(std.tasks.Task.join_ok(move h))
+        })
+    }
+    for wf in write_failures {
+        let m = wf.mod_idx
+        if !blocked[m] { blocked[m] = true }
+        mod_errors[m].push(CompileResolvedDiag { severity: .Error, code: .Custom("FileIOError"), message: "  Failed to write '${wf.dest}': ${wf.reason}\n", filename: .Some(wf.dest.clone()), module_name: .Some(nodes[m].module_name.clone()), primary: .None, all_spans: Vec.new() })
+    }
+    if !write_failures.is_empty() {
+        succeeded_entries.retain({ e => !write_failures.any({ wf => nodes[wf.mod_idx].module_name == e.module_name }) })
     }
     bpurs_typecheck.release_module_ifaces(move sem_ifaces)
     std.sync.Channel.close_drain(move work, { move job => dispose_compile_job(move job) })
     std.sync.Channel.close_drain(move results, { move res => dispose_compile_result(move res) })
+    std.sync.Channel.release(move writes)
     let rank_order: Vec<u64> = Vec.with_capacity(n)
     let k: u64 = 0
     while k < n {

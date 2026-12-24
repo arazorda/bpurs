@@ -1,0 +1,89 @@
+--- Artifact writer tasks for the compile DAG.
+---
+--- APFS and ext4 serialize directory updates, so file creation gets slower, not faster, once
+--- more than a few threads do it at the same time. Compile workers therefore hand finished
+--- artifacts to a small fixed set of writers and go straight back to CPU work. The queue is
+--- bounded: when the disk falls behind, workers wait instead of piling up output.
+module bpurs_driver
+
+import std.bytes (Bytes)
+import std.path (host_flavor, join_in)
+import std.sync (Channel, ChannelClosed)
+import std.sys (Fs)
+
+--- Batches that may wait for a writer before compile workers block.
+const WRITE_QUEUE_CAP : u64 = 64
+
+--- Measured optimum on APFS: throughput peaks at 2-4 concurrent creators.
+const MAX_ARTIFACT_WRITERS : u64 = 3
+
+record ArtifactFile
+  rel_path : str -- `<Module>/<file>`
+  data     : Bytes
+
+--- Everything one stage of one module leaves on disk.
+record ArtifactBatch
+  mod_idx     : u64
+  output_dir  : str
+  module_name : str
+  files       : Vec ArtifactFile
+  -- The manifest knows no earlier output of this module, so its files most likely don't exist.
+  expect_new  : bool
+  -- The module has no FFI file (any more): remove a `foreign.js` left by an earlier build.
+  drop_foreign : bool
+
+record ArtifactWriteFailure
+  mod_idx : u64
+  dest    : str
+  reason  : str
+
+def artifact_writer_count(workers : u64) -> u64 =
+  if workers < MAX_ARTIFACT_WRITERS then workers else MAX_ARTIFACT_WRITERS
+
+def artifact_path(output_dir, rel : view str) -> str =
+  if output_dir.is_empty() then rel.to_owned()
+  else join_in(host_flavor(), output_dir.to_owned(), rel.to_owned())
+
+--- Create `dest` directly. Answers false when the file already exists or can't be created, so
+--- that the caller falls back to an atomic replace. An existing file is never opened here,
+--- so a reader can't see one of its artifacts half written.
+def write_new_file(dest : str, data : [u8]) -> bool
+  needs Fs =
+  case try Fs.open(dest, .CreateNew) of
+    .Err(_) -> false
+    .Ok(fd) ->
+      let wrote = (try Fs.write_all(fd, data)) is .Ok(_)
+      let closed = (try Fs.close(move fd)) is .Ok(_)
+      if wrote and closed then return true
+      let _ = try Fs.remove(dest)
+      false
+
+def write_artifact_batch(batch : ArtifactBatch, mut failures : Vec ArtifactWriteFailure)
+  needs Fs =
+  let dir_ready = false
+  if batch.expect_new and not batch.files.is_empty() then
+    dir_ready = (try Fs.create_dir(artifact_path(batch.output_dir, batch.module_name))) is .Ok(_)
+  for f in batch.files
+    let dest = artifact_path(batch.output_dir, f.rel_path)
+    if batch.expect_new and write_new_file(dest, f.data.view_of()) then continue
+    if not dir_ready then
+      -- A failure here surfaces through the write below.
+      let _ = try Fs.make_dir_all(artifact_path(batch.output_dir, batch.module_name))
+      dir_ready = true
+    case try Fs.write_atomic(dest, f.data.view_of()) of
+      .Ok(())   -> ()
+      .Err(err) ->
+        failures.push(ArtifactWriteFailure { mod_idx = batch.mod_idx, dest = move dest, reason = err.kind.message() })
+        return ()
+  if batch.drop_foreign then
+    let _ = try Fs.remove(artifact_path(batch.output_dir, "${batch.module_name}/foreign.js"))
+
+--- Drain `writes` until the coordinator closes it. Every failure is reported at the join.
+def artifact_writer_loop(writes : Channel ArtifactBatch) -> Vec ArtifactWriteFailure
+  needs Fs =
+  let failures : Vec ArtifactWriteFailure = Vec.new()
+  loop
+    case try writes.recv() of
+      .Err(ChannelClosed { .. }) -> break
+      .Ok(batch)                 -> write_artifact_batch(batch, mut failures)
+  failures
