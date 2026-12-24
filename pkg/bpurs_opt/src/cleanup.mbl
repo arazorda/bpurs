@@ -19,12 +19,12 @@ import bpurs_base (InternalError)
 
 import bpurs_core (
   CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
-  CoreBind, CoreBindGroup, CoreFieldEntry, CoreAlt, CoreBranch, CoreVarFlags,
+  CoreBind, CoreBindGroup, CoreFieldEntry, CoreAlt, CoreBranch, CoreVarFlags, DepOptFacts,
   INVALID_CORE_EXPR, INVALID_CORE_TEXT,
-  CE_PRIM_OP, CE_APP, CE_UNCURRIED_APP, CE_LAM, CE_UNCURRIED_LAM,
-  CE_CTOR_APP, CE_RECORD_PROJ, CE_DICT_PROJ, CE_LAZY_THUNK,
+  CE_LIT_UNIT, CE_VAR, CE_PRIM_OP, CE_APP, CE_UNCURRIED_APP, CE_LAM, CE_UNCURRIED_LAM,
+  CE_CTOR_APP, CE_RECORD_PROJ, CE_DICT_LIT, CE_DICT_PROJ, CE_LAZY_THUNK,
   CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY, CEFLAG_NO_INT32_OR_ZERO,
-  can_dce, can_cse, can_hoist, reprs_agree
+  can_dce, can_cse, can_hoist, reprs_agree, query_dep_opt_fact
 )
 
 -- ============================================================================
@@ -496,15 +496,64 @@ def check_expr_closed(
 -- 4. Expression Cleanup: CSE + Lambda Hoisting + Local DCE
 -- ============================================================================
 
+--- The bindings lifted out of the group being cleaned, and what decides that.
+record Hoisted
+  binds      : Vec CoreBind
+  dicts      : Vec CoreBind -- dictionaries lifted out of this group and earlier ones
+  dict_heads : Vec bool -- by `CoreVarId`: calling it builds an instance dictionary
+  group      : Vec CoreVarId -- the variables of the group when it is recursive
+
+def is_dict_part(arena : CoreArena, eid : CoreExprId, hoisted : Hoisted, depth : u32) -> bool =
+  if depth > 32u32 then return false
+  let node = arena.exprs[eid.raw.to_u64()]
+  case node.tag of
+    6u8 ->
+      let v = arena.vars[node.a.to_u64()]
+      (v.kind == .VarTopLevel or v.kind == .VarImported) and not v.is_lazy and not hoisted.group.contains(CoreVarId(node.a))
+    8u8  -> builds_closed_dict(arena, eid, hoisted, depth + 1u32)
+    10u8 -> is_closed_hoistable_lambda(arena, eid) and not hoisted.group.any(\v -> expr_references_var(arena, eid, v))
+    19u8 ->
+      for f in arena.field_lists[node.a.to_u64()..node.a.to_u64() + node.b.to_u64()]
+        if not is_dict_part(arena, f.value, hoisted, depth + 1u32) then return false
+      true
+    20u8 | 24u8 -> is_dict_part(arena, CoreExprId(node.a), hoisted, depth + 1u32)
+    _           -> node.tag <= CE_LIT_UNIT
+
+--- Whether `eid` applies instance functions to nothing but top-level values, perhaps selecting
+--- a member of the result. Such an expression is worth evaluating once, not on every call.
+def builds_closed_dict(arena : CoreArena, eid : CoreExprId, hoisted : Hoisted, depth : u32) -> bool =
+  if depth > 32u32 then return false
+  let node = arena.exprs[eid.raw.to_u64()]
+  if node.tag == CE_RECORD_PROJ or node.tag == CE_DICT_PROJ then return builds_closed_dict(arena, CoreExprId(node.a), hoisted, depth + 1u32)
+  let cur = eid
+  while arena.exprs[cur.raw.to_u64()].tag == CE_APP
+    if not is_dict_part(arena, CoreExprId(arena.exprs[cur.raw.to_u64()].b), hoisted, depth + 1u32) then return false
+    cur = CoreExprId(arena.exprs[cur.raw.to_u64()].a)
+  let head = arena.exprs[cur.raw.to_u64()]
+  cur != eid and head.tag == CE_VAR and (hoisted.dict_heads.get(head.a.to_u64()) ?? false) and is_dict_part(arena, cur, hoisted, depth + 1u32)
+
 def is_cse_eligible_tag(tag : u8) -> bool =
   tag == CE_PRIM_OP or tag == CE_APP or tag == CE_UNCURRIED_APP
     or tag == CE_CTOR_APP or tag == CE_RECORD_PROJ or tag == CE_DICT_PROJ
+
+--- Bind `eid` to a new top-level variable ahead of the current group.
+def hoist_expr(mut arena : CoreArena, eid : CoreExprId, arity : u16, mut hoisted : Hoisted, mut stats : CleanupStats) -> CoreExprId
+  fails InternalError =
+  let node = arena.exprs[eid.raw.to_u64()]
+  let name = arena.intern_text("hoist_${stats.lambdas_hoisted}")?
+  let vid = arena.alloc_var(name, .VarTopLevel, INVALID_CORE_TEXT, node.repr, node.region, node.effect, arity, CoreVarFlags.default(), node.span)?
+  hoisted.binds.push(CoreBind {
+    var_id = vid, expr = eid, effect = node.effect, repr = node.repr, region = node.region,
+    directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = node.span
+  })
+  stats.lambdas_hoisted += 1u32
+  arena.expr_var(vid, node.span)?
 
 def cleanup_expr(
   mut arena : CoreArena,
   eid : CoreExprId,
   mut cse_env : Vec VarExprMap,
-  mut hoisted : Vec CoreBind,
+  mut hoisted : Hoisted,
   inside_fn : bool,
   cfg : OptConfig,
   mut fuel : OptFuel,
@@ -515,6 +564,12 @@ def cleanup_expr(
   if depth > MAX_OPT_RECURSION or fuel.exhausted then return eid
   let node = arena.exprs[eid.raw.to_u64()]
   let sp = node.span
+  if inside_fn and (node.tag == CE_APP or node.tag == CE_RECORD_PROJ or node.tag == CE_DICT_PROJ) and builds_closed_dict(arena, eid, hoisted, 0u32) and fuel.consume() then
+    for b in hoisted.dicts
+      if exprs_structurally_equal(arena, b.expr, eid) then return arena.expr_var(b.var_id, sp)?
+    let shared = hoist_expr(mut arena, eid, 0u16, mut hoisted, mut stats)?
+    hoisted.dicts.push(hoisted.binds[hoisted.binds.len() - 1])
+    return shared
 
   case node.tag of
     7u8 ->
@@ -561,14 +616,7 @@ def cleanup_expr(
       let cur_node = arena.exprs[cur_lam.raw.to_u64()]
       -- Hoist closed inner lambdas ONLY when `can_hoist` passes and not at outer top-level spine!
       if inside_fn and depth > 1u32 and can_hoist(cur_node.effect, cfg.fast_and_loose) and is_closed_hoistable_lambda(arena, cur_lam) and fuel.consume() then
-        let hname = arena.intern_text("hoist_${stats.lambdas_hoisted}")?
-        let hvid = arena.alloc_var(hname, .VarTopLevel, INVALID_CORE_TEXT, cur_node.repr, cur_node.region, cur_node.effect, 1u16, CoreVarFlags.default(), sp)?
-        hoisted.push(CoreBind {
-          var_id = hvid, expr = cur_lam, effect = cur_node.effect, repr = cur_node.repr, region = cur_node.region,
-          directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = sp
-        })
-        stats.lambdas_hoisted += 1u32
-        return arena.expr_var(hvid, sp)?
+        return hoist_expr(mut arena, cur_lam, 1u16, mut hoisted, mut stats)?
       cur_lam
     11u8 -> -- CE_UNCURRIED_LAM
       let ob = CoreExprId(node.c)
@@ -999,21 +1047,53 @@ def revalidate_recursive_init(
 -- 7. Pass Entry Point
 -- ============================================================================
 
+--- The variables that build an instance dictionary when applied.
+def find_dict_heads(arena : CoreArena, mut m : CoreModule, dep_facts : DepOptFacts) -> Vec bool =
+  let heads : Vec bool = Vec.filled(arena.vars.len(), false)
+  let seen : Vec bool = Vec.filled(arena.vars.len(), false)
+  for app in arena.exprs
+    if app.tag != CE_APP then continue
+    let head = arena.exprs[app.a.to_u64()]
+    if head.tag != CE_VAR or seen[head.a.to_u64()] then continue
+    seen[head.a.to_u64()] = true
+    let v = arena.vars[head.a.to_u64()]
+    if v.kind != .VarImported or v.module_name == INVALID_CORE_TEXT or v.module_name == m.name then continue
+    let dmod = arena.resolve_text(v.module_name).to_owned()
+    let dsym = arena.resolve_text(v.name).to_owned()
+    let at = query_dep_opt_fact(dep_facts, dmod, dsym, mut m.opt_dep_reads) ?? continue
+    heads[head.a.to_u64()] = dep_facts.facts[at].is_dict
+  for grp in m.bind_groups
+    for b in arena.binds[grp.binds.start.to_u64()..grp.binds.start.to_u64() + grp.binds.len.to_u64()]
+      let cur = b.expr
+      while arena.exprs[cur.raw.to_u64()].tag is 10u8 | 12u8 -- CE_LAM, CE_LET
+        cur = CoreExprId(arena.exprs[cur.raw.to_u64()].b)
+      while arena.exprs[cur.raw.to_u64()].tag == CE_APP
+        cur = CoreExprId(arena.exprs[cur.raw.to_u64()].a)
+      let node = arena.exprs[cur.raw.to_u64()]
+      heads[b.var_id.raw.to_u64()] = node.tag == CE_DICT_LIT or (node.tag == CE_VAR and heads[node.a.to_u64()])
+  heads
+
 pub def run_cleanup_pass(
   mut arena : CoreArena,
   mut m : CoreModule,
   config : OptConfig,
-  mut fuel : OptFuel
+  mut fuel : OptFuel,
+  dep_facts : DepOptFacts = DepOptFacts.empty()
 ) -> CleanupStats
   fails InternalError =
   let stats = CleanupStats {}
 
   -- 1. Expression-level CSE + Lambda Hoisting + Local DCE
   let new_groups : Vec CoreBindGroup = Vec.with_capacity(m.bind_groups.len() + 4)
+  let hoisted = Hoisted { binds = Vec.new(), dicts = Vec.new(), dict_heads = find_dict_heads(arena, mut m, dep_facts), group = Vec.new() }
   let gi : u64 = 0
   while gi < m.bind_groups.len()
     let grp = m.bind_groups[gi]
-    let hoisted : Vec CoreBind = Vec.new()
+    hoisted.binds.clear()
+    hoisted.group.clear()
+    if grp.is_rec then
+      for b in arena.binds[grp.binds.start.to_u64()..grp.binds.start.to_u64() + grp.binds.len.to_u64()]
+        hoisted.group.push(b.var_id)
     if not fuel.exhausted then
       let bs = grp.binds.start.to_u64()
       let blen = grp.binds.len.to_u64()
@@ -1029,8 +1109,8 @@ pub def run_cleanup_pass(
         arena.vars[b.var_id.raw.to_u64()].effect = rn.effect
         arena.vars[b.var_id.raw.to_u64()].repr = rn.repr
         bi += 1
-    if not hoisted.is_empty() then
-      let hr = arena.push_binds(hoisted.view_of())?
+    if not hoisted.binds.is_empty() then
+      let hr = arena.push_binds(hoisted.binds.view_of())?
       new_groups.push(CoreBindGroup { is_rec = false, binds = hr })
     new_groups.push(grp)
     gi += 1
