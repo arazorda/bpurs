@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Profile-Guided Optimization (PGO) release builder for `bpurs` using Blood 0.0.20's
+# Profile-Guided Optimization (PGO) release builder for `bpurs` using Blood's
 # `--pgo generate=<DIR>` / `--pgo use=<PATH>` workflow.
 #
 # Trains an instrumented `bpurs` binary on the pinned 360-module PureScript 0.15.17
@@ -265,7 +265,7 @@ echo "==> [pgo] 2/5 Building PGO-instrumented bpurs (--opt ${OPT} --lto ${BLOOD_
 "$BLOOD" build --release --opt "$OPT" --lto "$BLOOD_LTO" --pgo "generate=${PROF_DIR}" bpurs_cli.main -o "$INST_BIN"
 
 echo "==> [pgo] 3/5 Training instrumented bpurs on 360-module corpus (output in ${TRAIN_OUT})..."
-# Note: Blood 0.0.20's `std.sys.Process.exit` bypasses libc `atexit` PGO profile
+# Note: Blood's `std.sys.Process.exit` bypasses libc `atexit` PGO profile
 # flushing, so we enable LLVM continuous profile sync (`%c`) via LLVM_PROFILE_FILE.
 CORPUS_GLOBS=( "${CORPUS_DIR}/.spago/p/*/src/**/*.purs" "${CORPUS_DIR}/src/**/*.purs" )
 

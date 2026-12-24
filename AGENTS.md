@@ -1,12 +1,12 @@
 # `bpurs` — Agent & Contributor Guidelines
 
-`bpurs` is a clean-room, ultra-fast, low-memory, small-binary PureScript `0.15.17` compiler written in **blood-ml**, targeting stock **Blood `0.0.20+`**.
+`bpurs` is a clean-room, ultra-fast, low-memory, small-binary PureScript `0.15.17` compiler written in **blood-ml**, targeting stock **Blood `0.0.22+`**.
 
 ## Authoritative References
 - **Architecture & Roadmap**: Read [`PLAN.md`](PLAN.md) before making architectural decisions or advancing phases.
 - **Language & Tooling Ground Truth**:
   - Read `/Users/givigelashvili/Development/mlblood/LIMITS.md` and `/Users/givigelashvili/Development/mlblood/FUTURE.md` before writing `.mbl` code.
-  - Use `blood guide` (`std`, `ownership`, `concurrency`, `perf`, `traps`, `packages`) as ground truth for stock Blood `0.0.20`.
+  - Use `blood guide` (`std`, `ownership`, `concurrency`, `perf`, `traps`, `packages`) as ground truth for stock Blood `0.0.22`.
 - **Source & Generated Files**: Write code in `src/*.mbl`, translate with `/Users/givigelashvili/Development/mlblood/blood-ml`, commit both `*.mbl` and `generated/*.blood`, and **never hand-edit `generated/*.blood`**.
 
 ---
@@ -15,7 +15,7 @@
 
 Do **not** silently work around compiler/tooling bugs or ergonomic friction without surfacing them.
 
-### 1. Bugs in Blood (`blood 0.0.20+` compiler or `std`)
+### 1. Bugs in Blood (`blood 0.0.22+` compiler or `std`)
 Whenever you encounter a suspected bug, compiler crash, unexpected refusal, sanitizer/codegen defect, or stdlib bug in stock Blood:
 1. **Report it immediately** (on the swarm board to `@coordinator`, or directly to the user) before moving on or applying a workaround.
 2. Include:

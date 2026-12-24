@@ -1,6 +1,6 @@
 # `bpurs`
 
-A clean-room, ultra-fast, low-memory, single-binary **PureScript `0.15.17`** compiler written in **blood-ml** targeting stock **Blood `0.0.20+`**.
+A clean-room, ultra-fast, low-memory, single-binary **PureScript `0.15.17`** compiler written in **blood-ml** targeting stock **Blood `0.0.22+`**.
 
 - **PureScript compatibility** — All 825 official tests passed in dev. All 367 passing programs also compiled and ran in release and tier 2. The four Spago workspaces passed all 16 build configurations, and Node loaded all 1,030 Spago modules in each of the three compiler modes.
 - **Spago `1.0.6` drop-in**: implements PureScript `0.15.17` CLI & JSON diagnostic stream semantics (`--version`, `compile`, `graph`, `--codegen corefn,docs,js,sourcemaps`, `--json-errors`, `--strict`, `+RTS ... -RTS` compatibility, `pursArgs` forwarding).
@@ -116,7 +116,7 @@ The stock `purs 0.15.17` executable is 141.83 MiB (148,715,584 B). On macOS arm6
 
 ### Prerequisites
 
-- Stock **Blood `0.0.20+`** (`blood` on `PATH` or `BLOOD=/path/to/blood`)
+- Stock **Blood `0.0.22+`** (`blood` on `PATH` or `BLOOD=/path/to/blood`)
 - **`blood-ml`** (`blood-ml` on `PATH` or `BLOOD_ML=/path/to/blood-ml`)
 - Optional (for PGO & oracle/benchmark suites): `llvm-profdata` (or Xcode Command Line Tools `xcrun`), `node`, `bun`, `purs 0.15.17`, `spago 1.0.6`.
 
