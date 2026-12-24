@@ -6,12 +6,13 @@
 #   2. `./scripts/check.sh` (blood-ml translation + stock Blood typecheck)
 #   3. `BLOOD_NO_VERDICT_CACHE=1 blood test` (+ optional `--sanitizers`: ASan, UBSan, TSan)
 #   4. Temporary `--release` binary build in `/tmp` via `./scripts/build_release.sh`
-#   5. All 5 Node.js integration/oracle test suites:
+#   5. All 6 Node.js integration/oracle test suites:
 #      - `tests/oracles/run_oracle.mjs`
 #      - `tests/oracles/check_frontend.mjs`
 #      - `tests/oracles/check_phase3.mjs`
 #      - `tests/incremental/run_incremental.mjs`
 #      - `tests/phase7/run_phase7.mjs`
+#      - `tests/compat/check_hardening.mjs` (Node + Bun, 20 differential programs)
 #
 # Usage:
 #   ./scripts/test_all.sh [OPTIONS]
@@ -35,7 +36,7 @@ RUN_SANITIZERS=0
 SKIP_TRANSLATE=0
 
 usage() {
-  sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -90,13 +91,13 @@ if [[ "$RUN_SETUP" -eq 1 ]]; then
 fi
 
 if [[ "$SKIP_TRANSLATE" -eq 0 ]]; then
-  echo "==> [test_all] Step 1/8: ./scripts/check.sh"
+  echo "==> [test_all] Step 1/9: ./scripts/check.sh"
   "${ROOT_DIR}/scripts/check.sh"
 else
-  echo "==> [test_all] Step 1/8: Skipping ./scripts/check.sh (--skip-translate)"
+  echo "==> [test_all] Step 1/9: Skipping ./scripts/check.sh (--skip-translate)"
 fi
 
-echo "==> [test_all] Step 2/8: BLOOD_NO_VERDICT_CACHE=1 blood test"
+echo "==> [test_all] Step 2/9: BLOOD_NO_VERDICT_CACHE=1 blood test"
 BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" test
 
 if [[ "$RUN_SANITIZERS" -eq 1 ]]; then
@@ -110,7 +111,7 @@ if [[ "$RUN_SANITIZERS" -eq 1 ]]; then
   BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" test --tsan
 fi
 
-echo "==> [test_all] Step 3/8: Building temporary --release binary (${BPURS_BIN})..."
+echo "==> [test_all] Step 3/9: Building temporary --release binary (${BPURS_BIN})..."
 "${ROOT_DIR}/scripts/build_release.sh" --skip-translate --opt 3 -o "$BPURS_BIN"
 
 HAS_VENDOR_BES=0
@@ -118,7 +119,7 @@ HAS_VENDOR_CORPUS=0
 [[ -f "${ROOT_DIR}/tests/oracles/.vendor/purs-backend-es/package/index.js" ]] && HAS_VENDOR_BES=1
 [[ -d "${ROOT_DIR}/tests/oracles/.vendor/corpus/.spago/p" ]] && HAS_VENDOR_CORPUS=1
 
-echo "==> [test_all] Step 4/8: tests/oracles/run_oracle.mjs"
+echo "==> [test_all] Step 4/9: tests/oracles/run_oracle.mjs"
 if [[ "$HAS_VENDOR_BES" -eq 1 && "$HAS_VENDOR_CORPUS" -eq 1 ]]; then
   "$NODE_BIN" "${ROOT_DIR}/tests/oracles/run_oracle.mjs" --candidate "$BPURS_BIN" --with-corpus-graph
 elif [[ "$HAS_VENDOR_BES" -eq 1 ]]; then
@@ -130,25 +131,28 @@ else
   "$NODE_BIN" "${ROOT_DIR}/tests/oracles/run_oracle.mjs" --candidate "$BPURS_BIN" --suite runtime
 fi
 
-echo "==> [test_all] Step 5/8: tests/oracles/check_frontend.mjs"
+echo "==> [test_all] Step 5/9: tests/oracles/check_frontend.mjs"
 if [[ "$HAS_VENDOR_CORPUS" -eq 1 ]]; then
   "$NODE_BIN" "${ROOT_DIR}/tests/oracles/check_frontend.mjs" --compiler "$BPURS_BIN" --corpus
 else
   "$NODE_BIN" "${ROOT_DIR}/tests/oracles/check_frontend.mjs" --compiler "$BPURS_BIN"
 fi
 
-echo "==> [test_all] Step 6/8: tests/oracles/check_phase3.mjs"
+echo "==> [test_all] Step 6/9: tests/oracles/check_phase3.mjs"
 "$NODE_BIN" "${ROOT_DIR}/tests/oracles/check_phase3.mjs" --compiler "$BPURS_BIN"
 
-echo "==> [test_all] Step 7/8: tests/incremental/run_incremental.mjs"
+echo "==> [test_all] Step 7/9: tests/incremental/run_incremental.mjs"
 "$NODE_BIN" "${ROOT_DIR}/tests/incremental/run_incremental.mjs" --compiler "$BPURS_BIN"
 
-echo "==> [test_all] Step 8/8: tests/phase7/run_phase7.mjs"
+echo "==> [test_all] Step 8/9: tests/phase7/run_phase7.mjs"
 if [[ "$HAS_VENDOR_CORPUS" -eq 1 ]]; then
   "$NODE_BIN" "${ROOT_DIR}/tests/phase7/run_phase7.mjs" --compiler "$BPURS_BIN"
 else
   "$NODE_BIN" "${ROOT_DIR}/tests/phase7/run_phase7.mjs" --compiler "$BPURS_BIN" --skip-corpus
 fi
+
+echo "==> [test_all] Step 9/9: tests/compat/check_hardening.mjs"
+"$NODE_BIN" "${ROOT_DIR}/tests/compat/check_hardening.mjs" --compiler "$BPURS_BIN"
 
 END_TS="$(python3 -c 'import time; print(f"{time.perf_counter():.6f}")')"
 ELAPSED="$(python3 -c "print(f'{($END_TS - $START_TS):.2f}')")"

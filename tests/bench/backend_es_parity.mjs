@@ -739,6 +739,10 @@ benchAllChecksum seed =
     + benchArrays seed
 `;
 
+// Measure steady state separately so extra JIT training cannot affect the original short runs.
+const warmupIterations = 2000;
+const steadyIterations = 1000;
+
 function runRuntimeBench(runtime, outDir, iterations, runs) {
   const script = `
     import path from "node:path";
@@ -803,7 +807,27 @@ function runRuntimeBench(runtime, outDir, iterations, runs) {
     }
     times.Combined = totalTimes;
 
-    process.stdout.write(JSON.stringify({ checksums, times }));
+    const steadyUs = {};
+    for (const [name, fn] of [...workloads, ["Combined", B.benchAllChecksum]]) {
+      const batch = (count) => {
+        let acc = 0;
+        for (let i = 0; i < count; i++) acc = (acc + fn(i)) | 0;
+        return acc;
+      };
+      checksums[name + "_warmup"] = batch(${warmupIterations});
+      const samples = [];
+      for (let r = 0; r < runs; r++) {
+        const t0 = performance.now();
+        const acc = batch(${steadyIterations});
+        samples.push((performance.now() - t0) * 1000 / ${steadyIterations});
+        const key = name + "_steady";
+        if (r === 0) checksums[key] = acc;
+        else if (acc !== checksums[key]) throw new Error("Unstable checksum: " + name);
+      }
+      steadyUs[name] = samples;
+    }
+
+    process.stdout.write(JSON.stringify({ checksums, times, steadyUs }));
   `;
   const r = runCmd(runtime, ["--input-type=module", "-e", script, outDir, String(iterations), String(runs)]);
   if (r.status !== 0) {
@@ -902,9 +926,13 @@ function runRealAppBenchmarks(tmpRoot) {
 
     const nodeMedians = {};
     const bunMedians = {};
+    const nodeSteadyMedianUs = {};
+    const bunSteadyMedianUs = {};
     for (const wk of Object.keys(nodeRes.times)) {
       nodeMedians[wk] = Number(median(nodeRes.times[wk]).toFixed(2));
       bunMedians[wk] = Number(median(bunRes.times[wk]).toFixed(2));
+      nodeSteadyMedianUs[wk] = Number(median(nodeRes.steadyUs[wk]).toFixed(3));
+      bunSteadyMedianUs[wk] = Number(median(bunRes.steadyUs[wk]).toFixed(3));
     }
 
     // Measure raw 361-module JS + minified RealAppBench & Main bundles
@@ -918,6 +946,8 @@ function runRealAppBenchmarks(tmpRoot) {
       parityVerified: true,
       nodeMedianMs: nodeMedians,
       bunMedianMs: bunMedians,
+      nodeSteadyMedianUs,
+      bunSteadyMedianUs,
       allModulesRawBytes: rawAll.rawBytes,
       allModulesGzipBytes: rawAll.gzipBytes,
       realAppBundleMinBytes: appBundle.minifiedBytes,
@@ -927,7 +957,7 @@ function runRealAppBenchmarks(tmpRoot) {
     };
 
     console.log(
-      `  [${c.key}] Node=${nodeMedians.Combined}ms | Bun=${bunMedians.Combined}ms | RealApp min=${fmtBytes(appBundle.minifiedBytes)} (gz ${fmtBytes(appBundle.gzipBytes)}) | Main min=${fmtBytes(mainBundle.minifiedBytes)} | raw361=${fmtBytes(rawAll.rawBytes)}`
+      `  [${c.key}] Node=${nodeMedians.Combined}ms | Bun=${bunMedians.Combined}ms | warm Node/Bun=${nodeSteadyMedianUs.Combined}/${bunSteadyMedianUs.Combined} µs/iter | RealApp min=${fmtBytes(appBundle.minifiedBytes)} (gz ${fmtBytes(appBundle.gzipBytes)}) | Main min=${fmtBytes(mainBundle.minifiedBytes)} | raw361=${fmtBytes(rawAll.rawBytes)}`
     );
   }
 
@@ -935,6 +965,8 @@ function runRealAppBenchmarks(tmpRoot) {
     moduleCount: 361,
     iterations: OPTS.iterations,
     runs: OPTS.runs,
+    warmupIterations,
+    steadyIterations,
     verifiedMainStdout: refMainStdout.trim(),
     verifiedChecksums: refChecksums,
     modes: results,
@@ -1038,24 +1070,30 @@ function buildMarkdownReport(data) {
   }
   lines.push("");
 
+  function runtimeTable(nodeKey, bunKey) {
+    const workloads = ["BenchTarget", "Argonaut", "Parsing", "OrderedCollections", "Arrays"];
+    lines.push("| Mode | Engine | `BenchTarget` | `Argonaut` | `Parsing` | `OrderedCollections` | `Arrays` | **Combined** |");
+    lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for (const m of Object.values(a.modes)) {
+      for (const [engine, values] of [["Node (V8)", m[nodeKey]], ["Bun (JSC)", m[bunKey]]]) {
+        const cells = workloads.map((wk) => values[wk].toFixed(2)).join(" | ");
+        lines.push(`| ${m.label} | ${engine} | ${cells} | **${values.Combined.toFixed(2)}** |`);
+      }
+    }
+    lines.push("");
+  }
+
   lines.push("### 2.2 Per-Workload Median Runtime (ms) — Node (V8) & Bun (JSC)");
   lines.push("");
-  lines.push("| Mode | Engine | `BenchTarget` | `Argonaut` | `Parsing` | `OrderedCollections` | `Arrays` | **Combined** |");
-  lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
-  for (const key of ["purs", "bes_default", "bes_int", "bpurs_dev", "bpurs_release", "bpurs_fl_int", "bpurs_tier2"]) {
-    const m = a.modes[key];
-    const nm = m.nodeMedianMs;
-    const bm = m.bunMedianMs;
-    lines.push(
-      `| ${m.label} | Node (V8) | ${nm.BenchTarget.toFixed(2)} | ${nm.Argonaut.toFixed(2)} | ${nm.Parsing.toFixed(2)} | ${nm.OrderedCollections.toFixed(2)} | ${nm.Arrays.toFixed(2)} | **${nm.Combined.toFixed(2)}** |`
-    );
-    lines.push(
-      `| ${m.label} | Bun (JSC) | ${bm.BenchTarget.toFixed(2)} | ${bm.Argonaut.toFixed(2)} | ${bm.Parsing.toFixed(2)} | ${bm.OrderedCollections.toFixed(2)} | ${bm.Arrays.toFixed(2)} | **${bm.Combined.toFixed(2)}** |`
-    );
-  }
-  lines.push("");
+  runtimeTable("nodeMedianMs", "bunMedianMs");
 
-  lines.push("### 2.3 Honest Comparison Summary (`bpurs --release` vs `purs-backend-es 1.4.3`)");
+  lines.push("### 2.3 Warm steady-state median (µs/iter)");
+  lines.push("");
+  lines.push(`After the short benchmark, each workload (including Combined) runs ${a.warmupIterations} additional untimed iterations, then ${a.runs} timed batches of ${a.steadyIterations} iterations. Each batch uses the same input sequence and must match the stock checksum.`);
+  lines.push("");
+  runtimeTable("nodeSteadyMedianUs", "bunSteadyMedianUs");
+
+  lines.push("### 2.4 Honest Comparison Summary (`bpurs --release` vs `purs-backend-es 1.4.3`)");
   lines.push("");
   const br = a.modes.bpurs_release;
   const bfl = a.modes.bpurs_fl_int;

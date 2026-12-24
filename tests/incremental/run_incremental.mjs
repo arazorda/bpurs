@@ -3,7 +3,7 @@
  * Phase 4 Incremental-vs-Clean Equivalence & Fault-Injection Harness for `bpurs`.
  * Runnable on BOTH `node` and `bun` with zero external dependencies.
  *
- * Tests all 9 Phase 4 exit gate scenarios:
+ * Tests 14 incremental compilation scenarios:
  *   1. No-op rebuild (0 modules compiled, fast fresh-process latency, byte-identical artifacts)
  *   2. Private / body-only edit (early cutoff: only edited module recompiles, byte-identical to clean)
  *   3. Exported type / interface edit (invalidates dependents, byte-identical to clean)
@@ -13,6 +13,10 @@
  *   7. Stock `cache-db.json` takeover invalidation (both clean & no-op builds)
  *   8. Worker `1` vs `N` determinism (`--jobs 1` vs `--jobs 4` vs default vs `--no-cache`)
  *   9. Randomized incremental edit fuzzer (multi-step edit/switch/fault/error sequence vs clean build)
+ *
+ *  10–12. Cross-module optimization dependencies, workerization and early cutoff
+ *  13. Unchanged retry after an incompatible interface edit (also checked against stock purs)
+ *  14. Recovery after an inlined value changes while an independent sibling fails
  *
  * Usage:
  *   node tests/incremental/run_incremental.mjs --compiler /tmp/bpurs-p4 [--seed 42] [--fuzz-steps 20] [--json]
@@ -971,6 +975,66 @@ async function main() {
       const nfiles = assertDirsByteEqual(outIncr, outClean, "xmod-private-body-cutoff");
       assertEq(await importExportVal(outIncr, "ModB", "answer"), 541, "step 2 answer");
       return `recompiled ONLY [ModA] under --release, ModB skipped via early cutoff, ${nfiles} files byte-identical, answer=541`;
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  const libInt = (val) => `module Lib where\nval :: Int\nval = ${val}\n`;
+  const main = "module Main where\nimport Lib (val)\nanswer :: Int\nanswer = val\n";
+
+  await runCase("13. Incompatible Lib.val edit fails again on unchanged retry", async () => {
+    const root = makeTempDir("bpurs_retry_type_");
+    try {
+      for (const bin of ["purs", compilerBin]) {
+        const out = bin === "purs" ? "stock" : "candidate";
+        const build = () => spawnSync(bin, ["compile", "--json-errors", "-o", out, "*.purs"], {
+          cwd: root, encoding: "utf8",
+        });
+        writeFiles(root, { "Lib.purs": libInt(1), "Main.purs": main });
+        assertEq(build().status, 0, `${bin} initial build`);
+        writeFiles(root, { "Lib.purs": 'module Lib where\nval :: String\nval = "bad"\n' });
+        for (const attempt of [1, 2]) {
+          const r = build();
+          const label = `${bin} attempt ${attempt}`;
+          assertEq(r.status, 1, `${label} exit: ${r.stderr}`);
+          assertTrue(JSON.parse(r.stdout).errors.some(
+            (e) => e.moduleName === "Main" && e.errorCode === "TypesDoNotUnify"
+          ), `${label} missing Main type error: ${r.stdout}`);
+        }
+      }
+      return "both attempts reported Main's type mismatch, matching stock purs";
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  await runCase("14. Recover inlined Lib.val after sibling failure (--release and --tier2)", async () => {
+    const root = makeTempDir("bpurs_retry_body_");
+    try {
+      const sibling = "module Sibling where\ny :: Int\ny = 0\n";
+      for (const mode of ["release", "tier2"]) {
+        const out = path.join(root, mode);
+        const clean = path.join(root, mode + "_clean");
+        const flags = mode === "release" ? ["--release"] : ["--release", "--tier2"];
+        const build = (dir = out) => runBpurs(root, dir, ["*.purs"], flags);
+        writeFiles(root, { "Lib.purs": libInt(1), "Main.purs": main, "Sibling.purs": sibling });
+        assertEq(build().status, 0, `${mode} initial build`);
+        assertEq(await importExportVal(out, "Main", "answer"), 1, `${mode} initial answer`);
+
+        writeFiles(root, { "Lib.purs": libInt(2), "Sibling.purs": sibling.replace("= 0", "= true") });
+        const failed = build();
+        assertEq(failed.status, 1, `${mode} sibling failure`);
+        assertTrue(failed.diagJson?.errors.some((e) => e.moduleName === "Sibling" &&
+          e.errorCode === "TypesDoNotUnify"), `${mode} missing sibling error: ${failed.stdout}`);
+
+        writeFiles(root, { "Sibling.purs": sibling });
+        assertEq(build().status, 0, `${mode} recovery`);
+        assertEq(await importExportVal(out, "Main", "answer"), 2, `${mode} recovered answer`);
+        assertEq(build(clean).status, 0, `${mode} clean build`);
+        assertDirsByteEqual(out, clean, `${mode} sibling recovery`);
+      }
+      return "Main.answer changed from 1 to 2, both modes byte-identical to clean";
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
