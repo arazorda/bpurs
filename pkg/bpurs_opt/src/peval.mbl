@@ -27,7 +27,7 @@ import bpurs_core (
   DepOptFacts,
   INVALID_CORE_EXPR, INVALID_CORE_TEXT,
   CE_LIT_INT, CE_LIT_NUM, CE_LIT_CHAR, CE_LIT_STR, CE_LIT_BOOL,
-  CE_VAR, CE_APP, CE_LAM, CE_UNCURRIED_LAM,
+  CE_VAR, CE_APP, CE_LAM, CE_UNCURRIED_LAM, CE_LET,
   CE_CTOR_APP, CE_RECORD_LIT, CE_RECORD_PROJ, CE_RECORD_UPDATE_CLOSED, CE_DICT_PROJ,
   CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY,
   can_dce, can_inline, can_inline_adjacent_once, should_inline_with_directive,
@@ -50,6 +50,16 @@ pub record PevalStats
   pub rounds_run        : u32 = 0u32
   pub fuel_exhausted    : bool = false
   deriving Copy, Eq
+
+record PevalLetFrame
+  orig_eid    : CoreExprId
+  orig_body   : CoreExprId
+  bind        : CoreBind
+  nrhs        : CoreExprId
+  env_exposed : bool
+  partial     : bool
+  span        : Span
+  deriving Copy
 
 -- ============================================================================
 -- 2. Exact PureScript 0.15.17 Constant Folding (via `bpurs_base.prim_ops`)
@@ -1209,119 +1219,139 @@ def peval_expr(
         params.push(arena.var_lists[node.a.to_u64() + i])
         i += 1
       arena.expr_uncurried_lam(params.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
-    12u8 -> -- CE_LET
-      let b = arena.binds[node.a.to_u64()]
-      let obody = CoreExprId(node.b)
-      if arena.exprs[b.expr.raw.to_u64()].tag == CE_APP then
-        case specialize_anf_call(mut arena, mut m, eid, env, dep_facts, not rec_vars.is_empty(), mut fuel)? of
-          .Some(reduced) ->
-            changed = true
-            stats.inlines += 1u32
-            return reduced
-          .None -> ()
-      if b.var_id.raw.to_u64() < use_stats.counts.len() and use_stats.counts[b.var_id.raw.to_u64()] == 0u32 and not b.is_exported and can_dce(arena.exprs[b.expr.raw.to_u64()].effect, cfg.fast_and_loose) then
-        changed = true
-        return peval_expr(mut arena, mut m, obody, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
-      -- In `StrictCompat`, preserve stock `0.15.17` arity-mismatched partial applications
-      -- (`let g = h x in case ...` where `h` is a multi-arg lambda calling an enclosing recursive fn,
-      -- e.g. `passing/TCOMutRec.ntco4`), while still beta-reducing saturated ANF spines and `--fast-and-loose`!
-      let skip_partial_beta = false
-      if cfg.fast_and_loose == .StrictCompat and not rec_vars.is_empty() then
-        let bn = arena.exprs[b.expr.raw.to_u64()]
-        if bn.tag == CE_APP and arena.is_atom(CoreExprId(bn.b)) and not is_anf_immediate_app(arena, b.var_id, obody) then
-          let fn_res = resolve_known(arena, CoreExprId(bn.a), env)
-          let fn_rn = arena.exprs[fn_res.raw.to_u64()]
-          if fn_rn.tag == CE_LAM and arena.exprs[fn_rn.b.to_u64()].tag == CE_LAM then
-            if expr_mentions_any_rec_var(arena, CoreExprId(fn_rn.b), rec_vars) then
-              skip_partial_beta = true
-      let nrhs = if skip_partial_beta then b.expr
-      else peval_expr(mut arena, mut m, b.expr, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
-      let rnode = arena.exprs[nrhs.raw.to_u64()]
-      arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
-
-      -- Record pure/known bindings in `env` for downstream constant folding, case-of-known-ctor,
-      -- record projection folding, and local beta reduction!
+    12u8 -> -- CE_LET: iteratively flatten consecutive `Let` chains in O(1) stack frames
       let mark = env.len()
-      let env_exposed = false
-      let bind_known = rnode.tag <= CE_VAR
-        or rnode.tag == CE_CTOR_APP
-        or rnode.tag == CE_RECORD_LIT
-        or rnode.tag == CE_RECORD_UPDATE_CLOSED
-        or rnode.tag == CE_LAM
-        or rnode.tag == CE_UNCURRIED_LAM
-        or rnode.tag == CE_DICT_PROJ
-        or rnode.tag == CE_RECORD_PROJ
-      if bind_known and can_dce(rnode.effect, cfg.fast_and_loose) then
-        -- Also verify local inlining legality before exposing non-atomic lambdas/ctors for substitution
-        let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() then use_stats.counts[b.var_id.raw.to_u64()] else 2u32
-        let ul = b.var_id.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[b.var_id.raw.to_u64()]
-        let cost = if rnode.tag <= CE_VAR then 1u16 else compute_expr_cost(arena, nrhs, cfg.max_inline_cost + 1u16)
-        let single_use_lam = (rnode.tag == CE_LAM or rnode.tag == CE_UNCURRIED_LAM)
-          and uc == 1u32
-          and b.directive != .Never
-          and can_inline(rnode.effect, uc, ul, cfg.fast_and_loose)
-        if rnode.tag <= CE_VAR or single_use_lam or should_inline_with_directive(rnode.effect, b.directive, uc, ul, 0u16, cost, cfg.max_inline_cost, cfg.fast_and_loose) then
-          -- An alias introduced by beta reduction can fan one lambda use out to several.
-          if rnode.tag == CE_VAR then
-            case find_env_lam(arena, nrhs, env) of
-              .Some(at) -> if not env[at].shared and expr_references_var_twice(arena, obody, b.var_id) then env[at].shared = true
-              .None     -> ()
-          env.push(VarExprMap { var_id = b.var_id, expr = nrhs, shared = not single_use_lam })
-          env_exposed = true
-      let partial = rnode.tag == CE_APP and not b.is_exported and b.directive != .Never and partial_app_missing(arena, mut m, nrhs, top_cands, dep_facts, cfg.fast_and_loose) != 0u16
-      if partial then
-        let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() then use_stats.counts[b.var_id.raw.to_u64()] else 2u32
-        let ul = b.var_id.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[b.var_id.raw.to_u64()]
-        -- Repeating the application at each use must not repeat work.
-        let once = uc == 1u32 and not ul
-        if once or app_args_are_atoms(arena, nrhs) then
-          if not once then share_app_args(arena, nrhs, mut env)
-          env.push(VarExprMap { var_id = b.var_id, expr = nrhs, shared = true })
+      let frames : Vec PevalLetFrame = Vec.new()
+      let cur = eid
+      let nbody = cur
+      let handled_tail = false
+      while arena.exprs[cur.raw.to_u64()].tag == CE_LET and not fuel.exhausted
+        let cnode = arena.exprs[cur.raw.to_u64()]
+        let b = arena.binds[cnode.a.to_u64()]
+        let obody = CoreExprId(cnode.b)
+        if arena.exprs[b.expr.raw.to_u64()].tag == CE_APP then
+          case specialize_anf_call(mut arena, mut m, cur, env, dep_facts, not rec_vars.is_empty(), mut fuel)? of
+            .Some(reduced) ->
+              changed = true
+              stats.inlines += 1u32
+              nbody = reduced
+              handled_tail = true
+              break
+            .None -> ()
+        if b.var_id.raw.to_u64() < use_stats.counts.len() and use_stats.counts[b.var_id.raw.to_u64()] == 0u32 and not b.is_exported and can_dce(arena.exprs[b.expr.raw.to_u64()].effect, cfg.fast_and_loose) then
+          changed = true
+          cur = obody
+          continue
+        -- In `StrictCompat`, preserve stock `0.15.17` arity-mismatched partial applications
+        -- (`let g = h x in case ...` where `h` is a multi-arg lambda calling an enclosing recursive fn,
+        -- e.g. `passing/TCOMutRec.ntco4`), while still beta-reducing saturated ANF spines and `--fast-and-loose`!
+        let skip_partial_beta = false
+        if cfg.fast_and_loose == .StrictCompat and not rec_vars.is_empty() then
+          let bn = arena.exprs[b.expr.raw.to_u64()]
+          if bn.tag == CE_APP and arena.is_atom(CoreExprId(bn.b)) and not is_anf_immediate_app(arena, b.var_id, obody) then
+            let fn_res = resolve_known(arena, CoreExprId(bn.a), env)
+            let fn_rn = arena.exprs[fn_res.raw.to_u64()]
+            if fn_rn.tag == CE_LAM and arena.exprs[fn_rn.b.to_u64()].tag == CE_LAM then
+              if expr_mentions_any_rec_var(arena, CoreExprId(fn_rn.b), rec_vars) then
+                skip_partial_beta = true
+        let nrhs = if skip_partial_beta then b.expr
+        else peval_expr(mut arena, mut m, b.expr, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        let rnode = arena.exprs[nrhs.raw.to_u64()]
+        arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
 
-      let nbody = peval_expr(mut arena, mut m, obody, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
+        -- Record pure/known bindings in `env` for downstream constant folding, case-of-known-ctor,
+        -- record projection folding, and local beta reduction!
+        let env_exposed = false
+        let bind_known = rnode.tag <= CE_VAR
+          or rnode.tag == CE_CTOR_APP
+          or rnode.tag == CE_RECORD_LIT
+          or rnode.tag == CE_RECORD_UPDATE_CLOSED
+          or rnode.tag == CE_LAM
+          or rnode.tag == CE_UNCURRIED_LAM
+          or rnode.tag == CE_DICT_PROJ
+          or rnode.tag == CE_RECORD_PROJ
+        if bind_known and can_dce(rnode.effect, cfg.fast_and_loose) then
+          -- Also verify local inlining legality before exposing non-atomic lambdas/ctors for substitution
+          let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() then use_stats.counts[b.var_id.raw.to_u64()] else 2u32
+          let ul = b.var_id.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[b.var_id.raw.to_u64()]
+          let cost = if rnode.tag <= CE_VAR then 1u16 else compute_expr_cost(arena, nrhs, cfg.max_inline_cost + 1u16)
+          let single_use_lam = (rnode.tag == CE_LAM or rnode.tag == CE_UNCURRIED_LAM)
+            and uc == 1u32
+            and b.directive != .Never
+            and can_inline(rnode.effect, uc, ul, cfg.fast_and_loose)
+          if rnode.tag <= CE_VAR or single_use_lam or should_inline_with_directive(rnode.effect, b.directive, uc, ul, 0u16, cost, cfg.max_inline_cost, cfg.fast_and_loose) then
+            -- An alias introduced by beta reduction can fan one lambda use out to several.
+            if rnode.tag == CE_VAR then
+              case find_env_lam(arena, nrhs, env) of
+                .Some(at) -> if not env[at].shared and expr_references_var_twice(arena, obody, b.var_id) then env[at].shared = true
+                .None     -> ()
+            env.push(VarExprMap { var_id = b.var_id, expr = nrhs, shared = not single_use_lam })
+            env_exposed = true
+        let partial = rnode.tag == CE_APP and not b.is_exported and b.directive != .Never and partial_app_missing(arena, mut m, nrhs, top_cands, dep_facts, cfg.fast_and_loose) != 0u16
+        if partial then
+          let uc = if b.var_id.raw.to_u64() < use_stats.counts.len() then use_stats.counts[b.var_id.raw.to_u64()] else 2u32
+          let ul = b.var_id.raw.to_u64() < use_stats.under_lambda.len() and use_stats.under_lambda[b.var_id.raw.to_u64()]
+          -- Repeating the application at each use must not repeat work.
+          let once = uc == 1u32 and not ul
+          if once or app_args_are_atoms(arena, nrhs) then
+            if not once then share_app_args(arena, nrhs, mut env)
+            env.push(VarExprMap { var_id = b.var_id, expr = nrhs, shared = true })
+
+        frames.push(PevalLetFrame {
+          orig_eid = cur,
+          orig_body = obody,
+          bind = b,
+          nrhs,
+          env_exposed,
+          partial,
+          span = cnode.span
+        })
+        cur = obody
+
+      if not handled_tail then
+        nbody = peval_expr(mut arena, mut m, cur, mut env, mut rec_vars, top_cands, dep_facts, use_stats, cfg, mut fuel, mut stats, mut changed, in_lam, depth + 1u32)?
       env.truncate(mark)
 
-      -- A lambda beta-reduced into its one call site must not also stay bound:
-      -- nested continuations would otherwise double the code at every level.
-      if (rnode.tag == CE_LAM or rnode.tag == CE_UNCURRIED_LAM) and nbody != obody and env_exposed and not b.is_exported then
-        if not expr_references_var(arena, nbody, b.var_id) then
+      let fi = frames.len()
+      while fi > 0
+        fi -= 1
+        let f = frames[fi]
+        let b = f.bind
+        let nrhs = f.nrhs
+        let rnode = arena.exprs[nrhs.raw.to_u64()]
+        -- A lambda beta-reduced into its one call site must not also stay bound:
+        -- nested continuations would otherwise double the code at every level.
+        if (rnode.tag == CE_LAM or rnode.tag == CE_UNCURRIED_LAM) and nbody != f.orig_body and f.env_exposed and not b.is_exported and not expr_references_var(arena, nbody, b.var_id) then
           changed = true
-          return nbody
-
-      if partial and not expr_references_var(arena, nbody, b.var_id) then
-        changed = true
-        return nbody
-
-      -- Expose lambdas and hoisted dictionary projections after substituting
-      -- their atomic aliases. Effect fusion can then recognize the member.
-      -- A dead alias would also keep an already-reduced continuation alive.
-      if env_exposed and rnode.tag <= CE_VAR and not b.is_exported and can_dce(rnode.effect, cfg.fast_and_loose) then
-        if not expr_references_var(arena, nbody, b.var_id) then
+        else if f.partial and not expr_references_var(arena, nbody, b.var_id) then
           changed = true
-          return nbody
-
-      -- Simplify trivial `let x = rhs in x` when adjacent single-use is legal!
-      if arena.exprs[nbody.raw.to_u64()].tag == CE_VAR and CoreVarId(arena.exprs[nbody.raw.to_u64()].a) == b.var_id then
-        if can_inline_adjacent_once(rnode.effect, in_lam, cfg.fast_and_loose) and fuel.consume() then
+        -- Expose lambdas and hoisted dictionary projections after substituting
+        -- their atomic aliases. Effect fusion can then recognize the member.
+        -- A dead alias would also keep an already-reduced continuation alive.
+        else if f.env_exposed and rnode.tag <= CE_VAR and not b.is_exported and can_dce(rnode.effect, cfg.fast_and_loose) and not expr_references_var(arena, nbody, b.var_id) then
+          changed = true
+        -- Simplify trivial `let x = rhs in x` when adjacent single-use is legal!
+        else if arena.exprs[nbody.raw.to_u64()].tag == CE_VAR and CoreVarId(arena.exprs[nbody.raw.to_u64()].a) == b.var_id and can_inline_adjacent_once(rnode.effect, in_lam, cfg.fast_and_loose) and fuel.consume() then
           stats.inlines += 1u32
           changed = true
-          return nrhs
-
-      if nrhs == b.expr and nbody == obody and reprs_agree(b.repr, rnode.repr) then
-        return eid
-      arena.expr_let(CoreBind {
-        var_id = b.var_id,
-        expr = nrhs,
-        effect = rnode.effect,
-        repr = rnode.repr,
-        region = rnode.region,
-        directive = b.directive,
-        is_dict = b.is_dict,
-        is_ctor = b.is_ctor,
-        is_exported = b.is_exported,
-        is_lazy = b.is_lazy,
-        span = b.span
-      }, nbody, sp)?
+          nbody = nrhs
+        else if nrhs == b.expr and nbody == f.orig_body and reprs_agree(b.repr, rnode.repr) then
+          nbody = f.orig_eid
+        else
+          nbody = arena.expr_let(CoreBind {
+            var_id = b.var_id,
+            expr = nrhs,
+            effect = rnode.effect,
+            repr = rnode.repr,
+            region = rnode.region,
+            directive = b.directive,
+            is_dict = b.is_dict,
+            is_ctor = b.is_ctor,
+            is_exported = b.is_exported,
+            is_lazy = b.is_lazy,
+            span = b.span
+          }, nbody, f.span)?
+      nbody
     13u8 -> -- CE_LET_REC
       let bs = node.a.to_u64()
       let blen = node.b.to_u64()
