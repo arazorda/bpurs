@@ -202,68 +202,102 @@ priv struct InstanceBinders {
     priv free: Vec<(BinderId, LocalTypeId)>
 }
 
-/// Register every dependency instance under its class. Heads and prerequisites stay in the
-/// interfaces: a module sees thousands of instances and solves with a handful of classes.
-priv fn register_dep_instances(deps: Vec<std.sync.Shared<ModuleInterface>>, mut env: InferEnv, mut ctx: CheckCtx) -> u32 fails { TypeError } {
-    let next_chain_base: u32 = 1u32
-    let di: u64 = 0u64
-    while di < deps.len() {
-        let iface_ix = InterfaceIx { raw: di.to_u32() }
-        let n_insts: u64 = deps[di].with({ mi => mi.arena.instances.len() })
-        let max_dep_chain: u32 = 0u32
-        let ii: u64 = 0u64
-        while ii < n_insts {
-            let (class_pcon, dep_cid, dep_cidx): (PromotedTypeConRef, u32, u32) = deps[di].with({ mi =>
-                let (cid, cidx) = if ii < mi.arena.instance_chains.len() { mi.arena.instance_chains[ii] } else { (ii.to_u32(), 0u32) };
-                (mi.arena.instances[ii].class_con, cid, cidx)
-            })
-            if dep_cid + 1u32 > max_dep_chain { max_dep_chain = dep_cid + 1u32 }
-            let class_con = remap_promoted_con_ref(deps, iface_ix, class_pcon, mut ctx)?
-            env.add_instance(InstanceInfo { module_name: "", name: "", ctx_sym: bpurs_base.INVALID_SYM_ID, class_con, binders: Vec.new(), constraints: Vec.new(), kind_args: Vec.new(), args: Vec.new(), is_derive: false, is_newtype: false, chain_id: next_chain_base + dep_cid, chain_index: dep_cidx, is_local: false, span: .None, origin: .Some((di.to_u32(), ii.to_u32())), is_loaded: false })
-            ii += 1u64
-        }
-        next_chain_base += max_dep_chain + 1u32
-        di += 1u64
-    }
-    next_chain_base
+@inline
+priv fn class_bit(ty: InterfaceTypeId) -> u64 {
+    1u64 << (ty.raw.to_u64() % 64u64)
 }
 
-/// Slot of `class_con` in the class index, with the argument heads of its imported instances
-/// filled in. Most candidates are ruled out by their heads and never get imported.
-pub fn class_candidates(deps: Vec<std.sync.Shared<ModuleInterface>>, class_con: TypeConRef, mut env: InferEnv, mut ctx: CheckCtx) -> Option<u64> fails { TypeError } {
-    let slot = match env.class_slots.get_cloned(class_con) {
-        .Some(n) => n.to_u64(),
-        .None => return .None,
-    }
-    if env.class_has_heads[slot] { return .Some(slot) }
-    let k: u64 = 0u64
-    while k < env.class_members[slot].len() {
-        let ix = env.class_members[slot][k].to_u64()
-        k += 1u64
-        match env.instances[ix].origin {
-            .Some((di, ii)) => {
-                let iface = InterfaceIx { raw: di }
-                let args: Vec<PromotedTypeId> = deps[di.to_u64()].with({ mi =>
-                    let r = mi.arena.instances[ii.to_u64()].args
-                    let out: Vec<PromotedTypeId> = Vec.with_capacity(r.len.to_u64())
-                    let ai: u32 = 0u32
-                    while ai < r.len {
-                        out.push(mi.arena.type_pool[(r.start + ai).to_u64()])
-                        ai += 1u32
-                    }
-                    move out
-                })
-                let heads: Vec<Option<TypeConRef>> = Vec.with_capacity(args.len())
-                for a in args {
-                    heads.push(promoted_head_con(deps, iface, a, mut ctx)?)
+/// Leave instances in Shared, including for compacted and disk-loaded interfaces.
+/// Only the defining interface's index changes during remapping, never the type
+/// node ID. Its low bits therefore give a cheap conservative rejection filter.
+priv fn register_dep_instances(deps: Vec<std.sync.Shared<ModuleInterface>>, mut env: InferEnv) -> u32 {
+    let base: u32 = 1u32
+    let di: u64 = 0u64
+    while di < deps.len() {
+        let (chains, bits) = deps[di].with({ mi =>
+            let a = mi.arena
+            let n: u32 = 0u32
+            let mask: u64 = 0u64
+            let i: u64 = 0u64
+            while i < a.instances.len() {
+                let id = if i < a.instance_chains.len() { a.instance_chains[i].0 } else { i.to_u32() }
+                if id >= n { n = id + 1u32 }
+                match a.instances[i].class_con {
+                    .PForeignType { ty, .. } => { mask |= class_bit(ty) },
+                    .PLocalCon { .. } => (),
                 }
-                env.instances[ix].heads = move heads
+                i += 1u64
+            };
+            (n, mask)
+        })
+        if chains > 0u32 {
+            env.instance_sources.push(InstanceSource { dep: di.to_u32(), chain_base: base, foreign_heads: bits })
+        }
+        base += chains + 1u32
+        di += 1u64
+    }
+    base
+}
+
+/// Expand only the requested class, in dependency order. The filter can collide,
+/// so always compare the remapped constructor before considering a candidate.
+pub fn class_candidates(deps: Vec<std.sync.Shared<ModuleInterface>>, class_con: TypeConRef, mut env: InferEnv, mut ctx: CheckCtx) -> Option<u64> fails { TypeError } {
+    let slot = class_slot(mut env, class_con)
+    if env.class_has_heads[slot] {
+        if env.class_members[slot].is_empty() { return .None }
+        return .Some(slot)
+    }
+    let locals = env.class_members[slot].clone()
+    env.class_members[slot].clear()
+    let k: u64 = 0u64
+    while k < env.instance_sources.len() {
+        let src = env.instance_sources[k]
+        k += 1u64
+        let di = src.dep.to_u64()
+        match class_con {
+            .ForeignType { iface, ty } => {
+                if iface.raw != src.dep && (src.foreign_heads & class_bit(ty)) == 0u64 { continue }
             },
-            .None => (),
+            .LocalCon { .. } => (),
+        }
+        let cursor: u64 = 0u64
+        loop {
+            let next: Option<(u32, (u32, u32), PromotedTypeConRef, bpurs_base.SliceRange)> = deps[di].with({ mi =>
+                let a = mi.arena
+                let ii = cursor
+                while ii < a.instances.len() {
+                    let inst = a.instances[ii]
+                    let possible = match (class_con, inst.class_con) {
+                        (.ForeignType { iface, .. }, .PLocalCon { .. }) => iface.raw == src.dep,
+                        (.ForeignType { ty, .. }, .PForeignType { ty: other, .. }) => ty == other,
+                        _ => true,
+                    }
+                    if possible {
+                        let ch = if ii < a.instance_chains.len() { a.instance_chains[ii] } else { (ii.to_u32(), 0u32) }
+                        return .Some((ii.to_u32(), ch, inst.class_con, inst.args))
+                    }
+                    ii += 1u64
+                };
+                .None
+            })
+            let (index, chain, pcon, args) = next ?? break
+            cursor = index.to_u64() + 1u64
+            if (remap_promoted_con_ref(deps, InterfaceIx { raw: src.dep }, pcon, mut ctx)? != class_con) { continue }
+            let heads: Vec<Option<TypeConRef>> = Vec.with_capacity(args.len.to_u64())
+            let ai: u32 = 0u32
+            while ai < args.len {
+                let arg = deps[di].with({ mi => mi.arena.type_pool[(args.start + ai).to_u64()] })
+                heads.push(promoted_head_con(deps, InterfaceIx { raw: src.dep }, arg, mut ctx)?)
+                ai += 1u32
+            }
+            env.add_instance(InstanceInfo { module_name: "", name: "", ctx_sym: bpurs_base.INVALID_SYM_ID, class_con, binders: Vec.new(), constraints: Vec.new(), kind_args: Vec.new(), args: Vec.new(), is_derive: false, is_newtype: false, chain_id: src.chain_base + chain.0, chain_index: chain.1, is_local: false, span: .None, origin: .Some((src.dep, index)), is_loaded: false, heads: move heads })
         }
     }
-    env.class_has_heads[slot] = true;
-    .Some(slot)
+    for ix in locals {
+        env.class_members[slot].push(ix)
+    }
+    env.class_has_heads[slot] = true
+    if env.class_members[slot].is_empty() { .None } else { .Some(slot) }
 }
 
 /// Import the head and prerequisites of instance `ix` if that hasn't happened yet. Loading
@@ -1238,8 +1272,26 @@ priv fn check_resolved_module_inner(mut ctx: CheckCtx, resolved: bpurs_resolve.R
     }
     kenv.imports = resolved.imports.clone()
     kenv.hidden_ctors = resolved.hidden_ctors.clone()
-    import_dep_classes(deps, mut kenv, mut ctx)?
-    let local_chain_base = register_dep_instances(deps, mut env, mut ctx)?
+    let member_modules: Set<str> = Set.new()
+    let seen: Set<bpurs_base.SymId> = Set.new()
+    for node in resolved.arena.exprs {
+        if node.tag == bpurs_resolve.RES_EXPR_VAR {
+            let q = resolved.arena.names[node.a.to_u64()]
+            if !q.is_local && seen.insert(q.module_sym) {
+                let _ = member_modules.insert(res_sym_str(syms, q.module_sym))
+            }
+        }
+    }
+    for decl in resolved.decls {
+        match decl {
+            .ResDeclInstance { class_qual, .. } => {
+                let _ = member_modules.insert(res_sym_str(syms, class_qual.module_sym))
+            },
+            _ => (),
+        }
+    }
+    import_class_metadata(deps, member_modules, false, mut kenv, mut ctx)?
+    let local_chain_base = register_dep_instances(deps, mut env)
     check_module_types_and_kinds(resolved, syms, strs, deps, mut kenv, mut ctx, mut diags)?
     if !diags.has_errors() {
         infer_and_check_roles(resolved, syms, deps, mut kenv, mut ctx, mut diags)?
