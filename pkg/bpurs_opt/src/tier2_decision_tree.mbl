@@ -1,0 +1,1018 @@
+--- Pass T2-4: Optimal Maranget Decision Trees + Flat Join-Point Control Flow
+--- (PLAN.md §6.5).
+---
+--- Completely separate from compatibility exhaustiveness diagnostics in `bpurs_typecheck`!
+--- Compiles multi-scrutinee & nested `Case` trees into optimal Maranget decision trees:
+--- 1. **Path-Sensitive Redundant Test Elimination**: tracks known constructor tags, bound
+---    fields, literal matches, and excluded tags along every path, eliminating redundant
+---    tag/`instanceof` tests on already-tested scrutinees.
+--- 2. **Maranget Column Selection (`ba` Heuristic)**: extracts multi-column nested `Case`
+---    matrices (`case x of ... -> case y of ...`), selects the highest-necessity /
+---    smallest-branching-factor column first, and specializes into a minimal decision tree.
+--- 3. **Zero Duplicated Branch Bodies via Shared `CE_JOIN` / `CE_JUMP`**: hoists multi-use
+---    and split-wildcard branch bodies into shared non-recursive `CE_JOIN` blocks once,
+---    emitting tail-position `CE_JUMP`s from every leaf!
+--- 4. **Trivial Case & Unreachable Arm Cleanup**: flattens dead/single-default cases and
+---    strips unreachable duplicate arms.
+module bpurs_opt
+
+import bpurs_base (Span, InternalError)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreFieldEntry, CoreAlt, CoreAltPat, CoreBranch,
+  ReprKind, RegionId,
+  INVALID_CORE_EXPR,
+  CE_VAR, CE_JUMP, CE_CASE, CE_FAIL,
+  CEFLAG_PURE_ANNOT, CEFLAG_PS_KEY, CEFLAG_MAT_TYPED
+)
+
+-- ============================================================================
+-- 1. Pass Statistics
+-- ============================================================================
+
+pub record DecisionTreeStats
+  pub redundant_tests_eliminated : u32 = 0u32
+  pub matrices_compiled          : u32 = 0u32
+  pub shared_joins_created       : u32 = 0u32
+  pub unreachable_arms_dropped   : u32 = 0u32
+  pub trivial_cases_flattened    : u32 = 0u32
+  deriving Copy, Eq
+
+-- ============================================================================
+-- 2. Path-Sensitive Known Facts (Positive & Negative)
+-- ============================================================================
+
+data KnownFactKind
+  = FactCtor { ctor_name : CoreTextId, tag : u32, fields : Vec CoreVarId }
+  | FactNotCtor { ctor_name : CoreTextId, tag : u32 }
+  | FactInt i32
+  | FactNotInt i32
+  | FactBool bool
+  | FactNotBool bool
+
+record KnownFact
+  var_id : CoreVarId
+  kind   : KnownFactKind
+
+def find_positive_fact(facts : Vec KnownFact, vid : CoreVarId) -> Option u64 =
+  let i = facts.len()
+  while i > 0
+    i -= 1
+    if facts[i].var_id == vid then
+      case facts[i].kind of
+        .FactCtor { .. } -> return .Some(i)
+        .FactInt(_) -> return .Some(i)
+        .FactBool(_) -> return .Some(i)
+        _ -> ()
+  .None
+
+def is_pat_excluded_by_facts(facts : Vec KnownFact, vid : CoreVarId, pat : CoreAltPat) -> bool =
+  let i = facts.len()
+  while i > 0
+    i -= 1
+    if facts[i].var_id == vid then
+      case facts[i].kind of
+        .FactNotCtor { ctor_name, tag } ->
+          case pat of
+            .PatCtor { ctor_name = pc, tag = pt, .. } ->
+              if pc == ctor_name and pt == tag then return true
+            _ -> ()
+        .FactNotInt(nv) ->
+          case pat of
+            .PatLitInt(pv) -> if pv == nv then return true
+            _ -> ()
+        .FactNotBool(nb) ->
+          case pat of
+            .PatLitBool(pb) -> if pb == nb then return true
+            _ -> ()
+        .FactCtor { ctor_name, tag, .. } ->
+          case pat of
+            .PatCtor { ctor_name = pc, tag = pt, .. } ->
+              if pc != ctor_name or pt != tag then return true
+            _ -> ()
+        .FactInt(kv) ->
+          case pat of
+            .PatLitInt(pv) -> if pv != kv then return true
+            _ -> ()
+        .FactBool(kb) ->
+          case pat of
+            .PatLitBool(pb) -> if pb != kb then return true
+            _ -> ()
+  false
+
+def pat_matches_positive_fact(fact : KnownFactKind, pat : CoreAltPat) -> bool =
+  case fact of
+    .FactCtor { ctor_name, tag, .. } ->
+      case pat of
+        .PatCtor { ctor_name = pc, tag = pt, .. } -> pc == ctor_name and pt == tag
+        .PatDefault -> true
+        _ -> false
+    .FactInt(kv) ->
+      case pat of
+        .PatLitInt(pv) -> pv == kv
+        .PatDefault -> true
+        _ -> false
+    .FactBool(kb) ->
+      case pat of
+        .PatLitBool(pb) -> pb == kb
+        .PatDefault -> true
+        _ -> false
+    _ -> false
+
+-- ============================================================================
+-- 3. Pattern Key Helpers (for Maranget Matrix Specialization & Deduplication)
+-- ============================================================================
+
+data PatHeadKey
+  = HeadWildcard
+  | HeadCtor { module_name : CoreTextId, type_name : CoreTextId, ctor_name : CoreTextId, tag : u32, arity : u32, is_newtype : bool, is_product : bool }
+  | HeadInt i32
+  | HeadBool bool
+  | HeadChar u32
+  deriving Copy, Eq
+
+def pat_to_head_key(pat : CoreAltPat) -> Option PatHeadKey =
+  case pat of
+    .PatDefault -> .Some(.HeadWildcard)
+    .PatCtor { module_name, type_name, ctor_name, tag, arity, is_newtype, is_product, fields } ->
+      -- Matrix extraction handles 0-field ctors cleanly (and 1+ field ctors without field-var capture)
+      if fields.is_empty() then
+        .Some(.HeadCtor { module_name, type_name, ctor_name, tag, arity, is_newtype, is_product })
+      else .None
+    .PatLitInt(v) -> .Some(.HeadInt(v))
+    .PatLitBool(b) -> .Some(.HeadBool(b))
+    .PatLitChar(c) -> .Some(.HeadChar(c))
+    _ -> .None
+
+def head_key_to_pat(key : PatHeadKey) -> CoreAltPat =
+  case key of
+    .HeadWildcard -> .PatDefault
+    .HeadCtor { module_name, type_name, ctor_name, tag, arity, is_newtype, is_product } ->
+      .PatCtor { module_name, type_name, ctor_name, tag, arity, is_newtype, is_product, fields = bpurs_base.SliceRange.empty() }
+    .HeadInt(v)  -> .PatLitInt(v)
+    .HeadBool(b) -> .PatLitBool(b)
+    .HeadChar(c) -> .PatLitChar(c)
+
+-- ============================================================================
+-- 4. Maranget Multi-Column Decision Matrix Compiler + Shared Join Hoisting
+-- ============================================================================
+
+record MatrixRow
+  pats      : Vec PatHeadKey -- parallel to `cols : Vec CoreVarId`
+  action_id : u32 -- index into deduplicated `actions : Vec CoreExprId`
+
+def find_col_index(cols : Vec CoreVarId, v : CoreVarId) -> Option u64 =
+  let i : u64 = 0
+  while i < cols.len()
+    if cols[i] == v then return .Some(i)
+    i += 1
+  .None
+
+def intern_action(arena : CoreArena, mut actions : Vec CoreExprId, body : CoreExprId) -> u32 =
+  -- Share structurally identical non-atomic pure/action expressions under one action ID!
+  let i : u64 = 0
+  while i < actions.len()
+    if exprs_structurally_equal(arena, actions[i], body, 0u32) then
+      return i.to_u32()
+    i += 1
+  let id = actions.len().to_u32()
+  actions.push(body)
+  id
+
+--- Attempt to extract a flat multi-column pattern matrix from a nested `Case` tree
+--- over `CE_VAR` scrutinees (with 0-field / literal patterns).
+--- Returns `false` if any nested case uses unsupported complex patterns or binds local vars.
+def extract_case_matrix(
+  arena : CoreArena,
+  eid : CoreExprId,
+  mut cols : Vec CoreVarId,
+  mut cur_pats : Vec PatHeadKey,
+  mut rows : Vec MatrixRow,
+  mut actions : Vec CoreExprId,
+  depth : u32
+) -> bool =
+  if depth > 6u32 or rows.len() > 64 then return false
+  let node = arena.exprs[eid.raw.to_u64()]
+  if node.tag != CE_CASE then
+    let aid = intern_action(arena, mut actions, eid)
+    rows.push(MatrixRow { pats = cur_pats.clone(), action_id = aid })
+    return true
+
+  let desc = arena.case_descs[node.a.to_u64()]
+  let snode = arena.exprs[desc.scrutinee.raw.to_u64()]
+  if snode.tag != CE_VAR then
+    let aid = intern_action(arena, mut actions, eid)
+    rows.push(MatrixRow { pats = cur_pats.clone(), action_id = aid })
+    return true
+
+  let sv = CoreVarId(snode.a)
+  -- Verify every alt uses an extractable head pattern
+  let ai0 : u64 = 0
+  while ai0 < desc.alts.len.to_u64()
+    if pat_to_head_key(arena.alts[desc.alts.start.to_u64() + ai0].pat) is .None then
+      return false
+    ai0 += 1
+
+  -- Find or append column for `sv`
+  let col_idx : u64 = case find_col_index(cols, sv) of
+    .Some(ci) -> ci
+    .None ->
+      let ci = cols.len()
+      cols.push(sv)
+      -- Pad existing rows and `cur_pats` with `HeadWildcard` for the newly discovered column
+      let ri : u64 = 0
+      while ri < rows.len()
+        rows[ri].pats.push(.HeadWildcard)
+        ri += 1
+      cur_pats.push(.HeadWildcard)
+      ci
+
+  -- If `cur_pats[col_idx]` is already constrained, don't duplicate column constraints here
+  -- (redundant test elimination handles same-scrutinee nesting directly!)
+  if cur_pats[col_idx] != .HeadWildcard then return false
+
+  let ai : u64 = 0
+  while ai < desc.alts.len.to_u64()
+    let alt = arena.alts[desc.alts.start.to_u64() + ai]
+    let hk = case pat_to_head_key(alt.pat) of
+      .Some(k) -> k
+      .None    -> return false
+    cur_pats[col_idx] = hk
+    if not extract_case_matrix(arena, alt.branch.body, mut cols, mut cur_pats, mut rows, mut actions, depth + 1u32) then
+      return false
+    -- Keep `cur_pats` length synchronized if inner calls added columns
+    while cur_pats.len() < cols.len()
+      cur_pats.push(.HeadWildcard)
+    cur_pats[col_idx] = .HeadWildcard
+    ai += 1
+
+  if desc.default_branch != INVALID_CORE_EXPR then
+    cur_pats[col_idx] = .HeadWildcard
+    if not extract_case_matrix(arena, desc.default_branch, mut cols, mut cur_pats, mut rows, mut actions, depth + 1u32) then
+      return false
+    while cur_pats.len() < cols.len()
+      cur_pats.push(.HeadWildcard)
+
+  true
+
+--- Maranget `ba` Column Selection Heuristic:
+--- Prefers columns that are:
+--- 1. Needed in row 0 (non-wildcard in row 0),
+--- 2. High non-wildcard density across all rows,
+--- 3. Smallest branching factor (fewest distinct non-wildcard head keys).
+def choose_maranget_column(rows : Vec MatrixRow, ncols : u64) -> Option u64 =
+  if rows.is_empty() or ncols == 0 then return .None
+  let best_col : Option u64 = .None
+  let best_score : i64 = -1000000i64
+
+  let c : u64 = 0
+  while c < ncols
+    let non_wild : i64 = 0i64
+    let distinct : Vec PatHeadKey = Vec.new()
+    let r : u64 = 0
+    while r < rows.len()
+      let pk = rows[r].pats[c]
+      if pk != .HeadWildcard then
+        non_wild += 1i64
+        let seen = false
+        let di : u64 = 0
+        while di < distinct.len()
+          if distinct[di] == pk then
+            seen = true
+            break
+          di += 1
+        if not seen then distinct.push(pk)
+      r += 1
+    if non_wild > 0i64 then
+      let needed_row0 : i64 = if rows[0].pats[c] != .HeadWildcard then 1000i64 else 0i64
+      let branch_penalty : i64 = distinct.len().to_i64() * 10i64
+      let score = needed_row0 + non_wild * 50i64 - branch_penalty
+      if best_col is .None or score > best_score then
+        best_col = .Some(c)
+        best_score = score
+    c += 1
+  best_col
+
+def row_all_wildcards(row : MatrixRow) -> bool =
+  let i : u64 = 0
+  while i < row.pats.len()
+    if row.pats[i] != .HeadWildcard then return false
+    i += 1
+  true
+
+def remove_col_from_pats(pats : Vec PatHeadKey, drop_col : u64) -> Vec PatHeadKey =
+  let out : Vec PatHeadKey = Vec.with_capacity(pats.len())
+  let i : u64 = 0
+  while i < pats.len()
+    if i != drop_col then out.push(pats[i])
+    i += 1
+  out
+
+def remove_col_from_vars(cols : Vec CoreVarId, drop_col : u64) -> Vec CoreVarId =
+  let out : Vec CoreVarId = Vec.with_capacity(cols.len())
+  let i : u64 = 0
+  while i < cols.len()
+    if i != drop_col then out.push(cols[i])
+    i += 1
+  out
+
+--- Dry-run leaf action frequency counter so we hoist ONLY actions reached at `>= 2` leaves!
+def count_matrix_leaf_hits(
+  cols : Vec CoreVarId,
+  rows : Vec MatrixRow,
+  mut action_hits : Vec u32,
+  depth : u32
+) =
+  if rows.is_empty() or depth > 16u32 then return
+  if row_all_wildcards(rows[0]) then
+    let aid = rows[0].action_id.to_u64()
+    if aid < action_hits.len() then action_hits[aid] = action_hits[aid] + 1u32
+    return
+  case choose_maranget_column(rows, cols.len()) of
+    .None ->
+      let aid = rows[0].action_id.to_u64()
+      if aid < action_hits.len() then action_hits[aid] = action_hits[aid] + 1u32
+    .Some(col) ->
+      let heads : Vec PatHeadKey = Vec.new()
+      let r : u64 = 0
+      while r < rows.len()
+        let pk = rows[r].pats[col]
+        if pk != .HeadWildcard then
+          let seen = false
+          let hi : u64 = 0
+          while hi < heads.len()
+            if heads[hi] == pk then
+              seen = true
+              break
+            hi += 1
+          if not seen then heads.push(pk)
+        r += 1
+      let next_cols = remove_col_from_vars(cols, col)
+      let hi : u64 = 0
+      while hi < heads.len()
+        let h = heads[hi]
+        let spec_rows : Vec MatrixRow = Vec.new()
+        let ri : u64 = 0
+        while ri < rows.len()
+          let pk = rows[ri].pats[col]
+          if pk == h or pk == .HeadWildcard then
+            spec_rows.push(MatrixRow { pats = remove_col_from_pats(rows[ri].pats, col), action_id = rows[ri].action_id })
+          ri += 1
+        count_matrix_leaf_hits(next_cols, spec_rows, mut action_hits, depth + 1u32)
+        hi += 1
+      -- Default matrix D(P): rows with wildcard in `col`
+      let def_rows : Vec MatrixRow = Vec.new()
+      let ri2 : u64 = 0
+      while ri2 < rows.len()
+        if rows[ri2].pats[col] == .HeadWildcard then
+          def_rows.push(MatrixRow { pats = remove_col_from_pats(rows[ri2].pats, col), action_id = rows[ri2].action_id })
+        ri2 += 1
+      if not def_rows.is_empty() then
+        count_matrix_leaf_hits(next_cols, def_rows, mut action_hits, depth + 1u32)
+
+--- Compile a Maranget decision matrix into flat `CE_CASE` + `CE_JUMP` control flow!
+def compile_maranget_tree(
+  mut arena : CoreArena,
+  cols : Vec CoreVarId,
+  rows : Vec MatrixRow,
+  actions : Vec CoreExprId,
+  action_joins : Vec CoreJoinId, -- `INVALID_CORE_JOIN` if single-use/atomic inline
+  res_repr : ReprKind,
+  region : RegionId,
+  sp : Span,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if rows.is_empty() then
+    let msg = arena.intern_text("Failed pattern match")?
+    return arena.expr_pattern_failure(msg, res_repr, region, sp)?
+
+  if row_all_wildcards(rows[0]) or depth > 16u32 then
+    return emit_matrix_leaf(mut arena, rows[0].action_id, actions, action_joins, res_repr, region, sp)?
+
+  let col = case choose_maranget_column(rows, cols.len()) of
+    .Some(c) -> c
+    .None    -> return emit_matrix_leaf(mut arena, rows[0].action_id, actions, action_joins, res_repr, region, sp)?
+
+  let scrut_v = cols[col]
+  let heads : Vec PatHeadKey = Vec.new()
+  let r : u64 = 0
+  while r < rows.len()
+    let pk = rows[r].pats[col]
+    if pk != .HeadWildcard then
+      let seen = false
+      let hi : u64 = 0
+      while hi < heads.len()
+        if heads[hi] == pk then
+          seen = true
+          break
+        hi += 1
+      if not seen then heads.push(pk)
+    r += 1
+
+  let next_cols = remove_col_from_vars(cols, col)
+  let alts : Vec CoreAlt = Vec.with_capacity(heads.len())
+  let hi : u64 = 0
+  while hi < heads.len()
+    let h = heads[hi]
+    let spec_rows : Vec MatrixRow = Vec.new()
+    let ri : u64 = 0
+    while ri < rows.len()
+      let pk = rows[ri].pats[col]
+      if pk == h or pk == .HeadWildcard then
+        spec_rows.push(MatrixRow { pats = remove_col_from_pats(rows[ri].pats, col), action_id = rows[ri].action_id })
+      ri += 1
+    let sub = compile_maranget_tree(mut arena, next_cols, spec_rows, actions, action_joins, res_repr, region, sp, depth + 1u32)?
+    let sn = arena.exprs[sub.raw.to_u64()]
+    alts.push(CoreAlt {
+      pat = head_key_to_pat(h),
+      branch = CoreBranch { body = sub, repr = sn.repr, effect = sn.effect, span = sp }
+    })
+    hi += 1
+
+  -- Default matrix D(P)
+  let def_rows : Vec MatrixRow = Vec.new()
+  let ri2 : u64 = 0
+  while ri2 < rows.len()
+    if rows[ri2].pats[col] == .HeadWildcard then
+      def_rows.push(MatrixRow { pats = remove_col_from_pats(rows[ri2].pats, col), action_id = rows[ri2].action_id })
+    ri2 += 1
+  let def_branch = if not def_rows.is_empty() then
+    compile_maranget_tree(mut arena, next_cols, def_rows, actions, action_joins, res_repr, region, sp, depth + 1u32)?
+  else INVALID_CORE_EXPR
+
+  let scrut_e = arena.expr_var(scrut_v, sp)?
+  let is_partial = def_branch == INVALID_CORE_EXPR
+  arena.expr_case(scrut_e, alts.view_of(), def_branch, is_partial, res_repr, region, sp)?
+
+def emit_matrix_leaf(
+  mut arena : CoreArena,
+  action_id : u32,
+  actions : Vec CoreExprId,
+  action_joins : Vec CoreJoinId,
+  res_repr : ReprKind,
+  region : RegionId,
+  sp : Span
+) -> CoreExprId
+  fails InternalError =
+  let aidx = action_id.to_u64()
+  let jid = action_joins[aidx]
+  if jid != bpurs_core.INVALID_CORE_JOIN then
+    return arena.expr_jump(jid, [], res_repr, region, sp)?
+  -- Single-use or atomic leaf: alpha-clone to guarantee unique SSA binders!
+  clone_expr_alpha(mut arena, actions[aidx], Vec.new(), Vec.new())?
+
+def expr_has_free_vars(arena : CoreArena, eid : CoreExprId, forbidden : Vec CoreVarId) -> bool =
+  if forbidden.is_empty() then return false
+  let u = VarUseStats.new(arena.vars.len())
+  count_expr_uses(arena, eid, false, mut u)
+  let i : u64 = 0
+  while i < forbidden.len()
+    let vidx = forbidden[i].raw.to_u64()
+    if vidx < u.counts.len() and u.counts[vidx] > 0u32 then return true
+    i += 1
+  false
+
+def pat_bound_vars(arena : CoreArena, pat : CoreAltPat) -> Vec CoreVarId =
+  let out : Vec CoreVarId = Vec.new()
+  case pat of
+    .PatCtor { fields, .. } ->
+      let i : u64 = 0
+      while i < fields.len.to_u64()
+        out.push(arena.var_lists[fields.start.to_u64() + i])
+        i += 1
+    .PatArray { elems, .. } ->
+      let i : u64 = 0
+      while i < elems.len.to_u64()
+        out.push(arena.var_lists[elems.start.to_u64() + i])
+        i += 1
+    .PatRecord { fields } ->
+      let i : u64 = 0
+      while i < fields.len.to_u64()
+        out.push(arena.record_pat_fields[fields.start.to_u64() + i].var_id)
+        i += 1
+    _ -> ()
+  out
+
+--- Try compiling a multi-column nested `Case` tree at `eid` via Maranget decision tree
+--- with shared `CE_JOIN`/`CE_JUMP` blocks for zero duplicated branch bodies!
+def try_compile_maranget_case(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  mut fuel : OptFuel,
+  mut stats : DecisionTreeStats
+) -> Option CoreExprId
+  fails InternalError =
+  let node = arena.exprs[eid.raw.to_u64()]
+  if node.tag != CE_CASE then return .None
+  let cols : Vec CoreVarId = Vec.new()
+  let cur_pats : Vec PatHeadKey = Vec.new()
+  let rows : Vec MatrixRow = Vec.new()
+  let actions : Vec CoreExprId = Vec.new()
+
+  if not extract_case_matrix(arena, eid, mut cols, mut cur_pats, mut rows, mut actions, 0u32) then
+    return .None
+  -- Only engage Maranget matrix compiler when we have >= 2 columns OR shared multi-row actions!
+  if cols.len() < 2 and rows.len() <= actions.len() then
+    return .None
+  if not fuel.consume() then return .None
+
+  -- Count how many leaves each action reaches in the compiled decision tree
+  let hits : Vec u32 = Vec.with_capacity(actions.len())
+  let hi : u64 = 0
+  while hi < actions.len()
+    hits.push(0u32)
+    hi += 1
+  count_matrix_leaf_hits(cols, rows, mut hits, 0u32)
+
+  -- Hoist every action reached >= 2 times (and non-atomic, i.e., not a tiny literal/var/jump)
+  -- into a shared non-recursive `CE_JOIN` block!
+  let action_joins : Vec CoreJoinId = Vec.with_capacity(actions.len())
+  let created_joins : Vec CoreJoinId = Vec.new()
+  let ai : u64 = 0
+  while ai < actions.len()
+    let act_e = actions[ai]
+    let an = arena.exprs[act_e.raw.to_u64()]
+    let is_nontrivial = not arena.is_atom(act_e) and an.tag != CE_JUMP and an.tag != CE_FAIL
+    if hits[ai] >= 2u32 and is_nontrivial then
+      let jname = arena.intern_text("dt_arm_${ai}")?
+      let jbody = clone_expr_alpha(mut arena, act_e, Vec.new(), Vec.new())?
+      let jid = arena.alloc_join(jname, [], jbody, node.repr, node.region, false, node.span)?
+      action_joins.push(jid)
+      created_joins.push(jid)
+      stats.shared_joins_created += 1u32
+    else
+      action_joins.push(bpurs_core.INVALID_CORE_JOIN)
+    ai += 1
+
+  let tree = compile_maranget_tree(mut arena, cols, rows, actions, action_joins, node.repr, node.region, node.span, 0u32)?
+  -- Wrap `CE_JOIN(j_k, ...)` around `tree` so every `CE_JUMP(j_k)` is in strict tail position!
+  let cur = tree
+  let k = created_joins.len()
+  while k > 0
+    k -= 1
+    cur = arena.expr_join(created_joins[k], cur, node.span)?
+  stats.matrices_compiled += 1u32
+  .Some(cur)
+
+-- ============================================================================
+-- 5. Single-Case Duplicate-Arm Join Hoisting (Zero Duplicated Branch Bodies!)
+-- ============================================================================
+
+def hoist_shared_case_arms(
+  mut arena : CoreArena,
+  scrut : CoreExprId,
+  alts : Vec CoreAlt,
+  def_branch : CoreExprId,
+  is_partial : bool,
+  res_repr : ReprKind,
+  region : RegionId,
+  sp : Span,
+  mut fuel : OptFuel,
+  mut stats : DecisionTreeStats
+) -> CoreExprId
+  fails InternalError =
+  -- Check if any 2+ arms share an identical non-trivial body with no arm-local free vars!
+  let n = alts.len()
+  let group_of : Vec i32 = Vec.with_capacity(n)
+  let i0 : u64 = 0
+  while i0 < n
+    group_of.push(-1i32)
+    i0 += 1
+
+  let shared_bodies : Vec CoreExprId = Vec.new()
+  let shared_counts : Vec u32 = Vec.new()
+  let i : u64 = 0
+  while i < n
+    let b = alts[i].branch.body
+    let bn = arena.exprs[b.raw.to_u64()]
+    let bvars = pat_bound_vars(arena, alts[i].pat)
+    let eligible = not arena.is_atom(b) and bn.tag != CE_JUMP and bn.tag != CE_FAIL and not expr_has_free_vars(arena, b, bvars)
+    if eligible then
+      let found : i32 = -1i32
+      let gi : u64 = 0
+      while gi < shared_bodies.len()
+        if exprs_structurally_equal(arena, shared_bodies[gi], b, 0u32) then
+          found = gi.to_i32()
+          break
+        gi += 1
+      if found >= 0i32 then
+        group_of[i] = found
+        shared_counts[found.to_u64()] = shared_counts[found.to_u64()] + 1u32
+      else
+        let gid = shared_bodies.len().to_i32()
+        shared_bodies.push(b)
+        shared_counts.push(1u32)
+        group_of[i] = gid
+    i += 1
+
+  let def_group : i32 = -1i32
+  if def_branch != INVALID_CORE_EXPR then
+    let dn = arena.exprs[def_branch.raw.to_u64()]
+    if not arena.is_atom(def_branch) and dn.tag != CE_JUMP and dn.tag != CE_FAIL then
+      let gi : u64 = 0
+      while gi < shared_bodies.len()
+        if exprs_structurally_equal(arena, shared_bodies[gi], def_branch, 0u32) then
+          def_group = gi.to_i32()
+          shared_counts[gi] = shared_counts[gi] + 1u32
+          break
+        gi += 1
+
+  -- Create joins ONLY for groups with count >= 2
+  let group_joins : Vec CoreJoinId = Vec.with_capacity(shared_bodies.len())
+  let created : Vec CoreJoinId = Vec.new()
+  let g : u64 = 0
+  while g < shared_bodies.len()
+    if shared_counts[g] >= 2u32 and fuel.consume() then
+      let jname = arena.intern_text("dt_shared_${g}")?
+      let jbody = clone_expr_alpha(mut arena, shared_bodies[g], Vec.new(), Vec.new())?
+      let jid = arena.alloc_join(jname, [], jbody, res_repr, region, false, sp)?
+      group_joins.push(jid)
+      created.push(jid)
+      stats.shared_joins_created += 1u32
+    else
+      group_joins.push(bpurs_core.INVALID_CORE_JOIN)
+    g += 1
+
+  if created.is_empty() then
+    return arena.expr_case(scrut, alts.view_of(), def_branch, is_partial, res_repr, region, sp)?
+
+  let final_alts : Vec CoreAlt = Vec.with_capacity(n)
+  let ai : u64 = 0
+  while ai < n
+    let alt = alts[ai]
+    let gid = group_of[ai]
+    if gid >= 0i32 and group_joins[gid.to_u64()] != bpurs_core.INVALID_CORE_JOIN then
+      let jmp = arena.expr_jump(group_joins[gid.to_u64()], [], res_repr, region, alt.branch.span)?
+      let jn = arena.exprs[jmp.raw.to_u64()]
+      final_alts.push(CoreAlt {
+        pat = alt.pat,
+        branch = CoreBranch { body = jmp, repr = jn.repr, effect = jn.effect, span = alt.branch.span }
+      })
+    else
+      final_alts.push(alt)
+    ai += 1
+
+  let final_def = if def_group >= 0i32 and group_joins[def_group.to_u64()] != bpurs_core.INVALID_CORE_JOIN then
+    arena.expr_jump(group_joins[def_group.to_u64()], [], res_repr, region, sp)?
+  else def_branch
+
+  let case_e = arena.expr_case(scrut, final_alts.view_of(), final_def, is_partial, res_repr, region, sp)?
+  let cur = case_e
+  let k = created.len()
+  while k > 0
+    k -= 1
+    cur = arena.expr_join(created[k], cur, sp)?
+  cur
+
+-- ============================================================================
+-- 6. Main Recursive Decision-Tree Rewriter (Path-Sensitive + Maranget)
+-- ============================================================================
+
+def rewrite_decision_tree_expr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  mut facts : Vec KnownFact,
+  mut fuel : OptFuel,
+  mut stats : DecisionTreeStats,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted or eid == INVALID_CORE_EXPR then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+
+  case node.tag of
+    16u8 -> -- CE_CASE
+      let desc = arena.case_descs[node.a.to_u64()]
+      let nscrut = rewrite_decision_tree_expr(mut arena, desc.scrutinee, mut facts, mut fuel, mut stats, depth + 1u32)?
+      let snode = arena.exprs[nscrut.raw.to_u64()]
+
+      -- 1. Path-sensitive redundant scrutinee test elimination!
+      if snode.tag == CE_VAR then
+        let sv = CoreVarId(snode.a)
+        case find_positive_fact(facts, sv) of
+          .Some(fidx) ->
+            let fkind = facts[fidx].kind.clone()
+            let ai : u64 = 0
+            while ai < desc.alts.len.to_u64()
+              let alt = arena.alts[desc.alts.start.to_u64() + ai]
+              if pat_matches_positive_fact(fkind, alt.pat) and fuel.consume() then
+                stats.redundant_tests_eliminated += 1u32
+                let nb = rewrite_decision_tree_expr(mut arena, alt.branch.body, mut facts, mut fuel, mut stats, depth + 1u32)?
+                case fkind of
+                  .FactCtor { fields = known_fs, .. } ->
+                    case alt.pat of
+                      .PatCtor { fields = pat_fs, .. } ->
+                        let cur = nb
+                        let fk = pat_fs.len.to_u64()
+                        while fk > 0
+                          fk -= 1
+                          if fk < known_fs.len() then
+                            let pv = arena.var_lists[pat_fs.start.to_u64() + fk]
+                            cur = wrap_let_var_alias(mut arena, pv, known_fs[fk], cur, alt.branch.span)?
+                        return cur
+                      _ -> return nb
+                  _ -> return nb
+              ai += 1
+            if desc.default_branch != INVALID_CORE_EXPR and fuel.consume() then
+              stats.redundant_tests_eliminated += 1u32
+              return rewrite_decision_tree_expr(mut arena, desc.default_branch, mut facts, mut fuel, mut stats, depth + 1u32)?
+          .None -> ()
+
+      -- 2. Try Maranget multi-column matrix compilation with shared Join points!
+      if snode.tag == CE_VAR then
+        case try_compile_maranget_case(mut arena, eid, mut fuel, mut stats)? of
+          .Some(compiled) -> return compiled
+          .None           -> ()
+
+      -- 3. Path-sensitive rewrite of each arm (filtering unreachable/duplicate arms)
+      let scrut_var_opt : Option CoreVarId = if snode.tag == CE_VAR then .Some(CoreVarId(snode.a)) else .None
+      let nalts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
+      let base_fact_mark = facts.len()
+      let seen_default = false
+      let ai : u64 = 0
+      while ai < desc.alts.len.to_u64()
+        let alt = arena.alts[desc.alts.start.to_u64() + ai]
+        if seen_default then
+          stats.unreachable_arms_dropped += 1u32
+          ai += 1
+          continue
+        let excluded = case scrut_var_opt of
+          .Some(sv) -> is_pat_excluded_by_facts(facts, sv, alt.pat)
+          .None     -> false
+        if excluded then
+          stats.unreachable_arms_dropped += 1u32
+          ai += 1
+          continue
+
+        -- Push positive fact while rewriting this arm's body
+        let arm_mark = facts.len()
+        case scrut_var_opt of
+          .Some(sv) ->
+            case alt.pat of
+              .PatCtor { ctor_name, tag, fields, .. } ->
+                let fvs : Vec CoreVarId = Vec.with_capacity(fields.len.to_u64())
+                let fi : u64 = 0
+                while fi < fields.len.to_u64()
+                  fvs.push(arena.var_lists[fields.start.to_u64() + fi])
+                  fi += 1
+                facts.push(KnownFact { var_id = sv, kind = .FactCtor { ctor_name, tag, fields = move fvs } })
+              .PatLitInt(v) -> facts.push(KnownFact { var_id = sv, kind = .FactInt(v) })
+              .PatLitBool(b) -> facts.push(KnownFact { var_id = sv, kind = .FactBool(b) })
+              .PatDefault -> seen_default = true
+              _ -> ()
+          .None ->
+            if alt.pat is .PatDefault then seen_default = true
+
+        let nb = rewrite_decision_tree_expr(mut arena, alt.branch.body, mut facts, mut fuel, mut stats, depth + 1u32)?
+        facts.truncate(arm_mark)
+
+        -- Push negative fact for all subsequent arms and default branch!
+        case scrut_var_opt of
+          .Some(sv) ->
+            case alt.pat of
+              .PatCtor { ctor_name, tag, .. } ->
+                facts.push(KnownFact { var_id = sv, kind = .FactNotCtor { ctor_name, tag } })
+              .PatLitInt(v) -> facts.push(KnownFact { var_id = sv, kind = .FactNotInt(v) })
+              .PatLitBool(b) -> facts.push(KnownFact { var_id = sv, kind = .FactNotBool(b) })
+              _ -> ()
+          .None -> ()
+
+        let bn = arena.exprs[nb.raw.to_u64()]
+        nalts.push(CoreAlt {
+          pat = alt.pat,
+          branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span }
+        })
+        ai += 1
+
+      let ndef = if desc.default_branch != INVALID_CORE_EXPR and not seen_default then
+        rewrite_decision_tree_expr(mut arena, desc.default_branch, mut facts, mut fuel, mut stats, depth + 1u32)?
+      else INVALID_CORE_EXPR
+      facts.truncate(base_fact_mark)
+
+      -- 4. Flatten trivial cases (empty alts + default, or single PatDefault) when scrutinee is pure!
+      if snode.effect.flags.is_pure() then
+        if nalts.is_empty() and ndef != INVALID_CORE_EXPR then
+          stats.trivial_cases_flattened += 1u32
+          return ndef
+        if nalts.len() == 1 and nalts[0].pat is .PatDefault and ndef == INVALID_CORE_EXPR then
+          stats.trivial_cases_flattened += 1u32
+          return nalts[0].branch.body
+
+      -- 5. Hoist any duplicate non-trivial branch bodies into shared `CE_JOIN` blocks!
+      hoist_shared_case_arms(mut arena, nscrut, nalts, ndef, desc.is_partial, node.repr, node.region, sp, mut fuel, mut stats)?
+    7u8 ->
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_decision_tree_expr(mut arena, oa, mut facts, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      rebuild_prim_preserving_flags(mut arena, node.flags, desc.op, nargs.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 ->
+      let nf = rewrite_decision_tree_expr(mut arena, CoreExprId(node.a), mut facts, mut fuel, mut stats, depth + 1u32)?
+      let na = rewrite_decision_tree_expr(mut arena, CoreExprId(node.b), mut facts, mut fuel, mut stats, depth + 1u32)?
+      if nf == CoreExprId(node.a) and na == CoreExprId(node.b) then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nf, na, node.effect, node.repr, node.region, pa, sp)?
+    9u8 ->
+      let nf = rewrite_decision_tree_expr(mut arena, CoreExprId(node.a), mut facts, mut fuel, mut stats, depth + 1u32)?
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = nf != CoreExprId(node.a)
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_decision_tree_expr(mut arena, oa, mut facts, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nf, nargs.view_of(), node.aux, node.effect, node.repr, node.region, pa, sp)?
+    10u8 ->
+      let nb = rewrite_decision_tree_expr(mut arena, CoreExprId(node.b), mut facts, mut fuel, mut stats, depth + 1u32)?
+      if nb == CoreExprId(node.b) then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 ->
+      let nb = rewrite_decision_tree_expr(mut arena, CoreExprId(node.c), mut facts, mut fuel, mut stats, depth + 1u32)?
+      if nb == CoreExprId(node.c) then return eid
+      let ps : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        ps.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 ->
+      let b = arena.binds[node.a.to_u64()]
+      let nrhs = rewrite_decision_tree_expr(mut arena, b.expr, mut facts, mut fuel, mut stats, depth + 1u32)?
+      let nbody = rewrite_decision_tree_expr(mut arena, CoreExprId(node.b), mut facts, mut fuel, mut stats, depth + 1u32)?
+      if nrhs == b.expr and nbody == CoreExprId(node.b) then return eid
+      let rn = arena.exprs[nrhs.raw.to_u64()]
+      arena.expr_let(CoreBind {
+        var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+        directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+        is_lazy = b.is_lazy, span = b.span
+      }, nbody, sp)?
+    13u8 ->
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let ch = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let nrhs = rewrite_decision_tree_expr(mut arena, b.expr, mut facts, mut fuel, mut stats, depth + 1u32)?
+        let rn = arena.exprs[nrhs.raw.to_u64()]
+        if nrhs != b.expr then ch = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+          directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+          is_lazy = b.is_lazy, span = b.span
+        })
+        i += 1
+      let nb = rewrite_decision_tree_expr(mut arena, CoreExprId(node.c), mut facts, mut fuel, mut stats, depth + 1u32)?
+      if not ch and nb == CoreExprId(node.c) then return eid
+      arena.expr_let_rec(new_binds.view_of(), nb, sp)?
+    14u8 ->
+      let jid = CoreJoinId(node.a)
+      let jinfo = arena.joins[jid.raw.to_u64()]
+      let ncont = rewrite_decision_tree_expr(mut arena, CoreExprId(node.b), mut facts, mut fuel, mut stats, depth + 1u32)?
+      -- Clear path facts inside join body (join params may vary across multiple jumps!)
+      let empty_facts : Vec KnownFact = Vec.new()
+      let njb = rewrite_decision_tree_expr(mut arena, jinfo.body, mut empty_facts, mut fuel, mut stats, depth + 1u32)?
+      arena.set_join_body(jid, njb)
+      if ncont == CoreExprId(node.b) then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 ->
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_decision_tree_expr(mut arena, oa, mut facts, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_jump(CoreJoinId(node.a), nargs.view_of(), node.repr, node.region, sp)?
+    17u8 ->
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_decision_tree_expr(mut arena, oa, mut facts, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, nargs.view_of(), node.repr, node.region, sp)?
+    18u8 ->
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = rewrite_decision_tree_expr(mut arena, oe, mut facts, mut fuel, mut stats, depth + 1u32)?
+        if ne != oe then ch = true
+        elems.push(ne)
+        i += 1
+      if not ch then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 ->
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        let nv = rewrite_decision_tree_expr(mut arena, fe.value, mut facts, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 ->
+      let nt = rewrite_decision_tree_expr(mut arena, CoreExprId(node.a), mut facts, mut fuel, mut stats, depth + 1u32)?
+      if nt == CoreExprId(node.a) then return eid
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    23u8 ->
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let nv = rewrite_decision_tree_expr(mut arena, fe.value, mut facts, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    26u8 ->
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = rewrite_decision_tree_expr(mut arena, desc.expr, mut facts, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      if (node.flags & CEFLAG_MAT_TYPED) != 0u8 then
+        arena.expr_materialize_typed(ni, desc.from_repr, desc.to_repr, desc.boundary, CoreTextId(node.b), CoreTextId(node.c), node.region, sp)?
+      else
+        arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 ->
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let empty_f : Vec KnownFact = Vec.new()
+      let ni = rewrite_decision_tree_expr(mut arena, desc.init_expr, mut empty_f, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 7. Pass Entry Point
+-- ============================================================================
+
+pub def run_tier2_decision_tree_pass(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  mut fuel : OptFuel
+) -> DecisionTreeStats
+  fails InternalError =
+  let stats = DecisionTreeStats {}
+  if fuel.exhausted then return stats
+
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let b = arena.binds[bs + bi]
+      let facts : Vec KnownFact = Vec.new()
+      let nrhs = rewrite_decision_tree_expr(mut arena, b.expr, mut facts, mut fuel, mut stats, 0u32)?
+      let rn = arena.exprs[nrhs.raw.to_u64()]
+      arena.binds[bs + bi].expr = nrhs
+      arena.binds[bs + bi].effect = rn.effect
+      arena.binds[bs + bi].repr = rn.repr
+      arena.vars[b.var_id.raw.to_u64()].repr = rn.repr
+      arena.vars[b.var_id.raw.to_u64()].effect = rn.effect
+      bi += 1
+    gi += 1
+
+  stats

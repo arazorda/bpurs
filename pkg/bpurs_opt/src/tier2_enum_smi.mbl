@@ -1,0 +1,746 @@
+--- Pass T2-1: Region-Proven Enum SMI Integers (PLAN.md §6.5).
+---
+--- Identifies nullary-only ADTs (e.g. `data State = Init | Running | Paused | Done`)
+--- strictly confined to closed internal regions (locals, join-point loop variables,
+--- non-escaping computations) and lowers enum constructors and `Case` tag checks to
+--- V8 / JSC Small Integers (`0, 1, 2, ...`):
+--- - `CE_CTOR_APP` with `repr = .EnumSmi` -> emits `0`, `1`, `2`, ...
+--- - `CE_CASE` on `EnumSmi` scrutinee -> emits `scrut === 0` (zero `instanceof`!)
+--- - Explicit `CE_MATERIALIZE` (`expr_materialize_typed`) restores canonical singleton
+---   identity (`Ctor.value`, preserving `===`) whenever an `EnumSmi` value crosses a
+---   public export, foreign call, `unsafeCoerce`, dictionary member, container, or
+---   canonical call boundary!
+--- - NEVER specializes values participating in `CE_COERCE` or `CoercibleConstraint`s.
+module bpurs_opt
+
+import bpurs_base (InternalError)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreFieldEntry, CoreAlt, CoreBranch,
+  CoreAbiMode, ReprKind, RegionId, RegionBoundaryKind,
+  PUBLIC_REGION, INVALID_CORE_EXPR, INVALID_CORE_TEXT,
+  CE_VAR, CE_LET, CE_JUMP, CE_CASE,
+  CE_COERCE, CE_FAIL,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY, CEFLAG_MAT_TYPED,
+  default_adt_repr_for_abi, repr_allowed_at_boundary, reprs_agree
+)
+
+-- ============================================================================
+-- 1. Pass Statistics
+-- ============================================================================
+
+pub record EnumSmiStats
+  pub enums_detected : u32 = 0u32
+  pub vars_unboxed : u32 = 0u32
+  pub ctors_lowered : u32 = 0u32
+  pub cases_lowered : u32 = 0u32
+  pub materializations_inserted : u32 = 0u32
+  deriving Copy, Eq
+
+-- ============================================================================
+-- 2. Nullary-Only Enum Discovery
+-- ============================================================================
+
+record EnumTypeInfo
+  type_name  : CoreTextId
+  ctor_names : Vec CoreTextId
+  ctor_tags  : Vec u32
+
+def discover_nullary_enums(m : CoreModule) -> Vec EnumTypeInfo =
+  let out : Vec EnumTypeInfo = Vec.new()
+  let di : u64 = 0
+  while di < m.data_types.len()
+    let dt = m.data_types[di]
+    if not dt.ctors.is_empty() and dt.ctors.len() <= 256 then
+      let all_nullary = true
+      let ci : u64 = 0
+      while ci < dt.ctors.len()
+        if dt.ctors[ci].arity != 0u32 then
+          all_nullary = false
+          break
+        ci += 1
+      if all_nullary then
+        let cnames : Vec CoreTextId = Vec.with_capacity(dt.ctors.len())
+        let ctags : Vec u32 = Vec.with_capacity(dt.ctors.len())
+        let cj : u64 = 0
+        while cj < dt.ctors.len()
+          cnames.push(dt.ctors[cj].name)
+          ctags.push(dt.ctors[cj].tag)
+          cj += 1
+        out.push(EnumTypeInfo {
+          type_name = dt.name,
+          ctor_names = move cnames,
+          ctor_tags = move ctags
+        })
+    di += 1
+  out
+
+def find_enum_for_ctor(enums : Vec EnumTypeInfo, type_name, ctor_name : CoreTextId) -> i32 =
+  let ei : u64 = 0
+  while ei < enums.len()
+    let e = enums[ei]
+    if e.type_name == type_name then
+      let ci : u64 = 0
+      while ci < e.ctor_names.len()
+        if e.ctor_names[ci] == ctor_name then return ei.to_i32()
+        ci += 1
+    ei += 1
+  -1i32
+
+-- ============================================================================
+-- 3. Closed-Region Enum Variable & Profitability Analysis
+-- ============================================================================
+
+const ENUM_UNKNOWN : i32 = -1i32
+const ENUM_CONFLICT : i32 = -2i32
+
+def merge_enum_id(cur, next : i32) -> i32 =
+  if cur == ENUM_CONFLICT or next == ENUM_CONFLICT then ENUM_CONFLICT
+  else if cur == ENUM_UNKNOWN then next
+  else if next == ENUM_UNKNOWN then cur
+  else if cur == next then cur
+  else ENUM_CONFLICT
+
+def infer_expr_enum_id(
+  arena : CoreArena,
+  eid : CoreExprId,
+  enums : Vec EnumTypeInfo,
+  var_enum : Vec i32,
+  depth : u32
+) -> i32 =
+  if depth > 64u32 or eid == INVALID_CORE_EXPR then return ENUM_CONFLICT
+  let idx = eid.raw.to_u64()
+  if idx >= arena.exprs.len() then return ENUM_CONFLICT
+  let node = arena.exprs[idx]
+  case node.tag of
+    6u8 -> -- CE_VAR
+      let vidx = node.a.to_u64()
+      if vidx < var_enum.len() then var_enum[vidx] else ENUM_CONFLICT
+    17u8 -> -- CE_CTOR_APP
+      let d = arena.ctor_descs[node.a.to_u64()]
+      if d.is_newtype or d.arity != 0u32 or d.args.len != 0u32 then return ENUM_CONFLICT
+      if d.module_name != INVALID_CORE_TEXT then return ENUM_CONFLICT
+      let eid_idx = find_enum_for_ctor(enums, d.type_name, d.ctor_name)
+      if eid_idx >= 0i32 then eid_idx else ENUM_CONFLICT
+    12u8 -> -- CE_LET
+      infer_expr_enum_id(arena, CoreExprId(node.b), enums, var_enum, depth + 1u32)
+    13u8 -> -- CE_LET_REC
+      infer_expr_enum_id(arena, CoreExprId(node.c), enums, var_enum, depth + 1u32)
+    14u8 -> -- CE_JOIN
+      let j = arena.joins[node.a.to_u64()]
+      let c_id = infer_expr_enum_id(arena, CoreExprId(node.b), enums, var_enum, depth + 1u32)
+      let b_id = infer_expr_enum_id(arena, j.body, enums, var_enum, depth + 1u32)
+      merge_enum_id(c_id, b_id)
+    15u8 -> ENUM_UNKNOWN -- CE_JUMP (diverging)
+    29u8 -> ENUM_UNKNOWN -- CE_FAIL (diverging)
+    16u8 -> -- CE_CASE
+      let d = arena.case_descs[node.a.to_u64()]
+      let acc = ENUM_UNKNOWN
+      let i : u64 = 0
+      while i < d.alts.len.to_u64()
+        let alt = arena.alts[d.alts.start.to_u64() + i]
+        let bid = infer_expr_enum_id(arena, alt.branch.body, enums, var_enum, depth + 1u32)
+        acc = merge_enum_id(acc, bid)
+        i += 1
+      if d.default_branch != INVALID_CORE_EXPR then
+        let did = infer_expr_enum_id(arena, d.default_branch, enums, var_enum, depth + 1u32)
+        acc = merge_enum_id(acc, did)
+      acc
+    _ -> ENUM_CONFLICT
+
+def mark_coerced_expr_vars(arena : CoreArena, eid : CoreExprId, mut coerced : Vec bool, depth : u32) =
+  if depth > 64u32 or eid == INVALID_CORE_EXPR then return
+  let idx = eid.raw.to_u64()
+  if idx >= arena.exprs.len() then return
+  let node = arena.exprs[idx]
+  if node.tag == CE_VAR then
+    let vidx = node.a.to_u64()
+    if vidx < coerced.len() then coerced[vidx] = true
+  else if node.tag == CE_COERCE then
+    mark_coerced_expr_vars(arena, arena.coerce_descs[node.a.to_u64()].expr, mut coerced, depth + 1u32)
+  else if node.tag == CE_LET then
+    let b = arena.binds[node.a.to_u64()]
+    mark_coerced_expr_vars(arena, b.expr, mut coerced, depth + 1u32)
+    mark_coerced_expr_vars(arena, CoreExprId(node.b), mut coerced, depth + 1u32)
+
+--- Analyze all local and join-parameter variables in `m` to find those strictly holding
+--- values of a discovered nullary enum (never coerced, never externally supplied).
+def analyze_enum_smi_vars(
+  arena : CoreArena,
+  m : CoreModule,
+  enums : Vec EnumTypeInfo
+) -> (Vec i32, Vec bool) =
+  let nvars = arena.vars.len()
+  let var_enum : Vec i32 = Vec.with_capacity(nvars)
+  let var_eligible : Vec bool = Vec.with_capacity(nvars)
+  let coerced_vars : Vec bool = Vec.with_capacity(nvars)
+  let has_case_use : Vec bool = Vec.with_capacity(nvars)
+  let i : u64 = 0
+  while i < nvars
+    let v = arena.vars[i]
+    -- Only internal locals and join-point parameters can safely switch to `EnumSmi`!
+    -- Exported/function parameters receive external Canonical values and stay Canonical.
+    let elig = (v.kind == .VarLocal or v.kind == .VarJoinParam) and not v.is_exported and not v.is_lazy
+    var_enum.push(ENUM_UNKNOWN)
+    var_eligible.push(elig)
+    coerced_vars.push(false)
+    has_case_use.push(false)
+    i += 1
+
+  -- If any module-level `CoercibleConstraint` exists with `nested_depth >= 1`,
+  -- stay conservative for coerced vars. Also scan every `CE_COERCE` node directly.
+  let ei0 : u64 = 0
+  while ei0 < arena.exprs.len()
+    let n = arena.exprs[ei0]
+    if n.tag == CE_COERCE then
+      mark_coerced_expr_vars(arena, arena.coerce_descs[n.a.to_u64()].expr, mut coerced_vars, 0u32)
+    else if n.tag == CE_CASE then
+      let d = arena.case_descs[n.a.to_u64()]
+      let sn = arena.exprs[d.scrutinee.raw.to_u64()]
+      if sn.tag == CE_VAR then
+        let vidx = sn.a.to_u64()
+        if vidx < has_case_use.len() then has_case_use[vidx] = true
+    ei0 += 1
+
+  -- Disqualify any coerced variable immediately
+  let ci : u64 = 0
+  while ci < nvars
+    if coerced_vars[ci] then
+      var_eligible[ci] = false
+      var_enum[ci] = ENUM_CONFLICT
+    ci += 1
+
+  -- Iterative dataflow fixpoint across `CE_LET` bindings and `CE_JOIN`/`CE_JUMP` params!
+  let round : u8 = 0u8
+  while round < 8u8
+    let changed = false
+    let ei : u64 = 0
+    while ei < arena.exprs.len()
+      let node = arena.exprs[ei]
+      if node.tag == CE_LET then
+        let b = arena.binds[node.a.to_u64()]
+        let vidx = b.var_id.raw.to_u64()
+        if vidx < nvars and var_eligible[vidx] then
+          let rhs_id = infer_expr_enum_id(arena, b.expr, enums, var_enum, 0u32)
+          let merged = merge_enum_id(var_enum[vidx], rhs_id)
+          if merged != var_enum[vidx] then
+            var_enum[vidx] = merged
+            changed = true
+      else if node.tag == CE_JUMP then
+        let jid = CoreJoinId(node.a)
+        if jid.raw.to_u64() < arena.joins.len() then
+          let jinfo = arena.joins[jid.raw.to_u64()]
+          let plen = jinfo.params.len.to_u64()
+          let alen = node.c.to_u64()
+          let pi : u64 = 0
+          while pi < plen and pi < alen
+            let pv = arena.var_lists[jinfo.params.start.to_u64() + pi]
+            let vidx = pv.raw.to_u64()
+            if vidx < nvars and var_eligible[vidx] then
+              let arg_e = arena.expr_lists[node.b.to_u64() + pi]
+              let aid = infer_expr_enum_id(arena, arg_e, enums, var_enum, 0u32)
+              let merged = merge_enum_id(var_enum[vidx], aid)
+              if merged != var_enum[vidx] then
+                var_enum[vidx] = merged
+                changed = true
+            pi += 1
+      ei += 1
+    if not changed then break
+    round += 1u8
+
+  -- Finalize: mark vars as active `EnumSmi` ONLY if they have a unique non-negative enum_id
+  -- and are profitable (either a `VarJoinParam` loop/join state OR scrutinized in a `Case`!).
+  let active : Vec bool = Vec.with_capacity(nvars)
+  let vi : u64 = 0
+  while vi < nvars
+    let is_join_p = arena.vars[vi].kind == .VarJoinParam
+    let ok = var_eligible[vi] and var_enum[vi] >= 0i32 and (is_join_p or has_case_use[vi])
+    active.push(ok)
+    if not ok then var_enum[vi] = ENUM_CONFLICT
+    vi += 1
+
+  -- Second cleanup: if a var `x` was active ONLY because its RHS depended on another var `y`
+  -- that became inactive, re-verify consistency in one pass so no `EnumSmi` var gets a `Canonical` RHS.
+  let verify_round : u8 = 0u8
+  while verify_round < 6u8
+    let dropped = false
+    let ei2 : u64 = 0
+    while ei2 < arena.exprs.len()
+      let node = arena.exprs[ei2]
+      if node.tag == CE_LET then
+        let b = arena.binds[node.a.to_u64()]
+        let vidx = b.var_id.raw.to_u64()
+        if vidx < nvars and active[vidx] then
+          let rhs_id = infer_expr_enum_id(arena, b.expr, enums, var_enum, 0u32)
+          if rhs_id != var_enum[vidx] then
+            active[vidx] = false
+            var_enum[vidx] = ENUM_CONFLICT
+            dropped = true
+      else if node.tag == CE_JUMP then
+        let jid = CoreJoinId(node.a)
+        if jid.raw.to_u64() < arena.joins.len() then
+          let jinfo = arena.joins[jid.raw.to_u64()]
+          let plen = jinfo.params.len.to_u64()
+          let alen = node.c.to_u64()
+          let pi : u64 = 0
+          while pi < plen and pi < alen
+            let pv = arena.var_lists[jinfo.params.start.to_u64() + pi]
+            let vidx = pv.raw.to_u64()
+            if vidx < nvars and active[vidx] then
+              let arg_e = arena.expr_lists[node.b.to_u64() + pi]
+              let aid = infer_expr_enum_id(arena, arg_e, enums, var_enum, 0u32)
+              if aid != var_enum[vidx] then
+                active[vidx] = false
+                var_enum[vidx] = ENUM_CONFLICT
+                dropped = true
+            pi += 1
+      ei2 += 1
+    if not dropped then break
+    verify_round += 1u8
+
+  (move var_enum, move active)
+
+-- ============================================================================
+-- 4. Rewriting into `EnumSmi` + Explicit Boundary `Materialize`
+-- ============================================================================
+
+def materialize_enum_if_needed(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  enums : Vec EnumTypeInfo,
+  enum_id : i32,
+  target_repr : ReprKind,
+  boundary : RegionBoundaryKind,
+  mut stats : EnumSmiStats
+) -> CoreExprId
+  fails InternalError =
+  let node = arena.exprs[eid.raw.to_u64()]
+  if node.repr != .EnumSmi then return eid
+  if target_repr == .EnumSmi then return eid
+  if enum_id < 0i32 or enum_id.to_u64() >= enums.len() then return eid
+  let dt_name = enums[enum_id.to_u64()].type_name
+  stats.materializations_inserted += 1u32
+  arena.expr_materialize_typed(eid, .EnumSmi, target_repr, boundary, dt_name, INVALID_CORE_TEXT, PUBLIC_REGION, node.span)?
+
+def rewrite_enum_expr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  enums : Vec EnumTypeInfo,
+  var_enum : Vec i32,
+  active_vars : Vec bool,
+  expect_enum : i32, -- `>= 0` means caller expects `.EnumSmi` of `enums[expect_enum]`
+  enum_region : RegionId,
+  abi : CoreAbiMode,
+  mut fuel : OptFuel,
+  mut stats : EnumSmiStats,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted or eid == INVALID_CORE_EXPR then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+  let boundary_default = default_adt_repr_for_abi(abi)
+
+  case node.tag of
+    6u8 -> -- CE_VAR
+      let vid = CoreVarId(node.a)
+      let vidx = vid.raw.to_u64()
+      if vidx < active_vars.len() and active_vars[vidx] then
+        let ve = var_enum[vidx]
+        let out = arena.expr_var(vid, sp)?
+        arena.exprs[out.raw.to_u64()].repr = .EnumSmi
+        arena.exprs[out.raw.to_u64()].region = enum_region
+        if expect_enum == ve then
+          return out
+        return materialize_enum_if_needed(mut arena, out, enums, ve, boundary_default, .PublicExport, mut stats)?
+      eid
+    17u8 -> -- CE_CTOR_APP
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      if expect_enum >= 0i32 and not desc.is_newtype and desc.arity == 0u32 and desc.args.len == 0u32 and desc.module_name == INVALID_CORE_TEXT then
+        let eidx = find_enum_for_ctor(enums, desc.type_name, desc.ctor_name)
+        if eidx == expect_enum and fuel.consume() then
+          stats.ctors_lowered += 1u32
+          return arena.expr_ctor_app(
+            desc.module_name, desc.type_name, desc.ctor_name,
+            desc.tag, desc.arity, .CoreCtorSum, [], .EnumSmi, enum_region, sp
+          )?
+      -- Rewrite children in canonical mode (any `EnumSmi` child flowing into a CtorApp payload must materialize!)
+      let new_args : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_enum_expr(mut arena, oa, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        new_args.push(na)
+        i += 1
+      if not ch then return eid
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, new_args.view_of(), node.repr, node.region, sp)?
+    7u8 -> -- CE_PRIM_OP
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_enum_expr(mut arena, oa, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_prim_op(desc.op, nargs.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 -> -- CE_APP
+      let ofn = CoreExprId(node.a)
+      let oarg = CoreExprId(node.b)
+      let nfn = rewrite_enum_expr(mut arena, ofn, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      let narg = rewrite_enum_expr(mut arena, oarg, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      -- Ensure foreign/unsafeCoerce args are strictly Canonical (even under Tagged ABI)
+      let fn_node = arena.exprs[nfn.raw.to_u64()]
+      if fn_node.tag == CE_VAR then
+        let fvid = CoreVarId(fn_node.a)
+        let fvar = arena.vars[fvid.raw.to_u64()]
+        if is_unsafe_coerce_var(arena, fvid) or fvar.kind == .VarForeign then
+          let an = arena.exprs[narg.raw.to_u64()]
+          if an.repr == .EnumSmi then
+            let bkind : RegionBoundaryKind = if is_unsafe_coerce_var(arena, fvid) then .UnsafeCoerce else .ForeignImport
+            let e_idx = infer_expr_enum_id(arena, oarg, enums, var_enum, 0u32)
+            narg = materialize_enum_if_needed(mut arena, narg, enums, e_idx, .Canonical, bkind, mut stats)?
+      if nfn == ofn and narg == oarg then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nfn, narg, node.effect, node.repr, node.region, pa, sp)?
+    9u8 -> -- CE_UNCURRIED_APP
+      let ofn = CoreExprId(node.a)
+      let nfn = rewrite_enum_expr(mut arena, ofn, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = nfn != ofn
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_enum_expr(mut arena, oa, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nfn, nargs.view_of(), node.aux, node.effect, node.repr, node.region, pa, sp)?
+    10u8 -> -- CE_LAM
+      let ob = CoreExprId(node.b)
+      let nb = rewrite_enum_expr(mut arena, ob, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 -> -- CE_UNCURRIED_LAM
+      let ob = CoreExprId(node.c)
+      let nb = rewrite_enum_expr(mut arena, ob, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      let ps : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        ps.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 -> -- CE_LET
+      let b = arena.binds[node.a.to_u64()]
+      let vidx = b.var_id.raw.to_u64()
+      let rhs_expect = if vidx < active_vars.len() and active_vars[vidx] then var_enum[vidx] else ENUM_UNKNOWN
+      let nrhs = rewrite_enum_expr(mut arena, b.expr, enums, var_enum, active_vars, rhs_expect, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      let rnode = arena.exprs[nrhs.raw.to_u64()]
+      arena.vars[vidx].repr = rnode.repr
+      arena.vars[vidx].region = rnode.region
+      let obody = CoreExprId(node.b)
+      let nbody = rewrite_enum_expr(mut arena, obody, enums, var_enum, active_vars, expect_enum, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      if nrhs == b.expr and nbody == obody and reprs_agree(b.repr, rnode.repr) then
+        let bn = arena.exprs[nbody.raw.to_u64()]
+        if reprs_agree(node.repr, bn.repr) then return eid
+      arena.expr_let(CoreBind {
+        var_id = b.var_id, expr = nrhs, effect = rnode.effect, repr = rnode.repr, region = rnode.region,
+        directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+        is_lazy = b.is_lazy, span = b.span
+      }, nbody, sp)?
+    13u8 -> -- CE_LET_REC
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let ch = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let nrhs = rewrite_enum_expr(mut arena, b.expr, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        let rnode = arena.exprs[nrhs.raw.to_u64()]
+        arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
+        if nrhs != b.expr or not reprs_agree(b.repr, rnode.repr) then ch = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id, expr = nrhs, effect = rnode.effect, repr = rnode.repr, region = rnode.region,
+          directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+          is_lazy = b.is_lazy, span = b.span
+        })
+        i += 1
+      let obody = CoreExprId(node.c)
+      let nbody = rewrite_enum_expr(mut arena, obody, enums, var_enum, active_vars, expect_enum, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      if not ch and nbody == obody then return eid
+      arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
+    14u8 -> -- CE_JOIN
+      let jid = CoreJoinId(node.a)
+      let jinfo = arena.joins[jid.raw.to_u64()]
+      let ocont = CoreExprId(node.b)
+      let ncont = rewrite_enum_expr(mut arena, ocont, enums, var_enum, active_vars, expect_enum, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      let njb = rewrite_enum_expr(mut arena, jinfo.body, enums, var_enum, active_vars, expect_enum, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      arena.set_join_body(jid, njb)
+      let res_r = jinfo.result_repr
+      let jbn = arena.exprs[njb.raw.to_u64()]
+      if jbn.tag != CE_JUMP and jbn.tag != CE_FAIL then res_r = jbn.repr
+      else
+        let cn = arena.exprs[ncont.raw.to_u64()]
+        if cn.tag != CE_JUMP and cn.tag != CE_FAIL then res_r = cn.repr
+      arena.joins[jid.raw.to_u64()].result_repr = res_r
+      if ncont == ocont and reprs_agree(node.repr, res_r) then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 -> -- CE_JUMP
+      let jid = CoreJoinId(node.a)
+      let jinfo = arena.joins[jid.raw.to_u64()]
+      let plen = jinfo.params.len.to_u64()
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let arg_expect = if i < plen then
+          let pv = arena.var_lists[jinfo.params.start.to_u64() + i]
+          let pvidx = pv.raw.to_u64()
+          if pvidx < active_vars.len() and active_vars[pvidx] then var_enum[pvidx] else ENUM_UNKNOWN
+        else ENUM_UNKNOWN
+        let na = rewrite_enum_expr(mut arena, oa, enums, var_enum, active_vars, arg_expect, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_jump(jid, nargs.view_of(), node.repr, node.region, sp)?
+    16u8 -> -- CE_CASE
+      let desc = arena.case_descs[node.a.to_u64()]
+      -- Check if scrutinee is an active `EnumSmi` variable OR a direct enum constructor expression
+      let scrut_expect = ENUM_UNKNOWN
+      let sn0 = arena.exprs[desc.scrutinee.raw.to_u64()]
+      if sn0.tag == CE_VAR then
+        let svidx = sn0.a.to_u64()
+        if svidx < active_vars.len() and active_vars[svidx] then scrut_expect = var_enum[svidx]
+      else
+        let s_inf = infer_expr_enum_id(arena, desc.scrutinee, enums, var_enum, 0u32)
+        if s_inf >= 0i32 then scrut_expect = s_inf
+
+      let nscrut = rewrite_enum_expr(mut arena, desc.scrutinee, enums, var_enum, active_vars, scrut_expect, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      let scrut_is_smi = arena.exprs[nscrut.raw.to_u64()].repr == .EnumSmi
+      if scrut_is_smi then stats.cases_lowered += 1u32
+
+      let nalts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
+      let ch = nscrut != desc.scrutinee
+      let res_repr : Option ReprKind = .None
+      let i : u64 = 0
+      while i < desc.alts.len.to_u64()
+        let alt = arena.alts[desc.alts.start.to_u64() + i]
+        let nb = rewrite_enum_expr(mut arena, alt.branch.body, enums, var_enum, active_vars, expect_enum, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if nb != alt.branch.body then ch = true
+        let bn = arena.exprs[nb.raw.to_u64()]
+        if bn.tag != CE_JUMP and bn.tag != CE_FAIL then
+          case res_repr of
+            .None    -> res_repr = .Some(bn.repr)
+            .Some(r) -> if not reprs_agree(r, bn.repr) then res_repr = .Some(boundary_default)
+        nalts.push(CoreAlt {
+          pat = alt.pat,
+          branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span }
+        })
+        i += 1
+
+      let ndef = if desc.default_branch != INVALID_CORE_EXPR then
+        let dd = rewrite_enum_expr(mut arena, desc.default_branch, enums, var_enum, active_vars, expect_enum, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if dd != desc.default_branch then ch = true
+        let dn = arena.exprs[dd.raw.to_u64()]
+        if dn.tag != CE_JUMP and dn.tag != CE_FAIL then
+          case res_repr of
+            .None    -> res_repr = .Some(dn.repr)
+            .Some(r) -> if not reprs_agree(r, dn.repr) then res_repr = .Some(boundary_default)
+        dd
+      else INVALID_CORE_EXPR
+
+      let final_repr = case res_repr of
+        .Some(r) -> r
+        .None    -> node.repr
+
+      if not ch and reprs_agree(node.repr, final_repr) then return eid
+      arena.expr_case(nscrut, nalts.view_of(), ndef, desc.is_partial, final_repr, node.region, sp)?
+    18u8 -> -- CE_ARRAY_LIT
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = rewrite_enum_expr(mut arena, oe, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if ne != oe then ch = true
+        elems.push(ne)
+        i += 1
+      if not ch then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 -> -- CE_RECORD_LIT
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        let nv = rewrite_enum_expr(mut arena, fe.value, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 -> -- CE_RECORD_PROJ
+      let ot = CoreExprId(node.a)
+      let nt = rewrite_enum_expr(mut arena, ot, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      if nt == ot then return eid
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    21u8 -> -- CE_RECORD_UPDATE_CLOSED
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_enum_expr(mut arena, desc.target, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_enum_expr(mut arena, fe.value, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 -> -- CE_RECORD_UPDATE_OPEN
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_enum_expr(mut arena, desc.target, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_enum_expr(mut arena, fe.value, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    23u8 -> -- CE_DICT_LIT
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let nv = rewrite_enum_expr(mut arena, fe.value, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    24u8 -> -- CE_DICT_PROJ
+      let od = CoreExprId(node.a)
+      let nd = rewrite_enum_expr(mut arena, od, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      if nd == od then return eid
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
+    26u8 -> -- CE_MATERIALIZE
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = rewrite_enum_expr(mut arena, desc.expr, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      let inode = arena.exprs[ni.raw.to_u64()]
+      if (node.flags & CEFLAG_MAT_TYPED) != 0u8 then
+        arena.expr_materialize_typed(ni, inode.repr, desc.to_repr, desc.boundary, CoreTextId(node.b), CoreTextId(node.c), node.region, sp)?
+      else
+        arena.expr_materialize(ni, inode.repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 -> -- CE_LAZY_THUNK
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let ni = rewrite_enum_expr(mut arena, desc.init_expr, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 5. Pass Entry Point
+-- ============================================================================
+
+pub def run_tier2_enum_smi_pass(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  config : OptConfig,
+  mut fuel : OptFuel
+) -> EnumSmiStats
+  fails InternalError =
+  let stats = EnumSmiStats {}
+  if fuel.exhausted then return stats
+
+  let enums = discover_nullary_enums(m)
+  stats.enums_detected = enums.len().to_u32()
+  if enums.is_empty() then return stats
+
+  let (var_enum, active_vars) = analyze_enum_smi_vars(arena, m, enums)
+
+  -- Count how many variables qualified for `EnumSmi`
+  let active_count : u32 = 0u32
+  let vi : u64 = 0
+  while vi < active_vars.len()
+    if active_vars[vi] then active_count += 1u32
+    vi += 1
+  if active_count == 0u32 then return stats
+
+  let enum_region = m.alloc_closed_region(PUBLIC_REGION, .EnumSmi)?
+  let abi = config.abi_mode
+
+  -- Assign `.EnumSmi` and `enum_region` to all active variables BEFORE rewriting expressions
+  let vi2 : u64 = 0
+  while vi2 < active_vars.len() and vi2 < arena.vars.len()
+    if active_vars[vi2] then
+      arena.vars[vi2].repr = .EnumSmi
+      arena.vars[vi2].region = enum_region
+      stats.vars_unboxed += 1u32
+    vi2 += 1
+
+  -- Rewrite every top-level binding (top-level boundary expects Canonical / module ABI)
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let b = arena.binds[bs + bi]
+      let nrhs = rewrite_enum_expr(mut arena, b.expr, enums, var_enum, active_vars, ENUM_UNKNOWN, enum_region, abi, mut fuel, mut stats, 0u32)?
+      let rnode = arena.exprs[nrhs.raw.to_u64()]
+      if b.is_exported and not repr_allowed_at_boundary(rnode.repr, .PublicExport, abi) then
+        let e_idx = infer_expr_enum_id(arena, b.expr, enums, var_enum, 0u32)
+        nrhs = materialize_enum_if_needed(mut arena, nrhs, enums, e_idx, default_adt_repr_for_abi(abi), .PublicExport, mut stats)?
+      let rnode2 = arena.exprs[nrhs.raw.to_u64()]
+      arena.binds[bs + bi].expr = nrhs
+      arena.binds[bs + bi].effect = rnode2.effect
+      arena.binds[bs + bi].repr = rnode2.repr
+      arena.vars[b.var_id.raw.to_u64()].repr = rnode2.repr
+      arena.vars[b.var_id.raw.to_u64()].effect = rnode2.effect
+      bi += 1
+    gi += 1
+
+  -- Sync all `CE_VAR` nodes to match finalized `arena.vars[v].repr`
+  let ei : u64 = 0
+  while ei < arena.exprs.len()
+    if arena.exprs[ei].tag == CE_VAR then
+      let vidx = arena.exprs[ei].a.to_u64()
+      if vidx < arena.vars.len() then
+        arena.exprs[ei].repr = arena.vars[vidx].repr
+    ei += 1
+
+  stats

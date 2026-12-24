@@ -1,0 +1,963 @@
+--- Pass T2-2: Region-Proven Nullable `Maybe` Unboxing (PLAN.md §6.3, §6.5, §8).
+---
+--- Unboxes closed-region `Maybe a` (`Nothing` -> `null`, `Just x` -> `x`) STRICTLY under
+--- recursive sentinel exclusion on actual payload representation:
+--- - MUST REJECT unboxing when payload could be:
+---   1. `Maybe` (`Just Nothing`, `Just (Just x)` — nested `Maybe`)
+---   2. `Unit` / `undefined` (`Just unit`, `Just (unsafeCoerce unit)`)
+---   3. `Foreign` (`Foreign.*`, `VarForeign`, unknown foreign calls)
+---   4. Polymorphic `a` (unconstrained function parameters, opaque dict/app results)
+---   5. `Variant` (`Data.Variant` / `Variant`)
+---   6. `Generic.Rep` (`Data.Generic.Rep` / `Argument`/`Constructor`/`Inl`/`Inr`/`Product`/`NoArguments`/`Sum`)
+---   7. Constrained by `Coercible` layout agreement (`coerce :: Array (Maybe Age) -> Array (Maybe Int)`)!
+--- - Inserts explicit typed `CE_MATERIALIZE` (`Nothing.value` / `new Just(x)`) whenever a
+---   `NullableUnboxed` value exits its closed region across a public/foreign/container boundary.
+module bpurs_opt
+
+import bpurs_base (InternalError)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreFieldEntry, CoreAlt, CoreBranch,
+  CoreAbiMode, ReprKind, RegionId, RegionBoundaryKind,
+  PUBLIC_REGION, INVALID_CORE_EXPR, INVALID_CORE_TEXT,
+  CE_VAR, CE_LET, CE_JUMP, CE_CASE, CE_CTOR_APP,
+  CE_COERCE, CE_FAIL,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY, CEFLAG_MAT_TYPED,
+  default_adt_repr_for_abi, repr_allowed_at_boundary, reprs_agree
+)
+
+-- ============================================================================
+-- 1. Pass Statistics
+-- ============================================================================
+
+pub record NullableMaybeStats
+  pub vars_unboxed : u32 = 0u32
+  pub ctors_unboxed : u32 = 0u32
+  pub cases_lowered : u32 = 0u32
+  pub materializations_inserted : u32 = 0u32
+  pub rejected_unsafe_payload : u32 = 0u32
+  pub rejected_coercible : u32 = 0u32
+  deriving Copy, Eq
+
+-- ============================================================================
+-- 2. Maybe Constructor Recognition & Recursive Sentinel Exclusion
+-- ============================================================================
+
+def is_maybe_type_name(arena : CoreArena, type_name : CoreTextId) -> bool =
+  type_name != INVALID_CORE_TEXT and arena.resolve_text(type_name) == "Maybe"
+
+def is_maybe_nothing_ctor(arena : CoreArena, type_name, ctor_name : CoreTextId, arity : u32, is_newtype : bool) -> bool =
+  if is_newtype or arity != 0u32 then return false
+  let cn = arena.resolve_text(ctor_name)
+  cn == "Nothing" and (type_name == INVALID_CORE_TEXT or arena.resolve_text(type_name) == "Maybe")
+
+def is_maybe_just_ctor(arena : CoreArena, type_name, ctor_name : CoreTextId, arity : u32, is_newtype : bool) -> bool =
+  if is_newtype or arity != 1u32 then return false
+  let cn = arena.resolve_text(ctor_name)
+  cn == "Just" and (type_name == INVALID_CORE_TEXT or arena.resolve_text(type_name) == "Maybe")
+
+def is_forbidden_payload_type_or_mod(arena : CoreArena, mod_tid, type_tid, ctor_tid : CoreTextId) -> bool =
+  if mod_tid != INVALID_CORE_TEXT then
+    let ms = arena.resolve_text(mod_tid)
+    if ms == "Data.Maybe" or ms == "Foreign" or ms == "Data.Variant" or ms == "Data.Generic.Rep" or ms == "Unsafe.Coerce" then
+      return true
+    if ms.len() > 8 and ms[0..8] == "Foreign." then return true
+  if type_tid != INVALID_CORE_TEXT then
+    let ts = arena.resolve_text(type_tid)
+    if ts == "Maybe" or ts == "Foreign" or ts == "Variant" or ts == "Unit" then return true
+    if ts == "Argument" or ts == "Constructor" or ts == "Inl" or ts == "Inr" or ts == "Product" or ts == "NoArguments" or ts == "NoConstructors" or ts == "Sum" then
+      return true
+  if ctor_tid != INVALID_CORE_TEXT then
+    let cs = arena.resolve_text(ctor_tid)
+    if cs == "Nothing" or cs == "Just" or cs == "VariantRep" or cs == "Argument" or cs == "Constructor" or cs == "Inl" or cs == "Inr" or cs == "Product" or cs == "NoArguments" then
+      return true
+  false
+
+--- Recursive sentinel exclusion predicate on the ACTUAL runtime payload representation!
+--- Returns `true` ONLY when `eid` is provably NEVER `null` or `undefined` at runtime,
+--- and NEVER a `Maybe`, `Unit`, `Foreign`, polymorphic `a`, `Variant`, `Generic.Rep`,
+--- or `Coercible`-constrained value!
+pub def is_payload_provably_sentinel_free(
+  arena : CoreArena,
+  eid : CoreExprId,
+  var_safe : Vec bool,
+  depth : u32 = 0u32
+) -> bool =
+  if depth > 48u32 or eid == INVALID_CORE_EXPR then return false
+  let idx = eid.raw.to_u64()
+  if idx >= arena.exprs.len() then return false
+  let node = arena.exprs[idx]
+
+  -- Any `NullableUnboxed` value CAN be `null`!
+  if node.repr == .NullableUnboxed then return false
+  -- `EnumSmi` is always an integer (`0, 1, 2, ...`), never `null`/`undefined`!
+  if node.repr == .EnumSmi then return true
+
+  case node.tag of
+    0u8 -> true -- CE_LIT_INT (number, never null/undefined)
+    1u8 -> true -- CE_LIT_NUM (number, never null/undefined)
+    2u8 -> true -- CE_LIT_CHAR (string, never null/undefined)
+    3u8 -> true -- CE_LIT_STR (string, never null/undefined)
+    4u8 -> true -- CE_LIT_BOOL (boolean, never null/undefined)
+    5u8 -> false -- CE_LIT_UNIT -> `undefined`! MUST REJECT `Just unit`!
+    6u8 -> -- CE_VAR: safe ONLY if proven non-null via local/join-param dataflow!
+      -- Rejects: polymorphic `VarParam`, `VarForeign`, `VarImported`, `VarTopLevel` (unless proven), etc.
+      let vidx = node.a.to_u64()
+      if vidx >= arena.vars.len() then return false
+      let v = arena.vars[vidx]
+      if v.repr == .NullableUnboxed then return false
+      if v.repr == .EnumSmi then return true
+      if v.kind == .VarForeign or v.kind == .VarImported or v.kind == .VarParam then return false
+      if vidx < var_safe.len() then var_safe[vidx] else false
+    7u8  -> true -- CE_PRIM_OP: all PureScript PrimOps produce Int/Number/Bool/String (never null/undefined)
+    8u8  -> false -- CE_APP: unknown/foreign/polymorphic/unsafeCoerce call -> MUST REJECT!
+    9u8  -> false -- CE_UNCURRIED_APP: unknown return -> MUST REJECT!
+    10u8 -> true -- CE_LAM: JS function (never null/undefined)
+    11u8 -> true -- CE_UNCURRIED_LAM: JS function (never null/undefined)
+    12u8 -> -- CE_LET
+      is_payload_provably_sentinel_free(arena, CoreExprId(node.b), var_safe, depth + 1u32)
+    13u8 -> -- CE_LET_REC
+      is_payload_provably_sentinel_free(arena, CoreExprId(node.c), var_safe, depth + 1u32)
+    14u8 -> -- CE_JOIN
+      let j = arena.joins[node.a.to_u64()]
+      let cb = is_payload_provably_sentinel_free(arena, CoreExprId(node.b), var_safe, depth + 1u32)
+      let jb = is_payload_provably_sentinel_free(arena, j.body, var_safe, depth + 1u32)
+      cb and jb
+    15u8 -> true -- CE_JUMP (diverging tail jump, does not yield a value here)
+    29u8 -> true -- CE_FAIL (throws, does not yield a value)
+    16u8 -> -- CE_CASE: ALL non-diverging branches must be sentinel-free!
+      let d = arena.case_descs[node.a.to_u64()]
+      let i : u64 = 0
+      while i < d.alts.len.to_u64()
+        let b = arena.alts[d.alts.start.to_u64() + i].branch.body
+        if not is_payload_provably_sentinel_free(arena, b, var_safe, depth + 1u32) then return false
+        i += 1
+      if d.default_branch != INVALID_CORE_EXPR then
+        if not is_payload_provably_sentinel_free(arena, d.default_branch, var_safe, depth + 1u32) then return false
+      true
+    17u8 -> -- CE_CTOR_APP
+      let d = arena.ctor_descs[node.a.to_u64()]
+      if is_forbidden_payload_type_or_mod(arena, d.module_name, d.type_name, d.ctor_name) then
+        return false
+      -- Newtypes erase at runtime -> MUST recursively verify the wrapped payload!
+      if d.is_newtype then
+        if d.args.len == 1u32 then
+          return is_payload_provably_sentinel_free(arena, arena.expr_lists[d.args.start.to_u64()], var_safe, depth + 1u32)
+        return false
+      -- Ordinary non-Maybe, non-Variant, non-Generic.Rep, non-Foreign ADT constructor is an object instance!
+      true
+    18u8 -> true -- CE_ARRAY_LIT (JS Array, never null/undefined)
+    19u8 -> true -- CE_RECORD_LIT (JS Object, never null/undefined)
+    20u8 -> false -- CE_RECORD_PROJ (field value could be polymorphic/null/undefined/Unit)
+    21u8 -> true -- CE_RECORD_UPDATE_CLOSED (JS Object)
+    22u8 -> true -- CE_RECORD_UPDATE_OPEN (JS Object)
+    23u8 -> true -- CE_DICT_LIT (JS Object/Function)
+    24u8 -> false -- CE_DICT_PROJ (polymorphic dict member)
+    25u8 -> false -- CE_COERCE (Coercible constraint -> MUST REJECT!)
+    26u8 -> -- CE_MATERIALIZE
+      -- Canonical materialized ADT is an object unless it could be Maybe/Unit/Foreign; be conservative:
+      false
+    _ -> false
+
+--- Compute a conservative bottom-up table of local/join-param variables proven to hold
+--- sentinel-free values (e.g. `let x = a + 1` or loop counter `k` starting at `0` stepping `k - 1`).
+def compute_sentinel_free_vars(arena : CoreArena) -> Vec bool =
+  let nvars = arena.vars.len()
+  let safe : Vec bool = Vec.with_capacity(nvars)
+  let init_seen : Vec bool = Vec.with_capacity(nvars)
+  let poisoned : Vec bool = Vec.with_capacity(nvars)
+  let i : u64 = 0
+  while i < nvars
+    let v = arena.vars[i]
+    let is_enum = v.repr == .EnumSmi
+    safe.push(is_enum)
+    init_seen.push(is_enum)
+    poisoned.push(v.kind == .VarParam or v.kind == .VarForeign or v.kind == .VarImported or v.kind == .VarTopLevel)
+    i += 1
+
+  -- Iterative propagation for `CE_LET` bindings (non-recursive) and `CE_JUMP` join params
+  let round : u8 = 0u8
+  while round < 6u8
+    let changed = false
+    let ei : u64 = 0
+    while ei < arena.exprs.len()
+      let node = arena.exprs[ei]
+      if node.tag == CE_LET then
+        let b = arena.binds[node.a.to_u64()]
+        let vidx = b.var_id.raw.to_u64()
+        if vidx < nvars and not poisoned[vidx] then
+          if is_payload_provably_sentinel_free(arena, b.expr, safe, 0u32) then
+            if not safe[vidx] then
+              safe[vidx] = true
+              changed = true
+          else
+            poisoned[vidx] = true
+            if safe[vidx] then
+              safe[vidx] = false
+              changed = true
+      ei += 1
+
+    -- Check join params: safe iff ALL jumps to `jid` pass sentinel-free args (ignoring self-recursive identity)
+    let ji : u64 = 0
+    while ji < arena.joins.len()
+      let jinfo = arena.joins[ji]
+      let plen = jinfo.params.len.to_u64()
+      let pi : u64 = 0
+      while pi < plen
+        let pv = arena.var_lists[jinfo.params.start.to_u64() + pi]
+        let vidx = pv.raw.to_u64()
+        if vidx < nvars and not poisoned[vidx] then
+          let all_ok = true
+          let any_jump = false
+          let ej : u64 = 0
+          while ej < arena.exprs.len()
+            let jn = arena.exprs[ej]
+            if jn.tag == CE_JUMP and CoreJoinId(jn.a) == jinfo.id and pi < jn.c.to_u64() then
+              any_jump = true
+              let arg_e = arena.expr_lists[jn.b.to_u64() + pi]
+              let an = arena.exprs[arg_e.raw.to_u64()]
+              let is_self_var = an.tag == CE_VAR and CoreVarId(an.a) == pv
+              if not is_self_var and not is_payload_provably_sentinel_free(arena, arg_e, safe, 0u32) then
+                all_ok = false
+                break
+            ej += 1
+          if any_jump and all_ok then
+            if not safe[vidx] then
+              safe[vidx] = true
+              changed = true
+          else if any_jump and not all_ok then
+            poisoned[vidx] = true
+            if safe[vidx] then
+              safe[vidx] = false
+              changed = true
+        pi += 1
+      ji += 1
+
+    if not changed then break
+    round += 1u8
+  safe
+
+-- ============================================================================
+-- 3. Closed-Region `Maybe` Variable & Coercible Exclusion Analysis
+-- ============================================================================
+
+const MB_UNKNOWN : u8 = 0u8
+const MB_CANDIDATE : u8 = 1u8
+const MB_REJECT_UNSAFE : u8 = 2u8
+const MB_REJECT_COERCIBLE : u8 = 3u8
+const MB_REJECT_OTHER : u8 = 4u8
+
+def merge_mb_state(cur, next : u8) -> u8 =
+  if cur == MB_REJECT_COERCIBLE or next == MB_REJECT_COERCIBLE then MB_REJECT_COERCIBLE
+  else if cur == MB_REJECT_UNSAFE or next == MB_REJECT_UNSAFE then MB_REJECT_UNSAFE
+  else if cur == MB_REJECT_OTHER or next == MB_REJECT_OTHER then MB_REJECT_OTHER
+  else if cur == MB_CANDIDATE or next == MB_CANDIDATE then MB_CANDIDATE
+  else MB_UNKNOWN
+
+def classify_maybe_expr(
+  arena : CoreArena,
+  eid : CoreExprId,
+  var_safe : Vec bool,
+  var_state : Vec u8,
+  depth : u32
+) -> u8 =
+  if depth > 48u32 or eid == INVALID_CORE_EXPR then return MB_REJECT_OTHER
+  let idx = eid.raw.to_u64()
+  if idx >= arena.exprs.len() then return MB_REJECT_OTHER
+  let node = arena.exprs[idx]
+  case node.tag of
+    6u8 -> -- CE_VAR
+      let vidx = node.a.to_u64()
+      if vidx < var_state.len() then var_state[vidx] else MB_REJECT_OTHER
+    17u8 -> -- CE_CTOR_APP
+      let d = arena.ctor_descs[node.a.to_u64()]
+      if is_maybe_nothing_ctor(arena, d.type_name, d.ctor_name, d.arity, d.is_newtype) and d.args.len == 0u32 then
+        return MB_CANDIDATE
+      if is_maybe_just_ctor(arena, d.type_name, d.ctor_name, d.arity, d.is_newtype) and d.args.len == 1u32 then
+        let payload = arena.expr_lists[d.args.start.to_u64()]
+        if is_payload_provably_sentinel_free(arena, payload, var_safe, 0u32) then
+          return MB_CANDIDATE
+        return MB_REJECT_UNSAFE
+      MB_REJECT_OTHER
+    12u8 -> -- CE_LET
+      classify_maybe_expr(arena, CoreExprId(node.b), var_safe, var_state, depth + 1u32)
+    13u8 -> -- CE_LET_REC
+      classify_maybe_expr(arena, CoreExprId(node.c), var_safe, var_state, depth + 1u32)
+    14u8 -> -- CE_JOIN
+      let j = arena.joins[node.a.to_u64()]
+      let cs = classify_maybe_expr(arena, CoreExprId(node.b), var_safe, var_state, depth + 1u32)
+      let js = classify_maybe_expr(arena, j.body, var_safe, var_state, depth + 1u32)
+      merge_mb_state(cs, js)
+    15u8 -> MB_UNKNOWN -- CE_JUMP
+    29u8 -> MB_UNKNOWN -- CE_FAIL
+    16u8 -> -- CE_CASE
+      let d = arena.case_descs[node.a.to_u64()]
+      let acc = MB_UNKNOWN
+      let i : u64 = 0
+      while i < d.alts.len.to_u64()
+        let s = classify_maybe_expr(arena, arena.alts[d.alts.start.to_u64() + i].branch.body, var_safe, var_state, depth + 1u32)
+        acc = merge_mb_state(acc, s)
+        i += 1
+      if d.default_branch != INVALID_CORE_EXPR then
+        let ds = classify_maybe_expr(arena, d.default_branch, var_safe, var_state, depth + 1u32)
+        acc = merge_mb_state(acc, ds)
+      acc
+    25u8 -> MB_REJECT_COERCIBLE -- CE_COERCE
+    _    -> MB_REJECT_OTHER
+
+def mark_coerced_maybe_vars(arena : CoreArena, eid : CoreExprId, mut pinned : Vec bool, depth : u32) =
+  if depth > 48u32 or eid == INVALID_CORE_EXPR then return
+  let idx = eid.raw.to_u64()
+  if idx >= arena.exprs.len() then return
+  let node = arena.exprs[idx]
+  case node.tag of
+    6u8 ->
+      let vidx = node.a.to_u64()
+      if vidx < pinned.len() then pinned[vidx] = true
+    18u8 -> -- CE_ARRAY_LIT (e.g. `coerce [Just (Age 1), Nothing]`!)
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        mark_coerced_maybe_vars(arena, arena.expr_lists[node.a.to_u64() + i], mut pinned, depth + 1u32)
+        i += 1
+    19u8 -> -- CE_RECORD_LIT
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        mark_coerced_maybe_vars(arena, arena.field_lists[node.a.to_u64() + i].value, mut pinned, depth + 1u32)
+        i += 1
+    17u8 -> -- CE_CTOR_APP
+      let d = arena.ctor_descs[node.a.to_u64()]
+      let i : u64 = 0
+      while i < d.args.len.to_u64()
+        mark_coerced_maybe_vars(arena, arena.expr_lists[d.args.start.to_u64() + i], mut pinned, depth + 1u32)
+        i += 1
+    25u8 ->
+      mark_coerced_maybe_vars(arena, arena.coerce_descs[node.a.to_u64()].expr, mut pinned, depth + 1u32)
+    12u8 ->
+      let b = arena.binds[node.a.to_u64()]
+      mark_coerced_maybe_vars(arena, b.expr, mut pinned, depth + 1u32)
+      mark_coerced_maybe_vars(arena, CoreExprId(node.b), mut pinned, depth + 1u32)
+    _ -> ()
+
+def analyze_nullable_maybe_vars(
+  arena : CoreArena,
+  m : CoreModule,
+  var_safe : Vec bool,
+  mut stats : NullableMaybeStats
+) -> Vec bool =
+  let nvars = arena.vars.len()
+  let var_state : Vec u8 = Vec.with_capacity(nvars)
+  let var_eligible : Vec bool = Vec.with_capacity(nvars)
+  let pinned : Vec bool = Vec.with_capacity(nvars)
+  let has_case_use : Vec bool = Vec.with_capacity(nvars)
+  let i : u64 = 0
+  while i < nvars
+    let v = arena.vars[i]
+    let elig = (v.kind == .VarLocal or v.kind == .VarJoinParam) and not v.is_exported and not v.is_lazy
+    var_state.push(MB_UNKNOWN)
+    var_eligible.push(elig)
+    pinned.push(false)
+    has_case_use.push(false)
+    i += 1
+
+  -- Check module-level `CoercibleConstraint`s with `nested_depth >= 1` (`coerce :: Array (Maybe Age) -> Array (Maybe Int)`):
+  -- Any non-root closed region referenced by a nested `CoercibleConstraint` pins all variables in that region!
+  let pinned_regions : Vec RegionId = Vec.new()
+  let ci : u64 = 0
+  while ci < m.coercions.len()
+    let c = m.coercions[ci]
+    if c.nested_depth >= 1u8 then
+      if c.source_region != PUBLIC_REGION then pinned_regions.push(c.source_region)
+      if c.target_region != PUBLIC_REGION then pinned_regions.push(c.target_region)
+    ci += 1
+
+  -- Scan `CE_COERCE` nodes and `CE_CASE` scrutinees
+  let ei0 : u64 = 0
+  while ei0 < arena.exprs.len()
+    let n = arena.exprs[ei0]
+    if n.tag == CE_COERCE then
+      let cd = arena.coerce_descs[n.a.to_u64()]
+      mark_coerced_maybe_vars(arena, cd.expr, mut pinned, 0u32)
+      if cd.nested_depth >= 1u8 and n.region != PUBLIC_REGION then
+        pinned_regions.push(n.region)
+    else if n.tag == CE_CASE then
+      let d = arena.case_descs[n.a.to_u64()]
+      let sn = arena.exprs[d.scrutinee.raw.to_u64()]
+      if sn.tag == CE_VAR then
+        let vidx = sn.a.to_u64()
+        if vidx < has_case_use.len() then has_case_use[vidx] = true
+    ei0 += 1
+
+  -- Pin variables inside any `Coercible`-constrained region
+  if not pinned_regions.is_empty() then
+    let vi : u64 = 0
+    while vi < nvars
+      let vreg = arena.vars[vi].region
+      let ri : u64 = 0
+      while ri < pinned_regions.len()
+        if pinned_regions[ri] == vreg then
+          pinned[vi] = true
+          break
+        ri += 1
+      vi += 1
+
+  -- Mark pinned variables as `MB_REJECT_COERCIBLE`
+  let pi0 : u64 = 0
+  while pi0 < nvars
+    if pinned[pi0] then
+      var_eligible[pi0] = false
+      var_state[pi0] = MB_REJECT_COERCIBLE
+    pi0 += 1
+
+  -- Also count standalone `Just(unsafe_payload)` sites so stats accurately track adversarial rejections
+  let escan : u64 = 0
+  while escan < arena.exprs.len()
+    let n = arena.exprs[escan]
+    if n.tag == CE_CTOR_APP then
+      let d = arena.ctor_descs[n.a.to_u64()]
+      if is_maybe_just_ctor(arena, d.type_name, d.ctor_name, d.arity, d.is_newtype) and d.args.len == 1u32 then
+        let payload = arena.expr_lists[d.args.start.to_u64()]
+        if not is_payload_provably_sentinel_free(arena, payload, var_safe, 0u32) then
+          stats.rejected_unsafe_payload += 1u32
+    escan += 1
+
+  -- Fixpoint over `CE_LET` bindings and `CE_JUMP` arguments
+  let round : u8 = 0u8
+  while round < 8u8
+    let changed = false
+    let ei : u64 = 0
+    while ei < arena.exprs.len()
+      let node = arena.exprs[ei]
+      if node.tag == CE_LET then
+        let b = arena.binds[node.a.to_u64()]
+        let vidx = b.var_id.raw.to_u64()
+        if vidx < nvars and var_eligible[vidx] then
+          let rs = classify_maybe_expr(arena, b.expr, var_safe, var_state, 0u32)
+          let merged = merge_mb_state(var_state[vidx], rs)
+          if merged != var_state[vidx] then
+            var_state[vidx] = merged
+            changed = true
+      else if node.tag == CE_JUMP then
+        let jid = CoreJoinId(node.a)
+        if jid.raw.to_u64() < arena.joins.len() then
+          let jinfo = arena.joins[jid.raw.to_u64()]
+          let plen = jinfo.params.len.to_u64()
+          let alen = node.c.to_u64()
+          let pi : u64 = 0
+          while pi < plen and pi < alen
+            let pv = arena.var_lists[jinfo.params.start.to_u64() + pi]
+            let vidx = pv.raw.to_u64()
+            if vidx < nvars and var_eligible[vidx] then
+              let arg_e = arena.expr_lists[node.b.to_u64() + pi]
+              let as_ = classify_maybe_expr(arena, arg_e, var_safe, var_state, 0u32)
+              let merged = merge_mb_state(var_state[vidx], as_)
+              if merged != var_state[vidx] then
+                var_state[vidx] = merged
+                changed = true
+            pi += 1
+      ei += 1
+    if not changed then break
+    round += 1u8
+
+  -- Tally coercible rejections
+  let ci2 : u64 = 0
+  while ci2 < nvars
+    if var_state[ci2] == MB_REJECT_COERCIBLE then
+      stats.rejected_coercible += 1u32
+    ci2 += 1
+
+  -- Finalize active unboxed vars: must be `MB_CANDIDATE`, eligible, and profitable
+  -- (either a `VarJoinParam` loop/join state OR scrutinized in a `Case`!).
+  let active : Vec bool = Vec.with_capacity(nvars)
+  let vi2 : u64 = 0
+  while vi2 < nvars
+    let is_join_p = arena.vars[vi2].kind == .VarJoinParam
+    let ok = var_eligible[vi2] and var_state[vi2] == MB_CANDIDATE and (is_join_p or has_case_use[vi2])
+    active.push(ok)
+    if not ok and var_state[vi2] == MB_CANDIDATE then var_state[vi2] = MB_REJECT_OTHER
+    vi2 += 1
+
+  -- Verify fixpoint consistency after dropping unprofitable candidates
+  let vround : u8 = 0u8
+  while vround < 6u8
+    let dropped = false
+    let ei2 : u64 = 0
+    while ei2 < arena.exprs.len()
+      let node = arena.exprs[ei2]
+      if node.tag == CE_LET then
+        let b = arena.binds[node.a.to_u64()]
+        let vidx = b.var_id.raw.to_u64()
+        if vidx < nvars and active[vidx] then
+          if classify_maybe_expr(arena, b.expr, var_safe, var_state, 0u32) != MB_CANDIDATE then
+            active[vidx] = false
+            var_state[vidx] = MB_REJECT_OTHER
+            dropped = true
+      else if node.tag == CE_JUMP then
+        let jid = CoreJoinId(node.a)
+        if jid.raw.to_u64() < arena.joins.len() then
+          let jinfo = arena.joins[jid.raw.to_u64()]
+          let plen = jinfo.params.len.to_u64()
+          let alen = node.c.to_u64()
+          let pi : u64 = 0
+          while pi < plen and pi < alen
+            let pv = arena.var_lists[jinfo.params.start.to_u64() + pi]
+            let vidx = pv.raw.to_u64()
+            if vidx < nvars and active[vidx] then
+              let arg_e = arena.expr_lists[node.b.to_u64() + pi]
+              if classify_maybe_expr(arena, arg_e, var_safe, var_state, 0u32) != MB_CANDIDATE then
+                active[vidx] = false
+                var_state[vidx] = MB_REJECT_OTHER
+                dropped = true
+            pi += 1
+      ei2 += 1
+    if not dropped then break
+    vround += 1u8
+
+  active
+
+-- ============================================================================
+-- 4. Rewriting into `NullableUnboxed` + Explicit Boundary `Materialize`
+-- ============================================================================
+
+def find_maybe_module_hint(arena : CoreArena, m : CoreModule) -> (CoreTextId, CoreTextId) =
+  let di : u64 = 0
+  while di < m.data_types.len()
+    if arena.resolve_text(m.data_types[di].name) == "Maybe" then
+      return (m.data_types[di].name, INVALID_CORE_TEXT)
+    di += 1
+  -- Otherwise scan `ctor_descs` for `Data.Maybe`
+  let ci : u64 = 0
+  while ci < arena.ctor_descs.len()
+    let d = arena.ctor_descs[ci]
+    if is_maybe_type_name(arena, d.type_name) then
+      return (d.type_name, d.module_name)
+    ci += 1
+  (INVALID_CORE_TEXT, INVALID_CORE_TEXT)
+
+def materialize_maybe_if_needed(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  maybe_type, maybe_mod : CoreTextId,
+  target_repr : ReprKind,
+  boundary : RegionBoundaryKind,
+  mut stats : NullableMaybeStats
+) -> CoreExprId
+  fails InternalError =
+  let node = arena.exprs[eid.raw.to_u64()]
+  if node.repr != .NullableUnboxed then return eid
+  if target_repr == .NullableUnboxed then return eid
+  stats.materializations_inserted += 1u32
+  let tname = if maybe_type != INVALID_CORE_TEXT then maybe_type else arena.intern_text("Maybe")?
+  arena.expr_materialize_typed(eid, .NullableUnboxed, target_repr, boundary, tname, maybe_mod, PUBLIC_REGION, node.span)?
+
+def rewrite_nullable_expr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  var_safe : Vec bool,
+  active_vars : Vec bool,
+  expect_unboxed : bool,
+  mb_region : RegionId,
+  maybe_type, maybe_mod : CoreTextId,
+  abi : CoreAbiMode,
+  mut fuel : OptFuel,
+  mut stats : NullableMaybeStats,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted or eid == INVALID_CORE_EXPR then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+  let boundary_default = default_adt_repr_for_abi(abi)
+
+  case node.tag of
+    6u8 -> -- CE_VAR
+      let vid = CoreVarId(node.a)
+      let vidx = vid.raw.to_u64()
+      if vidx < active_vars.len() and active_vars[vidx] then
+        let out = arena.expr_var(vid, sp)?
+        arena.exprs[out.raw.to_u64()].repr = .NullableUnboxed
+        arena.exprs[out.raw.to_u64()].region = mb_region
+        if expect_unboxed then return out
+        return materialize_maybe_if_needed(mut arena, out, maybe_type, maybe_mod, boundary_default, .PublicExport, mut stats)?
+      eid
+    17u8 -> -- CE_CTOR_APP
+      let desc = arena.ctor_descs[node.a.to_u64()]
+      let new_args : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_nullable_expr(mut arena, oa, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        new_args.push(na)
+        i += 1
+      if expect_unboxed and not desc.is_newtype then
+        if is_maybe_nothing_ctor(arena, desc.type_name, desc.ctor_name, desc.arity, desc.is_newtype) and new_args.is_empty() and fuel.consume() then
+          stats.ctors_unboxed += 1u32
+          return arena.expr_ctor_app(
+            desc.module_name, desc.type_name, desc.ctor_name,
+            desc.tag, desc.arity, .CoreCtorSum, [], .NullableUnboxed, mb_region, sp
+          )?
+        if is_maybe_just_ctor(arena, desc.type_name, desc.ctor_name, desc.arity, desc.is_newtype) and new_args.len() == 1 then
+          if is_payload_provably_sentinel_free(arena, new_args[0], var_safe, 0u32) and fuel.consume() then
+            stats.ctors_unboxed += 1u32
+            return arena.expr_ctor_app(
+              desc.module_name, desc.type_name, desc.ctor_name,
+              desc.tag, desc.arity, .CoreCtorSum, new_args.view_of(), .NullableUnboxed, mb_region, sp
+            )?
+      if not ch then return eid
+      let shape = if desc.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if desc.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, new_args.view_of(), node.repr, node.region, sp)?
+    7u8 -> -- CE_PRIM_OP
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_nullable_expr(mut arena, oa, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_prim_op(desc.op, nargs.view_of(), node.effect, node.repr, node.region, sp)?
+    8u8 -> -- CE_APP
+      let ofn = CoreExprId(node.a)
+      let oarg = CoreExprId(node.b)
+      let nfn = rewrite_nullable_expr(mut arena, ofn, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      let narg = rewrite_nullable_expr(mut arena, oarg, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      let fn_node = arena.exprs[nfn.raw.to_u64()]
+      if fn_node.tag == CE_VAR then
+        let fvid = CoreVarId(fn_node.a)
+        let fvar = arena.vars[fvid.raw.to_u64()]
+        if is_unsafe_coerce_var(arena, fvid) or fvar.kind == .VarForeign then
+          let an = arena.exprs[narg.raw.to_u64()]
+          if an.repr == .NullableUnboxed then
+            let bkind : RegionBoundaryKind = if is_unsafe_coerce_var(arena, fvid) then .UnsafeCoerce else .ForeignImport
+            narg = materialize_maybe_if_needed(mut arena, narg, maybe_type, maybe_mod, .Canonical, bkind, mut stats)?
+      if nfn == ofn and narg == oarg then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nfn, narg, node.effect, node.repr, node.region, pa, sp)?
+    9u8 -> -- CE_UNCURRIED_APP
+      let ofn = CoreExprId(node.a)
+      let nfn = rewrite_nullable_expr(mut arena, ofn, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = nfn != ofn
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_nullable_expr(mut arena, oa, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nfn, nargs.view_of(), node.aux, node.effect, node.repr, node.region, pa, sp)?
+    10u8 -> -- CE_LAM
+      let ob = CoreExprId(node.b)
+      let nb = rewrite_nullable_expr(mut arena, ob, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 -> -- CE_UNCURRIED_LAM
+      let ob = CoreExprId(node.c)
+      let nb = rewrite_nullable_expr(mut arena, ob, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      if nb == ob then return eid
+      let ps : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        ps.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 -> -- CE_LET
+      let b = arena.binds[node.a.to_u64()]
+      let vidx = b.var_id.raw.to_u64()
+      let rhs_expect = vidx < active_vars.len() and active_vars[vidx]
+      let nrhs = rewrite_nullable_expr(mut arena, b.expr, var_safe, active_vars, rhs_expect, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      let rnode = arena.exprs[nrhs.raw.to_u64()]
+      arena.vars[vidx].repr = rnode.repr
+      arena.vars[vidx].region = rnode.region
+      let obody = CoreExprId(node.b)
+      let nbody = rewrite_nullable_expr(mut arena, obody, var_safe, active_vars, expect_unboxed, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      if nrhs == b.expr and nbody == obody and reprs_agree(b.repr, rnode.repr) then
+        let bn = arena.exprs[nbody.raw.to_u64()]
+        if reprs_agree(node.repr, bn.repr) then return eid
+      arena.expr_let(CoreBind {
+        var_id = b.var_id, expr = nrhs, effect = rnode.effect, repr = rnode.repr, region = rnode.region,
+        directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+        is_lazy = b.is_lazy, span = b.span
+      }, nbody, sp)?
+    13u8 -> -- CE_LET_REC
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let ch = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let nrhs = rewrite_nullable_expr(mut arena, b.expr, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        let rnode = arena.exprs[nrhs.raw.to_u64()]
+        arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
+        if nrhs != b.expr or not reprs_agree(b.repr, rnode.repr) then ch = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id, expr = nrhs, effect = rnode.effect, repr = rnode.repr, region = rnode.region,
+          directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+          is_lazy = b.is_lazy, span = b.span
+        })
+        i += 1
+      let obody = CoreExprId(node.c)
+      let nbody = rewrite_nullable_expr(mut arena, obody, var_safe, active_vars, expect_unboxed, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      if not ch and nbody == obody then return eid
+      arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
+    14u8 -> -- CE_JOIN
+      let jid = CoreJoinId(node.a)
+      let jinfo = arena.joins[jid.raw.to_u64()]
+      let ocont = CoreExprId(node.b)
+      let ncont = rewrite_nullable_expr(mut arena, ocont, var_safe, active_vars, expect_unboxed, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      let njb = rewrite_nullable_expr(mut arena, jinfo.body, var_safe, active_vars, expect_unboxed, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      arena.set_join_body(jid, njb)
+      let res_r = jinfo.result_repr
+      let jbn = arena.exprs[njb.raw.to_u64()]
+      if jbn.tag != CE_JUMP and jbn.tag != CE_FAIL then res_r = jbn.repr
+      else
+        let cn = arena.exprs[ncont.raw.to_u64()]
+        if cn.tag != CE_JUMP and cn.tag != CE_FAIL then res_r = cn.repr
+      arena.joins[jid.raw.to_u64()].result_repr = res_r
+      if ncont == ocont and reprs_agree(node.repr, res_r) then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 -> -- CE_JUMP
+      let jid = CoreJoinId(node.a)
+      let jinfo = arena.joins[jid.raw.to_u64()]
+      let plen = jinfo.params.len.to_u64()
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let arg_expect = if i < plen then
+          let pv = arena.var_lists[jinfo.params.start.to_u64() + i]
+          let pvidx = pv.raw.to_u64()
+          pvidx < active_vars.len() and active_vars[pvidx]
+        else false
+        let na = rewrite_nullable_expr(mut arena, oa, var_safe, active_vars, arg_expect, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_jump(jid, nargs.view_of(), node.repr, node.region, sp)?
+    16u8 -> -- CE_CASE
+      let desc = arena.case_descs[node.a.to_u64()]
+      let scrut_expect = false
+      let sn0 = arena.exprs[desc.scrutinee.raw.to_u64()]
+      if sn0.tag == CE_VAR then
+        let svidx = sn0.a.to_u64()
+        if svidx < active_vars.len() and active_vars[svidx] then scrut_expect = true
+      let nscrut = rewrite_nullable_expr(mut arena, desc.scrutinee, var_safe, active_vars, scrut_expect, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      let scrut_unboxed = arena.exprs[nscrut.raw.to_u64()].repr == .NullableUnboxed
+      if scrut_unboxed then stats.cases_lowered += 1u32
+
+      let nalts : Vec CoreAlt = Vec.with_capacity(desc.alts.len.to_u64())
+      let ch = nscrut != desc.scrutinee
+      let res_repr : Option ReprKind = .None
+      let i : u64 = 0
+      while i < desc.alts.len.to_u64()
+        let alt = arena.alts[desc.alts.start.to_u64() + i]
+        let nb = rewrite_nullable_expr(mut arena, alt.branch.body, var_safe, active_vars, expect_unboxed, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if nb != alt.branch.body then ch = true
+        let bn = arena.exprs[nb.raw.to_u64()]
+        if bn.tag != CE_JUMP and bn.tag != CE_FAIL then
+          case res_repr of
+            .None    -> res_repr = .Some(bn.repr)
+            .Some(r) -> if not reprs_agree(r, bn.repr) then res_repr = .Some(boundary_default)
+        nalts.push(CoreAlt {
+          pat = alt.pat,
+          branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span }
+        })
+        i += 1
+
+      let ndef = if desc.default_branch != INVALID_CORE_EXPR then
+        let dd = rewrite_nullable_expr(mut arena, desc.default_branch, var_safe, active_vars, expect_unboxed, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if dd != desc.default_branch then ch = true
+        let dn = arena.exprs[dd.raw.to_u64()]
+        if dn.tag != CE_JUMP and dn.tag != CE_FAIL then
+          case res_repr of
+            .None    -> res_repr = .Some(dn.repr)
+            .Some(r) -> if not reprs_agree(r, dn.repr) then res_repr = .Some(boundary_default)
+        dd
+      else INVALID_CORE_EXPR
+
+      let final_repr = case res_repr of
+        .Some(r) -> r
+        .None    -> node.repr
+
+      if not ch and reprs_agree(node.repr, final_repr) then return eid
+      arena.expr_case(nscrut, nalts.view_of(), ndef, desc.is_partial, final_repr, node.region, sp)?
+    18u8 -> -- CE_ARRAY_LIT
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = rewrite_nullable_expr(mut arena, oe, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if ne != oe then ch = true
+        elems.push(ne)
+        i += 1
+      if not ch then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    19u8 -> -- CE_RECORD_LIT
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        let nv = rewrite_nullable_expr(mut arena, fe.value, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    20u8 -> -- CE_RECORD_PROJ
+      let ot = CoreExprId(node.a)
+      let nt = rewrite_nullable_expr(mut arena, ot, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      if nt == ot then return eid
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    21u8 -> -- CE_RECORD_UPDATE_CLOSED
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_nullable_expr(mut arena, desc.target, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_nullable_expr(mut arena, fe.value, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 -> -- CE_RECORD_UPDATE_OPEN
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_nullable_expr(mut arena, desc.target, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_nullable_expr(mut arena, fe.value, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    23u8 -> -- CE_DICT_LIT
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let nv = rewrite_nullable_expr(mut arena, fe.value, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    24u8 -> -- CE_DICT_PROJ
+      let od = CoreExprId(node.a)
+      let nd = rewrite_nullable_expr(mut arena, od, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      if nd == od then return eid
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
+    26u8 -> -- CE_MATERIALIZE
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = rewrite_nullable_expr(mut arena, desc.expr, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      let inode = arena.exprs[ni.raw.to_u64()]
+      if (node.flags & CEFLAG_MAT_TYPED) != 0u8 then
+        arena.expr_materialize_typed(ni, inode.repr, desc.to_repr, desc.boundary, CoreTextId(node.b), CoreTextId(node.c), node.region, sp)?
+      else
+        arena.expr_materialize(ni, inode.repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 -> -- CE_LAZY_THUNK
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let ni = rewrite_nullable_expr(mut arena, desc.init_expr, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 5. Pass Entry Point
+-- ============================================================================
+
+pub def run_tier2_nullable_maybe_pass(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  config : OptConfig,
+  mut fuel : OptFuel
+) -> NullableMaybeStats
+  fails InternalError =
+  let stats = NullableMaybeStats {}
+  if fuel.exhausted then return stats
+
+  let var_safe = compute_sentinel_free_vars(arena)
+  let active_vars = analyze_nullable_maybe_vars(arena, m, var_safe, mut stats)
+
+  let active_count : u32 = 0u32
+  let vi : u64 = 0
+  while vi < active_vars.len()
+    if active_vars[vi] then active_count += 1u32
+    vi += 1
+  if active_count == 0u32 then return stats
+
+  let mb_region = m.alloc_closed_region(PUBLIC_REGION, .NullableUnboxed)?
+  let (maybe_type, maybe_mod) = find_maybe_module_hint(arena, m)
+  let abi = config.abi_mode
+
+  let vi2 : u64 = 0
+  while vi2 < active_vars.len() and vi2 < arena.vars.len()
+    if active_vars[vi2] then
+      arena.vars[vi2].repr = .NullableUnboxed
+      arena.vars[vi2].region = mb_region
+      stats.vars_unboxed += 1u32
+    vi2 += 1
+
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let b = arena.binds[bs + bi]
+      let nrhs = rewrite_nullable_expr(mut arena, b.expr, var_safe, active_vars, false, mb_region, maybe_type, maybe_mod, abi, mut fuel, mut stats, 0u32)?
+      let rnode = arena.exprs[nrhs.raw.to_u64()]
+      if b.is_exported and not repr_allowed_at_boundary(rnode.repr, .PublicExport, abi) then
+        nrhs = materialize_maybe_if_needed(mut arena, nrhs, maybe_type, maybe_mod, default_adt_repr_for_abi(abi), .PublicExport, mut stats)?
+      let rnode2 = arena.exprs[nrhs.raw.to_u64()]
+      arena.binds[bs + bi].expr = nrhs
+      arena.binds[bs + bi].effect = rnode2.effect
+      arena.binds[bs + bi].repr = rnode2.repr
+      arena.vars[b.var_id.raw.to_u64()].repr = rnode2.repr
+      arena.vars[b.var_id.raw.to_u64()].effect = rnode2.effect
+      bi += 1
+    gi += 1
+
+  -- Sync all `CE_VAR` nodes
+  let ei : u64 = 0
+  while ei < arena.exprs.len()
+    if arena.exprs[ei].tag == CE_VAR then
+      let vidx = arena.exprs[ei].a.to_u64()
+      if vidx < arena.vars.len() then
+        arena.exprs[ei].repr = arena.vars[vidx].repr
+    ei += 1
+
+  stats

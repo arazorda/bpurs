@@ -1,0 +1,745 @@
+--- Pass T2-5: V8 / JSC Shape Consistency & Range-Proven `Int32` Cleanup
+--- (PLAN.md §6.2, §6.5, §8).
+---
+--- Responsibilities:
+--- 1. **V8 / JSC Hidden-Class / Shape Consistency**:
+---    - Canonicalizes `CE_RECORD_LIT` and `CE_RECORD_UPDATE_CLOSED` property insertion order
+---      into deterministic sorted UTF-8 key order so every record of the same row type shares
+---      one monomorphic V8 Map / JSC Structure!
+---    - Strictly preserves exact left-to-right side-effect evaluation order by hoisting
+---      effectful field expressions into `CE_LET` bindings before the sorted literal!
+--- 2. **Range-Proven `Int32` Cleanup**:
+---    - Eliminates provably redundant `| 0` coercions (`IntOr(x, 0)` / `IntOr(0, x)`) whenever
+---      `x` is provably already a 32-bit signed int (e.g. `((a + b | 0) | 0)` -> `(a + b) | 0`,
+---      `EnumSmi`, `LitInt`, bitwise/int32 primops, int32-proven locals & join params).
+---    - Elides `| 0` on `IntAdd`/`IntSub`/`IntNeg` (`CEFLAG_NO_INT32_OR_ZERO`) ONLY when
+---      interval analysis proves no 32-bit overflow (and no `-0.0` for `IntNeg`) OR when an
+---      `IntAdd`/`IntSub` of two `Int32`s feeds directly into a `ToInt32` bitwise op!
+---    - STRICTLY preserves `IntMul` (`((2147483647 * 2147483647) | 0) === 0`) and `IntZshr`
+---      (`(-8 >>> 0) | 0 === -8`) semantics — NEVER sets `CEFLAG_NO_INT32_OR_ZERO` on them!
+module bpurs_opt
+
+import bpurs_base (InternalError)
+
+import bpurs_core (
+  CoreArena, CoreModule, CoreExprId, CoreVarId, CoreJoinId, CoreTextId,
+  CoreBind, CoreFieldEntry, CoreLabel, CoreAlt, CoreBranch,
+  INVALID_CORE_EXPR,
+  CE_LIT_INT, CE_VAR, CE_LET, CE_JUMP, CE_CTOR_APP, CE_FAIL,
+  CEFLAG_PURE_ANNOT, CEFLAG_SUPERCLASS_THUNK, CEFLAG_PS_KEY, CEFLAG_MAT_TYPED,
+  CEFLAG_NO_INT32_OR_ZERO
+)
+
+const INT32_MIN_I64 : i64 = -2147483648i64
+const INT32_MAX_I64 : i64 = 2147483647i64
+
+-- ============================================================================
+-- 1. Pass Statistics
+-- ============================================================================
+
+pub record ShapeInt32Stats
+  pub records_canonicalized        : u32 = 0u32
+  pub closed_updates_canonicalized : u32 = 0u32
+  pub redundant_or_zero_removed    : u32 = 0u32
+  pub range_or_zero_elided         : u32 = 0u32
+  deriving Copy, Eq
+
+-- ============================================================================
+-- 2. Int32 & Interval Range Abstract Domain
+-- ============================================================================
+
+record IntRangeInfo
+  is_int32  : bool
+  has_range : bool
+  lo        : i64
+  hi        : i64
+  deriving Copy, Eq
+
+def IntRangeInfo.unknown() -> IntRangeInfo =
+  IntRangeInfo { is_int32 = false, has_range = false, lo = INT32_MIN_I64, hi = INT32_MAX_I64 }
+
+def IntRangeInfo.any_int32() -> IntRangeInfo =
+  IntRangeInfo { is_int32 = true, has_range = false, lo = INT32_MIN_I64, hi = INT32_MAX_I64 }
+
+def IntRangeInfo.exact(v : i64) -> IntRangeInfo =
+  IntRangeInfo { is_int32 = true, has_range = true, lo = v, hi = v }
+
+def IntRangeInfo.bounded(lo, hi : i64) -> IntRangeInfo =
+  IntRangeInfo { is_int32 = true, has_range = true, lo, hi }
+
+def IntRangeInfo.join(a, b : IntRangeInfo) -> IntRangeInfo =
+  if not a.is_int32 or not b.is_int32 then return IntRangeInfo.unknown()
+  if not a.has_range or not b.has_range then return IntRangeInfo.any_int32()
+  let lo = if a.lo < b.lo then a.lo else b.lo
+  let hi = if a.hi > b.hi then a.hi else b.hi
+  IntRangeInfo.bounded(lo, hi)
+
+def is_int32_producing_primop(op : bpurs_base.PrimOp) -> bool =
+  case op of
+    .IntAdd -> true
+    .IntSub -> true
+    .IntMul -> true
+    .IntNeg -> true
+    .IntAnd -> true
+    .IntOr -> true
+    .IntXor -> true
+    .IntShl -> true
+    .IntShr -> true
+    .IntZshr -> true
+    .IntComplement -> true
+    _ -> false
+
+def is_bitwise_int32_consumer(op : bpurs_base.PrimOp) -> bool =
+  case op of
+    .IntAnd -> true
+    .IntOr  -> true
+    .IntXor -> true
+    .IntShl -> true
+    .IntShr -> true
+    _       -> false
+
+def eval_expr_int_info(
+  arena : CoreArena,
+  eid : CoreExprId,
+  var_info : Vec IntRangeInfo,
+  depth : u32
+) -> IntRangeInfo =
+  if depth > 48u32 or eid == INVALID_CORE_EXPR then return IntRangeInfo.unknown()
+  let idx = eid.raw.to_u64()
+  if idx >= arena.exprs.len() then return IntRangeInfo.unknown()
+  let node = arena.exprs[idx]
+  if node.repr == .EnumSmi then
+    if node.tag == CE_CTOR_APP then
+      let t = arena.ctor_descs[node.a.to_u64()].tag.to_i64()
+      return IntRangeInfo.exact(t)
+    return IntRangeInfo.bounded(0i64, 255i64)
+
+  case node.tag of
+    0u8 -> IntRangeInfo.exact(node.a.to_i32().to_i64()) -- CE_LIT_INT
+    6u8 -> -- CE_VAR
+      let vidx = node.a.to_u64()
+      if vidx < var_info.len() then var_info[vidx] else IntRangeInfo.unknown()
+    7u8 -> -- CE_PRIM_OP
+      let desc = arena.prim_descs[node.a.to_u64()]
+      if not is_int32_producing_primop(desc.op) then return IntRangeInfo.unknown()
+      case desc.op of
+        .IntAdd ->
+          if desc.args.len == 2u32 then
+            let ra = eval_expr_int_info(arena, arena.expr_lists[desc.args.start.to_u64()], var_info, depth + 1u32)
+            let rb = eval_expr_int_info(arena, arena.expr_lists[desc.args.start.to_u64() + 1], var_info, depth + 1u32)
+            if ra.is_int32 and rb.is_int32 and ra.has_range and rb.has_range then
+              let lo = ra.lo + rb.lo
+              let hi = ra.hi + rb.hi
+              if lo >= INT32_MIN_I64 and hi <= INT32_MAX_I64 then
+                return IntRangeInfo.bounded(lo, hi)
+          IntRangeInfo.any_int32()
+        .IntSub ->
+          if desc.args.len == 2u32 then
+            let ra = eval_expr_int_info(arena, arena.expr_lists[desc.args.start.to_u64()], var_info, depth + 1u32)
+            let rb = eval_expr_int_info(arena, arena.expr_lists[desc.args.start.to_u64() + 1], var_info, depth + 1u32)
+            if ra.is_int32 and rb.is_int32 and ra.has_range and rb.has_range then
+              let lo = ra.lo - rb.hi
+              let hi = ra.hi - rb.lo
+              if lo >= INT32_MIN_I64 and hi <= INT32_MAX_I64 then
+                return IntRangeInfo.bounded(lo, hi)
+          IntRangeInfo.any_int32()
+        .IntNeg ->
+          if desc.args.len == 1u32 then
+            let ra = eval_expr_int_info(arena, arena.expr_lists[desc.args.start.to_u64()], var_info, depth + 1u32)
+            if ra.is_int32 and ra.has_range and ra.lo >= -2147483647i64 then
+              return IntRangeInfo.bounded(0i64 - ra.hi, 0i64 - ra.lo)
+          IntRangeInfo.any_int32()
+        .IntAnd ->
+          if desc.args.len == 2u32 then
+            let ra = eval_expr_int_info(arena, arena.expr_lists[desc.args.start.to_u64()], var_info, depth + 1u32)
+            let rb = eval_expr_int_info(arena, arena.expr_lists[desc.args.start.to_u64() + 1], var_info, depth + 1u32)
+            if rb.has_range and rb.lo == rb.hi and rb.lo >= 0i64 then
+              return IntRangeInfo.bounded(0i64, rb.lo)
+            if ra.has_range and ra.lo == ra.hi and ra.lo >= 0i64 then
+              return IntRangeInfo.bounded(0i64, ra.lo)
+          IntRangeInfo.any_int32()
+        _ -> IntRangeInfo.any_int32()
+    12u8 -> eval_expr_int_info(arena, CoreExprId(node.b), var_info, depth + 1u32)
+    13u8 -> eval_expr_int_info(arena, CoreExprId(node.c), var_info, depth + 1u32)
+    14u8 ->
+      let j = arena.joins[node.a.to_u64()]
+      let ci = eval_expr_int_info(arena, CoreExprId(node.b), var_info, depth + 1u32)
+      let ji = eval_expr_int_info(arena, j.body, var_info, depth + 1u32)
+      IntRangeInfo.join(ci, ji)
+    16u8 ->
+      let d = arena.case_descs[node.a.to_u64()]
+      let has_any = false
+      let acc = IntRangeInfo.unknown()
+      let i : u64 = 0
+      while i < d.alts.len.to_u64()
+        let b = arena.alts[d.alts.start.to_u64() + i].branch.body
+        let bn = arena.exprs[b.raw.to_u64()]
+        if bn.tag != CE_JUMP and bn.tag != CE_FAIL then
+          let bi = eval_expr_int_info(arena, b, var_info, depth + 1u32)
+          if not has_any then
+            acc = bi
+            has_any = true
+          else acc = IntRangeInfo.join(acc, bi)
+        i += 1
+      if d.default_branch != INVALID_CORE_EXPR then
+        let dn = arena.exprs[d.default_branch.raw.to_u64()]
+        if dn.tag != CE_JUMP and dn.tag != CE_FAIL then
+          let di = eval_expr_int_info(arena, d.default_branch, var_info, depth + 1u32)
+          if not has_any then
+            acc = di
+            has_any = true
+          else acc = IntRangeInfo.join(acc, di)
+      if has_any then acc else IntRangeInfo.unknown()
+    _ -> IntRangeInfo.unknown()
+
+def compute_module_int_info(arena : CoreArena) -> Vec IntRangeInfo =
+  let nvars = arena.vars.len()
+  let info : Vec IntRangeInfo = Vec.with_capacity(nvars)
+  let i : u64 = 0
+  while i < nvars
+    if arena.vars[i].repr == .EnumSmi then
+      info.push(IntRangeInfo.bounded(0i64, 255i64))
+    else
+      info.push(IntRangeInfo.unknown())
+    i += 1
+
+  -- Iterative propagation across `CE_LET` bindings and `CE_JOIN`/`CE_JUMP` params
+  let round : u8 = 0u8
+  while round < 6u8
+    let changed = false
+    let ei : u64 = 0
+    while ei < arena.exprs.len()
+      let node = arena.exprs[ei]
+      if node.tag == CE_LET then
+        let b = arena.binds[node.a.to_u64()]
+        let vidx = b.var_id.raw.to_u64()
+        if vidx < nvars then
+          let ri = eval_expr_int_info(arena, b.expr, info, 0u32)
+          if ri != info[vidx] then
+            info[vidx] = ri
+            changed = true
+      ei += 1
+
+    -- Join params: `is_int32` iff ALL non-self jump args are `is_int32`
+    let ji : u64 = 0
+    while ji < arena.joins.len()
+      let jinfo = arena.joins[ji]
+      let plen = jinfo.params.len.to_u64()
+      let pi : u64 = 0
+      while pi < plen
+        let pv = arena.var_lists[jinfo.params.start.to_u64() + pi]
+        let vidx = pv.raw.to_u64()
+        if vidx < nvars and arena.vars[vidx].repr != .EnumSmi then
+          let all_i32 = true
+          let any_jump = false
+          let ej : u64 = 0
+          while ej < arena.exprs.len()
+            let jn = arena.exprs[ej]
+            if jn.tag == CE_JUMP and CoreJoinId(jn.a) == jinfo.id and pi < jn.c.to_u64() then
+              any_jump = true
+              let ae = arena.expr_lists[jn.b.to_u64() + pi]
+              let an = arena.exprs[ae.raw.to_u64()]
+              let is_self = an.tag == CE_VAR and CoreVarId(an.a) == pv
+              if not is_self then
+                let ai = eval_expr_int_info(arena, ae, info, 0u32)
+                if not ai.is_int32 then
+                  all_i32 = false
+                  break
+            ej += 1
+          let next_i = if any_jump and all_i32 then IntRangeInfo.any_int32() else IntRangeInfo.unknown()
+          if next_i != info[vidx] then
+            info[vidx] = next_i
+            changed = true
+        pi += 1
+      ji += 1
+
+    if not changed then break
+    round += 1u8
+  info
+
+-- ============================================================================
+-- 3. Record Property Canonicalization Helpers (Lexicographic UTF-8 Order)
+-- ============================================================================
+
+def str_lex_lt(a, b : view str) -> bool =
+  let alen = a.len()
+  let blen = b.len()
+  let n = if alen < blen then alen else blen
+  let i : u64 = 0
+  while i < n
+    let ba = a.byte(i)
+    let bb = b.byte(i)
+    if ba != bb then return ba < bb
+    i += 1
+  alen < blen
+
+def fields_are_sorted_utf8(arena : CoreArena, fields : Vec CoreFieldEntry) -> bool =
+  if fields.len() < 2 then return true
+  let i : u64 = 0
+  while i + 1 < fields.len()
+    if fields[i].use_ps or fields[i + 1].use_ps then return true
+    let k0 = arena.resolve_text(fields[i].key_text)
+    let k1 = arena.resolve_text(fields[i + 1].key_text)
+    if str_lex_lt(k1, k0) then return false
+    i += 1
+  true
+
+def labels_are_sorted_utf8(arena : CoreArena, labels : Vec CoreLabel) -> bool =
+  if labels.len() < 2 then return true
+  let i : u64 = 0
+  while i + 1 < labels.len()
+    if labels[i].use_ps or labels[i + 1].use_ps then return true
+    let k0 = arena.resolve_text(labels[i].key_text)
+    let k1 = arena.resolve_text(labels[i + 1].key_text)
+    if str_lex_lt(k1, k0) then return false
+    i += 1
+  true
+
+def sort_field_entries_utf8(arena : CoreArena, mut fields : Vec CoreFieldEntry) =
+  -- Insertion sort (deterministic, stable, fast for typical 2..32 record fields)
+  let i : u64 = 1
+  while i < fields.len()
+    let cur = fields[i]
+    let j = i
+    while j > 0
+      let prev = fields[j - 1]
+      if str_lex_lt(arena.resolve_text(cur.key_text), arena.resolve_text(prev.key_text)) then
+        fields[j] = prev
+        j -= 1
+      else break
+    fields[j] = cur
+    i += 1
+
+def sort_labels_utf8(arena : CoreArena, mut labels : Vec CoreLabel) =
+  let i : u64 = 1
+  while i < labels.len()
+    let cur = labels[i]
+    let j = i
+    while j > 0
+      let prev = labels[j - 1]
+      if str_lex_lt(arena.resolve_text(cur.key_text), arena.resolve_text(prev.key_text)) then
+        labels[j] = prev
+        j -= 1
+      else break
+    labels[j] = cur
+    i += 1
+
+def all_field_values_pure(arena : CoreArena, fields : Vec CoreFieldEntry) -> bool =
+  let i : u64 = 0
+  while i < fields.len()
+    if not arena.exprs[fields[i].value.raw.to_u64()].effect.flags.is_pure() then
+      return false
+    i += 1
+  true
+
+def expr_is_lit_zero(arena : CoreArena, eid : CoreExprId) -> bool =
+  let n = arena.exprs[eid.raw.to_u64()]
+  n.tag == CE_LIT_INT and n.a == 0u32
+
+-- ============================================================================
+-- 4. Main Shape & Int32 Rewriter
+-- ============================================================================
+
+def rewrite_shape_int32_expr(
+  mut arena : CoreArena,
+  eid : CoreExprId,
+  var_info : Vec IntRangeInfo,
+  in_bitwise_int32_ctx : bool,
+  mut fuel : OptFuel,
+  mut stats : ShapeInt32Stats,
+  depth : u32
+) -> CoreExprId
+  fails InternalError =
+  if depth > MAX_OPT_RECURSION or fuel.exhausted or eid == INVALID_CORE_EXPR then return eid
+  let node = arena.exprs[eid.raw.to_u64()]
+  let sp = node.span
+
+  case node.tag of
+    7u8 -> -- CE_PRIM_OP
+      let desc = arena.prim_descs[node.a.to_u64()]
+      let child_bit_ctx = is_bitwise_int32_consumer(desc.op)
+      let nargs : Vec CoreExprId = Vec.with_capacity(desc.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.args.len.to_u64()
+        let oa = arena.expr_lists[desc.args.start.to_u64() + i]
+        let na = rewrite_shape_int32_expr(mut arena, oa, var_info, child_bit_ctx, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+
+      -- 1. Eliminate provably redundant `x | 0` / `0 | x` when `x` is already `Int32`-proven!
+      if desc.op == .IntOr and nargs.len() == 2 then
+        if expr_is_lit_zero(arena, nargs[1]) then
+          let info0 = eval_expr_int_info(arena, nargs[0], var_info, 0u32)
+          if info0.is_int32 and fuel.consume() then
+            stats.redundant_or_zero_removed += 1u32
+            return nargs[0]
+        if expr_is_lit_zero(arena, nargs[0]) then
+          let info1 = eval_expr_int_info(arena, nargs[1], var_info, 0u32)
+          if info1.is_int32 and fuel.consume() then
+            stats.redundant_or_zero_removed += 1u32
+            return nargs[1]
+
+      -- 2. Range-proven `| 0` elision on `IntAdd`, `IntSub`, `IntNeg` ONLY!
+      --    CRITICAL: NEVER elide `| 0` on `IntMul` (`((2147483647 * 2147483647) | 0) === 0`)
+      --    or `IntZshr` (`(-8 >>> 0) | 0 === -8`)!
+      let can_elide_or_zero = false
+      if desc.op == .IntAdd and nargs.len() == 2 then
+        let ra = eval_expr_int_info(arena, nargs[0], var_info, 0u32)
+        let rb = eval_expr_int_info(arena, nargs[1], var_info, 0u32)
+        if ra.is_int32 and rb.is_int32 then
+          if ra.has_range and rb.has_range then
+            let lo = ra.lo + rb.lo
+            let hi = ra.hi + rb.hi
+            if lo >= INT32_MIN_I64 and hi <= INT32_MAX_I64 then can_elide_or_zero = true
+          if in_bitwise_int32_ctx then can_elide_or_zero = true
+      else if desc.op == .IntSub and nargs.len() == 2 then
+        let ra = eval_expr_int_info(arena, nargs[0], var_info, 0u32)
+        let rb = eval_expr_int_info(arena, nargs[1], var_info, 0u32)
+        if ra.is_int32 and rb.is_int32 then
+          if ra.has_range and rb.has_range then
+            let lo = ra.lo - rb.hi
+            let hi = ra.hi - rb.lo
+            if lo >= INT32_MIN_I64 and hi <= INT32_MAX_I64 then can_elide_or_zero = true
+          if in_bitwise_int32_ctx then can_elide_or_zero = true
+      else if desc.op == .IntNeg and nargs.len() == 1 then
+        let ra = eval_expr_int_info(arena, nargs[0], var_info, 0u32)
+        -- Strictly exclude `-2147483648` (overflows Int32) AND `0` (`-0` produces `-0.0`!)
+        if ra.is_int32 and ra.has_range and ra.lo >= -2147483647i64 and (ra.hi < 0i64 or ra.lo > 0i64) then
+          can_elide_or_zero = true
+
+      let already_elided = (node.flags & CEFLAG_NO_INT32_OR_ZERO) != 0u8
+      if not ch and (not can_elide_or_zero or already_elided) then return eid
+      let out = arena.expr_prim_op(desc.op, nargs.view_of(), node.effect, node.repr, node.region, sp)?
+      if can_elide_or_zero or already_elided then
+        arena.exprs[out.raw.to_u64()].flags = arena.exprs[out.raw.to_u64()].flags | CEFLAG_NO_INT32_OR_ZERO
+        if can_elide_or_zero and not already_elided then
+          stats.range_or_zero_elided += 1u32
+      out
+    19u8 -> -- CE_RECORD_LIT: V8 / JSC hidden-class property insertion order canonicalization!
+      let flen = node.b.to_u64()
+      let fields : Vec CoreFieldEntry = Vec.with_capacity(flen)
+      let ch = false
+      let any_ps = false
+      let i : u64 = 0
+      while i < flen
+        let fe = arena.field_lists[node.a.to_u64() + i]
+        if fe.use_ps then any_ps = true
+        let nv = rewrite_shape_int32_expr(mut arena, fe.value, var_info, false, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        fields.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+
+      if not any_ps and not fields_are_sorted_utf8(arena, fields) and fuel.consume() then
+        stats.records_canonicalized += 1u32
+        if all_field_values_pure(arena, fields) then
+          sort_field_entries_utf8(arena, mut fields)
+          return arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+        else
+          -- Preserve exact left-to-right side-effect evaluation order via `CE_LET` before sorted literal!
+          let bound_vars : Vec CoreVarId = Vec.with_capacity(flen)
+          let sorted_fields : Vec CoreFieldEntry = Vec.with_capacity(flen)
+          let fi : u64 = 0
+          while fi < flen
+            let ve = fields[fi].value
+            let vn = arena.exprs[ve.raw.to_u64()]
+            let fv = arena.alloc_local_var("rec_f${fi}", vn.repr, vn.region, sp)?
+            bound_vars.push(fv)
+            let fv_e = arena.expr_var(fv, sp)?
+            sorted_fields.push(CoreFieldEntry { key_text = fields[fi].key_text, key_ps = fields[fi].key_ps, value = fv_e, use_ps = false })
+            fi += 1
+          sort_field_entries_utf8(arena, mut sorted_fields)
+          let cur = arena.expr_record_lit(sorted_fields.view_of(), node.repr, node.region, sp)?
+          let k = flen
+          while k > 0
+            k -= 1
+            let ve = fields[k].value
+            let vn = arena.exprs[ve.raw.to_u64()]
+            cur = arena.expr_let(CoreBind {
+              var_id = bound_vars[k], expr = ve, effect = vn.effect, repr = vn.repr, region = vn.region,
+              directive = .Default, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = sp
+            }, cur, sp)?
+          return cur
+
+      if not ch then return eid
+      arena.expr_record_lit(fields.view_of(), node.repr, node.region, sp)?
+    21u8 -> -- CE_RECORD_UPDATE_CLOSED: canonicalize `copy_fields` + `updates` order for V8/JSC shape consistency!
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_shape_int32_expr(mut arena, desc.target, var_info, false, mut fuel, mut stats, depth + 1u32)?
+      let labels = copy_label_slice(arena, desc.copy_fields)
+      let ulen = desc.updates.len.to_u64()
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(ulen)
+      let ch = nt != desc.target
+      let any_ps = false
+      let li : u64 = 0
+      while li < labels.len()
+        if labels[li].use_ps then any_ps = true
+        li += 1
+      let ui : u64 = 0
+      while ui < ulen
+        let fe = arena.field_lists[desc.updates.start.to_u64() + ui]
+        if fe.use_ps then any_ps = true
+        let nv = rewrite_shape_int32_expr(mut arena, fe.value, var_info, false, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        ui += 1
+
+      let need_sort = not any_ps and (not labels_are_sorted_utf8(arena, labels) or not fields_are_sorted_utf8(arena, updates))
+      if need_sort and all_field_values_pure(arena, updates) and fuel.consume() then
+        -- Merge all label names in canonical sorted order so `emit_closed_record_update` emits a canonical shape!
+        let all_lbls : Vec CoreLabel = Vec.with_capacity(labels.len() + updates.len())
+        let k0 : u64 = 0
+        while k0 < labels.len()
+          all_lbls.push(labels[k0])
+          k0 += 1
+        let k1 : u64 = 0
+        while k1 < updates.len()
+          let ut = updates[k1].key_text
+          let exists = false
+          let p : u64 = 0
+          while p < all_lbls.len()
+            if all_lbls[p].key_text == ut then
+              exists = true
+              break
+            p += 1
+          if not exists then
+            all_lbls.push(CoreLabel { key_text = ut, key_ps = bpurs_base.PsStrId(0u32), use_ps = false })
+          k1 += 1
+        sort_labels_utf8(arena, mut all_lbls)
+        sort_field_entries_utf8(arena, mut updates)
+        stats.closed_updates_canonicalized += 1u32
+        return arena.expr_record_update_closed(nt, all_lbls.view_of(), updates.view_of(), node.repr, node.region, sp)?
+
+      if not ch then return eid
+      arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region, sp)?
+    22u8 -> -- CE_RECORD_UPDATE_OPEN
+      let desc = arena.update_descs[node.a.to_u64()]
+      let nt = rewrite_shape_int32_expr(mut arena, desc.target, var_info, false, mut fuel, mut stats, depth + 1u32)?
+      let updates : Vec CoreFieldEntry = Vec.with_capacity(desc.updates.len.to_u64())
+      let ch = nt != desc.target
+      let i : u64 = 0
+      while i < desc.updates.len.to_u64()
+        let fe = arena.field_lists[desc.updates.start.to_u64() + i]
+        let nv = rewrite_shape_int32_expr(mut arena, fe.value, var_info, false, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        updates.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region, sp)?
+    8u8 ->
+      let nf = rewrite_shape_int32_expr(mut arena, CoreExprId(node.a), var_info, false, mut fuel, mut stats, depth + 1u32)?
+      let na = rewrite_shape_int32_expr(mut arena, CoreExprId(node.b), var_info, false, mut fuel, mut stats, depth + 1u32)?
+      if nf == CoreExprId(node.a) and na == CoreExprId(node.b) then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_app(nf, na, node.effect, node.repr, node.region, pa, sp)?
+    9u8 ->
+      let nf = rewrite_shape_int32_expr(mut arena, CoreExprId(node.a), var_info, false, mut fuel, mut stats, depth + 1u32)?
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = nf != CoreExprId(node.a)
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_shape_int32_expr(mut arena, oa, var_info, false, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let pa = (node.flags & CEFLAG_PURE_ANNOT) != 0u8
+      arena.expr_uncurried_app(nf, nargs.view_of(), node.aux, node.effect, node.repr, node.region, pa, sp)?
+    10u8 ->
+      let nb = rewrite_shape_int32_expr(mut arena, CoreExprId(node.b), var_info, false, mut fuel, mut stats, depth + 1u32)?
+      if nb == CoreExprId(node.b) then return eid
+      arena.expr_lam(CoreVarId(node.a), nb, node.effect.latent, node.region, sp)?
+    11u8 ->
+      let nb = rewrite_shape_int32_expr(mut arena, CoreExprId(node.c), var_info, false, mut fuel, mut stats, depth + 1u32)?
+      if nb == CoreExprId(node.c) then return eid
+      let ps : Vec CoreVarId = Vec.with_capacity(node.b.to_u64())
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        ps.push(arena.var_lists[node.a.to_u64() + i])
+        i += 1
+      arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region, sp)?
+    12u8 ->
+      let b = arena.binds[node.a.to_u64()]
+      let nrhs = rewrite_shape_int32_expr(mut arena, b.expr, var_info, false, mut fuel, mut stats, depth + 1u32)?
+      let nbody = rewrite_shape_int32_expr(mut arena, CoreExprId(node.b), var_info, in_bitwise_int32_ctx, mut fuel, mut stats, depth + 1u32)?
+      if nrhs == b.expr and nbody == CoreExprId(node.b) then return eid
+      let rn = arena.exprs[nrhs.raw.to_u64()]
+      arena.expr_let(CoreBind {
+        var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+        directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+        is_lazy = b.is_lazy, span = b.span
+      }, nbody, sp)?
+    13u8 ->
+      let bs = node.a.to_u64()
+      let blen = node.b.to_u64()
+      let new_binds : Vec CoreBind = Vec.with_capacity(blen)
+      let ch = false
+      let i : u64 = 0
+      while i < blen
+        let b = arena.binds[bs + i]
+        let nrhs = rewrite_shape_int32_expr(mut arena, b.expr, var_info, false, mut fuel, mut stats, depth + 1u32)?
+        let rn = arena.exprs[nrhs.raw.to_u64()]
+        if nrhs != b.expr then ch = true
+        new_binds.push(CoreBind {
+          var_id = b.var_id, expr = nrhs, effect = rn.effect, repr = rn.repr, region = rn.region,
+          directive = b.directive, is_dict = b.is_dict, is_ctor = b.is_ctor, is_exported = b.is_exported,
+          is_lazy = b.is_lazy, span = b.span
+        })
+        i += 1
+      let nb = rewrite_shape_int32_expr(mut arena, CoreExprId(node.c), var_info, in_bitwise_int32_ctx, mut fuel, mut stats, depth + 1u32)?
+      if not ch and nb == CoreExprId(node.c) then return eid
+      arena.expr_let_rec(new_binds.view_of(), nb, sp)?
+    14u8 ->
+      let jid = CoreJoinId(node.a)
+      let jinfo = arena.joins[jid.raw.to_u64()]
+      let ncont = rewrite_shape_int32_expr(mut arena, CoreExprId(node.b), var_info, false, mut fuel, mut stats, depth + 1u32)?
+      let njb = rewrite_shape_int32_expr(mut arena, jinfo.body, var_info, false, mut fuel, mut stats, depth + 1u32)?
+      arena.set_join_body(jid, njb)
+      if ncont == CoreExprId(node.b) then return eid
+      arena.expr_join(jid, ncont, sp)?
+    15u8 ->
+      let nargs : Vec CoreExprId = Vec.with_capacity(node.c.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.c.to_u64()
+        let oa = arena.expr_lists[node.b.to_u64() + i]
+        let na = rewrite_shape_int32_expr(mut arena, oa, var_info, false, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      arena.expr_jump(CoreJoinId(node.a), nargs.view_of(), node.repr, node.region, sp)?
+    16u8 ->
+      let d = arena.case_descs[node.a.to_u64()]
+      let ns = rewrite_shape_int32_expr(mut arena, d.scrutinee, var_info, false, mut fuel, mut stats, depth + 1u32)?
+      let nalts : Vec CoreAlt = Vec.with_capacity(d.alts.len.to_u64())
+      let ch = ns != d.scrutinee
+      let i : u64 = 0
+      while i < d.alts.len.to_u64()
+        let alt = arena.alts[d.alts.start.to_u64() + i]
+        let nb = rewrite_shape_int32_expr(mut arena, alt.branch.body, var_info, in_bitwise_int32_ctx, mut fuel, mut stats, depth + 1u32)?
+        if nb != alt.branch.body then ch = true
+        let bn = arena.exprs[nb.raw.to_u64()]
+        nalts.push(CoreAlt { pat = alt.pat, branch = CoreBranch { body = nb, repr = bn.repr, effect = bn.effect, span = alt.branch.span } })
+        i += 1
+      let ndef = if d.default_branch != INVALID_CORE_EXPR then
+        let dd = rewrite_shape_int32_expr(mut arena, d.default_branch, var_info, in_bitwise_int32_ctx, mut fuel, mut stats, depth + 1u32)?
+        if dd != d.default_branch then ch = true
+        dd
+      else INVALID_CORE_EXPR
+      if not ch then return eid
+      arena.expr_case(ns, nalts.view_of(), ndef, d.is_partial, node.repr, node.region, sp)?
+    17u8 ->
+      let d = arena.ctor_descs[node.a.to_u64()]
+      let nargs : Vec CoreExprId = Vec.with_capacity(d.args.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < d.args.len.to_u64()
+        let oa = arena.expr_lists[d.args.start.to_u64() + i]
+        let na = rewrite_shape_int32_expr(mut arena, oa, var_info, false, mut fuel, mut stats, depth + 1u32)?
+        if na != oa then ch = true
+        nargs.push(na)
+        i += 1
+      if not ch then return eid
+      let shape = if d.is_newtype then bpurs_core.CoreCtorShape.CoreCtorNewtype
+      else if d.is_product then bpurs_core.CoreCtorShape.CoreCtorProduct
+      else bpurs_core.CoreCtorShape.CoreCtorSum
+      arena.expr_ctor_app(d.module_name, d.type_name, d.ctor_name, d.tag, d.arity, shape, nargs.view_of(), node.repr, node.region, sp)?
+    18u8 ->
+      let elems : Vec CoreExprId = Vec.with_capacity(node.b.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < node.b.to_u64()
+        let oe = arena.expr_lists[node.a.to_u64() + i]
+        let ne = rewrite_shape_int32_expr(mut arena, oe, var_info, false, mut fuel, mut stats, depth + 1u32)?
+        if ne != oe then ch = true
+        elems.push(ne)
+        i += 1
+      if not ch then return eid
+      arena.expr_array_lit(elems.view_of(), node.region, sp)?
+    20u8 ->
+      let nt = rewrite_shape_int32_expr(mut arena, CoreExprId(node.a), var_info, false, mut fuel, mut stats, depth + 1u32)?
+      if nt == CoreExprId(node.a) then return eid
+      if (node.flags & CEFLAG_PS_KEY) != 0u8 then
+        arena.expr_record_proj_ps(nt, bpurs_base.PsStrId(node.b), node.repr, node.region, sp)?
+      else
+        arena.expr_record_proj_utf8(nt, CoreTextId(node.b), node.repr, node.region, sp)?
+    23u8 ->
+      let desc = arena.dict_descs[node.a.to_u64()]
+      let members : Vec CoreFieldEntry = Vec.with_capacity(desc.members.len.to_u64())
+      let ch = false
+      let i : u64 = 0
+      while i < desc.members.len.to_u64()
+        let fe = arena.field_lists[desc.members.start.to_u64() + i]
+        let nv = rewrite_shape_int32_expr(mut arena, fe.value, var_info, false, mut fuel, mut stats, depth + 1u32)?
+        if nv != fe.value then ch = true
+        members.push(CoreFieldEntry { key_text = fe.key_text, key_ps = fe.key_ps, value = nv, use_ps = fe.use_ps })
+        i += 1
+      if not ch then return eid
+      let params : Vec CoreVarId = Vec.with_capacity(desc.dict_params.len.to_u64())
+      let pi : u64 = 0
+      while pi < desc.dict_params.len.to_u64()
+        params.push(arena.var_lists[desc.dict_params.start.to_u64() + pi])
+        pi += 1
+      arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region, sp)?
+    24u8 ->
+      let nd = rewrite_shape_int32_expr(mut arena, CoreExprId(node.a), var_info, false, mut fuel, mut stats, depth + 1u32)?
+      if nd == CoreExprId(node.a) then return eid
+      let is_super = (node.flags & CEFLAG_SUPERCLASS_THUNK) != 0u8
+      arena.expr_dict_proj(nd, CoreTextId(node.b), is_super, node.repr, node.region, sp)?
+    25u8 ->
+      let desc = arena.coerce_descs[node.a.to_u64()]
+      let ni = rewrite_shape_int32_expr(mut arena, desc.expr, var_info, false, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region, sp)?
+    26u8 ->
+      let desc = arena.mat_descs[node.a.to_u64()]
+      let ni = rewrite_shape_int32_expr(mut arena, desc.expr, var_info, false, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.expr then return eid
+      if (node.flags & CEFLAG_MAT_TYPED) != 0u8 then
+        arena.expr_materialize_typed(ni, desc.from_repr, desc.to_repr, desc.boundary, CoreTextId(node.b), CoreTextId(node.c), node.region, sp)?
+      else
+        arena.expr_materialize(ni, desc.from_repr, desc.to_repr, desc.boundary, node.region, sp)?
+    27u8 ->
+      let desc = arena.lazy_descs[node.a.to_u64()]
+      let ni = rewrite_shape_int32_expr(mut arena, desc.init_expr, var_info, false, mut fuel, mut stats, depth + 1u32)?
+      if ni == desc.init_expr then return eid
+      arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region, sp)?
+    _ -> eid
+
+-- ============================================================================
+-- 5. Pass Entry Point
+-- ============================================================================
+
+pub def run_tier2_shape_int32_pass(
+  mut arena : CoreArena,
+  mut m : CoreModule,
+  mut fuel : OptFuel
+) -> ShapeInt32Stats
+  fails InternalError =
+  let stats = ShapeInt32Stats {}
+  if fuel.exhausted then return stats
+
+  let var_info = compute_module_int_info(arena)
+
+  let gi : u64 = 0
+  while gi < m.bind_groups.len()
+    let grp = m.bind_groups[gi]
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    let bi : u64 = 0
+    while bi < blen
+      let b = arena.binds[bs + bi]
+      let nrhs = rewrite_shape_int32_expr(mut arena, b.expr, var_info, false, mut fuel, mut stats, 0u32)?
+      let rn = arena.exprs[nrhs.raw.to_u64()]
+      arena.binds[bs + bi].expr = nrhs
+      arena.binds[bs + bi].effect = rn.effect
+      arena.binds[bs + bi].repr = rn.repr
+      arena.vars[b.var_id.raw.to_u64()].repr = rn.repr
+      arena.vars[b.var_id.raw.to_u64()].effect = rn.effect
+      bi += 1
+    gi += 1
+
+  stats
