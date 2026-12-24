@@ -17,7 +17,7 @@ module bpurs_core
 import std.mem (take)
 import bpurs_base (Span, SliceRange, PrimOp)
 
-const MAX_VERIFY_DEPTH : u32 = 1024u32
+const MAX_VERIFY_DEPTH : u32 = 16384u32
 
 -- ============================================================================
 -- 1. Structured Verification Diagnostics (`VerifyError`, `VerifyResult`)
@@ -444,12 +444,13 @@ data VerifySpineFrame
   = VsLet { eid : CoreExprId, var_id : CoreVarId, ok : bool, prev : bool }
   | VsLam { param : CoreVarId, ok : bool, prev : bool, saved_joins : Vec ActiveJoin }
   | VsTail { saved_tail : Vec bool }
+  | VsJoin { params : Vec (CoreVarId, bool), is_recursive : bool }
 
 def is_verify_spine_tag(arena : CoreArena, eid : CoreExprId) -> bool =
   let idx = eid.raw.to_u64()
   if idx >= arena.exprs.len() then return false
   let tag = arena.exprs[idx].tag
-  tag == CE_LET or tag == CE_LAM or tag == CE_APP or tag == CE_UNCURRIED_APP
+  tag == CE_LET or tag == CE_LAM or tag == CE_APP or tag == CE_UNCURRIED_APP or tag == CE_CASE or tag == CE_JOIN
 
 def verify_expr(
   arena : CoreArena,
@@ -559,6 +560,27 @@ def verify_expr(
         st.restore_tail(saved)
       should_check_cur = false
       break
+    if node.tag == CE_CASE then
+      if node.region != PUBLIC_REGION and node.region.raw.to_u64() >= m.regions.len() then
+        st.push_err(.OutOfBoundsDesc { pool = "regions", index = node.region.raw, pool_len = m.regions.len() }, "RegionId(${node.region.raw}) out of bounds", sp)
+      let rest = verify_case_head(arena, m, node, depth, mut st)
+      if rest == INVALID_CORE_EXPR then
+        should_check_cur = false
+        break
+      cur = rest
+      continue
+    if node.tag == CE_JOIN then
+      if node.region != PUBLIC_REGION and node.region.raw.to_u64() >= m.regions.len() then
+        st.push_err(.OutOfBoundsDesc { pool = "regions", index = node.region.raw, pool_len = m.regions.len() }, "RegionId(${node.region.raw}) out of bounds", sp)
+      case verify_join_head(arena, m, node, depth, mut st) of
+        .Some(params) ->
+          let jinfo = arena.joins[node.a.to_u64()]
+          frames.push(.VsJoin { params = move params, is_recursive = jinfo.is_recursive })
+          cur = jinfo.body
+        .None ->
+          should_check_cur = false
+          break
+      continue
     break
 
   if should_check_cur then
@@ -582,6 +604,130 @@ def verify_expr(
             st.active_joins = move saved_joins
           .VsTail { saved_tail } ->
             st.restore_tail(saved_tail)
+          .VsJoin { params, is_recursive } ->
+            let k = params.len()
+            while k > 0
+              k -= 1
+              st.restore_var(params[k].0, params[k].1)
+            if is_recursive then
+              let _ = st.active_joins.try_pop()
+
+--- Everything of a `Case` but its default branch, which is returned.
+@inline(never)
+def verify_case_head(arena : CoreArena, m : CoreModule, node : CoreExprNode, depth : u32, mut st : VerifyState) -> CoreExprId =
+  let sp = node.span
+  if not st.check_desc_bounds("case_descs", node.a, arena.case_descs.len(), sp) then return INVALID_CORE_EXPR
+  let desc = arena.case_descs[node.a.to_u64()]
+  -- Scrutinee is NOT in tail position!
+  let saved = st.enter_non_tail()
+  verify_expr(arena, m, desc.scrutinee, depth + 1u32, mut st)
+  st.check_anf_operand(arena, "Case.scrutinee", desc.scrutinee, sp)
+  st.restore_tail(saved)
+  if desc.alts.is_empty() and desc.default_branch == INVALID_CORE_EXPR then
+    st.push_err(.EmptyRequiredSlice { context = "Case.alts" }, "Case has no alternatives and no default branch", sp)
+  if st.check_slice("alts", desc.alts, arena.alts.len(), sp) then
+    let scrut_repr : ReprKind = if desc.scrutinee.raw.to_u64() < arena.exprs.len() then
+      arena.exprs[desc.scrutinee.raw.to_u64()].repr
+    else .Canonical
+    let as_ = desc.alts.start.to_u64()
+    let alen = desc.alts.len.to_u64()
+    let ai : u64 = 0
+    while ai < alen
+      let alt = arena.alts[as_ + ai]
+      let prevs : Vec (CoreVarId, bool) = Vec.new()
+      case alt.pat of
+        .PatCtor { arity, is_newtype, fields, .. } ->
+          if scrut_repr == .EnumSmi and (arity != 0u32 or fields.len != 0u32 or is_newtype) then
+            st.push_err(.ReprMismatch { context = "Case.EnumSmi", expected = .EnumSmi, actual = .Canonical }, "EnumSmi case alternative must match a nullary non-newtype constructor", alt.branch.span)
+          if scrut_repr == .NullableUnboxed and (arity > 1u32 or fields.len > 1u32 or is_newtype) then
+            st.push_err(.ReprMismatch { context = "Case.NullableUnboxed", expected = .NullableUnboxed, actual = .Canonical }, "NullableUnboxed case alternative must match a 0- or 1-field non-newtype constructor", alt.branch.span)
+          if st.check_slice("var_lists", fields, arena.var_lists.len(), alt.branch.span) then
+            let fs = fields.start.to_u64()
+            let flen = fields.len.to_u64()
+            let fi : u64 = 0
+            while fi < flen
+              let fv = arena.var_lists[fs + fi]
+              let (ok, prev) = st.bind_var(arena, fv, alt.branch.span)
+              if ok then prevs.push((fv, prev))
+              fi += 1
+        .PatLitNum(fidx) ->
+          let _ = st.check_desc_bounds("f64s", fidx, arena.f64s.len(), alt.branch.span)
+        .PatArray { elems, .. } ->
+          if st.check_slice("var_lists", elems, arena.var_lists.len(), alt.branch.span) then
+            let es = elems.start.to_u64()
+            let elen = elems.len.to_u64()
+            let ei : u64 = 0
+            while ei < elen
+              let ev = arena.var_lists[es + ei]
+              let (ok, prev) = st.bind_var(arena, ev, alt.branch.span)
+              if ok then prevs.push((ev, prev))
+              ei += 1
+        .PatRecord { fields } ->
+          if st.check_slice("record_pat_fields", fields, arena.record_pat_fields.len(), alt.branch.span) then
+            let fs = fields.start.to_u64()
+            let flen = fields.len.to_u64()
+            let fi : u64 = 0
+            while fi < flen
+              let fv = arena.record_pat_fields[fs + fi].var_id
+              let (ok, prev) = st.bind_var(arena, fv, alt.branch.span)
+              if ok then prevs.push((fv, prev))
+              fi += 1
+        _ -> ()
+      verify_expr(arena, m, alt.branch.body, depth + 1u32, mut st)
+      if alt.branch.body.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, alt.branch.body) then
+        let bnode = arena.exprs[alt.branch.body.raw.to_u64()]
+        if not reprs_agree(node.repr, bnode.repr) then
+          st.push_err(.ReprMismatch { context = "Case.alt", expected = node.repr, actual = bnode.repr }, "Case branch repr disagrees with Case result repr", alt.branch.span)
+      let pk = prevs.len()
+      while pk > 0
+        pk -= 1
+        st.restore_var(prevs[pk].0, prevs[pk].1)
+      ai += 1
+  if desc.default_branch != INVALID_CORE_EXPR then
+    if desc.default_branch.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, desc.default_branch) then
+      let dnode = arena.exprs[desc.default_branch.raw.to_u64()]
+      if not reprs_agree(node.repr, dnode.repr) then
+        st.push_err(.ReprMismatch { context = "Case.default", expected = node.repr, actual = dnode.repr }, "Case default branch repr disagrees with Case result repr", sp)
+  desc.default_branch
+
+--- Everything of a `Join` but its body: checks the continuation and binds the
+--- parameters (returned, for `VsJoin` to restore).
+@inline(never)
+def verify_join_head(arena : CoreArena, m : CoreModule, node : CoreExprNode, depth : u32, mut st : VerifyState) -> Option (Vec (CoreVarId, bool)) =
+  let sp = node.span
+  let jid = CoreJoinId(node.a)
+  let cont = CoreExprId(node.b)
+  if not st.check_join_bounds(arena, jid, sp) then return .None
+  let jinfo = arena.joins[jid.raw.to_u64()]
+  if not st.check_slice("var_lists", jinfo.params, arena.var_lists.len(), jinfo.span) then return .None
+  -- 1. Verify `cont` with `jid` active and tail-reachable!
+  st.active_joins.push(ActiveJoin { id = jid, tail_ok = true })
+  verify_expr(arena, m, cont, depth + 1u32, mut st)
+  let _ = st.active_joins.try_pop()
+  -- 2. Verify `jinfo.body` (if `is_recursive`, `jid` stays active & tail-reachable!)
+  if jinfo.is_recursive then
+    st.active_joins.push(ActiveJoin { id = jid, tail_ok = true })
+  let prevs : Vec (CoreVarId, bool) = Vec.with_capacity(jinfo.params.len.to_u64())
+  let ps = jinfo.params.start.to_u64()
+  let plen = jinfo.params.len.to_u64()
+  let pi : u64 = 0
+  while pi < plen
+    let pv = arena.var_lists[ps + pi]
+    let (ok, prev) = st.bind_var(arena, pv, jinfo.span)
+    if ok then prevs.push((pv, prev))
+    pi += 1
+  -- 3. Check representation agreement on Join result
+  if not reprs_agree(jinfo.result_repr, node.repr) then
+    st.push_err(.ReprMismatch { context = "Join", expected = jinfo.result_repr, actual = node.repr }, "Join node repr disagrees with CoreJoinInfo.result_repr", sp)
+  if jinfo.body.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, jinfo.body) then
+    let jbnode = arena.exprs[jinfo.body.raw.to_u64()]
+    if not reprs_agree(jinfo.result_repr, jbnode.repr) then
+      st.push_err(.ReprMismatch { context = "Join.body", expected = jinfo.result_repr, actual = jbnode.repr }, "Join body repr disagrees with CoreJoinInfo.result_repr", jinfo.span)
+  if cont.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, cont) then
+    let cnode = arena.exprs[cont.raw.to_u64()]
+    if not reprs_agree(jinfo.result_repr, cnode.repr) then
+      st.push_err(.ReprMismatch { context = "Join.cont", expected = jinfo.result_repr, actual = cnode.repr }, "Join continuation repr disagrees with CoreJoinInfo.result_repr", sp)
+  .Some(move prevs)
 
 def verify_expr_non_spine(
   arena : CoreArena,
@@ -640,57 +786,6 @@ def verify_expr_non_spine(
             st.check_anf_operand(arena, "PrimOp", arg_e, sp)
             i += 1
           st.restore_tail(saved)
-    8u8 -> -- CE_APP
-      let fn_e = CoreExprId(node.a)
-      let arg_e = CoreExprId(node.b)
-      let saved = st.enter_non_tail()
-      verify_expr(arena, m, fn_e, depth + 1u32, mut st)
-      verify_expr(arena, m, arg_e, depth + 1u32, mut st)
-      st.check_anf_operand(arena, "App.fn", fn_e, sp)
-      st.check_anf_operand(arena, "App.arg", arg_e, sp)
-      st.restore_tail(saved)
-      -- Curried `App` must NOT directly invoke an unmaterialized `UncurriedFn` with arity != 1
-      if fn_e.raw.to_u64() < arena.exprs.len() then
-        case arena.exprs[fn_e.raw.to_u64()].repr of
-          .UncurriedFn { arity } ->
-            if arity != 1u16 then
-              st.push_err(.ReprMismatch { context = "App.fn", expected = .Canonical, actual = .UncurriedFn { arity } }, "curried App applied to unmaterialized UncurriedFn(arity=${arity})", sp)
-          _ -> ()
-    9u8 -> -- CE_UNCURRIED_APP
-      let fn_e = CoreExprId(node.a)
-      let args_r = SliceRange { start = node.b, len = node.c }
-      if node.aux.to_u32() != args_r.len then
-        st.push_err(.UncurriedArityMismatch { expected = node.aux, actual = args_r.len }, "UncurriedApp arity ${node.aux} != arg count ${args_r.len}", sp)
-      if st.check_slice("expr_lists", args_r, arena.expr_lists.len(), sp) then
-        let saved = st.enter_non_tail()
-        verify_expr(arena, m, fn_e, depth + 1u32, mut st)
-        st.check_anf_operand(arena, "UncurriedApp.fn", fn_e, sp)
-        let s = args_r.start.to_u64()
-        let len = args_r.len.to_u64()
-        let i : u64 = 0
-        while i < len
-          let ae = arena.expr_lists[s + i]
-          verify_expr(arena, m, ae, depth + 1u32, mut st)
-          st.check_anf_operand(arena, "UncurriedApp.arg", ae, sp)
-          i += 1
-        st.restore_tail(saved)
-        if fn_e.raw.to_u64() < arena.exprs.len() then
-          case arena.exprs[fn_e.raw.to_u64()].repr of
-            .UncurriedFn { arity } ->
-              if arity != node.aux then
-                st.push_err(.UncurriedArityMismatch { expected = arity, actual = args_r.len }, "UncurriedApp calls UncurriedFn(arity=${arity}) with ${args_r.len} args", sp)
-            _ -> ()
-    10u8 -> -- CE_LAM
-      let param = CoreVarId(node.a)
-      let body = CoreExprId(node.b)
-      if not reprs_agree(.Canonical, node.repr) then
-        st.push_err(.ReprMismatch { context = "Lam", expected = .Canonical, actual = node.repr }, "curried Lam must have Canonical repr", sp)
-      -- Crossing a closure boundary clears all enclosing joins!
-      let saved_joins = take(mut st.active_joins)
-      let (ok_p, prev_p) = st.bind_var(arena, param, sp)
-      verify_expr(arena, m, body, depth + 1u32, mut st)
-      if ok_p then st.restore_var(param, prev_p)
-      st.active_joins = move saved_joins
     11u8 -> -- CE_UNCURRIED_LAM
       let pr = SliceRange { start = node.a, len = node.b }
       let body = CoreExprId(node.c)
@@ -715,45 +810,6 @@ def verify_expr_non_spine(
           k -= 1
           st.restore_var(prevs[k].0, prevs[k].1)
         st.active_joins = move saved_joins
-    12u8 -> -- CE_LET: iteratively peel linear `CE_LET` chains in O(1) recursion depth!
-      let cur = eid
-      let peeled : Vec (CoreExprId, CoreVarId, bool, bool) = Vec.new()
-      loop
-        if not st.check_expr_bounds(arena, cur, NO_CORE_SPAN) then break
-        let ln = arena.exprs[cur.raw.to_u64()]
-        if ln.tag != CE_LET then break
-        let lsp = ln.span
-        if cur != eid and ln.region != PUBLIC_REGION and ln.region.raw.to_u64() >= m.regions.len() then
-          st.push_err(.OutOfBoundsDesc { pool = "regions", index = ln.region.raw, pool_len = m.regions.len() }, "RegionId(${ln.region.raw}) out of bounds", lsp)
-        if not st.check_desc_bounds("binds", ln.a, arena.binds.len(), lsp) then break
-        let b = arena.binds[ln.a.to_u64()]
-        -- RHS of Let is NOT in tail position of enclosing joins!
-        let saved = st.enter_non_tail()
-        verify_expr(arena, m, b.expr, depth + 1u32, mut st)
-        st.restore_tail(saved)
-        if b.expr.raw.to_u64() < arena.exprs.len() then
-          let rhs_node = arena.exprs[b.expr.raw.to_u64()]
-          if not reprs_agree(b.repr, rhs_node.repr) then
-            st.push_err(.ReprMismatch { context = "Let.rhs", expected = b.repr, actual = rhs_node.repr }, "Let binding repr disagrees with RHS repr", b.span)
-          if b.is_lazy or rhs_node.tag == CE_LAZY_THUNK then
-            if b.var_id.raw.to_u64() < st.lazy_vars.len() then
-              st.lazy_vars[b.var_id.raw.to_u64()] = true
-        let (ok_b, prev_b) = st.bind_var(arena, b.var_id, b.span)
-        peeled.push((cur, b.var_id, ok_b, prev_b))
-        cur = CoreExprId(ln.b)
-      if cur.raw.to_u64() < arena.exprs.len() and arena.exprs[cur.raw.to_u64()].tag != CE_LET then
-        verify_expr(arena, m, cur, depth + 1u32, mut st)
-      let pk = peeled.len()
-      while pk > 0
-        pk -= 1
-        let (leid, lvid, ok_b, prev_b) = peeled[pk]
-        if ok_b then st.restore_var(lvid, prev_b)
-        let ln = arena.exprs[leid.raw.to_u64()]
-        let body = CoreExprId(ln.b)
-        if body.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, body) then
-          let bnode = arena.exprs[body.raw.to_u64()]
-          if not reprs_agree(ln.repr, bnode.repr) then
-            st.push_err(.ReprMismatch { context = "Let.body", expected = ln.repr, actual = bnode.repr }, "Let result repr disagrees with body repr", ln.span)
     13u8 -> -- CE_LET_REC
       let br = SliceRange { start = node.a, len = node.b }
       let body = CoreExprId(node.c)
@@ -789,46 +845,6 @@ def verify_expr_non_spine(
         while k > 0
           k -= 1
           st.restore_var(prevs[k].0, prevs[k].1)
-    14u8 -> -- CE_JOIN
-      let jid = CoreJoinId(node.a)
-      let cont = CoreExprId(node.b)
-      if st.check_join_bounds(arena, jid, sp) then
-        let jinfo = arena.joins[jid.raw.to_u64()]
-        if st.check_slice("var_lists", jinfo.params, arena.var_lists.len(), jinfo.span) then
-          -- 1. Verify `cont` with `jid` active and tail-reachable!
-          st.active_joins.push(ActiveJoin { id = jid, tail_ok = true })
-          verify_expr(arena, m, cont, depth + 1u32, mut st)
-          let _ = st.active_joins.try_pop()
-          -- 2. Verify `jinfo.body` (if `is_recursive`, `jid` stays active & tail-reachable!)
-          if jinfo.is_recursive then
-            st.active_joins.push(ActiveJoin { id = jid, tail_ok = true })
-          let prevs : Vec (CoreVarId, bool) = Vec.with_capacity(jinfo.params.len.to_u64())
-          let ps = jinfo.params.start.to_u64()
-          let plen = jinfo.params.len.to_u64()
-          let pi : u64 = 0
-          while pi < plen
-            let pv = arena.var_lists[ps + pi]
-            let (ok, prev) = st.bind_var(arena, pv, jinfo.span)
-            if ok then prevs.push((pv, prev))
-            pi += 1
-          verify_expr(arena, m, jinfo.body, depth + 1u32, mut st)
-          let pk = prevs.len()
-          while pk > 0
-            pk -= 1
-            st.restore_var(prevs[pk].0, prevs[pk].1)
-          if jinfo.is_recursive then
-            let _ = st.active_joins.try_pop()
-          -- 3. Check representation agreement on Join result
-          if not reprs_agree(jinfo.result_repr, node.repr) then
-            st.push_err(.ReprMismatch { context = "Join", expected = jinfo.result_repr, actual = node.repr }, "Join node repr disagrees with CoreJoinInfo.result_repr", sp)
-          if jinfo.body.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, jinfo.body) then
-            let jbnode = arena.exprs[jinfo.body.raw.to_u64()]
-            if not reprs_agree(jinfo.result_repr, jbnode.repr) then
-              st.push_err(.ReprMismatch { context = "Join.body", expected = jinfo.result_repr, actual = jbnode.repr }, "Join body repr disagrees with CoreJoinInfo.result_repr", jinfo.span)
-          if cont.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, cont) then
-            let cnode = arena.exprs[cont.raw.to_u64()]
-            if not reprs_agree(jinfo.result_repr, cnode.repr) then
-              st.push_err(.ReprMismatch { context = "Join.cont", expected = jinfo.result_repr, actual = cnode.repr }, "Join continuation repr disagrees with CoreJoinInfo.result_repr", sp)
     15u8 -> -- CE_JUMP
       let jid = CoreJoinId(node.a)
       let args_r = SliceRange { start = node.b, len = node.c }
@@ -869,80 +885,6 @@ def verify_expr_non_spine(
                 st.push_err(.ReprMismatch { context = "Jump.arg", expected = prepr, actual = arepr }, "Jump arg ${ai} repr disagrees with join param repr", sp)
           ai += 1
         st.restore_tail(saved)
-    16u8 -> -- CE_CASE
-      if st.check_desc_bounds("case_descs", node.a, arena.case_descs.len(), sp) then
-        let desc = arena.case_descs[node.a.to_u64()]
-        -- Scrutinee is NOT in tail position!
-        let saved = st.enter_non_tail()
-        verify_expr(arena, m, desc.scrutinee, depth + 1u32, mut st)
-        st.check_anf_operand(arena, "Case.scrutinee", desc.scrutinee, sp)
-        st.restore_tail(saved)
-        if desc.alts.is_empty() and desc.default_branch == INVALID_CORE_EXPR then
-          st.push_err(.EmptyRequiredSlice { context = "Case.alts" }, "Case has no alternatives and no default branch", sp)
-        if st.check_slice("alts", desc.alts, arena.alts.len(), sp) then
-          let scrut_repr : ReprKind = if desc.scrutinee.raw.to_u64() < arena.exprs.len() then
-            arena.exprs[desc.scrutinee.raw.to_u64()].repr
-          else .Canonical
-          let as_ = desc.alts.start.to_u64()
-          let alen = desc.alts.len.to_u64()
-          let ai : u64 = 0
-          while ai < alen
-            let alt = arena.alts[as_ + ai]
-            let prevs : Vec (CoreVarId, bool) = Vec.new()
-            case alt.pat of
-              .PatCtor { arity, is_newtype, fields, .. } ->
-                if scrut_repr == .EnumSmi and (arity != 0u32 or fields.len != 0u32 or is_newtype) then
-                  st.push_err(.ReprMismatch { context = "Case.EnumSmi", expected = .EnumSmi, actual = .Canonical }, "EnumSmi case alternative must match a nullary non-newtype constructor", alt.branch.span)
-                if scrut_repr == .NullableUnboxed and (arity > 1u32 or fields.len > 1u32 or is_newtype) then
-                  st.push_err(.ReprMismatch { context = "Case.NullableUnboxed", expected = .NullableUnboxed, actual = .Canonical }, "NullableUnboxed case alternative must match a 0- or 1-field non-newtype constructor", alt.branch.span)
-                if st.check_slice("var_lists", fields, arena.var_lists.len(), alt.branch.span) then
-                  let fs = fields.start.to_u64()
-                  let flen = fields.len.to_u64()
-                  let fi : u64 = 0
-                  while fi < flen
-                    let fv = arena.var_lists[fs + fi]
-                    let (ok, prev) = st.bind_var(arena, fv, alt.branch.span)
-                    if ok then prevs.push((fv, prev))
-                    fi += 1
-              .PatLitNum(fidx) ->
-                let _ = st.check_desc_bounds("f64s", fidx, arena.f64s.len(), alt.branch.span)
-              .PatArray { elems, .. } ->
-                if st.check_slice("var_lists", elems, arena.var_lists.len(), alt.branch.span) then
-                  let es = elems.start.to_u64()
-                  let elen = elems.len.to_u64()
-                  let ei : u64 = 0
-                  while ei < elen
-                    let ev = arena.var_lists[es + ei]
-                    let (ok, prev) = st.bind_var(arena, ev, alt.branch.span)
-                    if ok then prevs.push((ev, prev))
-                    ei += 1
-              .PatRecord { fields } ->
-                if st.check_slice("record_pat_fields", fields, arena.record_pat_fields.len(), alt.branch.span) then
-                  let fs = fields.start.to_u64()
-                  let flen = fields.len.to_u64()
-                  let fi : u64 = 0
-                  while fi < flen
-                    let fv = arena.record_pat_fields[fs + fi].var_id
-                    let (ok, prev) = st.bind_var(arena, fv, alt.branch.span)
-                    if ok then prevs.push((fv, prev))
-                    fi += 1
-              _ -> ()
-            verify_expr(arena, m, alt.branch.body, depth + 1u32, mut st)
-            if alt.branch.body.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, alt.branch.body) then
-              let bnode = arena.exprs[alt.branch.body.raw.to_u64()]
-              if not reprs_agree(node.repr, bnode.repr) then
-                st.push_err(.ReprMismatch { context = "Case.alt", expected = node.repr, actual = bnode.repr }, "Case branch repr disagrees with Case result repr", alt.branch.span)
-            let pk = prevs.len()
-            while pk > 0
-              pk -= 1
-              st.restore_var(prevs[pk].0, prevs[pk].1)
-            ai += 1
-        if desc.default_branch != INVALID_CORE_EXPR then
-          verify_expr(arena, m, desc.default_branch, depth + 1u32, mut st)
-          if desc.default_branch.raw.to_u64() < arena.exprs.len() and not is_diverging_terminal(arena, desc.default_branch) then
-            let dnode = arena.exprs[desc.default_branch.raw.to_u64()]
-            if not reprs_agree(node.repr, dnode.repr) then
-              st.push_err(.ReprMismatch { context = "Case.default", expected = node.repr, actual = dnode.repr }, "Case default branch repr disagrees with Case result repr", sp)
     17u8 -> -- CE_CTOR_APP
       if st.check_desc_bounds("ctor_descs", node.a, arena.ctor_descs.len(), sp) then
         let desc = arena.ctor_descs[node.a.to_u64()]
