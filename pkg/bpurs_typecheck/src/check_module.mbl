@@ -552,8 +552,22 @@ def inst_head_has_row_or_record(mut ctx : CheckCtx, tid : LocalTypeId, depth : u
     .Ok(t)  -> t
     .Err(_) -> ctx.deref(tid)
   case ctx.types[cur.raw.to_u64()] of
-    .Record { .. } -> true
-    .Row { .. }    -> true
+    .Record { row_id } ->
+      let norm = normalize_row_id(mut ctx, row_id, depth + 1u32)?
+      if norm.fields.is_empty() then
+        case norm.tail of
+          .Open { tail } -> inst_head_has_row_or_record(mut ctx, tail, depth + 1u32)?
+          .Closed        -> true
+      else
+        true
+    .Row { row_id } ->
+      let norm = normalize_row_id(mut ctx, row_id, depth + 1u32)?
+      if norm.fields.is_empty() then
+        case norm.tail of
+          .Open { tail } -> inst_head_has_row_or_record(mut ctx, tail, depth + 1u32)?
+          .Closed        -> true
+      else
+        true
     .TypeApp { func, arg } ->
       inst_head_has_row_or_record(mut ctx, func, depth + 1u32)? or inst_head_has_row_or_record(mut ctx, arg, depth + 1u32)?
     .Fun { dom, cod } ->
@@ -1228,6 +1242,62 @@ def make_empty_checked_module(module_name : str, module_id : u32) -> CheckedModu
     expr_dict_binders = Vec.new()
   }
 
+def check_explicit_typed_top_decl(
+  resolved : ResolvedModule,
+  syms : SymInterner,
+  strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  index : u32,
+  mut kenv : KindEnv,
+  mut env : InferEnv,
+  mut ctx : CheckCtx,
+  mut diags : DiagBag
+) fails TypeError =
+  case resolved.decls[index.to_u64()] of
+    .ResDeclValue { name, sig, expr, span } ->
+      let wanted_mark = env.wanted.len()
+      let decl_sig_sp = case sig of
+        .Some(sig_ast) -> sig_decl_span(resolved, sig_ast)
+        .None          -> span
+      kenv.current_sig_span = .Some(decl_sig_sp)
+      env.enclosing_expr_span = .Some(resolved.arena.expr_span(expr))
+      let prev_wc = env.suppress_wildcard_warnings
+      case sig of
+        .Some(sig_ast) ->
+          if not ast_type_has_wildcard(resolved.arena, sig_ast, 0u32) then
+            env.suppress_wildcard_warnings = true
+        .None -> ()
+      let sch_opt = find_module_val_scheme(env, name)
+      case sch_opt of
+        .Some(sch) ->
+          check_expr(resolved, syms, strs, deps, expr, sch, mut kenv, mut env, mut ctx, mut diags, 0u32)?
+        .None ->
+          let _ = infer_expr(resolved, syms, strs, deps, expr, mut kenv, mut env, mut ctx, mut diags, 0u32)?
+      let remaining = solve_wanted_full(kenv, deps, mut ctx, mut env, wanted_mark, mut diags)?
+      -- Generalize any remaining unconstrained kind metas AND unresolved wildcard metas
+      -- (e.g. `wildcard :: { w :: Number | _ } -> Baz`) before downstream uses / promotion!
+      let mvi_g : u64 = 0u64
+      while mvi_g < env.module_values.len()
+        if env.module_values[mvi_g].res_sym == name then
+          let g_sch = generalize_free_kind_and_type_metas(mut ctx, env.module_values[mvi_g].scheme)?
+          env.module_values[mvi_g].scheme = g_sch
+          break
+        mvi_g += 1u64
+      env.suppress_wildcard_warnings = prev_wc
+      env.enclosing_expr_span = .None
+      kenv.current_sig_span = .None
+      let ri : u64 = 0u64
+      while ri < remaining.len()
+        emit_tc_error(
+          kenv,
+          .NoInstanceFound,
+          remaining[ri].span,
+          "  No type class instance found.\n",
+          mut diags
+        )
+        ri += 1u64
+    _ -> ()
+
 def check_resolved_module_inner(
   resolved : ResolvedModule,
   syms : SymInterner,
@@ -1254,7 +1324,11 @@ def check_resolved_module_inner(
   -- 2. Kind-check all local type / data / newtype / synonym / foreign data / class declarations,
   --    then infer & validate type parameter roles (`type role` declarations & foreign defaults)!
   check_module_types_and_kinds(resolved, syms, strs, deps, mut kenv, mut ctx, mut diags)?
-  infer_and_check_roles(resolved, syms, mut kenv, mut ctx, mut diags)?
+  if not diags.has_errors() then
+    infer_and_check_roles(resolved, syms, mut kenv, mut ctx, mut diags)?
+  if diags.has_errors() then
+    report_typed_holes(kenv, env, mut ctx, mut diags)?
+    return make_empty_checked_module(resolved.module_name, module_id)
 
   -- 3. Pre-register all local `foreign import` values & explicitly-typed top-level values!
   let lower_opts = LowerOptions { in_kind_pos = false, warn_wildcards = true, auto_bind_vars = false }
@@ -1297,6 +1371,10 @@ def check_resolved_module_inner(
         })
       _ -> ()
     di += 1u64
+
+  if diags.has_errors() then
+    report_typed_holes(kenv, env, mut ctx, mut diags)?
+    return make_empty_checked_module(resolved.module_name, module_id)
 
   -- 4. Pre-register all local typeclass instances (preserving `else` chains!),
   --    validate covering-set-aware `OrphanInstance` & apartness `OverlappingInstances`,
@@ -1345,12 +1423,13 @@ def check_resolved_module_inner(
         -- Sync any solved wildcard head args (e.g. `Generic T _`, `Newtype N _`) back to `pending_insts`.
         if p_inst_idx < env.instances.len() then
           pending_insts[pdi].head_args = env.instances[p_inst_idx].args.clone()
+        if diags.has_errors() then break
     pdi += 1u64
 
   -- 5. Check all top-level value declarations in Tarjan SCC dependency order!
   let top_groups = analyze_top_value_groups(resolved, syms)
   let gi : u64 = 0u64
-  while gi < top_groups.len()
+  while gi < top_groups.len() and not diags.has_errors() and env.expr_holes.is_empty()
     case top_groups[gi] of
       .InferredGroup { indices, is_recursive } ->
         let outer_level = ctx.current_level
@@ -1496,7 +1575,7 @@ def check_resolved_module_inner(
 
         let gen_constraints : Vec ConstraintId = Vec.new()
         let failed_rec_gen = is_recursive and not gen_candidates.is_empty()
-        if not failed_rec_gen then
+        if not failed_rec_gen and diags.errors.len() == scc_errs_before then
           let ri : u64 = 0u64
           while ri < gen_candidates.len()
             let w = gen_candidates[ri]
@@ -1584,55 +1663,19 @@ def check_resolved_module_inner(
           ui += 1u64
 
       .ExplicitTyped { index } ->
-        case resolved.decls[index.to_u64()] of
-          .ResDeclValue { name, sig, expr, span } ->
-            let wanted_mark = env.wanted.len()
-            let decl_sig_sp = case sig of
-              .Some(sig_ast) -> sig_decl_span(resolved, sig_ast)
-              .None          -> span
-            kenv.current_sig_span = .Some(decl_sig_sp)
-            env.enclosing_expr_span = .Some(resolved.arena.expr_span(expr))
-            let prev_wc = env.suppress_wildcard_warnings
-            case sig of
-              .Some(sig_ast) ->
-                if not ast_type_has_wildcard(resolved.arena, sig_ast, 0u32) then
-                  env.suppress_wildcard_warnings = true
-              .None -> ()
-            let sch_opt = find_module_val_scheme(env, name)
-            case sch_opt of
-              .Some(sch) ->
-                check_expr(resolved, syms, strs, deps, expr, sch, mut kenv, mut env, mut ctx, mut diags, 0u32)?
-              .None ->
-                let _ = infer_expr(resolved, syms, strs, deps, expr, mut kenv, mut env, mut ctx, mut diags, 0u32)?
-            let remaining = solve_wanted_full(kenv, deps, mut ctx, mut env, wanted_mark, mut diags)?
-            -- Generalize any remaining unconstrained kind metas AND unresolved wildcard metas
-            -- (e.g. `wildcard :: { w :: Number | _ } -> Baz`) before downstream uses / promotion!
-            let mvi_g : u64 = 0u64
-            while mvi_g < env.module_values.len()
-              if env.module_values[mvi_g].res_sym == name then
-                let g_sch = generalize_free_kind_and_type_metas(mut ctx, env.module_values[mvi_g].scheme)?
-                env.module_values[mvi_g].scheme = g_sch
-                break
-              mvi_g += 1u64
-            env.suppress_wildcard_warnings = prev_wc
-            env.enclosing_expr_span = .None
-            kenv.current_sig_span = .None
-            let ri : u64 = 0u64
-            while ri < remaining.len()
-              emit_tc_error(
-                kenv,
-                .NoInstanceFound,
-                remaining[ri].span,
-                "  No type class instance found.\n",
-                mut diags
-              )
-              ri += 1u64
-          _ -> ()
+        check_explicit_typed_top_decl(resolved, syms, strs, deps, index, mut kenv, mut env, mut ctx, mut diags)?
+      .ExplicitTypedGroup { indices } ->
+        -- Mutually recursive explicitly-typed decls (e.g. `MultipleErrors`: `foo` <-> `bar`):
+        -- check every member of the mutual SCC together (matching `parU` in `Types.hs:95`)!
+        let ti : u64 = 0u64
+        while ti < indices.len()
+          check_explicit_typed_top_decl(resolved, syms, strs, deps, indices[ti], mut kenv, mut env, mut ctx, mut diags)?
+          ti += 1u64
     gi += 1u64
 
   -- 6. Check all non-derived local typeclass instance method bodies & superclasses.
   let pi : u64 = 0u64
-  while pi < pending_insts.len()
+  while pi < pending_insts.len() and not diags.has_errors() and env.expr_holes.is_empty()
     if not pending_insts[pi].is_derive then
       let sups = check_local_instance_body(resolved, syms, strs, deps, pending_insts[pi], mut kenv, mut env, mut ctx, mut diags)?
       pending_insts[pi].super_evs = move sups
@@ -1736,10 +1779,11 @@ def check_resolved_module_inner(
     })
     ecvi += 1u64
 
-  -- 9c. Local typeclasses & fundeps
+  -- 9c. Local typeclasses & fundeps (only export classes actually exported by this module,
+  --     matching stock PureScript `ExternsFile` so unexported classes in instance prereqs emit `UnknownClass`!)
   let cli : u64 = 0u64
   while cli < kenv.classes.len()
-    if kenv.classes[cli].is_local then
+    if kenv.classes[cli].is_local and resolved.exports.find_class(kenv.classes[cli].name) is .Some(_) then
       let cl = kenv.classes[cli]
       let mems : Vec LocalClassMemberExport = Vec.with_capacity @LocalClassMemberExport(cl.members.len())
       let mi : u64 = 0u64
