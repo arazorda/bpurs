@@ -25,6 +25,7 @@ import bpurs_resolve (
   RES_TYPE_APP,
   RES_TYPE_ARROW,
   RES_TYPE_CON,
+  RES_TYPE_CONSTRAINED,
   RES_TYPE_FORALL,
   RES_TYPE_KINDED,
   RES_TYPE_RECORD,
@@ -345,6 +346,16 @@ def lower_derive_type(
     let res = lower_derive_type(resolved, syms, strs, TypeId(node.b), param_syms, self_type_name, mut env, env_limit, mut shadowed, mut nodes, depth + 1u32)
     shadowed.truncate(mark)
     return res
+
+  if node.tag == RES_TYPE_CONSTRAINED then
+    let dom_id = nodes.len().to_u32()
+    nodes.push(.DTyOther)
+    let cod_id = lower_derive_type(resolved, syms, strs, TypeId(node.b), param_syms, self_type_name, mut env, env_limit, mut shadowed, mut nodes, depth + 1u32)
+    if is_dt_other(nodes, cod_id) then
+      return dom_id
+    let id = nodes.len().to_u32()
+    nodes.push(.DTyArrow { dom = dom_id, cod = cod_id })
+    return id
 
   if node.tag == RES_TYPE_ARROW then
     let dom_id = lower_derive_type(resolved, syms, strs, TypeId(node.a), param_syms, self_type_name, mut env, env_limit, mut shadowed, mut nodes, depth + 1u32)
@@ -796,6 +807,339 @@ def synth_traverse_dt(
       let c3 = arena.expr_app(c2, step_fn, .AppNormal, span)?
       arena.expr_app(c3, val_e, .AppNormal, span)?
 
+-- ============================================================================
+-- Recursive Evidence Synthesis for Derived `Eq` and `Ord`
+-- Handles direct evidence, `self_dict_*`, `__derive_eq1`/`__derive_ord1`,
+-- `__derive_eq_array`/`__derive_ord_array`, and `__derive_eq_rec`/`__derive_ord_rec`
+-- (with `__derive_rec_field:<label>` children) at arbitrary nesting depths.
+-- ============================================================================
+
+data DeriveEqOrdEv
+  = DEvNormal
+  | DEvSelf
+  | DEvHigher { h_ev : PromotedEvidenceId, a_ev : PromotedEvidenceId }
+  | DEvArray { elem_ev : PromotedEvidenceId }
+  | DEvRec { fields : Vec (str, PromotedEvidenceId) }
+
+def inspect_derive_eq_ord_ev(
+  iface : Shared ModuleInterface,
+  peid : PromotedEvidenceId,
+  is_eq : bool
+) -> DeriveEqOrdEv =
+  iface.with \mi ->
+    let ix = peid.raw.to_u64()
+    if ix >= mi.arena.evidence.len() then
+      DeriveEqOrdEv.DEvNormal
+    else
+      case mi.arena.evidence[ix] of
+        .PEvVar { name_ix, .. } ->
+          let nix = name_ix.raw.to_u64()
+          if nix < mi.arena.strings.len() then
+            let vn = mi.arena.strings[nix]
+            if vn.len() >= 10 and vn[0..10] == "self_dict_" then
+              DeriveEqOrdEv.DEvSelf
+            else
+              DeriveEqOrdEv.DEvNormal
+          else
+            DeriveEqOrdEv.DEvNormal
+        .PEvDict { instance_name_ix, args, .. } ->
+          let nix = instance_name_ix.raw.to_u64()
+          if nix >= mi.arena.strings.len() then
+            DeriveEqOrdEv.DEvNormal
+          else
+            let iname = mi.arena.strings[nix]
+            let higher_tag = if is_eq then "__derive_eq1" else "__derive_ord1"
+            let array_tag = if is_eq then "__derive_eq_array" else "__derive_ord_array"
+            let rec_tag = if is_eq then "__derive_eq_rec" else "__derive_ord_rec"
+            if iname == higher_tag and args.len == 2u32 then
+              DeriveEqOrdEv.DEvHigher {
+                h_ev = mi.arena.ev_pool[args.start.to_u64()],
+                a_ev = mi.arena.ev_pool[args.start.to_u64() + 1u64]
+              }
+            else if iname == array_tag and args.len == 1u32 then
+              DeriveEqOrdEv.DEvArray {
+                elem_ev = mi.arena.ev_pool[args.start.to_u64()]
+              }
+            else if iname == rec_tag then
+              let fs : Vec (str, PromotedEvidenceId) = Vec.with_capacity(args.len.to_u64())
+              let fi : u64 = 0
+              while fi < args.len.to_u64()
+                let w_peid = mi.arena.ev_pool[args.start.to_u64() + fi]
+                let w_ix = w_peid.raw.to_u64()
+                if w_ix < mi.arena.evidence.len() then
+                  case mi.arena.evidence[w_ix] of
+                    .PEvDict { instance_name_ix = w_nix, args = w_args, .. } ->
+                      let wni = w_nix.raw.to_u64()
+                      if wni < mi.arena.strings.len() and w_args.len == 1u32 then
+                        let wname = mi.arena.strings[wni]
+                        if wname.len() >= 19 and wname[0..19] == "__derive_rec_field:" then
+                          let lbl = wname[19..wname.len()].clone()
+                          let f_ev = mi.arena.ev_pool[w_args.start.to_u64()]
+                          fs.push((move lbl, f_ev))
+                    _ -> ()
+                fi += 1
+              DeriveEqOrdEv.DEvRec { fields = move fs }
+            else
+              DeriveEqOrdEv.DEvNormal
+        _ -> DeriveEqOrdEv.DEvNormal
+
+def combine_eq_cmps(
+  cmps : [ElabExprId],
+  sp : Span,
+  mut arena : ElabArena
+) -> ElabExprId
+  fails InternalError =
+  if cmps.len == 0 then
+    return arena.expr_bool(true, sp)?
+  let acc = cmps[cmps.len - 1]
+  let k = cmps.len - 1
+  while k > 0
+    k -= 1
+    let bt = arena.binder_bool(true, sp)?
+    let bw = arena.binder_wildcard(sp)?
+    let flit = arena.expr_bool(false, sp)?
+    let a_t = arena.alt_unguarded([bt], acc, sp)?
+    let a_f = arena.alt_unguarded([bw], flit, sp)?
+    acc = arena.expr_case([cmps[k]], [a_t, a_f], false, sp)?
+  acc
+
+def combine_ord_cmps(
+  cmps : [ElabExprId],
+  lt_e : ElabExprId,
+  eq_e : ElabExprId,
+  gt_e : ElabExprId,
+  sp : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena
+) -> ElabExprId
+  fails InternalError =
+  if cmps.len == 0 then
+    return eq_e
+  let acc = cmps[cmps.len - 1]
+  let k = cmps.len - 1
+  while k > 0
+    k -= 1
+    let b_lt = make_ctor_binder("Data.Ordering", "Ordering", "LT", 0u32, 0u32, false, false, [], sp, mut ctx, mut arena)?
+    let b_gt = make_ctor_binder("Data.Ordering", "Ordering", "GT", 1u32, 0u32, false, false, [], sp, mut ctx, mut arena)?
+    let b_w = arena.binder_wildcard(sp)?
+    let a_lt = arena.alt_unguarded([b_lt], lt_e, sp)?
+    let a_gt = arena.alt_unguarded([b_gt], gt_e, sp)?
+    let a_eq = arena.alt_unguarded([b_w], acc, sp)?
+    acc = arena.expr_case([cmps[k]], [a_lt, a_gt, a_eq], false, sp)?
+  acc
+
+def synth_eq_dict(
+  peid : PromotedEvidenceId,
+  eq_mod : view str,
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  sp : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  if depth > 32u32 then return make_self_inst_dict_expr(inst, sp, mut arena)?
+  case inspect_derive_eq_ord_ev(checked.iface, peid, true) of
+    .DEvNormal ->
+      lower_promoted_evidence(peid, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
+    .DEvSelf ->
+      make_self_inst_dict_expr(inst, sp, mut arena)?
+    .DEvArray { elem_ev } ->
+      let eq_arr = make_mod_or_local_var(eq_mod, "eqArray", sp, mut ctx, mut arena)?
+      let elem_d = synth_eq_dict(elem_ev, eq_mod, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?
+      arena.expr_app(eq_arr, elem_d, .AppDict, sp)?
+    .DEvHigher { .. } | .DEvRec { .. } ->
+      let lx_name = ctx_fresh_name(mut ctx, "eqx")
+      let ly_name = ctx_fresh_name(mut ctx, "eqy")
+      let lx_tid = arena.intern_text(lx_name)?
+      let ly_tid = arena.intern_text(ly_name)?
+      let lx_ref = arena.expr_local_var(lx_name, sp)?
+      let ly_ref = arena.expr_local_var(ly_name, sp)?
+      let cmp_e = synth_eq_cmp(peid, lx_ref, ly_ref, eq_mod, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?
+      let eq_fn = arena.expr_abs(lx_tid, arena.expr_abs(ly_tid, cmp_e, false, sp)?, false, sp)?
+      let eq_mod_tid = arena.intern_text(eq_mod)?
+      let eq_cls_tid = arena.intern_text("Eq")?
+      let fs : [ElabFieldEntry; 1] = [arena.field_utf8("eq", eq_fn)?]
+      arena.expr_dict_ctor(eq_mod_tid, eq_cls_tid, [], fs, sp)?
+
+def synth_eq_cmp(
+  peid : PromotedEvidenceId,
+  lv : ElabExprId,
+  rv : ElabExprId,
+  eq_mod : view str,
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  sp : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  if depth > 32u32 then return arena.expr_bool(true, sp)?
+  case inspect_derive_eq_ord_ev(checked.iface, peid, true) of
+    .DEvNormal ->
+      let eq_fn_var = make_mod_or_local_var(eq_mod, "eq", sp, mut ctx, mut arena)?
+      let d = lower_promoted_evidence(peid, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
+      let a1 = arena.expr_app(eq_fn_var, d, .AppDict, sp)?
+      let a2 = arena.expr_app(a1, lv, .AppNormal, sp)?
+      arena.expr_app(a2, rv, .AppNormal, sp)?
+    .DEvSelf ->
+      let eq_fn_var = make_mod_or_local_var(eq_mod, "eq", sp, mut ctx, mut arena)?
+      let d = make_self_inst_dict_expr(inst, sp, mut arena)?
+      let a1 = arena.expr_app(eq_fn_var, d, .AppDict, sp)?
+      let a2 = arena.expr_app(a1, lv, .AppNormal, sp)?
+      arena.expr_app(a2, rv, .AppNormal, sp)?
+    .DEvHigher { h_ev, a_ev } ->
+      let eq1_fn_var = make_mod_or_local_var(eq_mod, "eq1", sp, mut ctx, mut arena)?
+      let d1 = lower_promoted_evidence(h_ev, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
+      let d2 = synth_eq_dict(a_ev, eq_mod, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?
+      let a1 = arena.expr_app(eq1_fn_var, d1, .AppDict, sp)?
+      let a2 = arena.expr_app(a1, d2, .AppDict, sp)?
+      let a3 = arena.expr_app(a2, lv, .AppNormal, sp)?
+      arena.expr_app(a3, rv, .AppNormal, sp)?
+    .DEvArray { elem_ev } ->
+      let eq_fn_var = make_mod_or_local_var(eq_mod, "eq", sp, mut ctx, mut arena)?
+      let eq_arr = make_mod_or_local_var(eq_mod, "eqArray", sp, mut ctx, mut arena)?
+      let elem_d = synth_eq_dict(elem_ev, eq_mod, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?
+      let arr_d = arena.expr_app(eq_arr, elem_d, .AppDict, sp)?
+      let a1 = arena.expr_app(eq_fn_var, arr_d, .AppDict, sp)?
+      let a2 = arena.expr_app(a1, lv, .AppNormal, sp)?
+      arena.expr_app(a2, rv, .AppNormal, sp)?
+    .DEvRec { fields } ->
+      let cmps : Vec ElabExprId = Vec.with_capacity(fields.len())
+      let fi : u64 = 0
+      while fi < fields.len()
+        let la = arena.expr_accessor_utf8(lv, fields[fi].0, sp)?
+        let ra = arena.expr_accessor_utf8(rv, fields[fi].0, sp)?
+        cmps.push(synth_eq_cmp(fields[fi].1, la, ra, eq_mod, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?)
+        fi += 1
+      combine_eq_cmps(cmps.view_of(), sp, mut arena)?
+
+def synth_ord_dict(
+  peid : PromotedEvidenceId,
+  ord_mod : view str,
+  lt_e : ElabExprId,
+  eq_e : ElabExprId,
+  gt_e : ElabExprId,
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  sp : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  if depth > 32u32 then return make_self_inst_dict_expr(inst, sp, mut arena)?
+  case inspect_derive_eq_ord_ev(checked.iface, peid, false) of
+    .DEvNormal ->
+      lower_promoted_evidence(peid, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
+    .DEvSelf ->
+      make_self_inst_dict_expr(inst, sp, mut arena)?
+    .DEvArray { elem_ev } ->
+      let ord_arr = make_mod_or_local_var(ord_mod, "ordArray", sp, mut ctx, mut arena)?
+      let elem_d = synth_ord_dict(elem_ev, ord_mod, lt_e, eq_e, gt_e, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?
+      arena.expr_app(ord_arr, elem_d, .AppDict, sp)?
+    .DEvHigher { .. } | .DEvRec { .. } ->
+      let lx_name = ctx_fresh_name(mut ctx, "ordx")
+      let ly_name = ctx_fresh_name(mut ctx, "ordy")
+      let lx_tid = arena.intern_text(lx_name)?
+      let ly_tid = arena.intern_text(ly_name)?
+      let lx_ref = arena.expr_local_var(lx_name, sp)?
+      let ly_ref = arena.expr_local_var(ly_name, sp)?
+      let cmp_e = synth_ord_cmp(peid, lx_ref, ly_ref, ord_mod, lt_e, eq_e, gt_e, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?
+      let cmp_fn = arena.expr_abs(lx_tid, arena.expr_abs(ly_tid, cmp_e, false, sp)?, false, sp)?
+      let ex_name = ctx_fresh_name(mut ctx, "eqx")
+      let ey_name = ctx_fresh_name(mut ctx, "eqy")
+      let ex_tid = arena.intern_text(ex_name)?
+      let ey_tid = arena.intern_text(ey_name)?
+      let ex_ref = arena.expr_local_var(ex_name, sp)?
+      let ey_ref = arena.expr_local_var(ey_name, sp)?
+      let eq_cmp = synth_ord_cmp(peid, ex_ref, ey_ref, ord_mod, lt_e, eq_e, gt_e, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?
+      let b_eq = make_ctor_binder("Data.Ordering", "Ordering", "EQ", 2u32, 0u32, false, false, [], sp, mut ctx, mut arena)?
+      let b_w = arena.binder_wildcard(sp)?
+      let a_eq = arena.alt_unguarded([b_eq], arena.expr_bool(true, sp)?, sp)?
+      let a_ne = arena.alt_unguarded([b_w], arena.expr_bool(false, sp)?, sp)?
+      let eq_body = arena.expr_case([eq_cmp], [a_eq, a_ne], false, sp)?
+      let eq_fn = arena.expr_abs(ex_tid, arena.expr_abs(ey_tid, eq_body, false, sp)?, false, sp)?
+      let eq_mod_tid = arena.intern_text("Data.Eq")?
+      let eq_cls_tid = arena.intern_text("Eq")?
+      let eq_fs : [ElabFieldEntry; 1] = [arena.field_utf8("eq", eq_fn)?]
+      let eq_dict = arena.expr_dict_ctor(eq_mod_tid, eq_cls_tid, [], eq_fs, sp)?
+      let unused_tid = arena.intern_text(r"$__unused")?
+      let eq0_thunk = arena.expr_abs(unused_tid, eq_dict, false, sp)?
+      let ord_mod_tid = arena.intern_text(ord_mod)?
+      let ord_cls_tid = arena.intern_text("Ord")?
+      let fs : [ElabFieldEntry; 2] = [
+        arena.field_utf8("compare", cmp_fn)?,
+        arena.field_utf8("Eq0", eq0_thunk)?
+      ]
+      arena.expr_dict_ctor(ord_mod_tid, ord_cls_tid, [], fs, sp)?
+
+def synth_ord_cmp(
+  peid : PromotedEvidenceId,
+  lv : ElabExprId,
+  rv : ElabExprId,
+  ord_mod : view str,
+  lt_e : ElabExprId,
+  eq_e : ElabExprId,
+  gt_e : ElabExprId,
+  checked : CheckedModule,
+  mut strs : PsStrInterner,
+  deps : Vec (Shared ModuleInterface),
+  inst : CheckedInstanceDecl,
+  sp : Span,
+  mut ctx : LowerFromCheckedCtx,
+  mut arena : ElabArena,
+  depth : u32
+) -> ElabExprId
+  fails InternalError =
+  if depth > 32u32 then return eq_e
+  case inspect_derive_eq_ord_ev(checked.iface, peid, false) of
+    .DEvNormal ->
+      let cmp_fn_var = make_mod_or_local_var(ord_mod, "compare", sp, mut ctx, mut arena)?
+      let d = lower_promoted_evidence(peid, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
+      let a1 = arena.expr_app(cmp_fn_var, d, .AppDict, sp)?
+      let a2 = arena.expr_app(a1, lv, .AppNormal, sp)?
+      arena.expr_app(a2, rv, .AppNormal, sp)?
+    .DEvSelf ->
+      let cmp_fn_var = make_mod_or_local_var(ord_mod, "compare", sp, mut ctx, mut arena)?
+      let d = make_self_inst_dict_expr(inst, sp, mut arena)?
+      let a1 = arena.expr_app(cmp_fn_var, d, .AppDict, sp)?
+      let a2 = arena.expr_app(a1, lv, .AppNormal, sp)?
+      arena.expr_app(a2, rv, .AppNormal, sp)?
+    .DEvHigher { h_ev, a_ev } ->
+      let cmp1_fn_var = make_mod_or_local_var(ord_mod, "compare1", sp, mut ctx, mut arena)?
+      let d1 = lower_promoted_evidence(h_ev, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
+      let d2 = synth_ord_dict(a_ev, ord_mod, lt_e, eq_e, gt_e, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?
+      let a1 = arena.expr_app(cmp1_fn_var, d1, .AppDict, sp)?
+      let a2 = arena.expr_app(a1, d2, .AppDict, sp)?
+      let a3 = arena.expr_app(a2, lv, .AppNormal, sp)?
+      arena.expr_app(a3, rv, .AppNormal, sp)?
+    .DEvArray { elem_ev } ->
+      let cmp_fn_var = make_mod_or_local_var(ord_mod, "compare", sp, mut ctx, mut arena)?
+      let ord_arr = make_mod_or_local_var(ord_mod, "ordArray", sp, mut ctx, mut arena)?
+      let elem_d = synth_ord_dict(elem_ev, ord_mod, lt_e, eq_e, gt_e, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?
+      let arr_d = arena.expr_app(ord_arr, elem_d, .AppDict, sp)?
+      let a1 = arena.expr_app(cmp_fn_var, arr_d, .AppDict, sp)?
+      let a2 = arena.expr_app(a1, lv, .AppNormal, sp)?
+      arena.expr_app(a2, rv, .AppNormal, sp)?
+    .DEvRec { fields } ->
+      let cmps : Vec ElabExprId = Vec.with_capacity(fields.len())
+      let fi : u64 = 0
+      while fi < fields.len()
+        let la = arena.expr_accessor_utf8(lv, fields[fi].0, sp)?
+        let ra = arena.expr_accessor_utf8(rv, fields[fi].0, sp)?
+        cmps.push(synth_ord_cmp(fields[fi].1, la, ra, ord_mod, lt_e, eq_e, gt_e, checked, mut strs, deps, inst, sp, mut ctx, mut arena, depth + 1u32)?)
+        fi += 1
+      combine_ord_cmps(cmps.view_of(), lt_e, eq_e, gt_e, sp, mut ctx, mut arena)?
+
 --- Lower a derived typeclass instance declaration (`inst.is_derive == true`) into an `ElabExprId`!
 pub def lower_derived_instance(
   resolved : ResolvedModule,
@@ -877,55 +1221,18 @@ pub def lower_derived_instance(
       while fi2 < c.arity.to_u64()
         let lv = arena.expr_local_var(l_names[fi2], sp)?
         let rv = arena.expr_local_var(r_names[fi2], sp)?
-        let used_eq1 = false
         if ev_ix < inst.derive_evidence.len() then
           let peid = inst.derive_evidence[ev_ix]
-          let eq1_pair : Option (PromotedEvidenceId, PromotedEvidenceId) = checked.iface.with \mi ->
-            case mi.arena.evidence[peid.raw.to_u64()] of
-              .PEvDict { instance_name_ix, args, .. } ->
-                if mi.arena.strings[instance_name_ix.raw.to_u64()] == "__derive_eq1" and args.len == 2u32 then
-                  .Some((mi.arena.ev_pool[args.start.to_u64()], mi.arena.ev_pool[args.start.to_u64() + 1u64]))
-                else
-                  .None
-              _ -> .None
-          case eq1_pair of
-            .Some((eq1_peid, eq_peid)) ->
-              ev_ix += 1
-              let eq1_fn_var = make_mod_or_local_var(eq_mod, "eq1", sp, mut ctx, mut arena)?
-              let d1 = lower_promoted_evidence(eq1_peid, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
-              let d2 = lower_promoted_evidence(eq_peid, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
-              let a1 = arena.expr_app(eq1_fn_var, d1, .AppDict, sp)?
-              let a2 = arena.expr_app(a1, d2, .AppDict, sp)?
-              let a3 = arena.expr_app(a2, lv, .AppNormal, sp)?
-              field_cmps.push(arena.expr_app(a3, rv, .AppNormal, sp)?)
-              used_eq1 = true
-            .None -> ()
-        if not used_eq1 then
-          let f_dict : ElabExprId = if ev_ix < inst.derive_evidence.len() then
-            let ev = lower_promoted_evidence(inst.derive_evidence[ev_ix], sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
-            ev_ix += 1
-            ev
-          else
-            arena.expr_top_var(inst.inst_name, sp)?
+          ev_ix += 1
+          field_cmps.push(synth_eq_cmp(peid, lv, rv, eq_mod, checked, mut strs, deps, inst, sp, mut ctx, mut arena, 0u32)?)
+        else
+          let f_dict = make_self_inst_dict_expr(inst, sp, mut arena)?
           let a1 = arena.expr_app(eq_fn_var, f_dict, .AppDict, sp)?
           let a2 = arena.expr_app(a1, lv, .AppNormal, sp)?
           field_cmps.push(arena.expr_app(a2, rv, .AppNormal, sp)?)
         fi2 += 1
 
-      let rhs_e : ElabExprId = if field_cmps.is_empty() then
-        arena.expr_bool(true, sp)?
-      else
-        let acc = field_cmps[field_cmps.len() - 1]
-        let k = field_cmps.len() - 1
-        while k > 0
-          k -= 1
-          let bt = arena.binder_bool(true, sp)?
-          let bw = arena.binder_wildcard(sp)?
-          let flit = arena.expr_bool(false, sp)?
-          let a_t = arena.alt_unguarded([bt], acc, sp)?
-          let a_f = arena.alt_unguarded([bw], flit, sp)?
-          acc = arena.expr_case([field_cmps[k]], [a_t, a_f], false, sp)?
-        acc
+      let rhs_e = combine_eq_cmps(field_cmps.view_of(), sp, mut arena)?
       alts.push(arena.alt_unguarded([lb, rb], rhs_e, sp)?)
       ci += 1
 
@@ -979,56 +1286,18 @@ pub def lower_derived_instance(
       while fi2 < c.arity.to_u64()
         let lv = arena.expr_local_var(l_names[fi2], sp)?
         let rv = arena.expr_local_var(r_names[fi2], sp)?
-        let used_ord1 = false
         if ev_ix < inst.derive_evidence.len() then
           let peid = inst.derive_evidence[ev_ix]
-          let ord1_pair : Option (PromotedEvidenceId, PromotedEvidenceId) = checked.iface.with \mi ->
-            case mi.arena.evidence[peid.raw.to_u64()] of
-              .PEvDict { instance_name_ix, args, .. } ->
-                if mi.arena.strings[instance_name_ix.raw.to_u64()] == "__derive_ord1" and args.len == 2u32 then
-                  .Some((mi.arena.ev_pool[args.start.to_u64()], mi.arena.ev_pool[args.start.to_u64() + 1u64]))
-                else
-                  .None
-              _ -> .None
-          case ord1_pair of
-            .Some((ord1_peid, ord_peid)) ->
-              ev_ix += 1
-              let cmp1_fn_var = make_mod_or_local_var(ord_mod, "compare1", sp, mut ctx, mut arena)?
-              let d1 = lower_promoted_evidence(ord1_peid, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
-              let d2 = lower_promoted_evidence(ord_peid, sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
-              let a1 = arena.expr_app(cmp1_fn_var, d1, .AppDict, sp)?
-              let a2 = arena.expr_app(a1, d2, .AppDict, sp)?
-              let a3 = arena.expr_app(a2, lv, .AppNormal, sp)?
-              field_cmps.push(arena.expr_app(a3, rv, .AppNormal, sp)?)
-              used_ord1 = true
-            .None -> ()
-        if not used_ord1 then
-          let f_dict : ElabExprId = if ev_ix < inst.derive_evidence.len() then
-            let ev = lower_promoted_evidence(inst.derive_evidence[ev_ix], sp, checked, mut strs, deps, mut ctx, mut arena, 0u32)?
-            ev_ix += 1
-            ev
-          else
-            arena.expr_top_var(inst.inst_name, sp)?
+          ev_ix += 1
+          field_cmps.push(synth_ord_cmp(peid, lv, rv, ord_mod, lt_e, eq_e, gt_e, checked, mut strs, deps, inst, sp, mut ctx, mut arena, 0u32)?)
+        else
+          let f_dict = make_self_inst_dict_expr(inst, sp, mut arena)?
           let a1 = arena.expr_app(cmp_fn_var, f_dict, .AppDict, sp)?
           let a2 = arena.expr_app(a1, lv, .AppNormal, sp)?
           field_cmps.push(arena.expr_app(a2, rv, .AppNormal, sp)?)
         fi2 += 1
 
-      let rhs_e : ElabExprId = if field_cmps.is_empty() then
-        eq_e
-      else
-        let acc = field_cmps[field_cmps.len() - 1]
-        let k = field_cmps.len() - 1
-        while k > 0
-          k -= 1
-          let b_lt = make_ctor_binder("Data.Ordering", "Ordering", "LT", 0u32, 0u32, false, false, [], sp, mut ctx, mut arena)?
-          let b_gt = make_ctor_binder("Data.Ordering", "Ordering", "GT", 1u32, 0u32, false, false, [], sp, mut ctx, mut arena)?
-          let b_w = arena.binder_wildcard(sp)?
-          let a_lt = arena.alt_unguarded([b_lt], lt_e, sp)?
-          let a_gt = arena.alt_unguarded([b_gt], gt_e, sp)?
-          let a_eq = arena.alt_unguarded([b_w], acc, sp)?
-          acc = arena.expr_case([field_cmps[k]], [a_lt, a_gt, a_eq], false, sp)?
-        acc
+      let rhs_e = combine_ord_cmps(field_cmps.view_of(), lt_e, eq_e, gt_e, sp, mut ctx, mut arena)?
       alts.push(arena.alt_unguarded([lb, rb], rhs_e, sp)?)
 
       -- For all constructors except the last, `C_i _ < any later ctor` and `any later ctor > C_i _`!
