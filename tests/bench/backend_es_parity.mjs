@@ -30,7 +30,9 @@
  *         7. `bpurs --release --tier2` (cross-module opt + Tier-2)
  *
  * Usage:
- *   node tests/bench/backend_es_parity.mjs --compiler /tmp/bpurs-xmod [--iterations 200] [--runs 5]
+ *   node tests/bench/backend_es_parity.mjs --bpurs /tmp/bpurs-xmod [--iterations 200] [--runs 5]
+ *                                          [--out /tmp/bes.json] [--md-out /tmp/bes.md]
+ *                                          [--vendor /path/to/.vendor] [--no-write] [--keep-tmp]
  */
 
 import fs from "node:fs";
@@ -43,34 +45,48 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
-const VENDOR_DIR = path.join(REPO_ROOT, "tests", "oracles", ".vendor");
-const SNAP_DIR = path.join(VENDOR_DIR, "purescript-backend-optimizer", "backend-es", "test", "snapshots");
-const CORPUS_DIR = path.join(VENDOR_DIR, "corpus");
-const EXTRA_DIR = path.join(VENDOR_DIR, "snapshot-extra");
-const BES_CLI = path.join(VENDOR_DIR, "purs-backend-es", "package", "index.js");
 const MANIFEST_PATH = path.join(REPO_ROOT, "tests", "oracles", "manifest.json");
 
 function parseArgs(argv) {
   const opts = {
     compiler: "/tmp/bpurs-xmod",
+    vendor: path.join(REPO_ROOT, "tests", "oracles", ".vendor"),
+    out: null,
+    mdOut: null,
     iterations: 200,
     runs: 5,
     writeReports: true,
     keepTmp: false,
   };
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--compiler") opts.compiler = argv[++i];
-    else if (a === "--iterations") opts.iterations = Number.parseInt(argv[++i], 10);
-    else if (a === "--runs") opts.runs = Number.parseInt(argv[++i], 10);
-    else if (a === "--no-write") opts.writeReports = false;
-    else if (a === "--keep-tmp") opts.keepTmp = true;
-    else throw new Error(`Unknown flag: ${a}`);
+    const raw = argv[i];
+    const eq = raw.indexOf("=");
+    const flag = eq >= 0 ? raw.slice(0, eq) : raw;
+    const nextVal = () => (eq >= 0 ? raw.slice(eq + 1) : argv[++i]);
+    if (flag === "--compiler" || flag === "--bpurs") opts.compiler = nextVal();
+    else if (flag === "--vendor") opts.vendor = nextVal();
+    else if (flag === "--out") opts.out = nextVal();
+    else if (flag === "--md-out") opts.mdOut = nextVal();
+    else if (flag === "--iterations") opts.iterations = Number.parseInt(nextVal(), 10);
+    else if (flag === "--runs") opts.runs = Number.parseInt(nextVal(), 10);
+    else if (flag === "--no-write") opts.writeReports = false;
+    else if (flag === "--keep-tmp") opts.keepTmp = true;
+    else if (flag === "-h" || flag === "--help") {
+      console.log(
+        "Usage: node tests/bench/backend_es_parity.mjs [--bpurs|--compiler PATH] [--out PATH] [--md-out PATH] [--vendor PATH] [--iterations N] [--runs N] [--no-write] [--keep-tmp]"
+      );
+      process.exit(0);
+    } else throw new Error(`Unknown flag: ${raw}`);
   }
   return opts;
 }
 
 const OPTS = parseArgs(process.argv.slice(2));
+const VENDOR_DIR = path.resolve(OPTS.vendor);
+const SNAP_DIR = path.join(VENDOR_DIR, "purescript-backend-optimizer", "backend-es", "test", "snapshots");
+const CORPUS_DIR = path.join(VENDOR_DIR, "corpus");
+const EXTRA_DIR = path.join(VENDOR_DIR, "snapshot-extra");
+const BES_CLI = path.join(VENDOR_DIR, "purs-backend-es", "package", "index.js");
 const COMPILER = path.resolve(OPTS.compiler);
 if (!fs.existsSync(COMPILER)) {
   console.error(`Compiler binary not found: ${COMPILER}`);
@@ -418,10 +434,13 @@ function runSnapshotParity(tmpRoot) {
 
   const bpursSnapNames = allSnapNames.filter((n) => !knownFrontendBlocked.has(n));
   const bpursSnapPaths = bpursSnapNames.map((n) => path.join(SNAP_DIR, snapFileByMod.get(n)));
+  const batchExtraGlobs = [];
+  if (!knownFrontendBlocked.has("Snapshot.ConvertableOptions01")) batchExtraGlobs.push(convGlob);
+  if (!knownFrontendBlocked.has("Snapshot.Heterogeneous01")) batchExtraGlobs.push(hetGlob);
 
-  // 4. Compile ALL frontend-compatible snapshots together in ONE multi-module batch across 3 bpurs modes!
+  // 4. Compile ALL frontend-compatible snapshots together in ONE multi-module batch across all 4 bpurs modes!
   const bpursModes = [
-    { key: "bpurs_dev", label: "bpurs --dev", args: ["--dev"] },
+    { key: "bpurs_dev", label: "bpurs --dev", args: ["--dev", "--verify-ir"] },
     { key: "bpurs_release", label: "bpurs --release", args: ["--release", "--verify-ir"] },
     {
       key: "bpurs_fl_int",
@@ -458,6 +477,7 @@ function runSnapshotParity(tmpRoot) {
       assertFile,
       ...bpursSnapPaths,
       corpusSpagoGlob,
+      ...batchExtraGlobs,
     ]);
     if (cr.status !== 0) {
       let errSummary = cr.stderr.slice(0, 600);
@@ -951,12 +971,28 @@ function buildMarkdownReport(data) {
   lines.push(
     `Pinned \`purescript-backend-optimizer\` commit \`${data.tools.backendOptimizerCommit.slice(0, 12)}\` contains **${s.totalSnapshots}** \`Snapshot.*.purs\` modules (+ \`Assert.purs\` = ${s.totalSnapshots + 1} modules).`
   );
-  lines.push(
-    `All **${s.commonCompiledSnapshots}/${s.totalSnapshots} (${((s.commonCompiledSnapshots / s.totalSnapshots) * 100).toFixed(1)}%)** frontend-compatible snapshots compile cleanly with **0 Core IR \`--verify-ir\` errors**, **0 optimizer crashes**, **0 optimizer regressions vs \`bpurs --dev\`**, **+2 \`IntDiv\` runtime fixes over \`bpurs --dev\`** (\`InlineReferencePrimOpInt\`, \`PrimOpIntDiv\`), and **124/124 (100%)** exported-value parity on both Node & Bun (the 3 load/main errors — \`DefaultRulesEq01\`, \`HalogenVDomST02\`, \`ProfunctorLenses01\` — fail identically in \`bpurs --dev\` due to upstream \`bpurs_typecheck\`/\`bpurs_elab\` dictionary-parameter bugs outside this slice).`
-  );
+  const bpursKeys = ["bpurs_dev", "bpurs_release", "bpurs_fl_int", "bpurs_tier2"];
+  const allBpursPerfect =
+    s.commonCompiledSnapshots === s.totalSnapshots &&
+    bpursKeys.every((k) => {
+      const m = s.modes[k];
+      return m.node.mismatches.length === 0 && m.bun.mismatches.length === 0;
+    });
+  const relSnap = s.modes.bpurs_release;
+  const pctCompiled = ((s.commonCompiledSnapshots / s.totalSnapshots) * 100).toFixed(1);
+  if (allBpursPerfect) {
+    lines.push(
+      `All **${s.commonCompiledSnapshots}/${s.totalSnapshots} (100.0%)** snapshots compile cleanly across all 4 \`bpurs\` modes with **0 Core IR \`--verify-ir\` errors**, **0 optimizer crashes**, **${relSnap.node.loadedOk}/${relSnap.node.loadableTotal} (100%)** clean ESM loads, **${relSnap.node.mainPass}/${relSnap.node.mainTotal}** \`main\` Assert suites, **${relSnap.node.failsPass}/${relSnap.node.failsTotal}** \`@fails\` recursive-init traps, and **${relSnap.node.valMatched}/${relSnap.node.valChecked} (100%)** exported-value parity on both Node (V8) & Bun (JSC).`
+    );
+  } else {
+    const mismatchCount = relSnap.node.mismatches.length + relSnap.bun.mismatches.length;
+    lines.push(
+      `**${s.commonCompiledSnapshots}/${s.totalSnapshots} (${pctCompiled}%)** snapshots compile cleanly with **0 Core IR \`--verify-ir\` errors**, **0 optimizer crashes**, **${relSnap.node.loadedOk}/${relSnap.node.loadableTotal}** Node loads, **${relSnap.node.mainPass}/${relSnap.node.mainTotal}** \`main\` Assert suites, **${relSnap.node.failsPass}/${relSnap.node.failsTotal}** \`@fails\` traps, and **${relSnap.node.valMatched}/${relSnap.node.valChecked}** Node / **${relSnap.bun.valMatched}/${relSnap.bun.valChecked}** Bun exported-value parity in \`bpurs --release\` (${mismatchCount} total release mismatch(es)).`
+    );
+  }
   lines.push("");
   lines.push(
-    "| Mode | Compiled | `--verify-ir` | Node Load | Node `main` / `@fails` | Node Value Parity | Bun Value Parity | Raw JS (142 snaps) | Minified Bundle (`bun build`) | vs `purs` Min | vs `backend-es` Min |"
+    `| Mode | Compiled | \`--verify-ir\` | Node Load | Node \`main\` / \`@fails\` | Node Value Parity | Bun Value Parity | Raw JS (${s.commonCompiledSnapshots} snaps) | Minified Bundle (\`bun build\`) | vs \`purs\` Min | vs \`backend-es\` Min |`
   );
   lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const key of ["purs", "bes_default", "bes_int", "bpurs_dev", "bpurs_release", "bpurs_fl_int", "bpurs_tier2"]) {
@@ -1072,11 +1108,39 @@ function main() {
     };
 
     if (OPTS.writeReports) {
-      const jsonPath = path.join(__dirname, "backend_es_parity.json");
-      const mdPath = path.join(__dirname, "BACKEND_ES_PARITY.md");
+      let jsonPath = path.join(__dirname, "backend_es_parity.json");
+      let mdPath = path.join(__dirname, "BACKEND_ES_PARITY.md");
+      if (OPTS.out) {
+        const resolvedOut = path.resolve(OPTS.out);
+        const isDir =
+          OPTS.out.endsWith("/") ||
+          OPTS.out.endsWith(path.sep) ||
+          (fs.existsSync(resolvedOut) && fs.statSync(resolvedOut).isDirectory());
+        if (isDir) {
+          fs.mkdirSync(resolvedOut, { recursive: true });
+          jsonPath = path.join(resolvedOut, "backend_es_parity.json");
+          mdPath = OPTS.mdOut ? path.resolve(OPTS.mdOut) : path.join(resolvedOut, "BACKEND_ES_PARITY.md");
+        } else {
+          fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+          jsonPath = resolvedOut;
+          mdPath = OPTS.mdOut ? path.resolve(OPTS.mdOut) : null;
+        }
+      } else if (OPTS.mdOut) {
+        mdPath = path.resolve(OPTS.mdOut);
+      }
+
       fs.writeFileSync(jsonPath, JSON.stringify(data, null, 2) + "\n", "utf8");
-      fs.writeFileSync(mdPath, buildMarkdownReport(data), "utf8");
-      console.log(`\n==> Wrote ${path.relative(REPO_ROOT, jsonPath)} and ${path.relative(REPO_ROOT, mdPath)}`);
+      const written = [jsonPath];
+      if (mdPath) {
+        fs.mkdirSync(path.dirname(mdPath), { recursive: true });
+        fs.writeFileSync(mdPath, buildMarkdownReport(data), "utf8");
+        written.push(mdPath);
+      }
+      const disp = written.map((p) => {
+        const rel = path.relative(REPO_ROOT, p);
+        return rel && !rel.startsWith("..") ? rel : p;
+      });
+      console.log(`\n==> Wrote ${disp.join(" and ")}`);
     }
 
     // Verify ZERO new optimizer regressions vs bpurs --dev across all 3 release modes!
