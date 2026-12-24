@@ -193,7 +193,7 @@ def rewrite_uncurry_expr(
       if fn0_node.tag == CE_VAR then
         case lookup_partial_app(partials, CoreVarId(fn0_node.a)) of
           .Some(pidx) ->
-            let pinfo = partials[pidx].clone()
+            let pinfo = partials[pidx]
             let next_arg_eff = arena.exprs[narg0.raw.to_u64()].effect
             if not can_uncurry_app(pinfo.inter_eff, next_arg_eff, cfg.fast_and_loose) then
               stats.calls_rejected_effect += 1u32
@@ -217,7 +217,7 @@ def rewrite_uncurry_expr(
       let sub_ch = nhead != head
       let i : u64 = 0
       while i < raw_args.len()
-        let na = rewrite_uncurry_expr(mut arena, mut m, raw_args[i], mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
+        let na = if i + 1 == raw_args.len() then narg0 else rewrite_uncurry_expr(mut arena, mut m, raw_args[i], mut workers, dep_facts, mut partials, use_stats, cfg, mut fuel, mut stats, depth + 1u32)?
         if na != raw_args[i] then sub_ch = true
         nargs.push(na)
         i += 1
@@ -745,6 +745,29 @@ def split_bind_member(
   result.expr = arena.expr_dict_lit(d.class_module, d.class_name, [], fields.view_of(), n.region, n.span)?
   result
 
+-- f a b = let rec go = \x -> ... go y ... in go
+-- The returned closure captures only worker parameters. When every inner use
+-- is a direct application, pass those captures explicitly to a single worker
+-- f$3(a, b, x). A returned or otherwise escaping reference to go would make
+-- the identity of that closure observable, so reject the whole lift.
+def returned_rec_calls(arena : CoreArena, body : CoreExprId, mut calls : Vec CoreExprId) -> bool =
+  let n = arena.exprs[body.raw.to_u64()]
+  if n.tag != bpurs_core.CE_LET_REC or n.b != 1u32 then return false
+  let b = arena.binds[n.a.to_u64()]
+  if b.is_lazy or b.is_dict or b.directive == .Never or not is_ref(arena, CoreExprId(n.c), b.var_id) then return false
+  let lam = arena.exprs[b.expr.raw.to_u64()]
+  if lam.tag != bpurs_core.CE_LAM or lam.repr != .Canonical or arena.exprs[lam.b.to_u64()].tag == bpurs_core.CE_LAM then return false
+  let work : Vec CoreExprId = [CoreExprId(lam.b)]
+  while work.try_pop() is .Some(e)
+    let node = arena.exprs[e.raw.to_u64()]
+    if node.tag == CE_APP and is_ref(arena, CoreExprId(node.a), b.var_id) then
+      if calls.len() == 8 then return false
+      if not calls.contains(e) then calls.push(e)
+      work.push(CoreExprId(node.b))
+    else if is_ref(arena, e, b.var_id) or node.tag == bpurs_core.CE_LAZY_FORCE then return false
+    else push_opt_children(arena, node, mut work)
+  not calls.is_empty()
+
 --- `lifted_members` also splits class members that were lifted out of their uses. Before
 --- inlining has seen them, a split would only hide them from it.
 pub def run_uncurry_pass(
@@ -770,11 +793,26 @@ pub def run_uncurry_pass(
     let bs = grp.binds.start.to_u64()
     let blen = grp.binds.len.to_u64()
     let group_workers : Vec CoreBind = Vec.new()
+    let lifted_rec = false
     let group_origs : Vec CoreBind = Vec.with_capacity(blen)
     let bi : u64 = 0
     while bi < blen
       let b = arena.binds[bs + bi]
       let (params, body, latent) = collect_core_lam_spine(arena, b.expr)
+      -- The arrays package wraps its native indexing primitive in an unused
+      -- Partial dictionary lambda. Expose the saturated call as a normal
+      -- worker, retaining that dictionary argument in the public wrapper.
+      if params.len() == 1 and arena.resolve_text(m.name) == "Data.Array" and arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name) == "unsafeIndex" then
+        let adapter = b
+        adapter.expr = body
+        if foreign_wrapper_arity(arena, adapter) == 2u16 then
+          let native = CoreExprId(arena.exprs[body.raw.to_u64()].b)
+          if expr_is_var_named(arena, native, "", "unsafeIndexImpl") then
+            let xs = arena.alloc_param_var("xs")?
+            let index = arena.alloc_param_var("index")?
+            params.push(xs)
+            params.push(index)
+            body = arena.expr_uncurried_app(native, [arena.expr_var(xs)?, arena.expr_var(index)?], 2u16, EffectSummary.foreign_call(), .Canonical, PUBLIC_REGION, false, b.span)?
       let native_arity = foreign_wrapper_arity(arena, b)
       if not grp.is_rec and native_arity >= 2u16 and native_arity <= config.max_inline_cost
         and fuel.remaining > native_arity.to_u32() and fuel.can_grow(native_arity.to_u32() + 4u32)
@@ -797,13 +835,21 @@ pub def run_uncurry_pass(
           directive = .Never, is_dict = false, is_ctor = false, is_exported = false, is_lazy = false, span = b.span
         })
         body = arena.expr_uncurried_app(arena.expr_var(captured)?, args.view_of(), native_arity, EffectSummary.foreign_call(), .Canonical, PUBLIC_REGION, false, b.span)?
-      if params.len() >= 2 and not b.is_lazy and (not b.is_dict or (lifted_members and is_plain_function(arena, b.expr))) and can_clone_expr(arena, body) and fuel.consume() then
+      if params.len() >= 2 and not b.is_lazy and (not b.is_dict or (lifted_members and is_plain_function(arena, b.expr))) and fuel.consume() then
         let reg = case worker_reg of
           .Some(r) -> r
           .None ->
             let r = m.alloc_closed_region(PUBLIC_REGION, .Canonical)?
             worker_reg = .Some(r)
             r
+        let calls : Vec CoreExprId = Vec.new()
+        if not grp.is_rec and blen == 1 and params.len() <= 6 and returned_rec_calls(arena, body, mut calls) and fuel.can_grow((params.len() * calls.len()).to_u32()) then
+          let rec_node = arena.exprs[body.raw.to_u64()]
+          let lam = arena.exprs[arena.binds[rec_node.a.to_u64()].expr.raw.to_u64()]
+          params.push(CoreVarId(lam.a))
+          body = CoreExprId(lam.b)
+          latent = lam.effect.latent
+          lifted_rec = true
         let arity = params.len().to_u16()
         let orig_tid = arena.vars[b.var_id.raw.to_u64()].name
         let orig_name = arena.resolve_text(orig_tid).to_owned()
@@ -823,17 +869,21 @@ pub def run_uncurry_pass(
           b.span
         )?
 
-        -- Clone parameters & body with fresh SSA binders for the worker!
-        let vm : Vec VarRemap = Vec.with_capacity(params.len())
-        let wparams : Vec CoreVarId = Vec.with_capacity(params.len())
-        let pi : u64 = 0
-        while pi < params.len()
-          let np = clone_fresh_var(mut arena, params[pi])?
-          vm.push(VarRemap { from = params[pi], to = np })
-          wparams.push(np)
-          pi += 1
-        let wbody = clone_expr_alpha(mut arena, body, vm, Vec.new())?
-        let ulam = arena.expr_uncurried_lam(wparams.view_of(), wbody, arity, latent, reg, b.span)?
+        -- The old lambda spine is replaced by a materialization of the worker.
+        -- Its parameters and body have a single owner, so transfer them without
+        -- a second depth walk, alpha clone, or new SSA variables.
+        if lifted_rec then
+          let wref = arena.expr_var(worker_vid, b.span)?
+          let args : Vec CoreExprId = Vec.with_capacity(params.len())
+          for pi in 0u64..params.len() - 1
+            args.push(arena.expr_var(params[pi], b.span)?)
+          for call in calls
+            let old = arena.exprs[call.raw.to_u64()]
+            args.push(CoreExprId(old.b))
+            let direct = arena.expr_uncurried_app(wref, args.view_of(), arity, old.effect, old.repr, old.region, (old.flags & CEFLAG_PURE_ANNOT) != 0u8, old.span)?
+            arena.exprs[call.raw.to_u64()] = arena.exprs[direct.raw.to_u64()]
+            args.truncate(params.len() - 1)
+        let ulam = arena.expr_uncurried_lam(params.view_of(), body, arity, latent, reg, b.span)?
         let unode = arena.exprs[ulam.raw.to_u64()]
         group_workers.push(CoreBind {
           var_id = worker_vid,
@@ -882,7 +932,10 @@ pub def run_uncurry_pass(
           group_origs.push(b)
       bi += 1
 
-    if group_workers.is_empty() then
+    if lifted_rec then
+      new_groups.push(CoreBindGroup { is_rec = true, binds = arena.push_binds(group_workers.view_of())? })
+      new_groups.push(CoreBindGroup { is_rec = false, binds = arena.push_binds(group_origs.view_of())? })
+    else if group_workers.is_empty() then
       new_groups.push(grp)
     else
       -- Emit workers BEFORE wrappers inside the bind group so JS declares `f$N` before `f`
