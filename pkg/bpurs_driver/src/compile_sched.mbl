@@ -18,6 +18,7 @@
 ---    even when another branch fails. Only its descendants are blocked.
 module bpurs_driver
 
+import std (Box)
 import std.bytes (Bytes)
 import std.path (host_flavor, join_in)
 import std.sync (Atomic, Channel, ChannelClosed, Shared)
@@ -28,6 +29,7 @@ import bpurs_base (
   DiagBag,
   DiagCode,
   Diagnostic,
+  InternalError,
   LineIndex,
   PsStrInterner,
   ResolvedSpan,
@@ -36,8 +38,21 @@ import bpurs_base (
   SymInterner
 )
 
-import bpurs_syntax (parse_module)
-import bpurs_resolve (ModuleExports, resolve_module, validate_ffi)
+import bpurs_syntax (
+  CstModule,
+  ParseConfig,
+  ParsedModule,
+  Trivia,
+  lower_cst_to_ast,
+  lower_cst_to_ast_ref,
+  parse_cst_with_line_index
+)
+import bpurs_resolve (
+  ModuleExports,
+  release_module_exports,
+  resolve_module_shared,
+  validate_ffi
+)
 
 import bpurs_typecheck (
   ModuleInterface,
@@ -46,10 +61,12 @@ import bpurs_typecheck (
 )
 
 import bpurs_elab (
+  CoreFnSource,
   ElaboratedResult,
+  corefn_source_from_cst,
   elaborate_checked_module,
-  emit_corefn_json_bytes,
-  emit_docs_json,
+  emit_corefn_json_with_source_bytes,
+  emit_docs_json_with_cst,
   lower_module_to_js
 )
 
@@ -176,27 +193,28 @@ pub record CompileDagOutput
   pub warnings : Vec CompileResolvedDiag
   pub has_errors : bool
 
---- Persistent warm in-memory interface cache (`Shared<ModuleInterface>` + `ModuleExports` +
+--- Persistent warm in-memory interface cache (`Shared<ModuleInterface>` + `Shared<ModuleExports>` +
 --- `OptFactsSection`) kept alive across `bpurs daemon` builds for zero-`.psmi`-decode warm edits!
 pub linear record WarmIfaceCache
   pub ifaces    : Vec (Shared ModuleInterface)
+  pub exports   : Vec (Shared ModuleExports)
   pub mod_slot  : Map str u64
   pub mod_sem   : Map str Digest32
-  pub exports   : Map str ModuleExports
   pub opt_facts : Map str OptFactsSection
 
 pub def WarmIfaceCache.new() -> WarmIfaceCache =
   WarmIfaceCache {
     ifaces = Vec.new_linear @(Shared ModuleInterface)(),
+    exports = Vec.new_linear @(Shared ModuleExports)(),
     mod_slot = Map.new(),
     mod_sem = Map.new(),
-    exports = Map.new(),
     opt_facts = Map.new()
   }
 
 pub def WarmIfaceCache.release(move cache : WarmIfaceCache) =
-  let WarmIfaceCache { ifaces, .. } = move cache
+  let WarmIfaceCache { ifaces, exports, .. } = move cache
   release_module_ifaces(move ifaces)
+  release_module_exports(move exports)
 
 pub def WarmIfaceCache.count(cache : WarmIfaceCache) -> u64 =
   cache.mod_slot.len()
@@ -210,22 +228,23 @@ pub def WarmIfaceCache.put(
   mod_name : view str,
   sem_fp : Digest32,
   move iface : Shared ModuleInterface,
-  move exp : ModuleExports
+  move exp : Shared ModuleExports
 ) =
   let key = warm_cache_key(output_dir, mod_name)
   -- If semantic fingerprint is unchanged and already cached, keep existing slot (zero growth!).
+  -- `sem_fp` commits to `ModuleExports`, so the cached `Shared<ModuleExports>` is already identical.
   let unchanged = case cache.mod_sem.lookup(key) of
     .Some(old_fp) -> old_fp == sem_fp and cache.mod_slot.contains(key)
     .None         -> false
   if unchanged then
     Shared.release(move iface)
-    cache.exports.insert(key, move exp)
+    Shared.release(move exp)
     return ()
   let slot = Vec.len_linear(cache.ifaces)
   Vec.push_linear(mut cache.ifaces, move iface)
+  Vec.push_linear(mut cache.exports, move exp)
   cache.mod_slot.insert(key.clone(), slot)
-  cache.mod_sem.insert(key.clone(), sem_fp)
-  cache.exports.insert(move key, move exp)
+  cache.mod_sem.insert(move key, sem_fp)
 
 pub def WarmIfaceCache.put_opt_facts(
   mut cache : WarmIfaceCache,
@@ -236,30 +255,34 @@ pub def WarmIfaceCache.put_opt_facts(
   let key = warm_cache_key(output_dir, mod_name)
   cache.opt_facts.insert(move key, move sec)
 
---- Compact stale `Shared<ModuleInterface>` slots when superseded entries accumulate.
+--- Compact stale `Shared<ModuleInterface>` / `Shared<ModuleExports>` slots when superseded entries accumulate.
 pub def WarmIfaceCache.compact_if_needed(move cache : WarmIfaceCache) -> WarmIfaceCache =
   let total = Vec.len_linear(cache.ifaces)
   let live = cache.mod_slot.len()
   if total <= live * 2 + 64 then
     return cache
-  let WarmIfaceCache { ifaces, mod_slot, mod_sem, exports, opt_facts } = move cache
+  let WarmIfaceCache { ifaces, exports, mod_slot, mod_sem, opt_facts } = move cache
   let new_ifaces : Vec (Shared ModuleInterface) = Vec.new_linear @(Shared ModuleInterface)()
+  let new_exports : Vec (Shared ModuleExports) = Vec.new_linear @(Shared ModuleExports)()
   let new_slot : Map str u64 = Map.new()
   let view_old = Vec.view_linear(ifaces)
+  let view_exp = Vec.view_linear(exports)
   for k in mod_slot.keys_view()
     case mod_slot.lookup(k) of
       .Some(old_idx) ->
-        if old_idx < view_old.len then
+        if old_idx < view_old.len and old_idx < view_exp.len then
           let ns = Vec.len_linear(new_ifaces)
           Vec.push_linear(mut new_ifaces, Shared.share(view_old[old_idx]))
+          Vec.push_linear(mut new_exports, Shared.share(view_exp[old_idx]))
           new_slot.insert(k.clone(), ns)
       .None -> ()
   release_module_ifaces(move ifaces)
+  release_module_exports(move exports)
   WarmIfaceCache {
     ifaces = move new_ifaces,
+    exports = move new_exports,
     mod_slot = move new_slot,
     mod_sem = move mod_sem,
-    exports = move exports,
     opt_facts = move opt_facts
   }
 
@@ -297,7 +320,7 @@ linear record CompileStageAJob
   abi_mode : CacheAbiMode
   needs_stage_b : bool
   expect_new : bool
-  dep_exports : Vec ModuleExports
+  dep_exports : Vec (Shared ModuleExports)
   dep_ifaces : Vec (Shared ModuleInterface)
   direct_dep_sem_fps : Vec DepSemanticHash
 
@@ -315,31 +338,45 @@ record CompileStageBJob
   comments       : bool
   expect_new     : bool
   dep_opt_facts  : Vec (str, OptFactsSection)
-  bundle         : StageBElabBundle
+  bundle         : Box StageBElabBundle
+
+-- Single-arg record wrappers inside `linear data` avoid Blood 0.0.26's linear-enum
+-- struct-variant `match move` deep-clone codegen bug, and `Box StageBElabBundle` keeps
+-- channel slots and scheduler stack frames small (~24B instead of ~1.9KB).
+linear record StageAJobWrap
+  job            : CompileStageAJob
+  reserved_bytes : u64
+
+record StageBJobWrap
+  job            : CompileStageBJob
+  reserved_bytes : u64
 
 linear data CompileJob
-  = JobStageA { job : CompileStageAJob, reserved_bytes : u64 }
-  | JobStageB { job : CompileStageBJob, reserved_bytes : u64 }
+  = JobStageA StageAJobWrap
+  | JobStageB StageBJobWrap
+
+linear record StageAOkPayload
+  iface        : Shared ModuleInterface
+  exports      : Shared ModuleExports
+  fingerprints : Fingerprints6
+  artifacts    : Vec ArtifactRecord
+  stage_b      : Option (Box StageBElabBundle)
+  warnings     : Vec CompileResolvedDiag
+
+record StageBOkPayload
+  artifacts : Vec ArtifactRecord
+  final_fps : Option Fingerprints6
+  opt_facts : Option OptFactsSection
+  warnings  : Vec CompileResolvedDiag
+
+record StageFailedPayload
+  errors   : Vec CompileResolvedDiag
+  warnings : Vec CompileResolvedDiag
 
 linear data CompileJobOutcome
-  = StageAOk {
-    iface : Shared ModuleInterface,
-    exports : ModuleExports,
-    fingerprints : Fingerprints6,
-    artifacts : Vec ArtifactRecord,
-    stage_b : Option StageBElabBundle,
-    warnings : Vec CompileResolvedDiag
-  }
-  | StageBOk {
-    artifacts : Vec ArtifactRecord,
-    final_fps : Option Fingerprints6,
-    opt_facts : Option OptFactsSection,
-    warnings : Vec CompileResolvedDiag
-  }
-  | StageFailed {
-    errors : Vec CompileResolvedDiag,
-    warnings : Vec CompileResolvedDiag
-  }
+  = StageAOk StageAOkPayload
+  | StageBOk StageBOkPayload
+  | StageFailed StageFailedPayload
   | StageCancelled
 
 linear record CompileJobResult
@@ -413,18 +450,36 @@ def stage_artifact(
 
 def dispose_compile_job(move job : CompileJob) =
   case move job of
-    .JobStageA { job = inner, .. } ->
-      let CompileStageAJob { dep_ifaces, .. } = move inner
+    .JobStageA(wrap) ->
+      let StageAJobWrap { job = inner, .. } = move wrap
+      let CompileStageAJob { dep_exports, dep_ifaces, .. } = move inner
       release_module_ifaces(move dep_ifaces)
-    .JobStageB { .. } -> ()
+      release_module_exports(move dep_exports)
+    .JobStageB(_) -> ()
 
 def dispose_compile_result(move res : CompileJobResult) =
   let CompileJobResult { outcome, .. } = move res
   case move outcome of
-    .StageAOk { iface, .. } -> Shared.release(move iface)
-    .StageBOk { .. }        -> ()
-    .StageFailed { .. }     -> ()
-    .StageCancelled         -> ()
+    .StageAOk(payload) ->
+      let StageAOkPayload { iface, exports, .. } = move payload
+      Shared.release(move iface)
+      Shared.release(move exports)
+    .StageBOk(_)    -> ()
+    .StageFailed(_) -> ()
+    .StageCancelled -> ()
+
+def fail_stage_a(
+  diags : DiagBag,
+  src_text : view str,
+  line_index : LineIndex,
+  shown_path : view str,
+  move dep_ifaces : Vec (Shared ModuleInterface),
+  move dep_exports : Vec (Shared ModuleExports)
+) -> CompileJobOutcome =
+  release_module_ifaces(move dep_ifaces)
+  release_module_exports(move dep_exports)
+  let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
+  .StageFailed(StageFailedPayload { errors = move errs, warnings = move warns })
 
 -- =============================================================================
 -- Stage A & Stage B Worker Execution
@@ -465,24 +520,24 @@ def execute_stage_a_job(move job : CompileStageAJob, writes : Channel ArtifactBa
   let sid = SourceId(0u32)
   let target_js = codegen.js or codegen.sourcemaps
 
-  -- 1. Full CST/AST parse (match stock `purs 0.15.17`: stop file on first `ErrorParsingModule`).
+  -- 1. Single CST parse (reusing prebuilt `line_index`, and retaining `(CstModule, Vec Trivia)`
+  --    when `docs` or `corefn` are requested so neither emitter ever re-parses!).
+  --    Match stock `purs 0.15.17`: stop file on first `ErrorParsingModule`.
   let file_diags = DiagBag.new(16u32, 64u32)
-  let parsed_res = try parse_module(src_text, sid, mut syms, mut strs, mut file_diags)
+  let (cst_opt, trivia) = case try parse_cst_with_line_index(src_text, sid, ParseConfig.default(), line_index.clone(), mut syms, mut strs, mut file_diags) of
+    .Ok(pair) -> move pair
+    .Err(ie) ->
+      diags.push_internal(ie)
+      return fail_stage_a(diags, src_text, line_index, shown_path, move dep_ifaces, move dep_exports)
   if file_diags.has_errors() then
     diags.push(file_diags.errors[0].clone())
-    release_module_ifaces(move dep_ifaces)
-    let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-    return .StageFailed { errors = move errs, warnings = move warns }
+    return fail_stage_a(diags, src_text, line_index, shown_path, move dep_ifaces, move dep_exports)
   for w in file_diags.warnings
     diags.push(w.clone())
 
-  let pm = case move parsed_res of
-    .Err(ie) ->
-      diags.push_internal(ie)
-      release_module_ifaces(move dep_ifaces)
-      let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-      return .StageFailed { errors = move errs, warnings = move warns }
-    .Ok(.None) ->
+  let cst_mod = case move cst_opt of
+    .Some(c) -> move c
+    .None ->
       diags.push(Diagnostic.error(
         .ErrorParsingModule,
         .None,
@@ -490,26 +545,37 @@ def execute_stage_a_job(move job : CompileStageAJob, writes : Channel ArtifactBa
         .Some(module_name.clone()),
         .Some(shown_path.clone())
       ))
-      release_module_ifaces(move dep_ifaces)
-      let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-      return .StageFailed { errors = move errs, warnings = move warns }
-    .Ok(.Some(p)) -> move p
+      return fail_stage_a(diags, src_text, line_index, shown_path, move dep_ifaces, move dep_exports)
 
-  -- 2. Resolve & desugar against canonical `dep_exports`.
+  let keep_cst = codegen.docs or codegen.corefn
+  let (pm_res, saved_cst) : (Result ParsedModule InternalError, Option CstModule) = if keep_cst then
+    let r = try lower_cst_to_ast_ref(cst_mod)
+    (move r, .Some(move cst_mod))
+  else
+    let r = try lower_cst_to_ast(move cst_mod)
+    (move r, .None)
+  let saved_trivia : Option (Vec Trivia) = if keep_cst then .Some(move trivia) else .None
+
+  let pm = case move pm_res of
+    .Ok(p) -> move p
+    .Err(ie) ->
+      diags.push_internal(ie)
+      return fail_stage_a(diags, src_text, line_index, shown_path, move dep_ifaces, move dep_exports)
+
+  -- 2. Resolve & desugar against zero-copy canonical `dep_exports : Vec (Shared ModuleExports)`.
   --    Match stock `purs 0.15.17`: defer FFI `.js` validation until AFTER typechecking &
   --    elaboration succeed so type/kind errors are reported instead of `MissingFFIModule`.
-  let rm = case try resolve_module(pm, src_text, .Some(shown_path.clone()), dep_exports, mut syms, mut diags) of
+  let rm = case try resolve_module_shared(pm, src_text, .Some(shown_path.clone()), Vec.view_linear(dep_exports), mut syms, mut diags) of
     .Ok(r) -> move r
     .Err(ie) ->
       diags.push_internal(ie)
-      release_module_ifaces(move dep_ifaces)
-      let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-      return .StageFailed { errors = move errs, warnings = move warns }
+      return fail_stage_a(diags, src_text, line_index, shown_path, move dep_ifaces, move dep_exports)
+  release_module_exports(move dep_exports)
 
   if diags.has_errors() then
     release_module_ifaces(move dep_ifaces)
     let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-    return .StageFailed { errors = move errs, warnings = move warns }
+    return .StageFailed(StageFailedPayload { errors = move errs, warnings = move warns })
 
   -- 3. Typecheck against canonical `dep_ifaces : Vec (Shared ModuleInterface)`.
   let checked = check_resolved_module(
@@ -533,7 +599,7 @@ def execute_stage_a_job(move job : CompileStageAJob, writes : Channel ArtifactBa
     checked.release()
     release_module_ifaces(move dep_ifaces)
     let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-    return .StageFailed { errors = move errs, warnings = move warns }
+    return .StageFailed(StageFailedPayload { errors = move errs, warnings = move warns })
 
   -- 4. Elaborate into pre-optimization Elaborated IR (regrouping, dict CSE, lazy init, TCO).
   let elab = case try elaborate_checked_module(rm, checked, syms, mut strs, dep_ifaces, shown_path, mut diags, true) of
@@ -543,13 +609,13 @@ def execute_stage_a_job(move job : CompileStageAJob, writes : Channel ArtifactBa
       checked.release()
       release_module_ifaces(move dep_ifaces)
       let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-      return .StageFailed { errors = move errs, warnings = move warns }
+      return .StageFailed(StageFailedPayload { errors = move errs, warnings = move warns })
 
   if diags.has_errors() then
     checked.release()
     release_module_ifaces(move dep_ifaces)
     let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-    return .StageFailed { errors = move errs, warnings = move warns }
+    return .StageFailed(StageFailedPayload { errors = move errs, warnings = move warns })
 
   -- 4b. Target-gated FFI validation (`ffiCodegen` in stock `purs 0.15.17` runs after typecheck & elab).
   case foreign_js of
@@ -581,18 +647,36 @@ def execute_stage_a_job(move job : CompileStageAJob, writes : Channel ArtifactBa
     checked.release()
     release_module_ifaces(move dep_ifaces)
     let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-    return .StageFailed { errors = move errs, warnings = move warns }
+    return .StageFailed(StageFailedPayload { errors = move errs, warnings = move warns })
 
   -- 5. Compact exported `ModuleInterface` (stripping private values & internal expr types!)
-  --    and release `dep_ifaces` + raw `checked.iface` immediately.
+  --    and emit CoreFn source metadata + `docs.json` from the single retained CST before
+  --    dropping CST/trivia and releasing `dep_ifaces`.
   let raw_iface_sh = checked.into_iface()
   let compacted = raw_iface_sh.with \raw -> compact_module_interface(raw, rm.exports)
   Shared.release(move raw_iface_sh)
+
+  let cfn_src : Option CoreFnSource = if codegen.corefn then
+    case saved_cst of
+      .Some(cst_ref) ->
+        case saved_trivia of
+          .Some(tr_ref) -> .Some(corefn_source_from_cst(elab.arena, elab.module_, src_text, syms, cst_ref, tr_ref))
+          .None         -> .None
+      .None -> .None
+  else .None
+
   let docs : Option Bytes = .None
   if codegen.docs then
-    case try emit_docs_json(rm, compacted.iface.arena, dep_ifaces, mut syms, mut strs, src_text, shown_path) of
-      .Ok(json) -> docs = .Some(move json)
-      .Err(err) -> diags.push_internal(err)
+    case move saved_cst of
+      .Some(cst_owned) ->
+        let tr_owned = case move saved_trivia of
+          .Some(t) -> move t
+          .None    -> Vec.new()
+        docs = .Some(emit_docs_json_with_cst(rm, compacted.iface.arena, dep_ifaces, syms, strs, src_text, shown_path, move cst_owned, move tr_owned))
+      .None -> ()
+  else
+    saved_cst = .None
+    saved_trivia = .None
   release_module_ifaces(move dep_ifaces)
 
   -- 6. Build `.psmi` + 6 fingerprints and create `<output>/<ModuleName>/`.
@@ -628,21 +712,25 @@ def execute_stage_a_job(move job : CompileStageAJob, writes : Channel ArtifactBa
 
   -- Stream requested Stage A compatibility artifacts (`corefn.json`, `docs.json`).
   if codegen.corefn and not diags.has_errors() then
-    let cfn_bytes = emit_corefn_json_bytes(
-      elab.arena,
-      strs,
-      elab.module_,
-      .Some(rm.line_index.clone()),
-      src_text
-    )
-    stage_artifact(mut files, mut artifacts, rm.module_name, .CoreFnJson, move cfn_bytes)
+    case move cfn_src of
+      .Some(csrc) ->
+        let cfn_bytes = emit_corefn_json_with_source_bytes(
+          elab.arena,
+          strs,
+          elab.module_,
+          mut csrc,
+          .Some(rm.line_index.clone()),
+          src_text
+        )
+        stage_artifact(mut files, mut artifacts, rm.module_name, .CoreFnJson, move cfn_bytes)
+      .None -> ()
 
   if not diags.has_errors() then
     if move docs is .Some(json) then stage_artifact(mut files, mut artifacts, rm.module_name, .DocsJson, move json)
 
   let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
   if not errs.is_empty() then
-    return .StageFailed { errors = move errs, warnings = move warns }
+    return .StageFailed(StageFailedPayload { errors = move errs, warnings = move warns })
   -- The output root is ready. Create the module directory once, before
   -- either stage can send work to a writer. This also repairs a missing
   -- directory. Other mkdir failures surface on the first artifact write.
@@ -658,10 +746,11 @@ def execute_stage_a_job(move job : CompileStageAJob, writes : Channel ArtifactBa
     })
 
   let shared_iface = Shared.new(move compacted.iface)
-  let (stage_b_opt, completed) : (Option StageBElabBundle, Vec ArtifactRecord) = if needs_stage_b then
+  let shared_exports = Shared.new(move rm.exports)
+  let (stage_b_opt, completed) : (Option (Box StageBElabBundle), Vec ArtifactRecord) = if needs_stage_b then
     let byte_est = src_text.len() * 4 + 4096
     let psmi_for_b : Option PsmiModule = if defer_psmi_to_stage_b then .Some(move psmi) else .None
-    (.Some(StageBElabBundle {
+    (.Some(Box.new(StageBElabBundle {
       elab = move elab,
       strs = move strs,
       line_index = move rm.line_index,
@@ -673,18 +762,18 @@ def execute_stage_a_job(move job : CompileStageAJob, writes : Channel ArtifactBa
       module_dir = move module_dir,
       created_dir,
       artifacts = move artifacts
-    }), Vec.new())
+    })), Vec.new())
   else
     (.None, move artifacts)
 
-  .StageAOk {
+  .StageAOk(StageAOkPayload {
     iface = move shared_iface,
-    exports = move rm.exports,
+    exports = move shared_exports,
     fingerprints = move fps,
     artifacts = move completed,
     stage_b = move stage_b_opt,
     warnings = move warns
-  }
+  })
 
 def execute_stage_b_job(move job : CompileStageBJob, writes : Channel ArtifactBatch) -> CompileJobOutcome =
   let CompileStageBJob {
@@ -701,9 +790,10 @@ def execute_stage_b_job(move job : CompileStageBJob, writes : Channel ArtifactBa
     no_prefix,
     comments,
     dep_opt_facts,
-    bundle,
+    bundle = boxed_bundle,
     ..
   } = move job
+  let bundle = Box.take(mut boxed_bundle)
   let diags = DiagBag.new(64u32, 64u32)
   let artifacts = move bundle.artifacts
   let files : Vec ArtifactFile = Vec.with_capacity(4u64)
@@ -878,7 +968,7 @@ def execute_stage_b_job(move job : CompileStageBJob, writes : Channel ArtifactBa
 
   let (errs, warns) = resolve_bag_diags(diags, bundle.src_text, bundle.line_index, bundle.src_rel)
   if not errs.is_empty() then
-    return .StageFailed { errors = move errs, warnings = move warns }
+    return .StageFailed(StageFailedPayload { errors = move errs, warnings = move warns })
   queue_artifacts(writes, ArtifactBatch {
     mod_idx,
     module_dir = move bundle.module_dir,
@@ -886,12 +976,12 @@ def execute_stage_b_job(move job : CompileStageBJob, writes : Channel ArtifactBa
     expect_new = expect_new or bundle.created_dir,
     drop_foreign = not has_foreign and not bundle.created_dir
   })
-  .StageBOk {
+  .StageBOk(StageBOkPayload {
     artifacts = move artifacts,
     final_fps = move final_fps_opt,
     opt_facts = move opt_facts_opt,
     warnings = move warns
-  }
+  })
 
 def compile_worker_loop(
   work : Channel CompileJob,
@@ -907,12 +997,14 @@ def compile_worker_loop(
       .Ok(job) ->
         if cancelled.load(.Acquire) then
           let (mid, is_b, rbytes) : (u64, bool, u64) = case move job of
-            .JobStageA { job = aj, reserved_bytes } ->
-              let CompileStageAJob { mod_idx, dep_ifaces, .. } = move aj
+            .JobStageA(wrap) ->
+              let StageAJobWrap { job = aj, reserved_bytes } = move wrap
+              let CompileStageAJob { mod_idx, dep_exports, dep_ifaces, .. } = move aj
               release_module_ifaces(move dep_ifaces)
+              release_module_exports(move dep_exports)
               (mod_idx, false, reserved_bytes)
-            .JobStageB { job = bj, reserved_bytes } ->
-              (bj.mod_idx, true, reserved_bytes)
+            .JobStageB(wrap) ->
+              (wrap.job.mod_idx, true, wrap.reserved_bytes)
           let res = CompileJobResult {
             mod_idx = mid,
             is_stage_b = is_b,
@@ -924,7 +1016,8 @@ def compile_worker_loop(
             .Err(.Closed { item }) | .Err(.Full { item }) -> dispose_compile_result(move item)
         else
           case move job of
-            .JobStageA { job = aj, reserved_bytes } ->
+            .JobStageA(wrap) ->
+              let StageAJobWrap { job = aj, reserved_bytes } = move wrap
               let mid = aj.mod_idx
               let out = execute_stage_a_job(move aj, writes)
               let res = CompileJobResult {
@@ -936,7 +1029,8 @@ def compile_worker_loop(
               case results.send(move res) of
                 .Ok(_) -> ()
                 .Err(.Closed { item }) | .Err(.Full { item }) -> dispose_compile_result(move item)
-            .JobStageB { job = bj, reserved_bytes } ->
+            .JobStageB(wrap) ->
+              let StageBJobWrap { job = bj, reserved_bytes } = move wrap
               let mid = bj.mod_idx
               let out = execute_stage_b_job(move bj, writes)
               let res = CompileJobResult {
@@ -1128,14 +1222,17 @@ def gather_filtered_dep_opt_facts(
       let hit_warm = false
       if use_warm then
         let wk = warm_cache_key(output_dir, nodes[dep].module_name)
-        case warm_opt_facts.lookup(wk) of
+        case warm_opt_facts.get_view(wk) of
           .Some(sec) ->
             -- A fresh CLI process may have committed a newer producer since
             -- the daemon populated this slot.
             case nodes[dep].prev_entry of
               .Some(pe) ->
                 if fingerprint_opt_facts(sec) == pe.fingerprints.opt_facts then
-                  mod_opt_facts[dep] = .Some(move sec)
+                  mod_opt_facts[dep] = .Some(OptFactsSection {
+                    bindings = sec.bindings.clone(),
+                    dep_reads = sec.dep_reads.clone()
+                  })
                   hit_warm = true
               .None -> ()
           .None -> ()
@@ -1154,7 +1251,7 @@ def block_compile_branch(
   failed : u64,
   dependents : Vec (Vec u64),
   mut blocked : Vec bool,
-  mut held : Vec (Option StageBElabBundle),
+  mut held : Vec (Option (Box StageBElabBundle)),
   mut reservations : Vec u64,
   mut reserved_bytes : u64,
   mut remaining : u64
@@ -1216,10 +1313,9 @@ pub def run_compile_dag_scheduler_with_warm(
   let waiting_b : Vec bool = Vec.with_capacity(n)
   let was_compiled : Vec bool = Vec.with_capacity(n)
   let iface_slot : Vec u64 = Vec.with_capacity(n)
-  let mod_exports : Vec (Option ModuleExports) = Vec.with_capacity(n)
   let mod_opt_facts : Vec (Option OptFactsSection) = Vec.with_capacity(n)
   let final_fps : Vec (Option Fingerprints6) = Vec.with_capacity(n)
-  let held_b_bundles : Vec (Option StageBElabBundle) = Vec.with_capacity(n)
+  let held_b_bundles : Vec (Option (Box StageBElabBundle)) = Vec.with_capacity(n)
   let b_reserved : Vec u64 = Vec.with_capacity(n)
   let mod_errors : Vec (Vec CompileResolvedDiag) = Vec.with_capacity(n)
   let mod_warnings : Vec (Vec CompileResolvedDiag) = Vec.with_capacity(n)
@@ -1237,7 +1333,6 @@ pub def run_compile_dag_scheduler_with_warm(
     waiting_b.push(false)
     was_compiled.push(false)
     iface_slot.push(COMPILE_NO_SLOT)
-    mod_exports.push(.None)
     mod_opt_facts.push(.None)
     final_fps.push(.None)
     held_b_bundles.push(.None)
@@ -1253,6 +1348,7 @@ pub def run_compile_dag_scheduler_with_warm(
     ui += 1
 
   let sem_ifaces : Vec (Shared ModuleInterface) = Vec.new_linear @(Shared ModuleInterface)()
+  let sem_exports : Vec (Shared ModuleExports) = Vec.new_linear @(Shared ModuleExports)()
   let (pri_a, pri_b) = critical_path_priorities(nodes, dependents, needs_stage_b, cfg.profile == .Release)
   let ready_a : Vec u64 = Vec.with_capacity(n)
   let ready_b : Vec u64 = Vec.with_capacity(n)
@@ -1295,6 +1391,7 @@ pub def run_compile_dag_scheduler_with_warm(
 
   if remaining_mods == 0 then
     release_module_ifaces(move sem_ifaces)
+    release_module_exports(move sem_exports)
     return CompileDagOutput {
       compiled_order = Vec.new(),
       skipped_count,
@@ -1356,7 +1453,7 @@ pub def run_compile_dag_scheduler_with_warm(
                 b_reserved[m] = 0
                 waiting_b[m] = false
                 let dep_opt_facts : Vec (str, OptFactsSection) = if cfg.profile == .Release then
-                  let needed_mods = collect_stage_b_needed_mod_names(bundle, nodes[m].direct_names)
+                  let needed_mods = collect_stage_b_needed_mod_names(Box.view(bundle), nodes[m].direct_names)
                   gather_filtered_dep_opt_facts(nodes[m].trans_deps, needed_mods, nodes, cfg.output_dir, mut mod_opt_facts, warm.opt_facts, use_warm)
                 else
                   Vec.new()
@@ -1376,7 +1473,7 @@ pub def run_compile_dag_scheduler_with_warm(
                   dep_opt_facts = move dep_opt_facts,
                   bundle = move bundle
                 }
-                case work.try_send(.JobStageB { job = move bjob, reserved_bytes = b_bytes }) of
+                case work.try_send(.JobStageB(StageBJobWrap { job = move bjob, reserved_bytes = b_bytes })) of
                   .Ok(_) ->
                     let _ = sched_swap_remove_u64(mut ready_b, best_bi)
                     in_flight += 1
@@ -1384,14 +1481,16 @@ pub def run_compile_dag_scheduler_with_warm(
                     dispatched = true
                   .Err(.Full { item }) | .Err(.Closed { item }) ->
                     case move item of
-                      .JobStageB { job = back_bj, .. } ->
-                        let _ = Vec.replace(mut held_b_bundles, m, .Some(move back_bj.bundle)) ?? .None
+                      .JobStageB(back_wrap) ->
+                        let _ = Vec.replace(mut held_b_bundles, m, .Some(move back_wrap.job.bundle)) ?? .None
                         reserved_bytes = reserved_bytes - b_bytes + b_res_cur
                         b_reserved[m] = b_res_cur
                         waiting_b[m] = true
-                      .JobStageA { job = inner, .. } ->
-                        let CompileStageAJob { dep_ifaces, .. } = move inner
+                      .JobStageA(wrap) ->
+                        let StageAJobWrap { job = inner, .. } = move wrap
+                        let CompileStageAJob { dep_exports, dep_ifaces, .. } = move inner
                         release_module_ifaces(move dep_ifaces)
+                        release_module_exports(move dep_exports)
                     break
               .None ->
                 let _ = sched_swap_remove_u64(mut ready_b, best_bi)
@@ -1422,30 +1521,29 @@ pub def run_compile_dag_scheduler_with_warm(
                   if sem_matches then
                     case warm.mod_slot.lookup(wkey) of
                       .Some(wslot) ->
-                        case warm.exports.get_view(wkey) of
-                          .Some(wexp) ->
-                            let wview = Vec.view_linear(warm.ifaces)
-                            if wslot < wview.len then
-                              let slot = Vec.len_linear(sem_ifaces)
-                              Vec.push_linear(mut sem_ifaces, Shared.share(wview[wslot]))
-                              iface_slot[dep] = slot
-                              mod_exports[dep] = .Some(wexp.clone_val())
-                              hit_warm = true
-                          .None -> ()
+                        let wview = Vec.view_linear(warm.ifaces)
+                        let wexp_view = Vec.view_linear(warm.exports)
+                        if wslot < wview.len and wslot < wexp_view.len then
+                          let slot = Vec.len_linear(sem_ifaces)
+                          Vec.push_linear(mut sem_ifaces, Shared.share(wview[wslot]))
+                          Vec.push_linear(mut sem_exports, Shared.share(wexp_view[wslot]))
+                          iface_slot[dep] = slot
+                          hit_warm = true
                       .None -> ()
                 if not hit_warm then
                   case load_cached_stage_a_iface(cfg.output_dir, nodes[dep].module_name) of
                     .Some(loaded) ->
                       let LoadedCachedStageA { exports, iface, .. } = move loaded
+                      let sh_exp = Shared.new(move exports)
                       if use_warm then
                         let exp_sem = case final_fps[dep] of
                           .Some(fp) -> fp.semantic
                           .None     -> Digest32.zero()
-                        warm.put(cfg.output_dir, nodes[dep].module_name, exp_sem, Shared.share(iface), exports.clone_val())
+                        warm.put(cfg.output_dir, nodes[dep].module_name, exp_sem, Shared.share(iface), Shared.share(sh_exp))
                       let slot = Vec.len_linear(sem_ifaces)
                       Vec.push_linear(mut sem_ifaces, move iface)
+                      Vec.push_linear(mut sem_exports, move sh_exp)
                       iface_slot[dep] = slot
-                      mod_exports[dep] = .Some(move exports)
                     .None ->
                       -- Corrupt `.psmi` missed by manifest (e.g. concurrent external modification):
                       -- report clean cache error so build fails safely instead of panicking.
@@ -1465,14 +1563,15 @@ pub def run_compile_dag_scheduler_with_warm(
               block_compile_branch(m, dependents, mut blocked, mut held_b_bundles, mut b_reserved, mut reserved_bytes, mut remaining_mods)
               continue
 
-            -- Gather canonical `dep_exports` (direct deps in canonical order) and
+            -- Gather canonical `dep_exports` (direct deps via zero-copy `Shared<ModuleExports>`) and
             -- `dep_ifaces` (transitive deps in canonical `topo_order` — guarantees -j 1 == -j N!).
-            let dep_exports_vec : Vec ModuleExports = Vec.with_capacity(nodes[m].direct_deps.len())
+            let dep_exports_vec : Vec (Shared ModuleExports) = Vec.new_linear @(Shared ModuleExports)()
             let direct_sem_fps : Vec DepSemanticHash = Vec.with_capacity(nodes[m].direct_deps.len())
+            let exp_view = Vec.view_linear(sem_exports)
             for dep in nodes[m].direct_deps
-              case mod_exports[dep] of
-                .Some(ex) -> dep_exports_vec.push(ex.clone_val())
-                .None     -> ()
+              let sl = iface_slot[dep]
+              if sl != COMPILE_NO_SLOT then
+                Vec.push_linear(mut dep_exports_vec, Shared.share(exp_view[sl]))
               let dfp = case final_fps[dep] of
                 .Some(fp) -> fp.semantic
                 .None     -> Digest32.zero()
@@ -1510,7 +1609,7 @@ pub def run_compile_dag_scheduler_with_warm(
               direct_dep_sem_fps = move direct_sem_fps
             }
             reserved_bytes += a_bytes
-            case work.try_send(.JobStageA { job = move ajob, reserved_bytes = a_bytes }) of
+            case work.try_send(.JobStageA(StageAJobWrap { job = move ajob, reserved_bytes = a_bytes })) of
               .Ok(_) ->
                 let _ = sched_swap_remove_u64(mut ready_a, best_ai)
                 in_flight += 1
@@ -1541,15 +1640,16 @@ pub def run_compile_dag_scheduler_with_warm(
             continue
           let CompileJobResult { mod_idx = m, outcome, .. } = move res
           case move outcome of
-            .StageAOk { iface, exports, fingerprints, artifacts, stage_b, warnings } ->
+            .StageAOk(payload) ->
+              let StageAOkPayload { iface, exports, fingerprints, artifacts, stage_b, warnings } = move payload
               for w in warnings
                 mod_warnings[m].push(w.clone())
               if use_warm then
-                warm.put(cfg.output_dir, nodes[m].module_name, fingerprints.semantic, Shared.share(iface), exports.clone_val())
+                warm.put(cfg.output_dir, nodes[m].module_name, fingerprints.semantic, Shared.share(iface), Shared.share(exports))
               let slot = Vec.len_linear(sem_ifaces)
               Vec.push_linear(mut sem_ifaces, move iface)
+              Vec.push_linear(mut sem_exports, move exports)
               iface_slot[m] = slot
-              mod_exports[m] = .Some(move exports)
 
               final_fps[m] = .Some(fingerprints.clone())
 
@@ -1557,7 +1657,7 @@ pub def run_compile_dag_scheduler_with_warm(
               if needs_stage_b then
                 case move stage_b of
                   .Some(bundle) ->
-                    let est = bundle.byte_est
+                    let est = Box.view(bundle).byte_est
                     let _ = Vec.replace(mut held_b_bundles, m, .Some(move bundle)) ?? .None
                     b_reserved[m] = est
                     reserved_bytes += est
@@ -1577,7 +1677,8 @@ pub def run_compile_dag_scheduler_with_warm(
                 if stage_a_rem[kid] == 0u32 then
                   eval_queue.push(kid)
 
-            .StageBOk { artifacts, final_fps = b_fps, opt_facts = b_opt, warnings } ->
+            .StageBOk(payload) ->
+              let StageBOkPayload { artifacts, final_fps = b_fps, opt_facts = b_opt, warnings } = move payload
               for w in warnings
                 mod_warnings[m].push(w.clone())
               remaining_mods -= 1
@@ -1604,7 +1705,8 @@ pub def run_compile_dag_scheduler_with_warm(
                     else if deferred_eval[kid] then
                       deferred_eval[kid] = false
                       eval_queue.push(kid)
-            .StageFailed { errors, warnings } ->
+            .StageFailed(payload) ->
+              let StageFailedPayload { errors, warnings } = move payload
               for w in warnings
                 mod_warnings[m].push(w.clone())
               for e in errors
@@ -1652,12 +1754,14 @@ pub def run_compile_dag_scheduler_with_warm(
         case work.try_recv() of
           .Ok(job) ->
             let (is_b, rbytes) : (bool, u64) = case move job of
-              .JobStageA { job = inner, reserved_bytes = rb } ->
-                let CompileStageAJob { dep_ifaces, .. } = move inner
+              .JobStageA(wrap) ->
+                let StageAJobWrap { job = inner, reserved_bytes = rb } = move wrap
+                let CompileStageAJob { dep_exports, dep_ifaces, .. } = move inner
                 release_module_ifaces(move dep_ifaces)
+                release_module_exports(move dep_exports)
                 (false, rb)
-              .JobStageB { reserved_bytes = rb, .. } ->
-                (true, rb)
+              .JobStageB(wrap) ->
+                (true, wrap.reserved_bytes)
             reserved_bytes -= rbytes
             if is_b then active_stage_b -= 1
             in_flight -= 1
@@ -1673,13 +1777,16 @@ pub def run_compile_dag_scheduler_with_warm(
           reserved_bytes -= rbytes
           if is_stage_b then active_stage_b -= 1
           case move outcome of
-            .StageAOk { iface, fingerprints, artifacts, warnings, .. } ->
+            .StageAOk(payload) ->
+              let StageAOkPayload { iface, exports, fingerprints, artifacts, warnings, .. } = move payload
               Shared.release(move iface)
+              Shared.release(move exports)
               for w in warnings
                 mod_warnings[m].push(w.clone())
               if not needs_stage_b then
                 succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fingerprints, move artifacts))
-            .StageBOk { artifacts, final_fps = b_fps, opt_facts, warnings } ->
+            .StageBOk(payload) ->
+              let StageBOkPayload { artifacts, final_fps = b_fps, opt_facts, warnings } = move payload
               mod_opt_facts[m] = move opt_facts
               for w in warnings
                 mod_warnings[m].push(w.clone())
@@ -1690,7 +1797,8 @@ pub def run_compile_dag_scheduler_with_warm(
                 .Some(f) -> f.clone()
                 .None    -> Fingerprints6.zero()
               succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fps, move artifacts))
-            .StageFailed { errors, warnings } ->
+            .StageFailed(payload) ->
+              let StageFailedPayload { errors, warnings } = move payload
               for w in warnings
                 mod_warnings[m].push(w.clone())
               for e in errors
@@ -1728,6 +1836,7 @@ pub def run_compile_dag_scheduler_with_warm(
 
   -- 4. Release all remaining linear resources cleanly (zero leaks under ASan/TSan!).
   release_module_ifaces(move sem_ifaces)
+  release_module_exports(move sem_exports)
   Channel.close_drain(move work) \(move job) -> dispose_compile_job(move job)
   Channel.close_drain(move results) \(move res) -> dispose_compile_result(move res)
   Channel.release(move writes)
