@@ -61,7 +61,7 @@ pub enum WorkerAbi {
 @derive(Eq)
 pub struct ImportedDictField {
     pub field_name: str
-    pub value_expr_bytes: Vec<u8>
+    pub value_expr_range: bpurs_base.SliceRange
 }
 
 /// Decoded cross-module optimization summary for a single imported binding.
@@ -78,26 +78,56 @@ pub struct ImportedOptFact {
     pub inline_cost: u16
     pub is_dict: bool
     pub is_newtype_wrap: bool
-    pub unfolding_bytes: Vec<u8>
-    pub dict_fields: Vec<ImportedDictField>
+    pub unfolding_range: bpurs_base.SliceRange
+    pub dict_fields_range: bpurs_base.SliceRange
 }
 
 /// Table of ready dependency optimization facts passed into Stage-B `bpurs_opt`.
+/// Stores all serialized unfolding byte slices and dict fields in flat pooled buffers
+/// to avoid tens of thousands of per-binding heap allocations during cross-module decode.
 pub struct DepOptFacts {
     pub facts: Vec<ImportedOptFact>
+    pub blob: std.bytes.Bytes
+    pub dict_fields: Vec<ImportedDictField>
     priv by_symbol: bpurs_base.HashIndex
     priv by_worker: bpurs_base.HashIndex
 }
 
 pub fn DepOptFacts.empty() -> DepOptFacts {
-    DepOptFacts { facts: [], by_symbol: bpurs_base.HashIndex.new(), by_worker: bpurs_base.HashIndex.new() }
+    DepOptFacts {
+        facts: [],
+        blob: std.bytes.Bytes.new(),
+        dict_fields: [],
+        by_symbol: bpurs_base.HashIndex.new(),
+        by_worker: bpurs_base.HashIndex.new(),
+    }
 }
 
-pub fn DepOptFacts.with_capacity(n: u64) -> DepOptFacts {
+pub fn DepOptFacts.with_capacity(n: u64, blob_cap: u64 = 0) -> DepOptFacts {
     DepOptFacts {
         facts: Vec.with_capacity(n),
+        blob: std.bytes.Bytes.with_capacity(blob_cap),
+        dict_fields: Vec.with_capacity(n / 4),
         by_symbol: bpurs_base.HashIndex.with_capacity(n),
         by_worker: bpurs_base.HashIndex.with_capacity(n),
+    }
+}
+
+pub fn DepOptFacts.blob_slice(facts: DepOptFacts, r: bpurs_base.SliceRange) -> [u8] {
+    let s = r.start.to_u64()
+    facts.blob.view_of()[s..(s + r.len.to_u64())]
+}
+
+pub fn DepOptFacts.dict_fields_slice(facts: DepOptFacts, r: bpurs_base.SliceRange) -> [ImportedDictField] {
+    let s = r.start.to_u64()
+    facts.dict_fields.view_of()[s..(s + r.len.to_u64())]
+}
+
+pub fn DepOptFacts.find_fact_hash(facts: DepOptFacts, module_name: view str, symbol_name: view str) -> Option<[u8; 32]> {
+    let key = symbol_key(module_name, symbol_name)
+    match facts.find_by_key(module_name, symbol_name, key) {
+        .Some(at) => .Some(facts.facts[at].fact_hash),
+        .None => .None,
     }
 }
 
@@ -1004,54 +1034,79 @@ pub fn encode_cross_module_opt_fact(core: CoreArena, cmod: CoreModule, fact: Opt
 }
 
 /// Decode a compact `"XOPT"` payload from `bpurs_cache.OptBindingFact.unfolding_bytes`
-/// into an `ImportedOptFact`. Returns `.None` on empty, legacy, or malformed bytes.
-pub fn decode_imported_opt_fact(module_name: view str, symbol_name: view str, arity_hint: u16, fact_hash: [u8; 32], bytes: [u8]) -> Option<ImportedOptFact> {
-    if bytes.len < 6 { return .None }
+/// directly into `facts` (appending byte payloads into `facts.blob` without per-fact `Vec<u8>` allocations).
+/// Returns `false` on empty, legacy, or malformed bytes.
+pub fn DepOptFacts.decode_and_add(mut facts: DepOptFacts, module_name: view str, symbol_name: view str, arity_hint: u16, fact_hash: [u8; 32], bytes: [u8]) -> bool {
+    if bytes.len < 6 { return false }
     if bytes[0] != XOPT_MAGIC_0 || bytes[1] != XOPT_MAGIC_1 || bytes[2] != XOPT_MAGIC_2 || bytes[3] != XOPT_MAGIC_3 {
-        return .None
+        return false
     }
-    if bytes[4] != XOPT_VERSION { return .None }
+    if bytes[4] != XOPT_VERSION { return false }
     let r = XReader { pos: 5 }
-    let wtag = xread_u8(bytes, mut r) ?? return .None
+    let wtag = xread_u8(bytes, mut r) ?? return false
     let worker_abi: WorkerAbi = if wtag == 1u8 {
-        let wname = xread_str(bytes, mut r) ?? return .None
-        let war = xread_u16(bytes, mut r) ?? return .None
+        let wname = xread_str(bytes, mut r) ?? return false
+        let war = xread_u16(bytes, mut r) ?? return false
         .WorkerUncurried { worker_name: move wname, arity: war }
     } else {
         .WorkerNone
     }
-    let effect = xread_effect(bytes, mut r) ?? return .None
-    let repr = xread_repr(bytes, mut r) ?? return .None
-    let dtag = xread_u8(bytes, mut r) ?? return .None
-    let dar = xread_u16(bytes, mut r) ?? return .None
+    let effect = xread_effect(bytes, mut r) ?? return false
+    let repr = xread_repr(bytes, mut r) ?? return false
+    let dtag = xread_u8(bytes, mut r) ?? return false
+    let dar = xread_u16(bytes, mut r) ?? return false
     let directive = directive_from_tag_arity(dtag, dar)
-    let inline_cost = xread_u16(bytes, mut r) ?? return .None
-    let xflags = xread_u8(bytes, mut r) ?? return .None
+    let inline_cost = xread_u16(bytes, mut r) ?? return false
+    let xflags = xread_u8(bytes, mut r) ?? return false
     let is_dict = (xflags & XFLAG_IS_DICT) != 0u8
     let is_newtype_wrap = (xflags & XFLAG_IS_NEWTYPE_WRAP) != 0u8
     let has_unfolding = (xflags & XFLAG_HAS_UNFOLDING) != 0u8
-    let unfolding_bytes: Vec<u8> = []
+    let blob_mark = facts.blob.len()
+    let df_mark = facts.dict_fields.len()
+    let unfolding_range = bpurs_base.SliceRange.empty()
     if has_unfolding {
-        let ulen = (xread_u32(bytes, mut r) ?? return .None).to_u64()
-        if r.pos + ulen > bytes.len { return .None }
-        unfolding_bytes = bytes[r.pos..(r.pos + ulen)].to_vec()
+        let ulen = (xread_u32(bytes, mut r) ?? return false).to_u64()
+        if r.pos + ulen > bytes.len { return false }
+        let start = facts.blob.len().to_u32()
+        facts.blob.push_bytes(bytes[r.pos..(r.pos + ulen)])
+        unfolding_range = bpurs_base.SliceRange { start, len: ulen.to_u32() }
         r.pos += ulen
     }
-    let df_count = (xread_u16(bytes, mut r) ?? return .None).to_u64()
-    let dict_fields: Vec<ImportedDictField> = Vec.with_capacity(df_count)
+    let df_count = (xread_u16(bytes, mut r) ?? {
+        facts.blob.truncate(blob_mark)
+        return false
+    }).to_u64()
+    let df_start = facts.dict_fields.len().to_u32()
     for _ in 0..df_count {
-        let fname = xread_str(bytes, mut r) ?? return .None
-        let flen = (xread_u32(bytes, mut r) ?? return .None).to_u64()
-        if r.pos + flen > bytes.len { return .None }
-        let fbytes = bytes[r.pos..(r.pos + flen)].to_vec()
+        let fname = xread_str(bytes, mut r) ?? {
+            facts.blob.truncate(blob_mark)
+            facts.dict_fields.truncate(df_mark)
+            return false
+        }
+        let flen = (xread_u32(bytes, mut r) ?? {
+            facts.blob.truncate(blob_mark)
+            facts.dict_fields.truncate(df_mark)
+            return false
+        }).to_u64()
+        if r.pos + flen > bytes.len {
+            facts.blob.truncate(blob_mark)
+            facts.dict_fields.truncate(df_mark)
+            return false
+        }
+        let fstart = facts.blob.len().to_u32()
+        facts.blob.push_bytes(bytes[r.pos..(r.pos + flen)])
         r.pos += flen
-        dict_fields.push(ImportedDictField { field_name: move fname, value_expr_bytes: move fbytes })
+        facts.dict_fields.push(ImportedDictField {
+            field_name: move fname,
+            value_expr_range: bpurs_base.SliceRange { start: fstart, len: flen.to_u32() },
+        })
     }
+    let dict_fields_range = bpurs_base.SliceRange { start: df_start, len: df_count.to_u32() }
     let eff_arity = match worker_abi {
         .WorkerUncurried { arity, .. } => arity,
         .WorkerNone => arity_hint,
     }
-    .Some(ImportedOptFact {
+    facts.add_fact(ImportedOptFact {
         module_name: module_name.to_owned(),
         symbol_name: symbol_name.to_owned(),
         fact_hash,
@@ -1063,9 +1118,10 @@ pub fn decode_imported_opt_fact(module_name: view str, symbol_name: view str, ar
         inline_cost,
         is_dict,
         is_newtype_wrap,
-        unfolding_bytes: move unfolding_bytes,
-        dict_fields: move dict_fields,
+        unfolding_range,
+        dict_fields_range,
     })
+    true
 }
 
 /// Materialize a serialized cross-module `CoreExpr` unfolding directly into `arena` / `m`,
