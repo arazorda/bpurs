@@ -5,7 +5,8 @@
 #   ./scripts/build_release.sh [OPTIONS]
 #
 # Options:
-#   --opt <3|z>            Optimization level (also accepts 0|1|2|s; default: 3)
+#   --opt <3|s|z>          Optimization level (also accepts 0|1|2; default: 3)
+#                          3: fastest; s: about 22% smaller, a few % more instructions; z: smallest
 #   --lto <full|thin|none> Link-time optimization mode (default: thin)
 #   --strip                Strip symbols after linking (default: on)
 #   --no-strip             Keep debug/local symbols unstripped
@@ -25,7 +26,7 @@ DO_STRIP=1
 OUT_PATH="./bpurs"
 
 usage() {
-  sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -80,7 +81,7 @@ done
 case "$OPT" in
   0|1|2|3|s|z) ;;
   *)
-    echo "ERROR: Invalid --opt '$OPT' (expected 3|z, or 0|1|2|s)" >&2
+    echo "ERROR: Invalid --opt '$OPT' (expected 3|s|z, or 0|1|2)" >&2
     exit 2
     ;;
 esac

@@ -1,0 +1,276 @@
+namespace bpurs_cache
+
+/// Largest text a decoded `StrTable` may hold. Front coding lets a short corrupt entry repeat
+/// a long prefix, so the size of the input alone does not bound the output.
+priv const STR_TABLE_MAX_TEXT: u64 = 16777216
+
+/// A cursor over one section. Every read is total: bad input fails `.Truncated`, never traps.
+@derive(Copy)
+pub struct WireReader {
+    pub at: u64 = 0
+}
+
+@inline
+pub fn put_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 128 {
+        out.push_byte(((x & 127) | 128).to_u8())
+        x = x >> 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+@inline
+pub fn WireReader.byte(mut r: WireReader, bytes: [u8]) -> u8 fails { CacheError } {
+    if r.at >= bytes.len { fail .Truncated }
+    let b = bytes[r.at]
+    r.at += 1
+    b
+}
+
+/// Read a LEB128 `u64`, refusing overlong and overflowing encodings.
+@inline
+pub fn WireReader.varint(mut r: WireReader, bytes: [u8]) -> u64 fails { CacheError } {
+    let b = r.byte(bytes)?
+    if b < 128u8 { return b.to_u64() }
+    varint_rest(mut r, bytes, (b & 127u8).to_u64())?
+}
+
+priv fn varint_rest(mut r: WireReader, bytes: [u8], first: u64) -> u64 fails { CacheError } {
+    let acc = first
+    for i in 1..10 {
+        let b = r.byte(bytes)?
+        if i == 9 && b > 1u8 { fail .SizeOverflow }
+        acc = acc | ((b & 127u8).to_u64() << (i * 7))
+        if b < 128u8 {
+            if b == 0u8 { fail .SizeOverflow }
+            return acc
+        }
+    }
+    fail .SizeOverflow
+}
+
+@inline
+pub fn WireReader.varint_u32(mut r: WireReader, bytes: [u8]) -> u32 fails { CacheError } {
+    let v = r.varint(bytes)?
+    if v > 0xFFFF_FFFFu64 { fail .SizeOverflow }
+    v.to_u32()
+}
+
+/// Read an element count. Every encoded element takes at least one byte, so a count above the
+/// bytes left is corrupt, and refusing it here keeps callers from reserving memory for it.
+@inline
+pub fn WireReader.count(mut r: WireReader, bytes: [u8]) -> u64 fails { CacheError } {
+    let n = r.varint(bytes)?
+    if n > bytes.len - r.at { fail .Truncated }
+    n
+}
+
+/// Borrow the next `n` bytes.
+pub fn WireReader.take(mut r: WireReader, bytes: [u8], n: u64) -> [u8] from { bytes } fails { CacheError } {
+    if n > bytes.len - r.at { fail .Truncated }
+    let start = r.at
+    r.at = start + n
+    bytes[start..start + n]
+}
+
+pub fn WireReader.digest128(mut r: WireReader, bytes: [u8]) -> Digest128 fails { CacheError } {
+    let lo = read_u64_le(bytes, r.at)?
+    let hi = read_u64_le(bytes, r.at + 8)?
+    r.at += 16
+    Digest128 { lo, hi }
+}
+
+pub fn WireReader.finish(r: WireReader, bytes: [u8]) fails { CacheError } {
+    if r.at != bytes.len { fail .Truncated }
+}
+
+priv fn read_u64_le(bytes: [u8], at: u64) -> u64 fails { CacheError } {
+    if at > bytes.len || bytes.len - at < 8 { fail .Truncated }
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (bytes[at + i].to_u64() << (i * 8))
+    }
+    v
+}
+
+/// Strings kept as one text buffer and their end offsets.
+@derive(Eq)
+pub struct StrTable {
+    priv text: str
+    priv ends: Vec<u32>
+}
+
+pub fn StrTable.empty() -> StrTable {
+    StrTable { text: "", ends: Vec.new() }
+}
+
+pub fn StrTable.from_views(strs: Vec<view str>) -> StrTable {
+    let total: u64 = 0
+    for s in strs { total += s.len() }
+    let text = std.bytes.Bytes.with_capacity(total)
+    let ends: Vec<u32> = Vec.with_capacity(strs.len())
+    for s in strs {
+        text.push_str(s)
+        ends.push(text.len().to_u32())
+    }
+    StrTable { text: std.bytes.Bytes.into_str(move text) ?? "", ends: move ends }
+}
+
+pub fn StrTable.encode_into(t: StrTable, mut out: std.bytes.Bytes) {
+    let strs: Vec<view str> = [t.at(i) for i in 0..t.len()]
+    put_str_table(mut out, strs)
+}
+
+pub fn StrTable.len(t: StrTable) -> u64 {
+    t.ends.len()
+}
+
+/// Entry `i`, which must be below `len()`.
+pub fn StrTable.at(t: StrTable, i: u64) -> view str from { t } {
+    let start = if i == 0 { 0u64 } else { t.ends[i - 1].to_u64() }
+    t.text[start..t.ends[i].to_u64()]
+}
+
+pub fn StrTable.get(t: StrTable, i: u64) -> view str from { t } fails { CacheError } {
+    if i >= t.ends.len() { fail .Truncated }
+    t.at(i)
+}
+
+/// `s` itself, as a value that a `Vec<view str>` accepts.
+pub fn borrowed(s: view str) -> view str from { s } {
+    s
+}
+
+/// Append `s` as (length shared with `prev`, length of the rest, the rest).
+priv fn put_front_coded(mut out: std.bytes.Bytes, prev: [u8], s: [u8]) {
+    let limit = std.num.min(prev.len, s.len)
+    let shared: u64 = 0
+    while shared < limit && prev[shared] == s[shared] { shared += 1 }
+    put_varint(mut out, shared)
+    put_varint(mut out, s.len - shared)
+    out.push_bytes(s[shared..s.len])
+}
+
+/// Append a counted string list. Sorted lists come out smallest, but any order round-trips.
+pub fn put_str_table(mut out: std.bytes.Bytes, strs: Vec<view str>) {
+    put_varint(mut out, strs.len())
+    for i in 0..strs.len() {
+        let prev: view str = if i == 0 { "" } else { strs[i - 1] }
+        put_front_coded(mut out, prev, strs[i])
+    }
+}
+
+pub fn WireReader.str_table(mut r: WireReader, bytes: [u8]) -> StrTable fails { CacheError } {
+    let n = r.count(bytes)?
+    let text = std.bytes.Bytes.with_capacity(n * 16)
+    let ends: Vec<u32> = Vec.with_capacity(n)
+    let prev_start: u64 = 0
+    for _ in 0..n {
+        let start = text.len()
+        let shared = r.varint(bytes)?
+        if shared > start - prev_start { fail .Truncated }
+        let rest_len = r.varint(bytes)?
+        let rest = r.take(bytes, rest_len)?
+        if start + shared + rest_len > STR_TABLE_MAX_TEXT { fail .SizeOverflow }
+        if shared > 0 {
+            text.resize(start + shared, 0u8)
+            text.copy_within(start, prev_start, shared)
+        }
+        text.push_bytes(rest)
+        ends.push(text.len().to_u32())
+        prev_start = start
+    }
+    let raw = text.view_of()
+    for e in ends {
+        let at = e.to_u64()
+        // A continuation byte here would split a character between two entries.
+        if at < raw.len && (raw[at] & 0xC0u8) == 0x80u8 { fail .Truncated }
+    }
+    let owned = try { std.bytes.Bytes.into_str(move text)? } catch { _ => fail .Truncated }
+    StrTable { text: move owned, ends: move ends }
+}
+
+/// Collects names, then ranks each by its place in the sorted, deduplicated table.
+pub struct NameRanks {
+    /// `rank[i]` is the table index of the `i`th name given to `rank_names`.
+    pub rank: Vec<u32>
+    /// For every table index, one position in the input that holds it.
+    pub first: Vec<u32>
+}
+
+/// Sort and deduplicate `names`. Sorting is shared by all encoders, which then order rows by rank.
+pub fn rank_names(names: Vec<view str>) -> NameRanks {
+    let n = names.len()
+    let order = name_order(names)
+    let rank = Vec.filled(n, 0u32)
+    let first: Vec<u32> = Vec.with_capacity(n)
+    for k in 0..n {
+        let i = order[k].to_u64()
+        if k == 0 || names[order[k - 1].to_u64()] != names[i] { first.push(order[k]) }
+        rank[i] = (first.len() - 1).to_u32()
+    }
+    NameRanks { rank: move rank, first: move first }
+}
+
+/// The stable order that sorts `names`, as input positions.
+pub fn name_order(names: Vec<view str>) -> Vec<u32> {
+    let n = names.len()
+    let sorted = for i in 1..n {
+        if names[i - 1].cmp(names[i]) == .Greater { break false }
+    } else { true }
+    if sorted { return [i.to_u32() for i in 0..n] }
+    // Most comparisons end within the first bytes, which the sort then has at hand.
+    let heads: Vec<(u64, u32)> = Vec.with_capacity(n)
+    for i in 0..n { heads.push((name_head(names[i]), i.to_u32())) }
+    heads.sort_by { (a, b: (u64, u32)) -> std.Ordering =>
+        let c = a.0.cmp(b.0)
+        if c != .Equal { c } else { names[a.1.to_u64()].cmp(names[b.1.to_u64()]) }
+    }
+    [h.1 for h in heads]
+}
+
+/// The first eight bytes of `s` as a big-endian number, which orders like the bytes do.
+priv fn name_head(s: view str) -> u64 {
+    let bytes: [u8] = s
+    let v: u64 = 0
+    for i in 0..std.num.min(bytes.len, 8) { v = v | (bytes[i].to_u64() << (56 - i * 8)) }
+    v
+}
+
+/// An order of rows, sorted by one key at a time from the least to the most significant. Rows of
+/// every type share this one sort, as a sort per row type and comparison costs about 8 KB of code.
+pub struct RowOrder {
+    priv order: Vec<u32>
+}
+
+pub fn RowOrder.new(n: u64) -> RowOrder {
+    RowOrder { order: [i.to_u32() for i in 0..n] }
+}
+
+/// Stable sort by `keys`, which holds one key per row in the original order.
+pub fn RowOrder.sort_by(mut o: RowOrder, keys: Vec<u64>) {
+    let n = o.order.len()
+    let sorted = for i in 1..n {
+        if keys[o.order[i - 1].to_u64()] > keys[o.order[i].to_u64()] { break false }
+    } else { true }
+    if sorted { return }
+    let rows: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for i in 0..n { rows.push((keys[o.order[i].to_u64()], i)) }
+    rows.sort()
+    o.order = [o.order[r.1] for r in rows]
+}
+
+/// Put `rows` into this order.
+pub fn RowOrder.apply<T>(o: RowOrder, mut rows: Vec<T>) {
+    let n = o.order.len()
+    let to = Vec.filled(n, 0u64)
+    for i in 0..n { to[o.order[i].to_u64()] = i }
+    for i in 0..n {
+        while to[i] != i {
+            let j = to[i]
+            rows.swap(i, j)
+            to.swap(i, j)
+        }
+    }
+}
