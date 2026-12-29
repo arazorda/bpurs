@@ -1,6 +1,6 @@
 namespace bpurs_cache
 
-pub const PSMI_SCHEMA_VERSION: u16 = 1u16
+pub const PSMI_SCHEMA_VERSION: u16 = 2u16
 
 pub const BPURS_COMPILER_VERSION: str = "0.15.17-bpurs-0.2.0"
 
@@ -13,6 +13,28 @@ pub const SEC_SEMANTIC: u16 = 1u16
 pub const SEC_RUNTIME_ABI: u16 = 2u16
 
 pub const SEC_OPT_FACTS: u16 = 3u16
+
+pub const SEC_SEM_SUMMARY: u16 = 4u16
+
+pub const SEM_NS_VALUE: u8 = 1u8
+
+pub const SEM_NS_TYPE: u8 = 2u8
+
+pub const SEM_NS_CTOR: u8 = 3u8
+
+pub const SEM_NS_CLASS: u8 = 4u8
+
+pub const SEM_NS_VALUE_OP: u8 = 5u8
+
+pub const SEM_NS_TYPE_OP: u8 = 6u8
+
+pub const SEM_NS_CLASS_INSTANCES: u8 = 7u8
+
+pub const SEM_NS_EXPORT_SET: u8 = 8u8
+
+pub const SEM_NS_CTOR_VIS: u8 = 9u8
+
+pub const SEM_NS_HAS_NEWTYPE: u8 = 10u8
 
 /// Deterministic 32-bit compiler version identifier stored in `.psmi` and manifest headers.
 pub fn compiler_version_id(version: str) -> u32 {
@@ -155,6 +177,93 @@ pub struct OptFactsSection {
     pub dep_reads: Vec<OptDepRead>
 }
 
+/// Canonical per-symbol semantic digest published by a producer module.
+/// Independent of arena ordering and positional `TypeId`/`InterfaceIx` assignments.
+@derive(Eq, bind.Pack)
+pub struct SemanticSymbolDigest {
+    pub ns: u8
+    pub name: str
+    pub digest: Digest32
+}
+
+/// Positive or negative outcome of a recorded consumer semantic lookup.
+@derive(Copy, Eq, bind.Pack)
+pub enum SemanticReadOutcome {
+    Absent
+    Present { digest: Digest32 }
+}
+
+/// Single recorded consumer semantic read of `(dep_module, ns, name)`.
+@derive(Eq, bind.Pack)
+pub struct SemanticDepRead {
+    pub dep_module: str
+    pub ns: u8
+    pub name: str
+    pub outcome: SemanticReadOutcome
+}
+
+/// Single transitive dependency providing >= 1 instance for a typeclass.
+@derive(Eq, bind.Pack)
+pub struct ClassInstanceProvider {
+    pub dep_module: str
+    pub digest: Digest32
+}
+
+/// Recorded typeclass instance-set read across all transitive dependencies.
+@derive(Eq, bind.Pack)
+pub struct ClassInstancesRead {
+    pub class_mod: str
+    pub class_name: str
+    pub providers: Vec<ClassInstanceProvider>
+}
+
+/// Lightweight per-symbol semantic digest table + recorded consumer semantic reads.
+/// Stored in dedicated `SEC_SEM_SUMMARY` so incremental skip checks never decode the
+/// heavy `IFACE_BLOB` payload in `SEC_SEMANTIC`.
+@derive(Eq, bind.Pack)
+pub struct SemanticSummarySection {
+    pub symbol_digests: Vec<SemanticSymbolDigest>
+    pub dep_reads: Vec<SemanticDepRead>
+    pub class_inst_reads: Vec<ClassInstancesRead>
+    pub sem_reads_complete: bool = false
+}
+
+pub fn SemanticSummarySection.empty() -> SemanticSummarySection {
+    SemanticSummarySection {
+        symbol_digests: Vec.new(),
+        dep_reads: Vec.new(),
+        class_inst_reads: Vec.new(),
+        sem_reads_complete: false,
+    }
+}
+
+pub fn SemanticSummarySection.canonicalize(mut sec: SemanticSummarySection) {
+    sec.symbol_digests.sort_by { (a, b: SemanticSymbolDigest) -> std.Ordering => cmp_semantic_symbol_digest(a, b) }
+    sec.dep_reads.sort_by { (a, b: SemanticDepRead) -> std.Ordering => cmp_semantic_dep_read(a, b) }
+    for cir in mut sec.class_inst_reads {
+        cir.providers.sort_by { (a, b: ClassInstanceProvider) -> std.Ordering => cmp_class_instance_provider(a, b) }
+    }
+    sec.class_inst_reads.sort_by { (a, b: ClassInstancesRead) -> std.Ordering => cmp_class_instances_read(a, b) }
+}
+
+/// Binary-search `symbol_digests` (sorted by `(ns, name)`) for `(ns, name)`.
+pub fn SemanticSummarySection.find_symbol(sec: SemanticSummarySection, ns: u8, name: view str) -> Option<Digest32> {
+    let lo: u64 = 0
+    let hi = sec.symbol_digests.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let item = sec.symbol_digests[mid]
+        let c = item.ns.cmp(ns)
+        let ord = if c != .Equal { c } else { item.name.cmp(name) }
+        match ord {
+            .Equal => return .Some(item.digest),
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+        }
+    }
+    .None
+}
+
 @derive(Copy, Eq)
 pub struct SectionDirEntry {
     pub kind: u16
@@ -183,6 +292,7 @@ pub struct PsmiModule {
     pub semantic: SemanticSection
     pub runtime_abi: RuntimeAbiSection
     pub opt_facts: OptFactsSection
+    pub sem_summary: SemanticSummarySection = SemanticSummarySection.empty()
 }
 
 /// Instrumented trace proving Stage A reads ONLY Header + Semantic without touching OptFacts.
@@ -247,6 +357,7 @@ pub fn PsmiModule.canonicalize(mut m: PsmiModule) {
     m.semantic.canonicalize()
     m.runtime_abi.canonicalize()
     m.opt_facts.canonicalize()
+    m.sem_summary.canonicalize()
 }
 
 priv fn push_dir_entry(mut out: std.bytes.Bytes, kind: u16, offset: u32, length: u32, crc32: u32) {
@@ -277,12 +388,18 @@ pub fn encode_psmi(mut m: PsmiModule) -> std.bytes.Bytes fails { CacheError } {
     let opt_view = std.buf.view_of(opt_buf)
     let opt_len = cache_u32(opt_view.len, "psmi.opt_len")?
     let opt_crc = std.hash.crc32(opt_view)
-    let sec_count: u16 = 3u16
+    let sum_buf = std.buf.new<u8>()
+    bind.Pack.pack(m.sem_summary, mut sum_buf)
+    let sum_view = std.buf.view_of(sum_buf)
+    let sum_len = cache_u32(sum_view.len, "psmi.sum_len")?
+    let sum_crc = std.hash.crc32(sum_view)
+    let sec_count: u16 = 4u16
     let meta_bytes = PSMI_HEADER_BYTES + sec_count.to_u64() * PSMI_DIR_ENTRY_BYTES
     let off_sem = cache_u32(meta_bytes, "psmi.off_sem")?
     let off_abi = cache_add_u32(off_sem, sem_len, "psmi.off_abi")?
     let off_opt = cache_add_u32(off_abi, abi_len, "psmi.off_opt")?
-    let total_bytes = cache_add_u32(off_opt, opt_len, "psmi.total_bytes")?
+    let off_sum = cache_add_u32(off_opt, opt_len, "psmi.off_sum")?
+    let total_bytes = cache_add_u32(off_sum, sum_len, "psmi.total_bytes")?
     let out = std.bytes.Bytes.with_capacity(total_bytes.to_u64())
     out.push_bytes("PSMI")
     out.push_u16_le(PSMI_SCHEMA_VERSION)
@@ -301,11 +418,13 @@ pub fn encode_psmi(mut m: PsmiModule) -> std.bytes.Bytes fails { CacheError } {
     push_dir_entry(mut out, SEC_SEMANTIC, off_sem, sem_len, sem_crc)
     push_dir_entry(mut out, SEC_RUNTIME_ABI, off_abi, abi_len, abi_crc)
     push_dir_entry(mut out, SEC_OPT_FACTS, off_opt, opt_len, opt_crc)
+    push_dir_entry(mut out, SEC_SEM_SUMMARY, off_sum, sum_len, sum_crc)
     let hdr_crc = std.hash.crc32(out.view_range(0, meta_bytes))
     out.put_u32_le(20, hdr_crc)
     out.push_bytes(sem_view)
     out.push_bytes(abi_view)
     out.push_bytes(opt_view)
+    out.push_bytes(sum_view)
     out
 }
 
@@ -433,6 +552,18 @@ pub fn decode_runtime_abi(bytes: [u8], hdr: PsmiHeader) -> RuntimeAbiSection fai
 /// Lazily decode ONLY the `OptFactsSection` given an already-verified header.
 pub fn decode_opt_facts(bytes: [u8], hdr: PsmiHeader) -> OptFactsSection fails { CacheError } {
     unpack_section<OptFactsSection>(bytes, hdr, SEC_OPT_FACTS)?
+}
+
+/// Lazily decode ONLY the lightweight `SemanticSummarySection` given an already-verified header.
+pub fn decode_sem_summary(bytes: [u8], hdr: PsmiHeader) -> SemanticSummarySection fails { CacheError } {
+    unpack_section<SemanticSummarySection>(bytes, hdr, SEC_SEM_SUMMARY)?
+}
+
+/// Decode ONLY Header + `SemanticSummarySection` without touching `SEC_SEMANTIC`, `RuntimeAbi`, or `OptFacts`.
+pub fn decode_sem_summary_only(bytes: [u8]) -> (PsmiHeader, SemanticSummarySection) fails { CacheError } {
+    let hdr = decode_header(bytes)?
+    let sum = decode_sem_summary(bytes, hdr)?
+    (move hdr, move sum)
 }
 
 /// Atomically encode and write a `.psmi` file to `path` (temp file in same dir + rename).

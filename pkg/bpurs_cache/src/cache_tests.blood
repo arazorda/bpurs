@@ -143,7 +143,7 @@ test "psmi stage A lazy decode succeeds even when OptFacts section is corrupted"
 test "psmi returns typed CacheError on truncation, bad magic, versions, crc, invalid dir, and bad pack" {
     let m = sample_psmi_module("Test.Corrupt")
     let assert .Ok(valid) = try encode_psmi(mut m)
-    let meta_bytes = PSMI_HEADER_BYTES + 3u64 * PSMI_DIR_ENTRY_BYTES
+    let meta_bytes = PSMI_HEADER_BYTES + 4u64 * PSMI_DIR_ENTRY_BYTES
     let assert .Err(.Truncated) = try decode_header(valid.view_range(0u64, 10u64))
     let assert .Err(.Truncated) = try decode_header(valid.view_range(0u64, valid.len() - 1u64))
     let bad_magic = std.bytes.Bytes.from_vec(valid.view_of().to_vec())
@@ -447,6 +447,209 @@ test "partial commits preserve consumer snapshots across semantic ABI and optimi
         .Err(.SchemaVersionMismatch { found, expected }) => { assert found == 1u16 && expected == MANIFEST_SCHEMA_VERSION },
         _ => { assert false },
     }
+}
+
+test "SEC_SEM_SUMMARY round-trip encode/decode, binary-search find_symbol, and CRC validation" {
+    let m = sample_psmi_module("Data.Maybe")
+    let d_just = Digest32.hash_str("sym:ctor:Just")
+    let d_maybe = Digest32.hash_str("sym:type:Maybe")
+    let d_eq = Digest32.hash_str("sym:inst:Data.Eq.Eq")
+    m.sem_summary = SemanticSummarySection {
+        symbol_digests: [
+            SemanticSymbolDigest { ns: SEM_NS_CLASS_INSTANCES, name: "Data.Eq.Eq", digest: d_eq },
+            SemanticSymbolDigest { ns: SEM_NS_CTOR, name: "Just", digest: d_just },
+            SemanticSymbolDigest { ns: SEM_NS_TYPE, name: "Maybe", digest: d_maybe },
+        ],
+        dep_reads: [
+            SemanticDepRead { dep_module: "Data.Eq", ns: SEM_NS_CLASS, name: "Eq", outcome: .Present { digest: Digest32.hash_str("dep:Eq") } },
+            SemanticDepRead { dep_module: "Data.Eq", ns: SEM_NS_VALUE, name: "missingSym", outcome: .Absent },
+        ],
+        class_inst_reads: [
+            ClassInstancesRead {
+                class_mod: "Data.Eq",
+                class_name: "Eq",
+                providers: [ClassInstanceProvider { dep_module: "Data.Eq", digest: Digest32.hash_str("prov:Eq") }],
+            },
+        ],
+        sem_reads_complete: true,
+    }
+    let bytes = encode_psmi(mut m)?
+    let hdr = decode_header(bytes.view_of())?
+    let decoded_sum = decode_sem_summary(bytes.view_of(), hdr)?
+    assert decoded_sum == m.sem_summary
+    assert decoded_sum.find_symbol(SEM_NS_CTOR, "Just") == .Some(d_just)
+    assert decoded_sum.find_symbol(SEM_NS_TYPE, "Maybe") == .Some(d_maybe)
+    assert decoded_sum.find_symbol(SEM_NS_CLASS_INSTANCES, "Data.Eq.Eq") == .Some(d_eq)
+    assert decoded_sum.find_symbol(SEM_NS_VALUE, "Just") == .None
+    let (hdr_only, sum_only) = decode_sem_summary_only(bytes.view_of())?
+    assert hdr_only.fingerprints.semantic == m.fingerprints.semantic
+    assert sum_only == m.sem_summary
+    // Corrupt last byte (inside SEC_SEM_SUMMARY) -> CRC mismatch
+    let bad = std.bytes.Bytes.from_vec(bytes.view_of().to_vec())
+    let last = bad.len() - 1u64
+    bad.set(last, bad.byte(last) ^ 0x55u8)
+    assert (try decode_sem_summary_only(bad.view_of())).is_err()
+}
+
+test "per-symbol semantic invalidation handles positive/negative reads, class instance sets, and conservative fallback" {
+    let m = sample_psmi_module("Consumer")
+    let entry = ManifestModuleEntry {
+        module_name: "Consumer",
+        source_path: "src/Consumer.purs",
+        fingerprints: m.fingerprints.clone(),
+        direct_deps: ["Data.Maybe"],
+        produced_targets: CodegenTargets.js_only(),
+        produced_profile: .Dev,
+        has_foreign: false,
+        artifacts: Vec.new(),
+    }
+    let d_from_maybe = Digest32.hash_str("Data.Maybe.fromMaybe:v1")
+    let d_inst_eq = Digest32.hash_str("Data.Maybe.inst:Eq:v1")
+    let rec_reads: Vec<SemanticDepRead> = [
+        SemanticDepRead { dep_module: "Data.Maybe", ns: SEM_NS_VALUE, name: "fromMaybe", outcome: .Present { digest: d_from_maybe } },
+        SemanticDepRead { dep_module: "Data.Maybe", ns: SEM_NS_VALUE, name: "unusedHelper", outcome: .Absent },
+    ]
+    let rec_insts: Vec<ClassInstancesRead> = [
+        ClassInstancesRead {
+            class_mod: "Data.Eq",
+            class_name: "Eq",
+            providers: [ClassInstanceProvider { dep_module: "Data.Maybe", digest: d_inst_eq }],
+        },
+    ]
+    let cur_syms_same: Vec<CurrentSemSymbol> = [
+        CurrentSemSymbol { dep_module: "Data.Maybe", ns: SEM_NS_VALUE, name: "fromMaybe", digest: .Some(d_from_maybe) },
+        CurrentSemSymbol { dep_module: "Data.Maybe", ns: SEM_NS_VALUE, name: "unusedHelper", digest: .None },
+        CurrentSemSymbol { dep_module: "Data.Maybe", ns: SEM_NS_VALUE, name: "brandNewUnusedExport", digest: .Some(Digest32.hash_str("new")) },
+    ]
+    let cur_insts_same: Vec<CurrentClassInstances> = [
+        CurrentClassInstances {
+            class_mod: "Data.Eq",
+            class_name: "Eq",
+            providers: [ClassInstanceProvider { dep_module: "Data.Maybe", digest: d_inst_eq }],
+        },
+    ]
+    // 1. Unrelated new export in Data.Maybe -> Skip!
+    let dec_skip = evaluate_module_invalidation(EvalInput {
+        cached_entry: .Some(entry.clone()),
+        current_source_fp: m.fingerprints.source,
+        current_foreign_fp: m.fingerprints.foreign,
+        current_artifacts_fp: m.fingerprints.artifacts,
+        current_profile: .Dev,
+        requested_targets: CodegenTargets.js_only(),
+        current_has_foreign: false,
+        dep_changes: DepFingerprintChange { semantic_changed: true, runtime_abi_changed: true, opt_facts_changed: true },
+        recorded_opt_reads: Vec.new(),
+        current_opt_facts: Vec.new(),
+        recorded_sem_reads: rec_reads.clone(),
+        current_sem_symbols: cur_syms_same.clone(),
+        recorded_class_inst_reads: rec_insts.clone(),
+        current_class_insts: cur_insts_same.clone(),
+        sem_reads_available: true,
+        disk_status: .Valid,
+    })
+    assert dec_skip.level == .Skip
+    // 2. Positive read changed -> RecheckStageA
+    let cur_syms_changed: Vec<CurrentSemSymbol> = [
+        CurrentSemSymbol { dep_module: "Data.Maybe", ns: SEM_NS_VALUE, name: "fromMaybe", digest: .Some(Digest32.hash_str("Data.Maybe.fromMaybe:v2")) },
+        CurrentSemSymbol { dep_module: "Data.Maybe", ns: SEM_NS_VALUE, name: "unusedHelper", digest: .None },
+    ]
+    let dec_pos = evaluate_module_invalidation(EvalInput {
+        cached_entry: .Some(entry.clone()),
+        current_source_fp: m.fingerprints.source,
+        current_foreign_fp: m.fingerprints.foreign,
+        current_artifacts_fp: m.fingerprints.artifacts,
+        current_profile: .Dev,
+        requested_targets: CodegenTargets.js_only(),
+        current_has_foreign: false,
+        dep_changes: DepFingerprintChange { semantic_changed: true },
+        recorded_opt_reads: Vec.new(),
+        current_opt_facts: Vec.new(),
+        recorded_sem_reads: rec_reads.clone(),
+        current_sem_symbols: move cur_syms_changed,
+        recorded_class_inst_reads: rec_insts.clone(),
+        current_class_insts: cur_insts_same.clone(),
+        sem_reads_available: true,
+        disk_status: .Valid,
+    })
+    assert dec_pos.level == .RecheckStageA
+    assert dec_pos.reason is .SemPositiveDepChanged { .. }
+    // 3. Negative read became present -> RecheckStageA
+    let cur_syms_neg: Vec<CurrentSemSymbol> = [
+        CurrentSemSymbol { dep_module: "Data.Maybe", ns: SEM_NS_VALUE, name: "fromMaybe", digest: .Some(d_from_maybe) },
+        CurrentSemSymbol { dep_module: "Data.Maybe", ns: SEM_NS_VALUE, name: "unusedHelper", digest: .Some(Digest32.hash_str("now-present")) },
+    ]
+    let dec_neg = evaluate_module_invalidation(EvalInput {
+        cached_entry: .Some(entry.clone()),
+        current_source_fp: m.fingerprints.source,
+        current_foreign_fp: m.fingerprints.foreign,
+        current_artifacts_fp: m.fingerprints.artifacts,
+        current_profile: .Dev,
+        requested_targets: CodegenTargets.js_only(),
+        current_has_foreign: false,
+        dep_changes: DepFingerprintChange { semantic_changed: true },
+        recorded_opt_reads: Vec.new(),
+        current_opt_facts: Vec.new(),
+        recorded_sem_reads: rec_reads.clone(),
+        current_sem_symbols: move cur_syms_neg,
+        recorded_class_inst_reads: rec_insts.clone(),
+        current_class_insts: cur_insts_same.clone(),
+        sem_reads_available: true,
+        disk_status: .Valid,
+    })
+    assert dec_neg.level == .RecheckStageA
+    assert dec_neg.reason is .SemNegativeDepBecamePresent { .. }
+    // 4. New typeclass instance added for consulted class -> RecheckStageA
+    let cur_insts_added: Vec<CurrentClassInstances> = [
+        CurrentClassInstances {
+            class_mod: "Data.Eq",
+            class_name: "Eq",
+            providers: [
+                ClassInstanceProvider { dep_module: "Data.Maybe", digest: d_inst_eq },
+                ClassInstanceProvider { dep_module: "OrphanMod", digest: Digest32.hash_str("orphan") },
+            ],
+        },
+    ]
+    let dec_inst = evaluate_module_invalidation(EvalInput {
+        cached_entry: .Some(entry.clone()),
+        current_source_fp: m.fingerprints.source,
+        current_foreign_fp: m.fingerprints.foreign,
+        current_artifacts_fp: m.fingerprints.artifacts,
+        current_profile: .Dev,
+        requested_targets: CodegenTargets.js_only(),
+        current_has_foreign: false,
+        dep_changes: DepFingerprintChange { semantic_changed: true },
+        recorded_opt_reads: Vec.new(),
+        current_opt_facts: Vec.new(),
+        recorded_sem_reads: rec_reads.clone(),
+        current_sem_symbols: cur_syms_same.clone(),
+        recorded_class_inst_reads: rec_insts.clone(),
+        current_class_insts: move cur_insts_added,
+        sem_reads_available: true,
+        disk_status: .Valid,
+    })
+    assert dec_inst.level == .RecheckStageA
+    assert dec_inst.reason is .SemClassInstancesChanged { .. }
+    // 5. sem_reads_available == false -> conservative fallback RecheckStageA
+    let dec_fallback = evaluate_module_invalidation(EvalInput {
+        cached_entry: .Some(move entry),
+        current_source_fp: m.fingerprints.source,
+        current_foreign_fp: m.fingerprints.foreign,
+        current_artifacts_fp: m.fingerprints.artifacts,
+        current_profile: .Dev,
+        requested_targets: CodegenTargets.js_only(),
+        current_has_foreign: false,
+        dep_changes: DepFingerprintChange { semantic_changed: true },
+        recorded_opt_reads: Vec.new(),
+        current_opt_facts: Vec.new(),
+        recorded_sem_reads: move rec_reads,
+        current_sem_symbols: move cur_syms_same,
+        recorded_class_inst_reads: move rec_insts,
+        current_class_insts: move cur_insts_same,
+        sem_reads_available: false,
+        disk_status: .Valid,
+    })
+    assert dec_fallback.level == .RecheckStageA
+    assert dec_fallback.reason == .DepSemanticChanged
 }
 
 test "fingerprint_opt_facts excludes dep_reads and evaluator supports whole-module fallback + map lookup" {

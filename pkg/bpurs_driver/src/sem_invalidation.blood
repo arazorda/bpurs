@@ -1,0 +1,544 @@
+namespace bpurs_driver
+
+priv fn sem_is_prim_mod(mod_name: view str) -> bool {
+    mod_name.is_empty() || mod_name == "Prim" || mod_name.starts_with("Prim.")
+}
+
+priv fn sem_sym_text(syms: bpurs_base.SymInterner, id: bpurs_base.SymId) -> view str from { syms } {
+    if id == bpurs_base.INVALID_SYM_ID { return "" }
+    syms.resolve(id) ?? ""
+}
+
+/// Build a `GraphHeaderEntry` directly from a full `ParsedModule` so the scan phase
+/// can pre-parse ASTs once without running a separate `parse_module_header` pass.
+pub fn graph_entry_from_parsed(pm: bpurs_syntax.ParsedModule, filename: str, syms: bpurs_base.SymInterner) -> bpurs_resolve.GraphHeaderEntry {
+    let mod_name = sem_sym_text(syms, pm.name).to_owned()
+    let imp_ids = pm.ast.slice_u32(pm.imports)
+    let imports: Vec<str> = Vec.with_capacity(imp_ids.len)
+    let import_spans: Vec<bpurs_base.Span> = Vec.with_capacity(imp_ids.len)
+    for id in imp_ids {
+        let imp = pm.ast.imports[id.to_u64()]
+        imports.push(sem_sym_text(syms, imp.module_name).to_owned())
+        import_spans.push(imp.span)
+    }
+    bpurs_resolve.GraphHeaderEntry {
+        source_id: pm.source_id,
+        module_name: move mod_name,
+        filename: filename.clone(),
+        header_span: pm.header_span,
+        imports: move imports,
+        import_spans: move import_spans,
+    }
+}
+
+priv struct RawSemReadCollector {
+    priv this_mod: str
+    priv reads: Vec<(str, u8, str)>
+    priv seen: Set<str>
+}
+
+priv fn RawSemReadCollector.new(this_mod: view str) -> RawSemReadCollector {
+    RawSemReadCollector {
+        this_mod: this_mod.to_owned(),
+        reads: Vec.with_capacity(64),
+        seen: Set.new(),
+    }
+}
+
+priv fn RawSemReadCollector.add(mut col: RawSemReadCollector, dep_mod: view str, ns: u8, name: view str) {
+    if sem_is_prim_mod(dep_mod) || dep_mod == col.this_mod || name.is_empty() { return }
+    let key = "${dep_mod}\n${ns}\n${name}"
+    if col.seen.contains_str(key) { return }
+    let _ = col.seen.insert(move key)
+    col.reads.push((dep_mod.to_owned(), ns, name.to_owned()))
+}
+
+priv fn collect_reexported_module_keys(pm: bpurs_syntax.ParsedModule, syms: bpurs_base.SymInterner) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if !pm.has_exports { return out }
+    for eid in pm.ast.slice_u32(pm.exports) {
+        if pm.ast.exports[eid.to_u64()].kind is .CstExportModule(sym) {
+            let s = sem_sym_text(syms, sym)
+            if !s.is_empty() {
+                let _ = out.insert(s.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// Flat scan of `pm.ast` collecting every qualified reference `Alias.name` for sole-alias
+/// qualified open imports (e.g. `import Data.Maybe as M`), so adding unrelated exports to
+/// `Data.Maybe` never invalidates consumers that only reference `M.Just`/`M.fromMaybe`!
+priv fn collect_sole_alias_qualified_reads(pm: bpurs_syntax.ParsedModule, syms: bpurs_base.SymInterner, alias_to_mod: Map<str, str>, mut col: RawSemReadCollector) {
+    if alias_to_mod.is_empty() { return }
+    let ast = pm.ast
+    for node in ast.exprs {
+        match node.tag {
+            bpurs_syntax.EXPR_VAR => {
+                let q = sem_sym_text(syms, bpurs_base.SymId { raw: node.a })
+                if !q.is_empty() {
+                    if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                        col.add(dmod, bpurs_cache.SEM_NS_VALUE, sem_sym_text(syms, bpurs_base.SymId { raw: node.b }))
+                    }
+                }
+            },
+            bpurs_syntax.EXPR_CON => {
+                let q = sem_sym_text(syms, bpurs_base.SymId { raw: node.a })
+                if !q.is_empty() {
+                    if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                        col.add(dmod, bpurs_cache.SEM_NS_CTOR, sem_sym_text(syms, bpurs_base.SymId { raw: node.b }))
+                    }
+                }
+            },
+            bpurs_syntax.EXPR_OP_NAME => {
+                let q = sem_sym_text(syms, bpurs_base.SymId { raw: node.a })
+                if !q.is_empty() {
+                    if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                        col.add(dmod, bpurs_cache.SEM_NS_VALUE_OP, sem_sym_text(syms, bpurs_base.SymId { raw: node.b }))
+                    }
+                }
+            },
+            bpurs_syntax.EXPR_OP => {
+                let ex = node.a.to_u64()
+                if ex + 2 < ast.extra.len() {
+                    let q = sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[ex + 1] })
+                    if !q.is_empty() {
+                        if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                            col.add(dmod, bpurs_cache.SEM_NS_VALUE_OP, sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[ex + 2] }))
+                        }
+                    }
+                }
+            },
+            bpurs_syntax.EXPR_DO => {
+                let q = sem_sym_text(syms, bpurs_base.SymId { raw: node.a })
+                if !q.is_empty() {
+                    if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                        col.add(dmod, bpurs_cache.SEM_NS_VALUE, "bind")
+                        col.add(dmod, bpurs_cache.SEM_NS_VALUE, "discard")
+                        col.add(dmod, bpurs_cache.SEM_NS_VALUE, "pure")
+                    }
+                }
+            },
+            bpurs_syntax.EXPR_ADO => {
+                let q = sem_sym_text(syms, bpurs_base.SymId { raw: node.a })
+                if !q.is_empty() {
+                    if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                        col.add(dmod, bpurs_cache.SEM_NS_VALUE, "map")
+                        col.add(dmod, bpurs_cache.SEM_NS_VALUE, "apply")
+                        col.add(dmod, bpurs_cache.SEM_NS_VALUE, "pure")
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    for node in ast.types {
+        match node.tag {
+            bpurs_syntax.TYPE_CON => {
+                let q = sem_sym_text(syms, bpurs_base.SymId { raw: node.a })
+                if !q.is_empty() {
+                    if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                        let nm = sem_sym_text(syms, bpurs_base.SymId { raw: node.b })
+                        col.add(dmod, bpurs_cache.SEM_NS_TYPE, nm)
+                        col.add(dmod, bpurs_cache.SEM_NS_CLASS, nm)
+                    }
+                }
+            },
+            bpurs_syntax.TYPE_OP_NAME => {
+                let q = sem_sym_text(syms, bpurs_base.SymId { raw: node.a })
+                if !q.is_empty() {
+                    if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                        col.add(dmod, bpurs_cache.SEM_NS_TYPE_OP, sem_sym_text(syms, bpurs_base.SymId { raw: node.b }))
+                    }
+                }
+            },
+            bpurs_syntax.TYPE_OP => {
+                let ex = node.a.to_u64()
+                if ex + 2 < ast.extra.len() {
+                    let q = sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[ex + 1] })
+                    if !q.is_empty() {
+                        if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                            col.add(dmod, bpurs_cache.SEM_NS_TYPE_OP, sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[ex + 2] }))
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    for node in ast.binders {
+        match node.tag {
+            bpurs_syntax.BINDER_CON => {
+                let ex = node.a.to_u64()
+                if ex + 1 < ast.extra.len() {
+                    let q = sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[ex] })
+                    if !q.is_empty() {
+                        if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                            col.add(dmod, bpurs_cache.SEM_NS_CTOR, sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[ex + 1] }))
+                        }
+                    }
+                }
+            },
+            bpurs_syntax.BINDER_OP => {
+                let ex = node.a.to_u64()
+                if ex + 2 < ast.extra.len() {
+                    let q = sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[ex + 1] })
+                    if !q.is_empty() {
+                        if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                            col.add(dmod, bpurs_cache.SEM_NS_VALUE_OP, sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[ex + 2] }))
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    for node in ast.decls {
+        match node.tag {
+            bpurs_syntax.DECL_INSTANCE => {
+                let base = node.b.to_u64()
+                if base + 4 < ast.extra.len() {
+                    let q = sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[base + 3] })
+                    if !q.is_empty() {
+                        if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                            col.add(dmod, bpurs_cache.SEM_NS_CLASS, sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[base + 4] }))
+                        }
+                    }
+                }
+            },
+            bpurs_syntax.DECL_FIXITY => {
+                let base = node.a.to_u64()
+                if base + 4 < ast.extra.len() {
+                    let is_type = ast.extra[base + 2] != 0u32
+                    let q = sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[base + 3] })
+                    if !q.is_empty() {
+                        if alias_to_mod.get_view_str(q) is .Some(dmod) {
+                            let nm = sem_sym_text(syms, bpurs_base.SymId { raw: ast.extra[base + 4] })
+                            if is_type {
+                                col.add(dmod, bpurs_cache.SEM_NS_TYPE, nm)
+                            } else {
+                                col.add(dmod, bpurs_cache.SEM_NS_VALUE, nm)
+                                col.add(dmod, bpurs_cache.SEM_NS_CTOR, nm)
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn ns_kind_to_sem_ns(ns: bpurs_resolve.NamespaceKind) -> u8 {
+    match ns {
+        .NsValue => bpurs_cache.SEM_NS_VALUE,
+        .NsCtor => bpurs_cache.SEM_NS_CTOR,
+        .NsType => bpurs_cache.SEM_NS_TYPE,
+        .NsClass => bpurs_cache.SEM_NS_CLASS,
+        .NsValueOp => bpurs_cache.SEM_NS_VALUE_OP,
+        .NsTypeOp => bpurs_cache.SEM_NS_TYPE_OP,
+    }
+}
+
+/// Record ALL resolution-level semantic reads (imports, hiding, open imports, re-exports,
+/// resolved references) into `col` using `pm`, `rm`, and `dep_exports`.
+pub fn collect_resolution_sem_reads(pm: bpurs_syntax.ParsedModule, rm: bpurs_resolve.ResolvedModule, syms: bpurs_base.SymInterner, dep_exports: [std.sync.Shared<bpurs_resolve.ModuleExports>], mut col_out: Vec<(str, u8, str)>) {
+    let col = RawSemReadCollector.new(rm.module_name)
+    let reex_mods = collect_reexported_module_keys(pm, syms)
+    // Count how many imports share each qualifier alias.
+    let alias_counts: Map<str, u32> = Map.new()
+    for imp in rm.imports {
+        if imp.alias is .Some(al) {
+            let prev = alias_counts.get_view_str(al) ?? 0u32
+            alias_counts.insert(al.clone(), prev + 1u32)
+        }
+    }
+    let sole_alias_to_mod: Map<str, str> = Map.new()
+    for imp in rm.imports {
+        if sem_is_prim_mod(imp.module_name) { continue }
+        let reex_key: view str = match imp.alias {
+            .Some(al) => al,
+            .None => imp.module_name,
+        }
+        if reex_mods.contains_str(reex_key) {
+            col.add(imp.module_name, bpurs_cache.SEM_NS_EXPORT_SET, "*")
+        }
+        if imp.has_list && !imp.is_hiding {
+            for item in imp.items {
+                match item {
+                    .ResImpValue { name } => col.add(imp.module_name, bpurs_cache.SEM_NS_VALUE, name),
+                    .ResImpOp { op } => col.add(imp.module_name, bpurs_cache.SEM_NS_VALUE_OP, op),
+                    .ResImpTypeOp { op } => col.add(imp.module_name, bpurs_cache.SEM_NS_TYPE_OP, op),
+                    .ResImpClass { name } => col.add(imp.module_name, bpurs_cache.SEM_NS_CLASS, name),
+                    .ResImpType { name, all_ctors, explicit_ctors } => {
+                        col.add(imp.module_name, bpurs_cache.SEM_NS_TYPE, name)
+                        if all_ctors {
+                            for sh in dep_exports {
+                                let ctors_opt: Option<Vec<str>> = sh.with { ex =>
+                                    if ex.module_name != imp.module_name { return .None }
+                                    for t in ex.types {
+                                        if t.name == name { return .Some(t.exported_ctors.clone()) }
+                                    }
+                                    .None
+                                }
+                                if ctors_opt is .Some(cs) {
+                                    for cn in cs {
+                                        col.add(imp.module_name, bpurs_cache.SEM_NS_CTOR, cn)
+                                    }
+                                    break
+                                }
+                            }
+                        } else {
+                            for cn in explicit_ctors {
+                                col.add(imp.module_name, bpurs_cache.SEM_NS_CTOR, cn)
+                            }
+                        }
+                    },
+                }
+            }
+        } else if imp.alias is .Some(al) && !imp.is_hiding && (alias_counts.get_view_str(al) ?? 0u32) == 1u32 && !reex_mods.contains_str(al) {
+            sole_alias_to_mod.insert(al.clone(), imp.module_name.clone())
+            col.add(imp.module_name, bpurs_cache.SEM_NS_HAS_NEWTYPE, "*")
+        } else {
+            // Unqualified open import (`import Foo`), hiding import (`import Foo hiding (...)`),
+            // or shared-alias qualified open import: depend on the full export set so any
+            // colliding addition or hidden-name removal always invalidates!
+            col.add(imp.module_name, bpurs_cache.SEM_NS_EXPORT_SET, "*")
+        }
+    }
+    collect_sole_alias_qualified_reads(pm, syms, sole_alias_to_mod, mut col)
+    // Walk resolved references so re-exported origins and desugared calls are always captured.
+    for node in rm.arena.exprs {
+        if node.tag == bpurs_resolve.RES_EXPR_VAR {
+            let q = rm.arena.names[node.a.to_u64()]
+            if !q.is_local {
+                col.add(sem_sym_text(syms, q.module_sym), bpurs_cache.SEM_NS_VALUE, sem_sym_text(syms, q.name_sym))
+            }
+        } else if node.tag == bpurs_resolve.RES_EXPR_CON {
+            let q = rm.arena.names[node.a.to_u64()]
+            col.add(sem_sym_text(syms, q.module_sym), bpurs_cache.SEM_NS_CTOR, sem_sym_text(syms, q.name_sym))
+        }
+    }
+    for node in rm.arena.binders {
+        if node.tag == bpurs_resolve.RES_BINDER_CON {
+            let ex = node.a.to_u64()
+            if ex < rm.arena.extra.len() {
+                let q = rm.arena.names[rm.arena.extra[ex].to_u64()]
+                col.add(sem_sym_text(syms, q.module_sym), bpurs_cache.SEM_NS_CTOR, sem_sym_text(syms, q.name_sym))
+            }
+        }
+    }
+    for node in rm.arena.types {
+        if node.tag == bpurs_resolve.RES_TYPE_CON {
+            let q = rm.arena.names[node.a.to_u64()]
+            let m = sem_sym_text(syms, q.module_sym)
+            let n = sem_sym_text(syms, q.name_sym)
+            col.add(m, bpurs_cache.SEM_NS_TYPE, n)
+            col.add(m, bpurs_cache.SEM_NS_CLASS, n)
+        }
+    }
+    for decl in rm.decls {
+        if decl is .ResDeclInstance { class_qual, .. } {
+            col.add(sem_sym_text(syms, class_qual.module_sym), bpurs_cache.SEM_NS_CLASS, sem_sym_text(syms, class_qual.name_sym))
+        }
+    }
+    for re in rm.exports.reexports {
+        let rns = ns_kind_to_sem_ns(re.ns)
+        col.add(re.source_module, rns, re.name)
+        col.add(re.origin.module_name, rns, re.origin.name)
+    }
+    col_out.append_move(move col.reads)
+}
+
+/// Build the complete `SemanticSummarySection` for a Stage A compiled module by resolving
+/// all recorded resolution + typecheck semantic reads and class-instance reads against
+/// `dep_sem_summaries`.
+pub fn build_stage_a_sem_summary(this_mod: view str, exports: bpurs_resolve.ModuleExports, ci: CompactedInterface, raw_res_reads: Vec<(str, u8, str)>, tc_reads: Vec<bpurs_typecheck.CheckedSemRead>, tc_class_insts: Vec<(str, str)>, dep_sem_summaries: [std.sync.Shared<CachedSemSummary>]) -> bpurs_cache.SemanticSummarySection {
+    let symbol_digests = build_symbol_digests(exports, ci)
+    let dep_by_mod: Map<str, u64> = Map.new()
+    for i in 0..dep_sem_summaries.len {
+        let mn = dep_sem_summaries[i].with { c => c.module_name.clone() }
+        if !dep_by_mod.contains_str(mn) {
+            dep_by_mod.insert(move mn, i)
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let dep_reads: Vec<bpurs_cache.SemanticDepRead> = Vec.with_capacity(raw_res_reads.len() + tc_reads.len())
+    for pair in raw_res_reads {
+        if sem_is_prim_mod(pair.0) || pair.0 == this_mod || pair.2.is_empty() { continue }
+        let key = "${pair.0}\n${pair.1}\n${pair.2}"
+        if !seen.insert(move key) { continue }
+        let outcome: bpurs_cache.SemanticReadOutcome = match dep_by_mod.get_view_str(pair.0) {
+            .Some(di) => match dep_sem_summaries[di].with({ c => c.summary.find_symbol(pair.1, pair.2) }) {
+                .Some(digest) => .Present { digest },
+                .None => .Absent,
+            },
+            .None => .Absent,
+        }
+        dep_reads.push(bpurs_cache.SemanticDepRead {
+            dep_module: pair.0.clone(),
+            ns: pair.1,
+            name: pair.2.clone(),
+            outcome,
+        })
+    }
+    for tr in tc_reads {
+        if sem_is_prim_mod(tr.dep_module) || tr.dep_module == this_mod || tr.name.is_empty() { continue }
+        let key = "${tr.dep_module}\n${tr.ns}\n${tr.name}"
+        if !seen.insert(move key) { continue }
+        let outcome: bpurs_cache.SemanticReadOutcome = match dep_by_mod.get_view_str(tr.dep_module) {
+            .Some(di) => match dep_sem_summaries[di].with({ c => c.summary.find_symbol(tr.ns, tr.name) }) {
+                .Some(digest) => .Present { digest },
+                .None => .Absent,
+            },
+            .None => .Absent,
+        }
+        dep_reads.push(bpurs_cache.SemanticDepRead {
+            dep_module: tr.dep_module.clone(),
+            ns: tr.ns,
+            name: tr.name.clone(),
+            outcome,
+        })
+    }
+    let seen_cls: Set<str> = Set.new()
+    let class_inst_reads: Vec<bpurs_cache.ClassInstancesRead> = Vec.with_capacity(tc_class_insts.len())
+    for pair in tc_class_insts {
+        if sem_is_prim_mod(pair.0) || pair.0 == this_mod || pair.1.is_empty() { continue }
+        let ckey = "${pair.0}.${pair.1}"
+        if !seen_cls.insert(ckey.clone()) { continue }
+        let providers: Vec<bpurs_cache.ClassInstanceProvider> = Vec.new()
+        for sh in dep_sem_summaries {
+            let hit: Option<(str, bpurs_cache.Digest32)> = sh.with { c =>
+                match c.summary.find_symbol(bpurs_cache.SEM_NS_CLASS_INSTANCES, ckey) {
+                    .Some(d) => .Some((c.module_name.clone(), d)),
+                    .None => .None,
+                }
+            }
+            if (move hit) is .Some((dm, digest)) {
+                providers.push(bpurs_cache.ClassInstanceProvider { dep_module: move dm, digest })
+            }
+        }
+        providers.sort_by { (a, b: bpurs_cache.ClassInstanceProvider) -> std.Ordering => bpurs_cache.cmp_class_instance_provider(a, b) }
+        class_inst_reads.push(bpurs_cache.ClassInstancesRead {
+            class_mod: pair.0.clone(),
+            class_name: pair.1.clone(),
+            providers: move providers,
+        })
+    }
+    let sec = bpurs_cache.SemanticSummarySection {
+        symbol_digests: move symbol_digests,
+        dep_reads: move dep_reads,
+        class_inst_reads: move class_inst_reads,
+        sem_reads_complete: true,
+    }
+    sec.canonicalize()
+    sec
+}
+
+/// Compute the live `(iface_raw, old_ty_raw) -> live_ty_raw` remap needed to align a
+/// cached `ModuleInterface`'s `PForeignType` entries with the current `sem_ifaces` pool.
+pub fn compute_live_foreign_remap(iface: bpurs_typecheck.ModuleInterface, sem_ifaces: [std.sync.Shared<bpurs_typecheck.ModuleInterface>], iface_slot: Vec<u64>, by_name: Map<str, u64>) -> Map<(u32, u32), u32> {
+    let remap: Map<(u32, u32), u32> = Map.new()
+    let a = iface.arena
+    for entry in a.foreign_con_names {
+        let di_u = entry.iface.raw.to_u64()
+        if di_u >= a.dep_modules.len() { continue }
+        let s_u = entry.name_ix.raw.to_u64()
+        if s_u >= a.strings.len() { continue }
+        let cname = a.strings[s_u]
+        if cname.is_empty() || cname.starts_with("#") { continue }
+        let dep_mod = a.dep_modules[di_u]
+        let .Some(mod_idx) = by_name.get_view_str(dep_mod) else { continue }
+        if mod_idx >= iface_slot.len() { continue }
+        let slot = iface_slot[mod_idx]
+        if slot >= sem_ifaces.len { continue }
+        let live_opt = sem_ifaces[slot].with { dmi => dmi.arena.find_con_node_by_name(cname) }
+        if live_opt is .Some(live_ty) && live_ty != entry.ty {
+            remap.insert((entry.iface.raw, entry.ty.raw), live_ty.raw)
+        }
+    }
+    remap
+}
+
+/// Rebind all `PForeignType` IDs in `iface` against the current live `sem_ifaces` pool.
+pub fn rebind_iface_against_sem_pool(mut iface: bpurs_typecheck.ModuleInterface, sem_ifaces: [std.sync.Shared<bpurs_typecheck.ModuleInterface>], iface_slot: Vec<u64>, by_name: Map<str, u64>) {
+    let remap = compute_live_foreign_remap(iface, sem_ifaces, iface_slot, by_name)
+    if !remap.is_empty() {
+        iface.arena.rebind_foreign_types(remap)
+    }
+}
+
+/// Compact bitset representation of every module's transitive dependencies indexed by
+/// lexicographical module-name rank, enabling zero-allocation O(words) `trans_sem_fp`
+/// hashing and O(1) transitive-membership checks.
+pub struct TransDepBits {
+    pub lex_order: Vec<u64>
+    pub lex_rank: Vec<u64>
+    pub words_per_node: u64
+    pub bits: Vec<u64>
+    pub counts: Vec<u64>
+}
+
+pub fn build_trans_dep_bits(n: u64, mod_names: Vec<str>, direct_deps: Vec<Vec<u64>>, topo_order: Vec<u32>) -> TransDepBits {
+    let lex_order = [i for i in 0..n]
+    lex_order.sort_by { (a, b: u64) -> std.Ordering => mod_names[a].cmp(mod_names[b]) }
+    let lex_rank = Vec.filled(n, 0u64)
+    for pos in 0..n {
+        lex_rank[lex_order[pos]] = pos
+    }
+    let words = if n == 0 { 0u64 } else { (n + 63u64) / 64u64 }
+    let bits = Vec.filled(n * words, 0u64)
+    let counts = Vec.filled(n, 0u64)
+    for u32_idx in topo_order {
+        let u = u32_idx.to_u64()
+        let u_base = u * words
+        for d in direct_deps[u] {
+            let lr = lex_rank[d]
+            bits[u_base + lr / 64u64] = bits[u_base + lr / 64u64] | (1u64 << (lr & 63u64))
+            let d_base = d * words
+            for w in 0..words {
+                bits[u_base + w] = bits[u_base + w] | bits[d_base + w]
+            }
+        }
+        let cnt: u64 = 0
+        for w in 0..words {
+            let x = bits[u_base + w]
+            while x != 0u64 {
+                x = x & (x - 1u64)
+                cnt += 1u64
+            }
+        }
+        counts[u] = cnt
+    }
+    TransDepBits { lex_order: move lex_order, lex_rank: move lex_rank, words_per_node: words, bits: move bits, counts: move counts }
+}
+
+pub fn TransDepBits.contains(tb: TransDepBits, m: u64, dep: u64) -> bool {
+    let lr = tb.lex_rank[dep]
+    let w = tb.bits[m * tb.words_per_node + lr / 64u64]
+    ((w >> (lr & 63u64)) & 1u64) != 0u64
+}
+
+/// Zero-allocation exact equivalent of `bpurs_cache.compute_trans_sem_fp` over `TransDepBits`.
+pub fn compute_trans_sem_fp_bits(tb: TransDepBits, m: u64, mod_names: Vec<str>, sem_fps: Vec<Option<bpurs_cache.Digest32>>) -> Option<bpurs_cache.Digest32> {
+    let cnt = tb.counts[m]
+    if cnt == 0u64 { return .Some(bpurs_cache.Digest32.zero()) }
+    let h = bpurs_cache.CanonicalHasher.new("bpurs.fp.trans_sem.v1")
+    h.update_u64(cnt)
+    let base = m * tb.words_per_node
+    for w in 0..tb.words_per_node {
+        let word = tb.bits[base + w]
+        if word == 0u64 { continue }
+        let bit_base = w * 64u64
+        for b in 0..64u64 {
+            if ((word >> b) & 1u64) != 0u64 {
+                let td = tb.lex_order[bit_base + b]
+                let .Some(fp) = sem_fps[td] else { return .None }
+                h.update_str(mod_names[td])
+                h.update_digest(fp)
+            }
+        }
+    }
+    .Some(h.finish())
+}

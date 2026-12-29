@@ -1,6 +1,6 @@
 namespace bpurs_cache
 
-pub const MANIFEST_SCHEMA_VERSION: u16 = 3u16
+pub const MANIFEST_SCHEMA_VERSION: u16 = 4u16
 
 pub const MANIFEST_FILENAME: str = "bpurs-manifest.bin"
 
@@ -109,6 +109,8 @@ pub struct ManifestModuleEntry {
     pub source_stamp: Option<FileStatStamp> = .None
     pub foreign_stamp: Option<FileStatStamp> = .None
     pub source_flags_fp: Digest32 = Digest32.zero()
+    pub trans_sem_fp: Digest32 = Digest32.zero()
+    pub has_instances: bool = false
 }
 
 pub fn ManifestModuleEntry.canonicalize(mut e: ManifestModuleEntry) {
@@ -478,6 +480,23 @@ pub struct CurrentOptFact {
     pub fact_hash: Option<Digest32>
 }
 
+/// Current state of a dependency semantic symbol (`None` if absent, `Some(digest)` if present).
+@derive(Eq)
+pub struct CurrentSemSymbol {
+    pub dep_module: str
+    pub ns: u8
+    pub name: str
+    pub digest: Option<Digest32>
+}
+
+/// Current sorted provider list across all transitive deps for a typeclass `(class_mod, class_name)`.
+@derive(Eq)
+pub struct CurrentClassInstances {
+    pub class_mod: str
+    pub class_name: str
+    pub providers: Vec<ClassInstanceProvider>
+}
+
 /// Summary of whether any dependency's Stage A (`Semantic`), Stage B (`RuntimeAbi`),
 /// or exported `OptFacts` interface changed relative to the module's last successful build.
 @derive(Copy, Eq)
@@ -494,6 +513,9 @@ pub enum InvalidationReason {
     NoCacheEntry
     SourceChanged
     DepSemanticChanged
+    SemPositiveDepChanged { dep_module: str, ns: u8, name: str }
+    SemNegativeDepBecamePresent { dep_module: str, ns: u8, name: str }
+    SemClassInstancesChanged { class_mod: str, class_name: str }
     DepRuntimeAbiChanged
     DepOptFactsChanged
     OptPositiveDepChanged { dep_module: str, dep_symbol: str }
@@ -525,6 +547,11 @@ pub struct EvalInput {
     pub recorded_opt_reads: Vec<OptDepRead>
     pub current_opt_facts: Vec<CurrentOptFact>
     pub opt_reads_available: bool = true
+    pub recorded_sem_reads: Vec<SemanticDepRead> = Vec.new()
+    pub current_sem_symbols: Vec<CurrentSemSymbol> = Vec.new()
+    pub recorded_class_inst_reads: Vec<ClassInstancesRead> = Vec.new()
+    pub current_class_insts: Vec<CurrentClassInstances> = Vec.new()
+    pub sem_reads_available: bool = false
     pub disk_status: DiskVerifyResult
 }
 
@@ -588,9 +615,86 @@ pub fn check_opt_dep_reads(recorded: Vec<OptDepRead>, current_facts: Vec<Current
     .None
 }
 
+priv fn lookup_current_sem_symbol(syms: Vec<CurrentSemSymbol>, dep_module: str, ns: u8, name: str) -> Option<Digest32> {
+    for s in syms {
+        if s.ns == ns && s.dep_module == dep_module && s.name == name {
+            return s.digest
+        }
+    }
+    .None
+}
+
+/// Check all recorded positive AND negative per-symbol semantic reads against current
+/// dependency symbol digests. Returns `Some(reason)` on any `Present(d1) -> Present(d2)`,
+/// `Present(_) -> Absent`, or `Absent -> Present(_)` transition.
+pub fn check_sem_dep_reads(recorded: Vec<SemanticDepRead>, current: Vec<CurrentSemSymbol>) -> Option<InvalidationReason> {
+    if recorded.is_empty() { return .None }
+    if recorded.len() * current.len() > 256 {
+        let by_key: Map<str, Digest32> = Map.new()
+        for s in current {
+            if s.digest is .Some(d) {
+                by_key.insert("${s.dep_module}\n${s.ns}\n${s.name}", d)
+            }
+        }
+        for rec in recorded {
+            let key = "${rec.dep_module}\n${rec.ns}\n${rec.name}"
+            let now: Option<Digest32> = match by_key.get_view_str(key) {
+                .Some(d) => .Some(d),
+                .None => .None,
+            }
+            match rec.outcome {
+                .Absent => {
+                    if now is .Some(_) {
+                        return .Some(.SemNegativeDepBecamePresent { dep_module: rec.dep_module.clone(), ns: rec.ns, name: rec.name.clone() })
+                    }
+                },
+                .Present { digest } => {
+                    if now != .Some(digest) {
+                        return .Some(.SemPositiveDepChanged { dep_module: rec.dep_module.clone(), ns: rec.ns, name: rec.name.clone() })
+                    }
+                },
+            }
+        }
+        return .None
+    }
+    for rec in recorded {
+        let now = lookup_current_sem_symbol(current, rec.dep_module, rec.ns, rec.name)
+        match rec.outcome {
+            .Absent => {
+                if now is .Some(_) {
+                    return .Some(.SemNegativeDepBecamePresent { dep_module: rec.dep_module.clone(), ns: rec.ns, name: rec.name.clone() })
+                }
+            },
+            .Present { digest } => {
+                if now != .Some(digest) {
+                    return .Some(.SemPositiveDepChanged { dep_module: rec.dep_module.clone(), ns: rec.ns, name: rec.name.clone() })
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Check all recorded typeclass instance-set reads against current transitive provider sets.
+pub fn check_class_inst_reads(recorded: Vec<ClassInstancesRead>, current: Vec<CurrentClassInstances>) -> Option<InvalidationReason> {
+    if recorded.is_empty() { return .None }
+    for rec in recorded {
+        let found: Option<Vec<ClassInstanceProvider>> = for cur in current {
+            if cur.class_mod == rec.class_mod && cur.class_name == rec.class_name {
+                break .Some(cur.providers.clone())
+            }
+        } else { .None }
+        let cur_provs = found ?? Vec.new()
+        if cur_provs != rec.providers {
+            return .Some(.SemClassInstancesChanged { class_mod: rec.class_mod.clone(), class_name: rec.class_name.clone() })
+        }
+    }
+    .None
+}
+
 /// Determine the exact minimum rebuild level (`Skip | RegenArtifacts | ReoptStageB | RecheckStageA`)
 /// given cached fingerprints, current inputs, dependency changes, target switches
-/// (`corefn,docs` <-> `js`), positive/negative opt-dep transitions (`Absent <-> Present`),
+/// (`corefn,docs` <-> `js`), positive/negative semantic & opt-dep transitions (`Absent <-> Present`),
 /// and on-disk crash-repair verification.
 pub fn evaluate_module_invalidation(input: EvalInput) -> InvalidationDecision {
     let req_targets = input.requested_targets.normalized()
@@ -601,7 +705,15 @@ pub fn evaluate_module_invalidation(input: EvalInput) -> InvalidationDecision {
         return InvalidationDecision { level: .RecheckStageA, reason: .SourceChanged }
     }
     if input.dep_changes.semantic_changed {
-        return InvalidationDecision { level: .RecheckStageA, reason: .DepSemanticChanged }
+        if !input.sem_reads_available {
+            return InvalidationDecision { level: .RecheckStageA, reason: .DepSemanticChanged }
+        }
+        if check_sem_dep_reads(input.recorded_sem_reads, input.current_sem_symbols) is .Some(reason) {
+            return InvalidationDecision { level: .RecheckStageA, reason }
+        }
+        if check_class_inst_reads(input.recorded_class_inst_reads, input.current_class_insts) is .Some(reason) {
+            return InvalidationDecision { level: .RecheckStageA, reason }
+        }
     }
     if req_targets.needs_js() {
         if entry.produced_profile != input.current_profile || entry.produced_abi_mode != input.current_abi_mode || entry.produced_fast_and_loose != input.current_fast_and_loose {
@@ -611,7 +723,12 @@ pub fn evaluate_module_invalidation(input: EvalInput) -> InvalidationDecision {
             return InvalidationDecision { level: .ReoptStageB, reason: .JsTargetNewlyEnabled }
         }
         if input.dep_changes.runtime_abi_changed {
-            return InvalidationDecision { level: .ReoptStageB, reason: .DepRuntimeAbiChanged }
+            if !input.sem_reads_available {
+                return InvalidationDecision { level: .ReoptStageB, reason: .DepRuntimeAbiChanged }
+            }
+            if input.current_profile == .Release && !input.opt_reads_available {
+                return InvalidationDecision { level: .ReoptStageB, reason: .DepRuntimeAbiChanged }
+            }
         }
         if input.current_profile == .Release {
             if input.dep_changes.opt_facts_changed && !input.opt_reads_available {

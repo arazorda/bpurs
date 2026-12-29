@@ -13,6 +13,17 @@ pub struct CompileResolvedDiag {
     pub all_spans: Vec<bpurs_base.ResolvedSpan>
 }
 
+/// Pre-parsed full CST/AST produced during bounded-reader scan so Stage A skips
+/// redundant re-lexing and re-parsing on cold and changed modules.
+pub struct PreparsedStageA {
+    pub pm: bpurs_syntax.ParsedModule
+    pub syms: bpurs_base.SymInterner
+    pub strs: bpurs_base.PsStrInterner
+    pub saved_cst: Option<bpurs_syntax.CstModule>
+    pub saved_trivia: Option<Vec<bpurs_syntax.Trivia>>
+    pub warnings: Vec<bpurs_base.Diagnostic>
+}
+
 /// Per-module input specification fed into `run_compile_dag_scheduler`.
 pub struct CompileModuleNode {
     pub mod_idx: u64
@@ -23,6 +34,7 @@ pub struct CompileModuleNode {
     pub src_byte_len: u64
     pub line_index: Option<bpurs_base.LineIndex>
     pub foreign_js: Option<str>
+    pub preparsed: Option<std.Box<PreparsedStageA>> = .None
     pub direct_deps: Vec<u64>
     pub direct_names: Vec<str>
     pub trans_deps: Vec<u64>
@@ -115,6 +127,8 @@ pub linear struct WarmIfaceCache {
     pub exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>
     pub mod_slot: Map<str, u64>
     pub mod_sem: Map<str, bpurs_cache.Digest32>
+    pub sem_summaries: Vec<std.sync.Shared<CachedSemSummary>>
+    pub sem_sum_slot: Map<str, u64>
     pub opt_facts: Vec<std.sync.Shared<CachedOptFacts>>
     pub opt_slot: Map<str, u64>
     pub source_payloads: Vec<std.sync.Shared<CachedSourcePayload>>
@@ -127,6 +141,8 @@ pub fn WarmIfaceCache.new() -> WarmIfaceCache {
         exports: Vec.new_linear(),
         mod_slot: Map.new(),
         mod_sem: Map.new(),
+        sem_summaries: Vec.new_linear(),
+        sem_sum_slot: Map.new(),
         opt_facts: Vec.new_linear(),
         opt_slot: Map.new(),
         source_payloads: Vec.new_linear(),
@@ -135,9 +151,10 @@ pub fn WarmIfaceCache.new() -> WarmIfaceCache {
 }
 
 pub fn WarmIfaceCache.release(move cache: WarmIfaceCache) {
-    let WarmIfaceCache { ifaces, exports, opt_facts, source_payloads, .. } = move cache
+    let WarmIfaceCache { ifaces, exports, sem_summaries, opt_facts, source_payloads, .. } = move cache
     bpurs_typecheck.release_module_ifaces(move ifaces)
     bpurs_resolve.release_module_exports(move exports)
+    release_cached_sem_summaries(move sem_summaries)
     release_cached_opt_facts(move opt_facts)
     release_cached_source_payloads(move source_payloads)
 }
@@ -168,6 +185,13 @@ pub fn WarmIfaceCache.put(mut cache: WarmIfaceCache, output_dir: view str, mod_n
     cache.mod_sem.insert(move key, sem_fp)
 }
 
+pub fn WarmIfaceCache.put_sem_summary(mut cache: WarmIfaceCache, output_dir: view str, mod_name: view str, move sum: std.sync.Shared<CachedSemSummary>) {
+    let key = warm_cache_key(output_dir, mod_name)
+    let slot = Vec.len_linear(cache.sem_summaries)
+    Vec.push_linear(mut cache.sem_summaries, move sum)
+    cache.sem_sum_slot.insert(move key, slot)
+}
+
 /// Always replace the cached slot so updated consumer-side `dep_reads` are never dropped
 /// even when the module's exported `opt_facts_fp` is unchanged.
 pub fn WarmIfaceCache.put_opt_facts(mut cache: WarmIfaceCache, output_dir: view str, mod_name: view str, move facts: std.sync.Shared<CachedOptFacts>) {
@@ -177,8 +201,8 @@ pub fn WarmIfaceCache.put_opt_facts(mut cache: WarmIfaceCache, output_dir: view 
     cache.opt_slot.insert(move key, slot)
 }
 
-/// Drop cached `OptFacts` entries belonging to `output_dir` (e.g. when an external build
-/// updated `<output_dir>/bpurs-manifest.bin` on disk).
+/// Drop cached `OptFacts` and `SemSummary` entries belonging to `output_dir` (e.g. when an
+/// external build updated `<output_dir>/bpurs-manifest.bin` on disk).
 pub fn WarmIfaceCache.invalidate_opt_facts_for(mut cache: WarmIfaceCache, output_dir: view str) {
     let prefix = "${output_dir}\n"
     let stale: Vec<str> = Vec.new()
@@ -187,6 +211,13 @@ pub fn WarmIfaceCache.invalidate_opt_facts_for(mut cache: WarmIfaceCache, output
     }
     for k in stale {
         let _ = cache.opt_slot.remove(k)
+    }
+    let stale_sem: Vec<str> = Vec.new()
+    for k in cache.sem_sum_slot.keys_view() {
+        if k.starts_with(prefix) { stale_sem.push(k.clone()) }
+    }
+    for k in stale_sem {
+        let _ = cache.sem_sum_slot.remove(k)
     }
 }
 
@@ -213,10 +244,11 @@ pub fn WarmIfaceCache.share_source_payload(cache: WarmIfaceCache, key: view str)
 /// Compact stale `Shared` slots when superseded entries accumulate.
 pub fn WarmIfaceCache.compact_if_needed(move cache: WarmIfaceCache) -> WarmIfaceCache {
     let need_iface = Vec.len_linear(cache.ifaces) > cache.mod_slot.len() * 2 + 64
+    let need_sum = Vec.len_linear(cache.sem_summaries) > cache.sem_sum_slot.len() * 2 + 64
     let need_opt = Vec.len_linear(cache.opt_facts) > cache.opt_slot.len() * 2 + 64
     let need_src = Vec.len_linear(cache.source_payloads) > cache.source_slot.len() * 2 + 64
-    if !need_iface && !need_opt && !need_src { return cache }
-    let WarmIfaceCache { ifaces, exports, mod_slot, mod_sem, opt_facts, opt_slot, source_payloads, source_slot } = move cache
+    if !need_iface && !need_sum && !need_opt && !need_src { return cache }
+    let WarmIfaceCache { ifaces, exports, mod_slot, mod_sem, sem_summaries, sem_sum_slot, opt_facts, opt_slot, source_payloads, source_slot } = move cache
     let (out_ifaces, out_exports, out_mod_slot) = if need_iface {
         defer bpurs_typecheck.release_module_ifaces(move ifaces)
         defer bpurs_resolve.release_module_exports(move exports)
@@ -236,6 +268,22 @@ pub fn WarmIfaceCache.compact_if_needed(move cache: WarmIfaceCache) -> WarmIface
         (move new_ifaces, move new_exports, move new_slot)
     } else {
         (move ifaces, move exports, move mod_slot)
+    }
+    let (out_sum, out_sum_slot) = if need_sum {
+        defer release_cached_sem_summaries(move sem_summaries)
+        let new_sum: Vec<std.sync.Shared<CachedSemSummary>> = Vec.new_linear()
+        let new_sslot: Map<str, u64> = Map.new()
+        let view_sum = Vec.view_linear(sem_summaries)
+        for k in sem_sum_slot.keys_view() {
+            if sem_sum_slot.get_view_str(k) is .Some(old_idx) && old_idx < view_sum.len {
+                let ns = Vec.len_linear(new_sum)
+                Vec.push_linear(mut new_sum, std.sync.Shared.share(view_sum[old_idx]))
+                new_sslot.insert(k.clone(), ns)
+            }
+        }
+        (move new_sum, move new_sslot)
+    } else {
+        (move sem_summaries, move sem_sum_slot)
     }
     let (out_opt, out_opt_slot) = if need_opt {
         defer release_cached_opt_facts(move opt_facts)
@@ -274,6 +322,8 @@ pub fn WarmIfaceCache.compact_if_needed(move cache: WarmIfaceCache) -> WarmIface
         exports: move out_exports,
         mod_slot: move out_mod_slot,
         mod_sem: move mod_sem,
+        sem_summaries: move out_sum,
+        sem_sum_slot: move out_sum_slot,
         opt_facts: move out_opt,
         opt_slot: move out_opt_slot,
         source_payloads: move out_src,
@@ -289,6 +339,7 @@ priv struct StageBElabBundle {
     priv src_rel: str
     priv foreign_js: Option<str>
     priv psmi: Option<bpurs_cache.PsmiModule>
+    priv cfn_src: Option<bpurs_elab.CoreFnSource>
     priv module_dir: str
     priv stage_a_had_files: bool
     priv artifacts: Vec<bpurs_cache.ArtifactRecord>
@@ -304,6 +355,7 @@ priv linear struct CompileStageAJob {
     priv line_index: Option<bpurs_base.LineIndex>
     priv foreign_js: Option<str>
     priv has_foreign: bool
+    priv preparsed: Option<std.Box<PreparsedStageA>>
     priv shared_payload: Option<std.sync.Shared<CachedSourcePayload>>
     priv source_fp: bpurs_cache.Digest32
     priv foreign_fp: bpurs_cache.Digest32
@@ -316,6 +368,7 @@ priv linear struct CompileStageAJob {
     priv expect_new: bool
     priv dep_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>
     priv dep_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>
+    priv dep_sem_summaries: Vec<std.sync.Shared<CachedSemSummary>>
     priv direct_dep_sem_fps: Vec<bpurs_cache.DepSemanticHash>
 }
 
@@ -355,6 +408,8 @@ priv linear enum CompileJob {
 priv linear struct StageAOkPayload {
     priv iface: std.sync.Shared<bpurs_typecheck.ModuleInterface>
     priv exports: std.sync.Shared<bpurs_resolve.ModuleExports>
+    priv sem_summary: std.sync.Shared<CachedSemSummary>
+    priv has_instances: bool
     priv fingerprints: bpurs_cache.Fingerprints6
     priv artifacts: Vec<bpurs_cache.ArtifactRecord>
     priv stage_b: Option<std.Box<StageBElabBundle>>
@@ -441,10 +496,11 @@ priv fn dispose_compile_job(move job: CompileJob) {
     match move job {
         .JobStageA(wrap) => {
             let StageAJobWrap { job: inner, .. } = move wrap
-            let CompileStageAJob { shared_payload, dep_exports, dep_ifaces, .. } = move inner
+            let CompileStageAJob { shared_payload, dep_exports, dep_ifaces, dep_sem_summaries, .. } = move inner
             release_opt_source_payload(move shared_payload)
             bpurs_typecheck.release_module_ifaces(move dep_ifaces)
             bpurs_resolve.release_module_exports(move dep_exports)
+            release_cached_sem_summaries(move dep_sem_summaries)
         },
         .JobStageB(wrap) => {
             let StageBJobWrap { job: inner, .. } = move wrap
@@ -458,9 +514,10 @@ priv fn dispose_compile_result(move res: CompileJobResult) {
     let CompileJobResult { outcome, .. } = move res
     match move outcome {
         .StageAOk(payload) => {
-            let StageAOkPayload { iface, exports, .. } = move payload
+            let StageAOkPayload { iface, exports, sem_summary, .. } = move payload
             std.sync.Shared.release(move iface)
             std.sync.Shared.release(move exports)
+            std.sync.Shared.release(move sem_summary)
         },
         .StageBOk(payload) => {
             let StageBOkPayload { opt_facts, .. } = move payload
@@ -480,44 +537,60 @@ priv fn queue_artifacts(writes: std.sync.Channel<ArtifactBatch>, move batch: Art
     let _ = writes.send(move batch)
 }
 
-priv fn parse_and_resolve_stage_a(module_name: view str, shown_path: view str, src_text: view str, line_index: bpurs_base.LineIndex, keep_cst: bool, move dep_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, mut syms: bpurs_base.SymInterner, mut strs: bpurs_base.PsStrInterner, mut diags: bpurs_base.DiagBag) -> Option<(bpurs_resolve.ResolvedModule, Option<bpurs_syntax.CstModule>, Option<Vec<bpurs_syntax.Trivia>>)> {
+priv fn parse_and_resolve_stage_a(module_name: view str, shown_path: view str, src_text: view str, line_index: bpurs_base.LineIndex, keep_cst: bool, move preparsed: Option<std.Box<PreparsedStageA>>, move dep_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, mut syms: bpurs_base.SymInterner, mut strs: bpurs_base.PsStrInterner, mut diags: bpurs_base.DiagBag) -> Option<(bpurs_resolve.ResolvedModule, Option<bpurs_syntax.CstModule>, Option<Vec<bpurs_syntax.Trivia>>, Vec<(str, u8, str)>)> {
     defer bpurs_resolve.release_module_exports(move dep_exports)
-    let sid = bpurs_base.SourceId { raw: 0u32 }
-    let file_diags = bpurs_base.DiagBag.new(16u32, 64u32)
-    let (cst_opt, trivia) = match try bpurs_syntax.parse_cst_with_line_index(src_text, sid, bpurs_syntax.ParseConfig.default(), line_index.clone(), mut syms, mut strs, mut file_diags) {
-        .Ok(pair) => move pair,
-        .Err(ie) => {
-            diags.push_internal(ie)
-            return .None
+    let (pm, saved_cst, saved_trivia): (bpurs_syntax.ParsedModule, Option<bpurs_syntax.CstModule>, Option<Vec<bpurs_syntax.Trivia>>) = match move preparsed {
+        .Some(boxed) => {
+            let pp = std.Box.take(mut boxed)
+            let PreparsedStageA { pm: pp_pm, syms: pp_syms, strs: pp_strs, saved_cst: pp_cst, saved_trivia: pp_tr, warnings: pp_warns } = move pp
+            syms = move pp_syms
+            strs = move pp_strs
+            for w in pp_warns {
+                diags.push(w.clone())
+            }
+            (move pp_pm, move pp_cst, move pp_tr)
+        },
+        .None => {
+            let sid = bpurs_base.SourceId { raw: 0u32 }
+            let file_diags = bpurs_base.DiagBag.new(16u32, 64u32)
+            let (cst_opt, trivia) = match try bpurs_syntax.parse_cst_with_line_index(src_text, sid, bpurs_syntax.ParseConfig.default(), line_index.clone(), mut syms, mut strs, mut file_diags) {
+                .Ok(pair) => move pair,
+                .Err(ie) => {
+                    diags.push_internal(ie)
+                    return .None
+                },
+            }
+            if file_diags.has_errors() {
+                diags.push(file_diags.errors[0].clone())
+                return .None
+            }
+            for w in file_diags.warnings {
+                diags.push(w.clone())
+            }
+            let .Some(cst_mod) = move cst_opt else {
+                diags.push(bpurs_base.Diagnostic.error(.ErrorParsingModule, .None, "  parse_module returned None without diagnostics.\n", .Some(module_name.to_owned()), .Some(shown_path.to_owned())))
+                return .None
+            }
+            let (pm_res, s_cst): (Result<bpurs_syntax.ParsedModule, bpurs_base.InternalError>, Option<bpurs_syntax.CstModule>) = if keep_cst {
+                let r = try bpurs_syntax.lower_cst_to_ast_ref(cst_mod)
+                (move r, .Some(move cst_mod))
+            } else {
+                let r = try bpurs_syntax.lower_cst_to_ast(move cst_mod)
+                (move r, .None)
+            }
+            let s_trivia: Option<Vec<bpurs_syntax.Trivia>> = if keep_cst { .Some(move trivia) } else { .None }
+            let parsed = match move pm_res {
+                .Ok(p) => move p,
+                .Err(ie) => {
+                    diags.push_internal(ie)
+                    return .None
+                },
+            }
+            (move parsed, move s_cst, move s_trivia)
         },
     }
-    if file_diags.has_errors() {
-        diags.push(file_diags.errors[0].clone())
-        return .None
-    }
-    for w in file_diags.warnings {
-        diags.push(w.clone())
-    }
-    let .Some(cst_mod) = move cst_opt else {
-        diags.push(bpurs_base.Diagnostic.error(.ErrorParsingModule, .None, "  parse_module returned None without diagnostics.\n", .Some(module_name.to_owned()), .Some(shown_path.to_owned())))
-        return .None
-    }
-    let (pm_res, saved_cst): (Result<bpurs_syntax.ParsedModule, bpurs_base.InternalError>, Option<bpurs_syntax.CstModule>) = if keep_cst {
-        let r = try bpurs_syntax.lower_cst_to_ast_ref(cst_mod)
-        (move r, .Some(move cst_mod))
-    } else {
-        let r = try bpurs_syntax.lower_cst_to_ast(move cst_mod)
-        (move r, .None)
-    }
-    let saved_trivia: Option<Vec<bpurs_syntax.Trivia>> = if keep_cst { .Some(move trivia) } else { .None }
-    let pm = match move pm_res {
-        .Ok(p) => move p,
-        .Err(ie) => {
-            diags.push_internal(ie)
-            return .None
-        },
-    }
-    let rm = match try bpurs_resolve.resolve_module_shared(pm, src_text, .Some(shown_path.to_owned()), Vec.view_linear(dep_exports), mut syms, mut diags) {
+    let dep_exp_view = Vec.view_linear(dep_exports)
+    let rm = match try bpurs_resolve.resolve_module_shared(pm, src_text, .Some(shown_path.to_owned()), dep_exp_view, mut syms, mut diags) {
         .Ok(r) => move r,
         .Err(ie) => {
             diags.push_internal(ie)
@@ -525,12 +598,16 @@ priv fn parse_and_resolve_stage_a(module_name: view str, shown_path: view str, s
         },
     }
     if diags.has_errors() { return .None }
-    .Some((move rm, move saved_cst, move saved_trivia))
+    let raw_res_reads: Vec<(str, u8, str)> = Vec.new()
+    collect_resolution_sem_reads(pm, rm, syms, dep_exp_view, mut raw_res_reads)
+    .Some((move rm, move saved_cst, move saved_trivia, move raw_res_reads))
 }
 
 priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel<ArtifactBatch>) -> CompileJobOutcome needs { std.sys.Fs } {
-    let CompileStageAJob { mod_idx, module_name, expect_new, rel_path, shown_path, src_text: src_text_opt, line_index: line_index_opt, foreign_js: foreign_js_opt, has_foreign, shared_payload, source_fp, foreign_fp, artifacts_fp, output_dir, codegen, profile, abi_mode, needs_stage_b, dep_exports, dep_ifaces, direct_dep_sem_fps, .. } = move job
+    let CompileStageAJob { mod_idx, module_name, expect_new, rel_path, shown_path, src_text: src_text_opt, line_index: line_index_opt, foreign_js: foreign_js_opt, has_foreign, preparsed, shared_payload, source_fp, foreign_fp, artifacts_fp, output_dir, codegen, profile, abi_mode, needs_stage_b, dep_exports, dep_ifaces, dep_sem_summaries, direct_dep_sem_fps, .. } = move job
     defer bpurs_typecheck.release_module_ifaces(move dep_ifaces)
+    defer release_cached_sem_summaries(move dep_sem_summaries)
+    let _ = profile
     let (src_text, line_index, foreign_js): (str, bpurs_base.LineIndex, Option<str>) = match move shared_payload {
         .Some(sp) => {
             let res = sp.with { p => (p.content.clone(), p.line_index.clone(), p.foreign_js.clone()) }
@@ -600,7 +677,7 @@ priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel
     let diags = bpurs_base.DiagBag.new(500u32, 500u32)
     let target_js = codegen.js || codegen.sourcemaps
     let keep_cst = codegen.docs || codegen.corefn
-    let .Some((rm, saved_cst, saved_trivia)) = parse_and_resolve_stage_a(module_name, shown_path, src_text, line_index, keep_cst, move dep_exports, mut syms, mut strs, mut diags) else {
+    let .Some((rm, saved_cst, saved_trivia, raw_res_reads)) = parse_and_resolve_stage_a(module_name, shown_path, src_text, line_index, keep_cst, move preparsed, move dep_exports, mut syms, mut strs, mut diags) else {
         return make_stage_failed(diags, src_text, line_index, shown_path)
     }
     let checked = bpurs_typecheck.check_resolved_module(rm, syms, strs, dep_ifaces, mut diags, canonical_module_id(rm.module_name), .Some(shown_path.clone()))
@@ -636,9 +713,12 @@ priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel
         checked.release()
         return make_stage_failed(diags, src_text, line_index, shown_path)
     }
+    let tc_sem_reads = checked.sem_reads.clone()
+    let tc_class_insts = checked.class_inst_reads.clone()
     let raw_iface_sh = checked.into_iface()
     let compacted = raw_iface_sh.with { raw => compact_module_interface(raw, rm.exports) }
     std.sync.Shared.release(move raw_iface_sh)
+    let has_instances = !compacted.iface.arena.instances.is_empty()
     let cfn_src: Option<bpurs_elab.CoreFnSource> = if codegen.corefn {
         match saved_cst {
             .Some(cst_ref) => match saved_trivia {
@@ -660,18 +740,25 @@ priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel
         saved_cst = .None
         saved_trivia = .None
     }
-    let (psmi, fps) = build_psmi_module(rm.exports, compacted, source_fp, foreign_fp, artifacts_fp, abi_mode, direct_dep_sem_fps)
+    let sem_summary = build_stage_a_sem_summary(rm.module_name, rm.exports, compacted, raw_res_reads, tc_sem_reads, tc_class_insts, Vec.view_linear(dep_sem_summaries))
+    let (psmi, fps) = build_psmi_module(rm.exports, compacted, source_fp, foreign_fp, artifacts_fp, abi_mode, direct_dep_sem_fps, move sem_summary)
     let artifacts: Vec<bpurs_cache.ArtifactRecord> = Vec.with_capacity(6)
     let files: Vec<ArtifactFile> = Vec.with_capacity(3)
-    let defer_psmi_to_stage_b = needs_stage_b && profile == .Release
+    // Early interface publication: when Stage B will run, defer `.psmi` encoding and `corefn.json`
+    // serialization to Stage B so dependent Stage A jobs unblock immediately on the critical path!
+    let defer_psmi_to_stage_b = needs_stage_b
+    let psmi_hash_a = bpurs_cache.Digest32.zero()
     if !defer_psmi_to_stage_b {
         match try bpurs_cache.encode_psmi(mut psmi) {
-            .Ok(pbytes) => stage_artifact(mut files, mut artifacts, rm.module_name, .ModulePsmi, move pbytes),
+            .Ok(pbytes) => {
+                psmi_hash_a = bpurs_cache.Digest32.hash_bytes(pbytes.view_of())
+                stage_artifact(mut files, mut artifacts, rm.module_name, .ModulePsmi, move pbytes)
+            },
             .Err(_) => diags.push(bpurs_base.Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode .psmi interface for module ${rm.module_name}.\n", .Some(rm.module_name.clone()), .Some(shown_path.clone()))),
         }
     }
-    if codegen.corefn && !diags.has_errors() {
-        if (move cfn_src) is .Some(csrc) {
+    if codegen.corefn && !needs_stage_b && !diags.has_errors() {
+        if cfn_src.take() is .Some(csrc) {
             let cfn_bytes = bpurs_elab.emit_corefn_json_with_source_bytes(elab.arena, strs, elab.module_, mut csrc, .Some(rm.line_index), src_text)
             stage_artifact(mut files, mut artifacts, rm.module_name, .CoreFnJson, move cfn_bytes)
         }
@@ -695,6 +782,12 @@ priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel
             drop_foreign: false,
         })
     }
+    let shared_sem_summary = std.sync.Shared.new(CachedSemSummary {
+        module_name: rm.module_name.clone(),
+        semantic_fp: fps.semantic,
+        psmi_hash: psmi_hash_a,
+        summary: psmi.sem_summary.clone(),
+    })
     let shared_iface = std.sync.Shared.new(move compacted.iface)
     let shared_exports = std.sync.Shared.new(move rm.exports)
     let (stage_b_opt, completed): (Option<std.Box<StageBElabBundle>>, Vec<bpurs_cache.ArtifactRecord>) = if needs_stage_b {
@@ -709,6 +802,7 @@ priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel
                 src_rel: move rel_path,
                 foreign_js: move foreign_js,
                 psmi: move psmi_for_b,
+                cfn_src: move cfn_src,
                 byte_est,
                 module_dir: move module_dir,
                 stage_a_had_files,
@@ -722,6 +816,8 @@ priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel
     .StageAOk(StageAOkPayload {
         iface: move shared_iface,
         exports: move shared_exports,
+        sem_summary: move shared_sem_summary,
+        has_instances,
         fingerprints: move fps,
         artifacts: move completed,
         stage_b: move stage_b_opt,
@@ -842,10 +938,12 @@ priv fn execute_stage_b_job(move job: CompileStageBJob, writes: std.sync.Channel
                 .Ok(pbytes) => {
                     let psmi_hash = bpurs_cache.Digest32.hash_bytes(pbytes.view_of())
                     stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
-                    let base_opt_fp = base.fingerprints.opt_facts
-                    let cached_opt = CachedOptFacts.from_section(module_name, base_opt_fp, move base.opt_facts, psmi_hash)
+                    if profile == .Release {
+                        let base_opt_fp = base.fingerprints.opt_facts
+                        let cached_opt = CachedOptFacts.from_section(module_name, base_opt_fp, move base.opt_facts, psmi_hash)
+                        opt_facts_opt = .Some(move cached_opt)
+                    }
                     final_fps_opt = .Some(move base.fingerprints)
-                    opt_facts_opt = .Some(move cached_opt)
                 },
                 .Err(_) => diags.push(bpurs_base.Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode baseline interface for ${module_name}.\n")),
             }
@@ -864,6 +962,12 @@ priv fn execute_stage_b_job(move job: CompileStageBJob, writes: std.sync.Channel
                     stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move js_bytes)
                 }
             },
+        }
+    }
+    if codegen.corefn && !diags.has_errors() {
+        if (move bundle.cfn_src) is .Some(csrc) {
+            let cfn_bytes = bpurs_elab.emit_corefn_json_with_source_bytes(bundle.elab.arena, bundle.strs, bundle.elab.module_, mut csrc, .Some(bundle.line_index), bundle.src_text)
+            stage_artifact(mut files, mut artifacts, module_name, .CoreFnJson, move cfn_bytes)
         }
     }
     let has_foreign = bundle.foreign_js is .Some(_)
@@ -904,10 +1008,11 @@ priv fn compile_worker_loop(work: std.sync.Channel<CompileJob>, results: std.syn
                     let (mid, is_b, rbytes) = match move job {
                         .JobStageA(wrap) => {
                             let StageAJobWrap { job: aj, reserved_bytes } = move wrap
-                            let CompileStageAJob { mod_idx, shared_payload, dep_exports, dep_ifaces, .. } = move aj
+                            let CompileStageAJob { mod_idx, shared_payload, dep_exports, dep_ifaces, dep_sem_summaries, .. } = move aj
                             release_opt_source_payload(move shared_payload)
                             bpurs_typecheck.release_module_ifaces(move dep_ifaces)
                             bpurs_resolve.release_module_exports(move dep_exports)
+                            release_cached_sem_summaries(move dep_sem_summaries)
                             (mod_idx, false, reserved_bytes)
                         },
                         .JobStageB(wrap) => {
@@ -1039,6 +1144,187 @@ priv struct NodeEvalResult {
     priv level: bpurs_cache.RebuildLevel
     priv needs_dep_refresh: bool
     priv needs_stamp_refresh: bool
+    priv current_trans_sem_fp: bpurs_cache.Digest32
+}
+
+priv fn ensure_mod_sem_summary(m: u64, nodes: Vec<CompileModuleNode>, output_dir: str, expected_sem_fp: Option<bpurs_cache.Digest32>, expected_psmi_hash: Option<bpurs_cache.Digest32>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut warm: WarmIfaceCache, use_warm: bool) -> Option<u64> needs { std.sys.Fs } {
+    if sem_sum_slot[m] != COMPILE_NO_SLOT {
+        let slot = sem_sum_slot[m]
+        let pv = Vec.view_linear(sem_sum_pool)
+        let valid = slot < pv.len
+            && (match expected_sem_fp {
+                .Some(efp) => pv[slot].with({ c => c.semantic_fp }) == efp,
+                .None => true,
+            })
+            && (match expected_psmi_hash {
+                .Some(eph) => {
+                    let ph = pv[slot].with({ c => c.psmi_hash })
+                    ph == eph || ph == bpurs_cache.Digest32.zero()
+                },
+                .None => true,
+            })
+        if valid {
+            return .Some(slot)
+        }
+        sem_sum_slot[m] = COMPILE_NO_SLOT
+    }
+    if use_warm {
+        let wk = warm_cache_key(output_dir, nodes[m].module_name)
+        if warm.sem_sum_slot.get_view_str(wk) is .Some(wslot) {
+            let wv = Vec.view_linear(warm.sem_summaries)
+            if wslot < wv.len {
+                let fp_ok = match expected_sem_fp {
+                    .Some(efp) => wv[wslot].with({ c => c.semantic_fp }) == efp,
+                    .None => true,
+                }
+                let psmi_ok = match expected_psmi_hash {
+                    .Some(eph) => {
+                        let ph = wv[wslot].with({ c => c.psmi_hash })
+                        ph == eph || ph == bpurs_cache.Digest32.zero()
+                    },
+                    .None => true,
+                }
+                if fp_ok && psmi_ok {
+                    let slot = Vec.len_linear(sem_sum_pool)
+                    Vec.push_linear(mut sem_sum_pool, std.sync.Shared.share(wv[wslot]))
+                    sem_sum_slot[m] = slot
+                    return .Some(slot)
+                }
+            }
+        }
+    }
+    let need_hash = expected_psmi_hash is .Some(_)
+    let .Some(cached) = load_cached_sem_summary(output_dir, nodes[m].module_name, need_hash) else { return .None }
+    if expected_sem_fp is .Some(efp) && cached.semantic_fp != efp { return .None }
+    if expected_psmi_hash is .Some(eph) && cached.psmi_hash != eph { return .None }
+    let sh = std.sync.Shared.new(move cached)
+    if use_warm {
+        warm.put_sem_summary(output_dir, nodes[m].module_name, std.sync.Shared.share(sh))
+    }
+    let slot = Vec.len_linear(sem_sum_pool)
+    Vec.push_linear(mut sem_sum_pool, move sh)
+    sem_sum_slot[m] = slot
+    .Some(slot)
+}
+
+priv fn batch_ensure_sem_summaries(needed: Vec<u64>, nodes: Vec<CompileModuleNode>, output_dir: str, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut warm: WarmIfaceCache, use_warm: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let missing: Vec<u64> = Vec.new()
+    for d in needed {
+        let exp_fp: Option<bpurs_cache.Digest32> = match final_fps[d] {
+            .Some(fp) => .Some(fp.semantic),
+            .None => .None,
+        }
+        if sem_sum_slot[d] != COMPILE_NO_SLOT {
+            let sl = sem_sum_slot[d]
+            let pv = Vec.view_linear(sem_sum_pool)
+            let ok = sl < pv.len && (match exp_fp {
+                .Some(efp) => pv[sl].with({ c => c.semantic_fp }) == efp,
+                .None => true,
+            })
+            if ok { continue }
+            sem_sum_slot[d] = COMPILE_NO_SLOT
+        }
+        let hit_warm = false
+        if use_warm {
+            let wk = warm_cache_key(output_dir, nodes[d].module_name)
+            if warm.sem_sum_slot.get_view_str(wk) is .Some(wslot) {
+                let wv = Vec.view_linear(warm.sem_summaries)
+                if wslot < wv.len {
+                    let ok = match exp_fp {
+                        .Some(efp) => wv[wslot].with({ c => c.semantic_fp }) == efp,
+                        .None => true,
+                    }
+                    if ok {
+                        let slot = Vec.len_linear(sem_sum_pool)
+                        Vec.push_linear(mut sem_sum_pool, std.sync.Shared.share(wv[wslot]))
+                        sem_sum_slot[d] = slot
+                        hit_warm = true
+                    }
+                }
+            }
+        }
+        if !hit_warm {
+            missing.push(d)
+        }
+    }
+    if missing.is_empty() { return true }
+    if missing.len() == 1 {
+        let d = missing[0]
+        let exp_fp: Option<bpurs_cache.Digest32> = match final_fps[d] {
+            .Some(fp) => .Some(fp.semantic),
+            .None => .None,
+        }
+        return ensure_mod_sem_summary(d, nodes, output_dir, exp_fp, .None, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm) is .Some(_)
+    }
+    let mod_names = [nodes[d].module_name.clone() for d in missing]
+    let out_dir_copy = output_dir.clone()
+    let loaded = std.tasks.par_map_dynamic(mod_names, 4u64) { mn =>
+        load_cached_sem_summary(out_dir_copy, mn)
+    }
+    let all_ok = true
+    let idx: u64 = 0
+    for item in move loaded {
+        let d = missing[idx]
+        idx += 1
+        match move item {
+            .Some(cached) => {
+                let fp_ok = match final_fps[d] {
+                    .Some(fp) => cached.semantic_fp == fp.semantic,
+                    .None => true,
+                }
+                if !fp_ok {
+                    all_ok = false
+                } else {
+                    let sh = std.sync.Shared.new(move cached)
+                    if use_warm {
+                        warm.put_sem_summary(output_dir, nodes[d].module_name, std.sync.Shared.share(sh))
+                    }
+                    let slot = Vec.len_linear(sem_sum_pool)
+                    Vec.push_linear(mut sem_sum_pool, move sh)
+                    sem_sum_slot[d] = slot
+                }
+            },
+            .None => { all_ok = false },
+        }
+    }
+    all_ok
+}
+
+priv struct ClassInstIndex {
+    priv indexed: Vec<bool>
+    priv slots: Map<str, u64>
+    priv lists: Vec<Vec<(u64, bpurs_cache.Digest32)>>
+}
+
+priv fn ClassInstIndex.new(n: u64) -> ClassInstIndex {
+    ClassInstIndex { indexed: Vec.filled(n, false), slots: Map.new(), lists: Vec.new() }
+}
+
+priv fn index_mod_class_instances(m: u64, has_insts: bool, sem_sum_slot: Vec<u64>, sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut cidx: ClassInstIndex) {
+    if cidx.indexed[m] || !has_insts { return }
+    let slot = sem_sum_slot[m]
+    if slot == COMPILE_NO_SLOT { return }
+    let pv = Vec.view_linear(sem_sum_pool)
+    if slot >= pv.len { return }
+    cidx.indexed[m] = true
+    let entries: Vec<(str, bpurs_cache.Digest32)> = pv[slot].with { dc =>
+        let xs: Vec<(str, bpurs_cache.Digest32)> = Vec.new()
+        for s in dc.summary.symbol_digests {
+            if s.ns == bpurs_cache.SEM_NS_CLASS_INSTANCES {
+                xs.push((s.name.clone(), s.digest))
+            }
+        }
+        move xs
+    }
+    for pair in move entries {
+        if cidx.slots.get_view_str(pair.0) is .Some(li) {
+            cidx.lists[li].push((m, pair.1))
+        } else {
+            let li = cidx.lists.len()
+            cidx.lists.push([(m, pair.1)])
+            cidx.slots.insert(move pair.0, li)
+        }
+    }
 }
 
 priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: str, expected_fp: Option<bpurs_cache.Digest32>, expected_psmi_hash: Option<bpurs_cache.Digest32>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) -> Option<u64> needs { std.sys.Fs } {
@@ -1051,7 +1337,10 @@ priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: 
                 .None => true,
             })
             && (match expected_psmi_hash {
-                .Some(eph) => pv[slot].with({ c => c.psmi_hash }) == eph,
+                .Some(eph) => {
+                    let ph = pv[slot].with({ c => c.psmi_hash })
+                    ph == eph || ph == bpurs_cache.Digest32.zero()
+                },
                 .None => true,
             })
         if valid {
@@ -1069,7 +1358,10 @@ priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: 
                     .None => true,
                 }
                 let psmi_ok = match expected_psmi_hash {
-                    .Some(eph) => wv[wslot].with({ c => c.psmi_hash }) == eph,
+                    .Some(eph) => {
+                        let ph = wv[wslot].with({ c => c.psmi_hash })
+                        ph == eph || ph == bpurs_cache.Digest32.zero()
+                    },
                     .None => true,
                 }
                 if fp_ok && psmi_ok {
@@ -1081,7 +1373,8 @@ priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: 
             }
         }
     }
-    let .Some(cached) = load_cached_opt_facts_decoded(output_dir, nodes[m].module_name) else { return .None }
+    let need_hash = expected_psmi_hash is .Some(_)
+    let .Some(cached) = load_cached_opt_facts_decoded(output_dir, nodes[m].module_name, need_hash) else { return .None }
     if expected_fp is .Some(efp) && cached.opt_facts_fp != efp { return .None }
     if expected_psmi_hash is .Some(eph) && cached.psmi_hash != eph { return .None }
     let sh = std.sync.Shared.new(move cached)
@@ -1095,36 +1388,130 @@ priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: 
 }
 
 @inline(never)
-priv fn eval_node_invalidation(m: u64, nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, finalized: bool, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) -> NodeEvalResult needs { std.sys.Fs } {
+priv fn eval_node_invalidation(m: u64, nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, cfg: CompileSchedConfig, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, final_sem_fps: Vec<Option<bpurs_cache.Digest32>>, final_has_instances: Vec<bool>, finalized: bool, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut class_inst_idx: ClassInstIndex, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) -> NodeEvalResult needs { std.sys.Fs, std.tasks.Tasks } {
     let node = nodes[m]
-    if node.force_recheck { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false } }
-    let .Some(pe) = node.prev_entry else { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false } }
+    let z = bpurs_cache.Digest32.zero()
+    if node.force_recheck { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: z } }
+    let .Some(pe) = node.prev_entry else { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: z } }
+    let .Some(cur_trans_sem_fp) = compute_trans_sem_fp_bits(trans_bits, m, mod_names, final_sem_fps) else {
+        return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: z }
+    }
+    let sem_changed = pe.trans_sem_fp != cur_trans_sem_fp
     let runtime_abi_changed = false
     let opt_facts_changed = false
     for dep in pe.dependencies {
-        let i = by_name.get_view_str(dep.module_name) ?? return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false }
-        let .Some(fp) = final_fps[i] else { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false } }
-        if fp.semantic != dep.semantic { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false } }
+        let i = by_name.get_view_str(dep.module_name) ?? return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: cur_trans_sem_fp }
+        let .Some(fp) = final_fps[i] else { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: cur_trans_sem_fp } }
+        if fp.semantic != dep.semantic { sem_changed = true }
         if finalized {
             if fp.runtime_abi != dep.runtime_abi { runtime_abi_changed = true }
             if fp.opt_facts != dep.opt_facts { opt_facts_changed = true }
         }
     }
-    let recorded_opt_reads: Vec<bpurs_cache.OptDepRead> = Vec.new()
-    let current_opt_facts: Vec<bpurs_cache.CurrentOptFact> = Vec.new()
-    let opt_reads_available = true
-    if finalized && cfg.cache_codegen.needs_js() && cfg.profile == .Release && !runtime_abi_changed && opt_facts_changed && pe.fingerprints.source == node.source_fp && pe.produced_profile == cfg.profile && pe.produced_abi_mode == cfg.abi_mode && pe.produced_fast_and_loose == cfg.fast_and_loose && pe.produced_targets.needs_js() {
-        let expected_self_psmi: Option<bpurs_cache.Digest32> = match pe.find_artifact(.ModulePsmi) {
+    let recorded_sem_reads: Vec<bpurs_cache.SemanticDepRead> = Vec.new()
+    let current_sem_symbols: Vec<bpurs_cache.CurrentSemSymbol> = Vec.new()
+    let recorded_class_inst_reads: Vec<bpurs_cache.ClassInstancesRead> = Vec.new()
+    let current_class_insts: Vec<bpurs_cache.CurrentClassInstances> = Vec.new()
+    let sem_reads_available = false
+    let expected_self_psmi: Option<bpurs_cache.Digest32> = if node.disk_status == .Valid {
+        .None
+    } else {
+        match pe.find_artifact(.ModulePsmi) {
             .Some(rec) => .Some(rec.content_hash),
             .None => .None,
         }
+    }
+    if (sem_changed || (finalized && runtime_abi_changed)) && pe.fingerprints.source == node.source_fp {
+        if ensure_mod_sem_summary(m, nodes, cfg.output_dir, .Some(pe.fingerprints.semantic), expected_self_psmi, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm) is .Some(mslot) {
+            let (is_complete, raw_sreads, raw_creads): (bool, Vec<bpurs_cache.SemanticDepRead>, Vec<bpurs_cache.ClassInstancesRead>) = Vec.view_linear(sem_sum_pool)[mslot].with { cached =>
+                if !cached.summary.sem_reads_complete {
+                    return (false, Vec.new(), Vec.new())
+                }
+                if !sem_changed {
+                    return (true, Vec.new(), Vec.new())
+                }
+                (true, cached.summary.dep_reads.clone(), cached.summary.class_inst_reads.clone())
+            }
+            if is_complete {
+                if !sem_changed {
+                    sem_reads_available = true
+                } else {
+                    let needed_deps: Vec<u64> = Vec.new()
+                    let needed_seen: Set<u64> = Set.new()
+                    for rec in raw_sreads {
+                        if by_name.get_view_str(rec.dep_module) is .Some(di) && trans_bits.contains(m, di) {
+                            if needed_seen.insert(di) { needed_deps.push(di) }
+                        }
+                    }
+                    if !raw_creads.is_empty() {
+                        for td in node.trans_deps {
+                            if final_has_instances[td] && needed_seen.insert(td) {
+                                needed_deps.push(td)
+                            }
+                        }
+                    }
+                    if batch_ensure_sem_summaries(needed_deps, nodes, cfg.output_dir, final_fps, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm) {
+                        for td in needed_deps {
+                            if final_has_instances[td] {
+                                index_mod_class_instances(td, true, sem_sum_slot, sem_sum_pool, mut class_inst_idx)
+                            }
+                        }
+                        let sv = Vec.view_linear(sem_sum_pool)
+                        for rec in raw_sreads {
+                            let cur_dig: Option<bpurs_cache.Digest32> = if by_name.get_view_str(rec.dep_module) is .Some(di) && trans_bits.contains(m, di) {
+                                let dslot = sem_sum_slot[di]
+                                if dslot != COMPILE_NO_SLOT && dslot < sv.len {
+                                    sv[dslot].with { dc => dc.summary.find_symbol(rec.ns, rec.name) }
+                                } else {
+                                    .None
+                                }
+                            } else {
+                                .None
+                            }
+                            current_sem_symbols.push(bpurs_cache.CurrentSemSymbol {
+                                dep_module: rec.dep_module.clone(),
+                                ns: rec.ns,
+                                name: rec.name.clone(),
+                                digest: cur_dig,
+                            })
+                        }
+                        for cir in raw_creads {
+                            let ckey = "${cir.class_mod}.${cir.class_name}"
+                            let provs: Vec<bpurs_cache.ClassInstanceProvider> = Vec.new()
+                            if class_inst_idx.slots.get_view_str(ckey) is .Some(li) {
+                                for pair in class_inst_idx.lists[li] {
+                                    if trans_bits.contains(m, pair.0) {
+                                        provs.push(bpurs_cache.ClassInstanceProvider { dep_module: nodes[pair.0].module_name.clone(), digest: pair.1 })
+                                    }
+                                }
+                            }
+                            provs.sort_by { (a, b: bpurs_cache.ClassInstanceProvider) -> std.Ordering => bpurs_cache.cmp_class_instance_provider(a, b) }
+                            current_class_insts.push(bpurs_cache.CurrentClassInstances {
+                                class_mod: cir.class_mod.clone(),
+                                class_name: cir.class_name.clone(),
+                                providers: move provs,
+                            })
+                        }
+                        recorded_sem_reads = move raw_sreads
+                        recorded_class_inst_reads = move raw_creads
+                        sem_reads_available = true
+                    }
+                }
+            }
+        }
+    }
+    let recorded_opt_reads: Vec<bpurs_cache.OptDepRead> = Vec.new()
+    let current_opt_facts: Vec<bpurs_cache.CurrentOptFact> = Vec.new()
+    let opt_reads_available = true
+    let need_opt_check = finalized && cfg.cache_codegen.needs_js() && cfg.profile == .Release && (opt_facts_changed || runtime_abi_changed && sem_reads_available) && pe.fingerprints.source == node.source_fp && pe.produced_profile == cfg.profile && pe.produced_abi_mode == cfg.abi_mode && pe.produced_fast_and_loose == cfg.fast_and_loose && pe.produced_targets.needs_js()
+    if need_opt_check {
         match ensure_mod_opt_facts(m, nodes, cfg.output_dir, .Some(pe.fingerprints.opt_facts), expected_self_psmi, mut opt_slot, mut opt_pool, mut warm, use_warm) {
             .None => { opt_reads_available = false },
             .Some(mslot) => {
                 let unchanged_opt_mods: Set<str> = Set.new()
                 for dep in pe.dependencies {
                     if by_name.get_view_str(dep.module_name) is .Some(di) {
-                        if final_fps[di] is .Some(dfp) && dfp.opt_facts == dep.opt_facts {
+                        if final_fps[di] is .Some(dfp) && dfp.opt_facts == dep.opt_facts && dfp.runtime_abi == dep.runtime_abi {
                             let _ = unchanged_opt_mods.insert(dep.module_name.clone())
                         }
                     }
@@ -1151,10 +1538,7 @@ priv fn eval_node_invalidation(m: u64, nodes: Vec<CompileModuleNode>, cfg: Compi
                             },
                             .Some(dslot) => {
                                 let fh_opt: Option<bpurs_cache.Digest32> = Vec.view_linear(opt_pool)[dslot].with { dc =>
-                                    match dc.decoded.find_fact_hash(rec.dep_module, rec.dep_symbol) {
-                                        .Some(bytes) => .Some(bpurs_cache.Digest32.from_bytes(bytes)),
-                                        .None => .None,
-                                    }
+                                    dc.find_fact_hash_any(rec.dep_module, rec.dep_symbol)
                                 }
                                 current_opt_facts.push(bpurs_cache.CurrentOptFact {
                                     dep_module: rec.dep_module.clone(),
@@ -1180,20 +1564,27 @@ priv fn eval_node_invalidation(m: u64, nodes: Vec<CompileModuleNode>, cfg: Compi
         requested_targets: cfg.cache_codegen,
         current_has_foreign: node.has_foreign,
         dep_changes: bpurs_cache.DepFingerprintChange {
-            semantic_changed: false,
-            runtime_abi_changed,
+            semantic_changed: sem_changed,
+            runtime_abi_changed: finalized && runtime_abi_changed,
             opt_facts_changed: finalized && opt_facts_changed,
         },
         recorded_opt_reads: move recorded_opt_reads,
         current_opt_facts: move current_opt_facts,
         opt_reads_available,
+        recorded_sem_reads: move recorded_sem_reads,
+        current_sem_symbols: move current_sem_symbols,
+        recorded_class_inst_reads: move recorded_class_inst_reads,
+        current_class_insts: move current_class_insts,
+        sem_reads_available,
         disk_status: node.disk_status.clone(),
     })
     let stamp_changed = pe.source_stamp != node.source_stamp || pe.foreign_stamp != node.foreign_stamp || pe.source_flags_fp != node.source_flags_fp
+    let dep_changed_any = sem_changed || runtime_abi_changed || opt_facts_changed
     NodeEvalResult {
         level: dec.level,
-        needs_dep_refresh: dec.level == .Skip && finalized && opt_facts_changed,
+        needs_dep_refresh: dec.level == .Skip && finalized && dep_changed_any,
         needs_stamp_refresh: dec.level == .Skip && finalized && stamp_changed,
+        current_trans_sem_fp: cur_trans_sem_fp,
     }
 }
 
@@ -1250,7 +1641,9 @@ priv fn capture_dependencies(node: CompileModuleNode, by_name: Map<str, u64>, fi
     snapshots
 }
 
-priv fn completed_entry(node: CompileModuleNode, cfg: CompileSchedConfig, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, opt_slot_m: u64, opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, move fingerprints: bpurs_cache.Fingerprints6, move artifacts: Vec<bpurs_cache.ArtifactRecord>) -> bpurs_cache.ManifestModuleEntry {
+priv fn completed_entry(m: u64, nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, cfg: CompileSchedConfig, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, final_sem_fps: Vec<Option<bpurs_cache.Digest32>>, has_instances: bool, opt_slot_m: u64, opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, move fingerprints: bpurs_cache.Fingerprints6, move artifacts: Vec<bpurs_cache.ArtifactRecord>) -> bpurs_cache.ManifestModuleEntry {
+    let node = nodes[m]
+    let trans_sem_fp = compute_trans_sem_fp_bits(trans_bits, m, mod_names, final_sem_fps) ?? bpurs_cache.Digest32.zero()
     bpurs_cache.ManifestModuleEntry {
         module_name: node.module_name.clone(),
         source_path: node.abs_path.clone(),
@@ -1266,6 +1659,8 @@ priv fn completed_entry(node: CompileModuleNode, cfg: CompileSchedConfig, by_nam
         source_stamp: node.source_stamp,
         foreign_stamp: node.foreign_stamp,
         source_flags_fp: node.source_flags_fp,
+        trans_sem_fp,
+        has_instances,
     }
 }
 
@@ -1368,13 +1763,26 @@ priv fn block_compile_branch(failed: u64, dependents: Vec<Vec<u64>>, mut blocked
 }
 
 /// Load any skipped transitive dependencies of `node` from warm memory or `.psmi` on disk
-/// (in parallel across worker threads when multiple skipped deps need decoding).
-/// Returns `false` if a cached `.psmi` is missing or corrupt (recording an error on `dep`).
+/// (in parallel across worker threads when multiple skipped deps need decoding), populating
+/// both `sem_ifaces`/`sem_exports` and `sem_sum_pool`, and rebinding `PForeignType` IDs in
+/// ascending topological order against the current live `sem_ifaces`!
 @inline(never)
-priv fn ensure_skipped_deps_loaded(node: CompileModuleNode, nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, is_skipped: Vec<bool>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut iface_slot: Vec<u64>, mut sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>, mut sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, mut mod_errors: Vec<Vec<CompileResolvedDiag>>, mut warm: WarmIfaceCache, use_warm: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn ensure_skipped_deps_loaded(node: CompileModuleNode, nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, by_name: Map<str, u64>, is_skipped: Vec<bool>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut iface_slot: Vec<u64>, mut sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>, mut sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut mod_errors: Vec<Vec<CompileResolvedDiag>>, mut warm: WarmIfaceCache, use_warm: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let to_load: Vec<u64> = Vec.new()
+    // First pass (in ascending topo_rank order): try warm cache hits, checking whether any
+    // `PForeignType` IDs need rebinding against the current live `sem_ifaces`!
     for dep in node.trans_deps {
-        if !is_skipped[dep] || iface_slot[dep] != COMPILE_NO_SLOT { continue }
+        if !is_skipped[dep] { continue }
+        if iface_slot[dep] != COMPILE_NO_SLOT {
+            if sem_sum_slot[dep] == COMPILE_NO_SLOT {
+                let exp_sem: Option<bpurs_cache.Digest32> = match final_fps[dep] {
+                    .Some(fp) => .Some(fp.semantic),
+                    .None => .None,
+                }
+                let _ = ensure_mod_sem_summary(dep, nodes, cfg.output_dir, exp_sem, .None, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm)
+            }
+            continue
+        }
         let hit_warm = false
         if use_warm {
             let wkey = warm_cache_key(cfg.output_dir, nodes[dep].module_name)
@@ -1387,11 +1795,18 @@ priv fn ensure_skipped_deps_loaded(node: CompileModuleNode, nodes: Vec<CompileMo
                     let wview = Vec.view_linear(warm.ifaces)
                     let wexp_view = Vec.view_linear(warm.exports)
                     if wslot < wview.len && wslot < wexp_view.len {
-                        let slot = Vec.len_linear(sem_ifaces)
-                        Vec.push_linear(mut sem_ifaces, std.sync.Shared.share(wview[wslot]))
-                        Vec.push_linear(mut sem_exports, std.sync.Shared.share(wexp_view[wslot]))
-                        iface_slot[dep] = slot
-                        hit_warm = true
+                        let sv = Vec.view_linear(sem_ifaces)
+                        let needs_rebind = wview[wslot].with { mi =>
+                            !compute_live_foreign_remap(mi, sv, iface_slot, by_name).is_empty()
+                        }
+                        if !needs_rebind {
+                            let slot = Vec.len_linear(sem_ifaces)
+                            Vec.push_linear(mut sem_ifaces, std.sync.Shared.share(wview[wslot]))
+                            Vec.push_linear(mut sem_exports, std.sync.Shared.share(wexp_view[wslot]))
+                            iface_slot[dep] = slot
+                            let _ = ensure_mod_sem_summary(dep, nodes, cfg.output_dir, .Some(expected_sem), .None, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm)
+                            hit_warm = true
+                        }
                     }
                 }
             }
@@ -1415,19 +1830,35 @@ priv fn ensure_skipped_deps_loaded(node: CompileModuleNode, nodes: Vec<CompileMo
             })
             return false
         }
-        let sh_iface = std.sync.Shared.new(move raw.iface)
-        let sh_exp = std.sync.Shared.new(move raw.exports)
+        let LoadedCachedStageARaw { header, exports, iface, sem_summary, psmi_hash } = move raw
+        rebind_iface_against_sem_pool(mut iface, Vec.view_linear(sem_ifaces), iface_slot, by_name)
+        let sh_iface = std.sync.Shared.new(move iface)
+        let sh_exp = std.sync.Shared.new(move exports)
+        let sh_sum = std.sync.Shared.new(CachedSemSummary {
+            module_name: nodes[dep].module_name.clone(),
+            semantic_fp: header.fingerprints.semantic,
+            psmi_hash,
+            summary: move sem_summary,
+        })
         if use_warm {
             let exp_sem = match final_fps[dep] {
                 .Some(fp) => fp.semantic,
                 .None => bpurs_cache.Digest32.zero(),
             }
             warm.put(cfg.output_dir, nodes[dep].module_name, exp_sem, std.sync.Shared.share(sh_iface), std.sync.Shared.share(sh_exp))
+            warm.put_sem_summary(cfg.output_dir, nodes[dep].module_name, std.sync.Shared.share(sh_sum))
         }
         let slot = Vec.len_linear(sem_ifaces)
         Vec.push_linear(mut sem_ifaces, move sh_iface)
         Vec.push_linear(mut sem_exports, move sh_exp)
         iface_slot[dep] = slot
+        if sem_sum_slot[dep] == COMPILE_NO_SLOT {
+            let sslot = Vec.len_linear(sem_sum_pool)
+            Vec.push_linear(mut sem_sum_pool, move sh_sum)
+            sem_sum_slot[dep] = sslot
+        } else {
+            std.sync.Shared.release(move sh_sum)
+        }
         return true
     }
     let mod_names = [nodes[dep].module_name.clone() for dep in to_load]
@@ -1442,19 +1873,35 @@ priv fn ensure_skipped_deps_loaded(node: CompileModuleNode, nodes: Vec<CompileMo
         idx += 1
         match move item {
             .Some(raw) => {
-                let sh_iface = std.sync.Shared.new(move raw.iface)
-                let sh_exp = std.sync.Shared.new(move raw.exports)
+                let LoadedCachedStageARaw { header, exports, iface, sem_summary, psmi_hash } = move raw
+                rebind_iface_against_sem_pool(mut iface, Vec.view_linear(sem_ifaces), iface_slot, by_name)
+                let sh_iface = std.sync.Shared.new(move iface)
+                let sh_exp = std.sync.Shared.new(move exports)
+                let sh_sum = std.sync.Shared.new(CachedSemSummary {
+                    module_name: nodes[dep].module_name.clone(),
+                    semantic_fp: header.fingerprints.semantic,
+                    psmi_hash,
+                    summary: move sem_summary,
+                })
                 if use_warm {
                     let exp_sem = match final_fps[dep] {
                         .Some(fp) => fp.semantic,
                         .None => bpurs_cache.Digest32.zero(),
                     }
                     warm.put(cfg.output_dir, nodes[dep].module_name, exp_sem, std.sync.Shared.share(sh_iface), std.sync.Shared.share(sh_exp))
+                    warm.put_sem_summary(cfg.output_dir, nodes[dep].module_name, std.sync.Shared.share(sh_sum))
                 }
                 let slot = Vec.len_linear(sem_ifaces)
                 Vec.push_linear(mut sem_ifaces, move sh_iface)
                 Vec.push_linear(mut sem_exports, move sh_exp)
                 iface_slot[dep] = slot
+                if sem_sum_slot[dep] == COMPILE_NO_SLOT {
+                    let sslot = Vec.len_linear(sem_sum_pool)
+                    Vec.push_linear(mut sem_sum_pool, move sh_sum)
+                    sem_sum_slot[dep] = sslot
+                } else {
+                    std.sync.Shared.release(move sh_sum)
+                }
             },
             .None => {
                 mod_errors[dep].push(CompileResolvedDiag {
@@ -1473,10 +1920,11 @@ priv fn ensure_skipped_deps_loaded(node: CompileModuleNode, nodes: Vec<CompileMo
     all_ok
 }
 
-/// Build a `CompileStageAJob` for module `m`, sharing its direct exports, transitive interfaces,
-/// and any daemon-cached `Shared<CachedSourcePayload>`.
+/// Build a `CompileStageAJob` for module `m`, moving any pre-parsed AST and sharing its
+/// direct exports, transitive interfaces, semantic summaries, and daemon source payload.
 @inline(never)
-priv fn build_stage_a_job(m: u64, nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, needs_stage_b: bool, iface_slot: Vec<u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>, sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, warm: WarmIfaceCache, use_warm: bool) -> CompileStageAJob {
+priv fn build_stage_a_job(m: u64, mut nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, needs_stage_b: bool, iface_slot: Vec<u64>, sem_sum_slot: Vec<u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>, sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, warm: WarmIfaceCache, use_warm: bool) -> CompileStageAJob {
+    let preparsed = nodes[m].preparsed.take()
     let node = nodes[m]
     let dep_exports_vec: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>> = Vec.new_linear()
     let direct_sem_fps: Vec<bpurs_cache.DepSemanticHash> = Vec.with_capacity(node.direct_deps.len())
@@ -1494,10 +1942,16 @@ priv fn build_stage_a_job(m: u64, nodes: Vec<CompileModuleNode>, cfg: CompileSch
     }
     let dep_ifaces_vec: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>> = Vec.new_linear()
     let sem_view = Vec.view_linear(sem_ifaces)
+    let dep_sums_vec: Vec<std.sync.Shared<CachedSemSummary>> = Vec.new_linear()
+    let sum_view = Vec.view_linear(sem_sum_pool)
     for dep in node.trans_deps {
         let sl = iface_slot[dep]
         if sl != COMPILE_NO_SLOT {
             Vec.push_linear(mut dep_ifaces_vec, std.sync.Shared.share(sem_view[sl]))
+        }
+        let ssl = sem_sum_slot[dep]
+        if ssl != COMPILE_NO_SLOT && ssl < sum_view.len {
+            Vec.push_linear(mut dep_sums_vec, std.sync.Shared.share(sum_view[ssl]))
         }
     }
     let shared_payload: Option<std.sync.Shared<CachedSourcePayload>> = if use_warm {
@@ -1517,6 +1971,7 @@ priv fn build_stage_a_job(m: u64, nodes: Vec<CompileModuleNode>, cfg: CompileSch
         line_index: node.line_index.clone(),
         foreign_js: node.foreign_js.clone(),
         has_foreign: node.has_foreign,
+        preparsed: move preparsed,
         shared_payload: move shared_payload,
         source_fp: node.source_fp,
         foreign_fp: node.foreign_fp,
@@ -1529,59 +1984,131 @@ priv fn build_stage_a_job(m: u64, nodes: Vec<CompileModuleNode>, cfg: CompileSch
         expect_new: node.prev_entry is .None,
         dep_exports: move dep_exports_vec,
         dep_ifaces: move dep_ifaces_vec,
+        dep_sem_summaries: move dep_sums_vec,
         direct_dep_sem_fps: move direct_sem_fps,
+    }
+}
+
+/// Wave-level parallel prefetch of `SEC_SEM_SUMMARY` + `SEC_OPT_FACTS` (single file read
+/// per module, bounded to 4 reader threads) for ready cached modules whose deps changed.
+@inline(never)
+priv fn prefetch_eval_wave(wave: Vec<u64>, nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, cfg: CompileSchedConfig, by_name: Map<str, u64>, initial_pass: bool, stage_b_rem: Vec<u32>, blocked: Vec<bool>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, final_sem_fps: Vec<Option<bpurs_cache.Digest32>>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    if wave.len() <= 1 { return }
+    let reqs: Vec<(u64, str, bool, bool)> = Vec.new()
+    for dm in wave {
+        if blocked[dm] || nodes[dm].force_recheck { continue }
+        let .Some(pe) = nodes[dm].prev_entry else { continue }
+        if pe.fingerprints.source != nodes[dm].source_fp || nodes[dm].disk_status != .Valid { continue }
+        let .Some(cur_tsf) = compute_trans_sem_fp_bits(trans_bits, dm, mod_names, final_sem_fps) else { continue }
+        let finalized = initial_pass || stage_b_rem[dm] == 0u32
+        let sem_changed = pe.trans_sem_fp != cur_tsf
+        let runtime_abi_changed = false
+        let opt_facts_changed = false
+        for dep in pe.dependencies {
+            if by_name.get_view_str(dep.module_name) is .Some(i) && final_fps[i] is .Some(fp) {
+                if fp.semantic != dep.semantic { sem_changed = true }
+                if finalized {
+                    if fp.runtime_abi != dep.runtime_abi { runtime_abi_changed = true }
+                    if fp.opt_facts != dep.opt_facts { opt_facts_changed = true }
+                }
+            }
+        }
+        let need_sem = (sem_changed || (finalized && runtime_abi_changed)) && sem_sum_slot[dm] == COMPILE_NO_SLOT
+        let need_opt = finalized && cfg.cache_codegen.needs_js() && cfg.profile == .Release && (opt_facts_changed || runtime_abi_changed) && opt_slot[dm] == COMPILE_NO_SLOT
+        if need_sem || need_opt {
+            reqs.push((dm, nodes[dm].module_name.clone(), need_sem, need_opt))
+        }
+    }
+    if reqs.len() <= 1 { return }
+    let out_dir_copy = cfg.output_dir.clone()
+    let loaded = std.tasks.par_map_dynamic(reqs, 4u64) { req =>
+        let (sem_opt, opt_opt) = load_cached_sem_and_opt(out_dir_copy, req.1, req.2, req.3, false)
+        (req.0, move sem_opt, move opt_opt)
+    }
+    for item in move loaded {
+        let dm = item.0
+        let .Some(pe) = nodes[dm].prev_entry else { continue }
+        if (move item.1) is .Some(cs) && cs.semantic_fp == pe.fingerprints.semantic && sem_sum_slot[dm] == COMPILE_NO_SLOT {
+            let sh = std.sync.Shared.new(move cs)
+            if use_warm { warm.put_sem_summary(cfg.output_dir, nodes[dm].module_name, std.sync.Shared.share(sh)) }
+            let slot = Vec.len_linear(sem_sum_pool)
+            Vec.push_linear(mut sem_sum_pool, move sh)
+            sem_sum_slot[dm] = slot
+        }
+        if (move item.2) is .Some(co) && co.opt_facts_fp == pe.fingerprints.opt_facts && opt_slot[dm] == COMPILE_NO_SLOT {
+            let sh = std.sync.Shared.new(move co)
+            if use_warm { warm.put_opt_facts(cfg.output_dir, nodes[dm].module_name, std.sync.Shared.share(sh)) }
+            let slot = Vec.len_linear(opt_pool)
+            Vec.push_linear(mut opt_pool, move sh)
+            opt_slot[dm] = slot
+        }
     }
 }
 
 /// Evaluate queued ready modules for early-cutoff skip propagation.
 @inline(never)
-priv fn propagate_eval_queue(nodes: Vec<CompileModuleNode>, dependents: Vec<Vec<u64>>, cfg: CompileSchedConfig, by_name: Map<str, u64>, wait_dep_stage_b: bool, initial_pass: bool, pri_a: Vec<u64>, blocked: Vec<bool>, mut eval_queue: Vec<u64>, mut stage_a_rem: Vec<u32>, mut stage_b_rem: Vec<u32>, mut deferred_eval: Vec<bool>, mut is_skipped: Vec<bool>, mut final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool, mut ready_a: ReadyHeap, mut refreshed_entries: Vec<bpurs_cache.ManifestModuleEntry>, mut skipped_count: u64, mut remaining_mods: u64) needs { std.sys.Fs } {
+priv fn propagate_eval_queue(nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, dependents: Vec<Vec<u64>>, cfg: CompileSchedConfig, by_name: Map<str, u64>, wait_dep_stage_b: bool, initial_pass: bool, pri_a: Vec<u64>, blocked: Vec<bool>, mut eval_queue: Vec<u64>, mut stage_a_rem: Vec<u32>, mut stage_b_rem: Vec<u32>, mut deferred_eval: Vec<bool>, mut is_skipped: Vec<bool>, mut final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut final_sem_fps: Vec<Option<bpurs_cache.Digest32>>, mut final_has_instances: Vec<bool>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut class_inst_idx: ClassInstIndex, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool, mut ready_a: ReadyHeap, mut refreshed_entries: Vec<bpurs_cache.ManifestModuleEntry>, mut skipped_count: u64, mut remaining_mods: u64) needs { std.sys.Fs, std.tasks.Tasks } {
     let qi: u64 = 0
     while qi < eval_queue.len() {
-        let dm = eval_queue[qi]
-        qi += 1
-        if blocked[dm] { continue }
-        let finalized = initial_pass || stage_b_rem[dm] == 0u32
-        let eval_res = eval_node_invalidation(dm, nodes, cfg, by_name, final_fps, finalized, mut opt_slot, mut opt_pool, mut warm, use_warm)
-        if !initial_pass && eval_res.level == .Skip && stage_b_rem[dm] > 0u32 {
-            deferred_eval[dm] = true
-            continue
+        let wave_end = eval_queue.len()
+        if wave_end - qi > 1 {
+            let wave = [eval_queue[k] for k in qi..wave_end]
+            prefetch_eval_wave(wave, nodes, mod_names, trans_bits, cfg, by_name, initial_pass, stage_b_rem, blocked, final_fps, final_sem_fps, mut sem_sum_slot, mut sem_sum_pool, mut opt_slot, mut opt_pool, mut warm, use_warm)
         }
-        if eval_res.level != .Skip {
-            ready_a.push(dm, pri_a, nodes)
-            continue
-        }
-        is_skipped[dm] = true
-        skipped_count += 1
-        remaining_mods -= 1
-        if nodes[dm].prev_entry is .Some(pe) {
-            final_fps[dm] = .Some(pe.fingerprints.clone())
-            if eval_res.needs_dep_refresh || eval_res.needs_stamp_refresh {
-                let refreshed = pe.clone()
-                if eval_res.needs_dep_refresh {
-                    for dep in mut refreshed.dependencies {
-                        if by_name.get_view_str(dep.module_name) is .Some(di) {
-                            if final_fps[di] is .Some(dfp) {
-                                dep.opt_facts = dfp.opt_facts
+        while qi < wave_end {
+            let dm = eval_queue[qi]
+            qi += 1
+            if blocked[dm] { continue }
+            let finalized = initial_pass || stage_b_rem[dm] == 0u32
+            let eval_res = eval_node_invalidation(dm, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_fps, final_has_instances, finalized, mut sem_sum_slot, mut sem_sum_pool, mut class_inst_idx, mut opt_slot, mut opt_pool, mut warm, use_warm)
+            if !initial_pass && eval_res.level == .Skip && stage_b_rem[dm] > 0u32 {
+                deferred_eval[dm] = true
+                continue
+            }
+            if eval_res.level != .Skip {
+                ready_a.push(dm, pri_a, nodes)
+                continue
+            }
+            is_skipped[dm] = true
+            skipped_count += 1
+            remaining_mods -= 1
+            if nodes[dm].prev_entry is .Some(pe) {
+                final_fps[dm] = .Some(pe.fingerprints.clone())
+                final_sem_fps[dm] = .Some(pe.fingerprints.semantic)
+                final_has_instances[dm] = pe.has_instances
+                if pe.has_instances && sem_sum_slot[dm] != COMPILE_NO_SLOT {
+                    index_mod_class_instances(dm, true, sem_sum_slot, sem_sum_pool, mut class_inst_idx)
+                }
+                if eval_res.needs_dep_refresh || eval_res.needs_stamp_refresh {
+                    let refreshed = pe.clone()
+                    if eval_res.needs_dep_refresh {
+                        refreshed.trans_sem_fp = eval_res.current_trans_sem_fp
+                        for dep in mut refreshed.dependencies {
+                            if by_name.get_view_str(dep.module_name) is .Some(di) {
+                                if final_fps[di] is .Some(dfp) {
+                                    dep.semantic = dfp.semantic
+                                    dep.runtime_abi = dfp.runtime_abi
+                                    dep.opt_facts = dfp.opt_facts
+                                }
                             }
                         }
                     }
+                    if eval_res.needs_stamp_refresh {
+                        refreshed.source_stamp = nodes[dm].source_stamp
+                        refreshed.foreign_stamp = nodes[dm].foreign_stamp
+                        refreshed.source_flags_fp = nodes[dm].source_flags_fp
+                    }
+                    refreshed_entries.push(move refreshed)
                 }
-                if eval_res.needs_stamp_refresh {
-                    refreshed.source_stamp = nodes[dm].source_stamp
-                    refreshed.foreign_stamp = nodes[dm].foreign_stamp
-                    refreshed.source_flags_fp = nodes[dm].source_flags_fp
+            }
+            for kid in dependents[dm] {
+                if blocked[kid] { continue }
+                stage_a_rem[kid] -= 1u32
+                if wait_dep_stage_b && stage_b_rem[kid] > 0u32 {
+                    stage_b_rem[kid] -= 1u32
                 }
-                refreshed_entries.push(move refreshed)
+                if stage_a_rem[kid] == 0u32 { eval_queue.push(kid) }
             }
-        }
-        for kid in dependents[dm] {
-            if blocked[kid] { continue }
-            stage_a_rem[kid] -= 1u32
-            if wait_dep_stage_b && stage_b_rem[kid] > 0u32 {
-                stage_b_rem[kid] -= 1u32
-            }
-            if stage_a_rem[kid] == 0u32 { eval_queue.push(kid) }
         }
     }
     eval_queue.clear()
@@ -1589,7 +2116,7 @@ priv fn propagate_eval_queue(nodes: Vec<CompileModuleNode>, dependents: Vec<Vec<
 
 /// Drain any queued work and in-flight results during shutdown/abort.
 @inline(never)
-priv fn drain_compile_channels_on_exit(work: std.sync.Channel<CompileJob>, results: std.sync.Channel<CompileJobResult>, nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, by_name: Map<str, u64>, needs_stage_b: bool, mut in_flight: u64, mut reserved_bytes: u64, mut active_stage_b: u64, mut final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut mod_warnings: Vec<Vec<CompileResolvedDiag>>, mut mod_errors: Vec<Vec<CompileResolvedDiag>>, mut succeeded_entries: Vec<bpurs_cache.ManifestModuleEntry>) {
+priv fn drain_compile_channels_on_exit(work: std.sync.Channel<CompileJob>, results: std.sync.Channel<CompileJobResult>, nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, cfg: CompileSchedConfig, by_name: Map<str, u64>, needs_stage_b: bool, mut in_flight: u64, mut reserved_bytes: u64, mut active_stage_b: u64, mut final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut final_sem_fps: Vec<Option<bpurs_cache.Digest32>>, final_has_instances: Vec<bool>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut mod_warnings: Vec<Vec<CompileResolvedDiag>>, mut mod_errors: Vec<Vec<CompileResolvedDiag>>, mut succeeded_entries: Vec<bpurs_cache.ManifestModuleEntry>) {
     while in_flight > 0 {
         loop {
             match work.try_recv() {
@@ -1597,10 +2124,11 @@ priv fn drain_compile_channels_on_exit(work: std.sync.Channel<CompileJob>, resul
                     let (is_b, rbytes) = match move job {
                         .JobStageA(wrap) => {
                             let StageAJobWrap { job: inner, reserved_bytes: rb } = move wrap
-                            let CompileStageAJob { shared_payload, dep_exports, dep_ifaces, .. } = move inner
+                            let CompileStageAJob { shared_payload, dep_exports, dep_ifaces, dep_sem_summaries, .. } = move inner
                             release_opt_source_payload(move shared_payload)
                             bpurs_typecheck.release_module_ifaces(move dep_ifaces)
                             bpurs_resolve.release_module_exports(move dep_exports)
+                            release_cached_sem_summaries(move dep_sem_summaries)
                             (false, rb)
                         },
                         .JobStageB(wrap) => {
@@ -1627,12 +2155,13 @@ priv fn drain_compile_channels_on_exit(work: std.sync.Channel<CompileJob>, resul
                 if is_stage_b { active_stage_b -= 1 }
                 match move outcome {
                     .StageAOk(payload) => {
-                        let StageAOkPayload { iface, exports, fingerprints, artifacts, warnings, .. } = move payload
+                        let StageAOkPayload { iface, exports, sem_summary, has_instances, fingerprints, artifacts, warnings, .. } = move payload
                         std.sync.Shared.release(move iface)
                         std.sync.Shared.release(move exports)
+                        std.sync.Shared.release(move sem_summary)
                         mod_warnings[m].append_move(move warnings)
                         if !needs_stage_b {
-                            succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, opt_slot[m], opt_pool, move fingerprints, move artifacts))
+                            succeeded_entries.push(completed_entry(m, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_fps, has_instances, opt_slot[m], opt_pool, move fingerprints, move artifacts))
                         }
                     },
                     .StageBOk(payload) => {
@@ -1643,12 +2172,15 @@ priv fn drain_compile_channels_on_exit(work: std.sync.Channel<CompileJob>, resul
                             opt_slot[m] = sl
                         }
                         mod_warnings[m].append_move(move warnings)
-                        if (move b_fps) is .Some(ff) { final_fps[m] = .Some(move ff) }
+                        if (move b_fps) is .Some(ff) {
+                            final_sem_fps[m] = .Some(ff.semantic)
+                            final_fps[m] = .Some(move ff)
+                        }
                         let fps = match final_fps[m] {
                             .Some(f) => f.clone(),
                             .None => bpurs_cache.Fingerprints6.zero(),
                         }
-                        succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, opt_slot[m], opt_pool, move fps, move artifacts))
+                        succeeded_entries.push(completed_entry(m, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_fps, final_has_instances[m], opt_slot[m], opt_pool, move fps, move artifacts))
                     },
                     .StageFailed(payload) => {
                         let StageFailedPayload { errors, warnings } = move payload
@@ -1663,15 +2195,15 @@ priv fn drain_compile_channels_on_exit(work: std.sync.Channel<CompileJob>, resul
 }
 
 /// Execute the incremental parallel two-stage compilation DAG (PLAN.md §4.1, §4.2, §4.5).
-pub fn run_compile_dag_scheduler(nodes: Vec<CompileModuleNode>, config: CompileSchedConfig) -> CompileDagOutput needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn run_compile_dag_scheduler(mut nodes: Vec<CompileModuleNode>, config: CompileSchedConfig) -> CompileDagOutput needs { std.sys.Fs, std.tasks.Tasks } {
     let empty_warm = WarmIfaceCache.new()
     defer WarmIfaceCache.release(move empty_warm)
-    run_compile_dag_scheduler_with_warm(nodes, config, mut empty_warm, false)
+    run_compile_dag_scheduler_with_warm(mut nodes, config, mut empty_warm, false)
 }
 
 /// Execute the incremental parallel two-stage compilation DAG backed by an optional persistent
 /// warm `WarmIfaceCache` (`Shared<ModuleInterface>`s kept resident across daemon requests).
-pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config: CompileSchedConfig, mut warm: WarmIfaceCache, use_warm: bool) -> CompileDagOutput needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn run_compile_dag_scheduler_with_warm(mut nodes: Vec<CompileModuleNode>, config: CompileSchedConfig, mut warm: WarmIfaceCache, use_warm: bool) -> CompileDagOutput needs { std.sys.Fs, std.tasks.Tasks } {
     let cfg = config
     let n = nodes.len()
     if n == 0 {
@@ -1696,8 +2228,20 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
     let waiting_b = Vec.filled(n, false)
     let was_compiled = Vec.filled(n, false)
     let iface_slot = Vec.filled(n, COMPILE_NO_SLOT)
+    let sem_sum_slot = Vec.filled(n, COMPILE_NO_SLOT)
     let opt_slot = Vec.filled(n, COMPILE_NO_SLOT)
     let final_fps: Vec<Option<bpurs_cache.Fingerprints6>> = Vec.with_capacity(n)
+    let final_sem_fps: Vec<Option<bpurs_cache.Digest32>> = Vec.filled(n, .None)
+    let final_has_instances = Vec.filled(n, false)
+    let class_inst_idx = ClassInstIndex.new(n)
+    let mod_names = [nodes[i].module_name.clone() for i in 0..n]
+    let topo_order_u32 = Vec.filled(n, 0u32)
+    let direct_deps_vec: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for i in 0..n {
+        topo_order_u32[nodes[i].topo_rank.to_u64()] = i.to_u32()
+        direct_deps_vec.push(nodes[i].direct_deps.clone())
+    }
+    let trans_bits = build_trans_dep_bits(n, mod_names, direct_deps_vec, topo_order_u32)
     let held_b_bundles: Vec<Option<std.Box<StageBElabBundle>>> = Vec.with_capacity(n)
     let b_reserved = Vec.filled(n, 0u64)
     let mod_errors: Vec<Vec<CompileResolvedDiag>> = Vec.with_capacity(n)
@@ -1724,6 +2268,8 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
     defer bpurs_typecheck.release_module_ifaces(move sem_ifaces)
     let sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>> = Vec.new_linear()
     defer bpurs_resolve.release_module_exports(move sem_exports)
+    let sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>> = Vec.new_linear()
+    defer release_cached_sem_summaries(move sem_sum_pool)
     let opt_pool: Vec<std.sync.Shared<CachedOptFacts>> = Vec.new_linear()
     defer release_cached_opt_facts(move opt_pool)
     let (pri_a, pri_b) = critical_path_priorities(nodes, dependents, needs_stage_b, cfg.profile == .Release)
@@ -1733,7 +2279,7 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
     let refreshed_entries: Vec<bpurs_cache.ManifestModuleEntry> = Vec.new()
     let remaining_mods = n
     let skipped_count: u64 = 0
-    propagate_eval_queue(nodes, dependents, cfg, by_name, wait_dep_stage_b, true, pri_a, blocked, mut eval_queue, mut stage_a_rem, mut stage_b_rem, mut deferred_eval, mut is_skipped, mut final_fps, mut opt_slot, mut opt_pool, mut warm, use_warm, mut ready_a, mut refreshed_entries, mut skipped_count, mut remaining_mods)
+    propagate_eval_queue(nodes, mod_names, trans_bits, dependents, cfg, by_name, wait_dep_stage_b, true, pri_a, blocked, mut eval_queue, mut stage_a_rem, mut stage_b_rem, mut deferred_eval, mut is_skipped, mut final_fps, mut final_sem_fps, mut final_has_instances, mut sem_sum_slot, mut sem_sum_pool, mut class_inst_idx, mut opt_slot, mut opt_pool, mut warm, use_warm, mut ready_a, mut refreshed_entries, mut skipped_count, mut remaining_mods)
     if remaining_mods == 0 {
         return CompileDagOutput {
             compiled_order: Vec.new(),
@@ -1852,12 +2398,12 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
                         let a_bytes = nodes[m].src_byte_len * 4 + 8192
                         let can_admit_a = reserved_bytes + a_bytes <= cfg.max_active_bytes || ready_b.is_empty() && active_stage_b == 0 && in_flight == 0
                         if can_admit_a {
-                            if !ensure_skipped_deps_loaded(nodes[m], nodes, cfg, is_skipped, final_fps, mut iface_slot, mut sem_ifaces, mut sem_exports, mut mod_errors, mut warm, use_warm) {
+                            if !ensure_skipped_deps_loaded(nodes[m], nodes, cfg, by_name, is_skipped, final_fps, mut iface_slot, mut sem_ifaces, mut sem_exports, mut sem_sum_slot, mut sem_sum_pool, mut mod_errors, mut warm, use_warm) {
                                 let _ = ready_a.pop(pri_a, nodes)
                                 block_compile_branch(m, dependents, mut blocked, mut held_b_bundles, mut b_reserved, mut reserved_bytes, mut remaining_mods)
                                 continue
                             }
-                            let ajob = build_stage_a_job(m, nodes, cfg, needs_stage_b, iface_slot, final_fps, sem_ifaces, sem_exports, warm, use_warm)
+                            let ajob = build_stage_a_job(m, mut nodes, cfg, needs_stage_b, iface_slot, sem_sum_slot, final_fps, sem_ifaces, sem_exports, sem_sum_pool, warm, use_warm)
                             reserved_bytes += a_bytes
                             match work.try_send(.JobStageA(StageAJobWrap { job: move ajob, reserved_bytes: a_bytes })) {
                                 .Ok(_) => {
@@ -1895,16 +2441,25 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
                     let CompileJobResult { mod_idx: m, outcome, .. } = move res
                     match move outcome {
                         .StageAOk(payload) => {
-                            let StageAOkPayload { iface, exports, fingerprints, artifacts, stage_b, warnings } = move payload
+                            let StageAOkPayload { iface, exports, sem_summary, has_instances, fingerprints, artifacts, stage_b, warnings } = move payload
                             mod_warnings[m].append_move(move warnings)
                             if use_warm {
                                 warm.put(cfg.output_dir, nodes[m].module_name, fingerprints.semantic, std.sync.Shared.share(iface), std.sync.Shared.share(exports))
+                                warm.put_sem_summary(cfg.output_dir, nodes[m].module_name, std.sync.Shared.share(sem_summary))
                             }
                             let slot = Vec.len_linear(sem_ifaces)
                             Vec.push_linear(mut sem_ifaces, move iface)
                             Vec.push_linear(mut sem_exports, move exports)
                             iface_slot[m] = slot
+                            let sslot = Vec.len_linear(sem_sum_pool)
+                            Vec.push_linear(mut sem_sum_pool, move sem_summary)
+                            sem_sum_slot[m] = sslot
                             final_fps[m] = .Some(fingerprints.clone())
+                            final_sem_fps[m] = .Some(fingerprints.semantic)
+                            final_has_instances[m] = has_instances
+                            if has_instances {
+                                index_mod_class_instances(m, true, sem_sum_slot, sem_sum_pool, mut class_inst_idx)
+                            }
                             if needs_stage_b {
                                 match move stage_b {
                                     .Some(bundle) => {
@@ -1919,7 +2474,7 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
                                 }
                             } else {
                                 remaining_mods -= 1
-                                succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, opt_slot[m], opt_pool, move fingerprints, move artifacts))
+                                succeeded_entries.push(completed_entry(m, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_fps, has_instances, opt_slot[m], opt_pool, move fingerprints, move artifacts))
                             }
                             for kid in dependents[m] {
                                 if blocked[kid] { continue }
@@ -1937,12 +2492,15 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
                                 Vec.push_linear(mut opt_pool, move opt_sh)
                                 opt_slot[m] = oslot
                             }
-                            if (move b_fps) is .Some(ff) { final_fps[m] = .Some(move ff) }
+                            if (move b_fps) is .Some(ff) {
+                                final_sem_fps[m] = .Some(ff.semantic)
+                                final_fps[m] = .Some(move ff)
+                            }
                             let fps = match final_fps[m] {
                                 .Some(f) => f.clone(),
                                 .None => bpurs_cache.Fingerprints6.zero(),
                             }
-                            succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, opt_slot[m], opt_pool, move fps, move artifacts))
+                            succeeded_entries.push(completed_entry(m, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_fps, final_has_instances[m], opt_slot[m], opt_pool, move fps, move artifacts))
                             for kid in dependents[m] {
                                 if blocked[kid] { continue }
                                 if stage_b_rem[kid] > 0u32 {
@@ -1966,13 +2524,13 @@ pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config
                         },
                         .StageCancelled => { aborting = true },
                     }
-                    propagate_eval_queue(nodes, dependents, cfg, by_name, wait_dep_stage_b, false, pri_a, blocked, mut eval_queue, mut stage_a_rem, mut stage_b_rem, mut deferred_eval, mut is_skipped, mut final_fps, mut opt_slot, mut opt_pool, mut warm, use_warm, mut ready_a, mut refreshed_entries, mut skipped_count, mut remaining_mods)
+                    propagate_eval_queue(nodes, mod_names, trans_bits, dependents, cfg, by_name, wait_dep_stage_b, false, pri_a, blocked, mut eval_queue, mut stage_a_rem, mut stage_b_rem, mut deferred_eval, mut is_skipped, mut final_fps, mut final_sem_fps, mut final_has_instances, mut sem_sum_slot, mut sem_sum_pool, mut class_inst_idx, mut opt_slot, mut opt_pool, mut warm, use_warm, mut ready_a, mut refreshed_entries, mut skipped_count, mut remaining_mods)
                 },
             }
         }
         if aborting { cancelled.store(true, .Release) }
         std.sync.Channel.close(work)
-        drain_compile_channels_on_exit(work, results, nodes, cfg, by_name, needs_stage_b, mut in_flight, mut reserved_bytes, mut active_stage_b, mut final_fps, mut opt_slot, mut opt_pool, mut mod_warnings, mut mod_errors, mut succeeded_entries)
+        drain_compile_channels_on_exit(work, results, nodes, mod_names, trans_bits, cfg, by_name, needs_stage_b, mut in_flight, mut reserved_bytes, mut active_stage_b, mut final_fps, mut final_sem_fps, final_has_instances, mut opt_slot, mut opt_pool, mut mod_warnings, mut mod_errors, mut succeeded_entries)
         Vec.drain_with(move worker_handles) { move h => std.tasks.Task.join_ok(move h) }
         std.sync.Channel.close(writes)
         Vec.drain_with(move writer_handles) { move h => write_failures.append_move(std.tasks.Task.join_ok(move h)) }

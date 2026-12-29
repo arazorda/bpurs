@@ -29,6 +29,7 @@ priv struct ScannedSourceFile {
     priv header_cached: bool
     priv header_entry: bpurs_resolve.GraphHeaderEntry
     priv line_index_opt: Option<bpurs_base.LineIndex>
+    priv preparsed: Option<std.Box<PreparsedStageA>>
 }
 
 priv fn join_out_path(base: view str, child: view str) -> str {
@@ -102,9 +103,80 @@ priv struct ScanItem {
     priv path: str
 }
 
+priv struct RawScanParseJob {
+    priv file_idx: u64
+    priv rel_path: str
+    priv abs_path: str
+    priv content: str
+    priv byte_len: u64
+    priv foreign_js: Option<str>
+    priv has_foreign: bool
+    priv source_fp: bpurs_cache.Digest32
+    priv foreign_fp: bpurs_cache.Digest32
+    priv source_stamp: Option<bpurs_cache.FileStatStamp>
+    priv foreign_stamp: Option<bpurs_cache.FileStatStamp>
+    priv errors: Vec<CompileResolvedDiag>
+}
+
 priv struct ScanOutcome {
     priv file: Option<ScannedSourceFile>
     priv errors: Vec<CompileResolvedDiag>
+}
+
+/// Full CST->AST pre-parse used during streaming scan for uncached/changed files so Stage A
+/// skips redundant lexing & parsing completely. Falls back to `parse_header_for_file` on
+/// any parse error so header vs body error behavior stays 100% identical.
+priv fn preparse_file_for_stage_a(file_idx: u64, shown_path: str, content: str, keep_cst: bool, allow_full_parse: bool) -> (Option<bpurs_resolve.GraphHeaderEntry>, Option<bpurs_base.LineIndex>, Option<std.Box<PreparsedStageA>>, Vec<CompileResolvedDiag>) {
+    if !allow_full_parse {
+        let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
+        return (move h, move l, .None, move e)
+    }
+    let li = bpurs_base.LineIndex.build(content) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 }
+    let syms = bpurs_base.SymInterner.new()
+    let strs = bpurs_base.PsStrInterner.new()
+    let file_diags = bpurs_base.DiagBag.new(16u32, 64u32)
+    let sid = bpurs_base.SourceId { raw: file_idx.to_u32() }
+    let parse_res = try bpurs_syntax.parse_cst_with_line_index(content, sid, bpurs_syntax.ParseConfig.default(), li.clone(), mut syms, mut strs, mut file_diags)
+    if file_diags.has_errors() {
+        let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
+        return (move h, move l, .None, move e)
+    }
+    let (cst_opt, trivia) = match move parse_res {
+        .Ok(pair) => move pair,
+        .Err(_) => {
+            let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
+            return (move h, move l, .None, move e)
+        },
+    }
+    let .Some(cst_mod) = move cst_opt else {
+        let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
+        return (move h, move l, .None, move e)
+    }
+    let (pm_res, saved_cst): (Result<bpurs_syntax.ParsedModule, bpurs_base.InternalError>, Option<bpurs_syntax.CstModule>) = if keep_cst {
+        let r = try bpurs_syntax.lower_cst_to_ast_ref(cst_mod)
+        (move r, .Some(move cst_mod))
+    } else {
+        let r = try bpurs_syntax.lower_cst_to_ast(move cst_mod)
+        (move r, .None)
+    }
+    let saved_trivia: Option<Vec<bpurs_syntax.Trivia>> = if keep_cst { .Some(move trivia) } else { .None }
+    let pm = match move pm_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
+            return (move h, move l, .None, move e)
+        },
+    }
+    let ghe = graph_entry_from_parsed(pm, shown_path, syms)
+    let pp = std.Box.new(PreparsedStageA {
+        pm: move pm,
+        syms: move syms,
+        strs: move strs,
+        saved_cst: move saved_cst,
+        saved_trivia: move saved_trivia,
+        warnings: move file_diags.warnings,
+    })
+    (.Some(move ghe), .Some(move li), .Some(move pp), Vec.new())
 }
 
 priv fn scan_io_error(move path: str, message: view str) -> CompileResolvedDiag {
@@ -253,6 +325,7 @@ priv fn scan_source_file(item: ScanItem, path_ctx: PathResolveContext, target_js
                                     header_cached: true,
                                     header_entry: move ghe,
                                     line_index_opt: .None,
+                                    preparsed: .None,
                                 }),
                                 errors: move errors,
                             }
@@ -311,6 +384,7 @@ priv fn scan_source_file(item: ScanItem, path_ctx: PathResolveContext, target_js
                 header_cached: true,
                 header_entry: move ghe,
                 line_index_opt: .None,
+                preparsed: .None,
             }),
             errors: move errors,
         }
@@ -333,10 +407,261 @@ priv fn scan_source_file(item: ScanItem, path_ctx: PathResolveContext, target_js
             header_cached: false,
             header_entry: move ghe,
             line_index_opt: move li_opt,
+            preparsed: .None,
         }),
         .None => .None,
     }
     ScanOutcome { file: move file, errors: move errors }
+}
+
+/// Reader-half of the streaming bounded-reader scan: checks settled `FileStatStamp`s or reads
+/// source + FFI bytes and hashes them, either completing immediately (cache hit / I/O error)
+/// or returning a `RawScanParseJob` to stream into CPU-bound full-AST parse workers.
+priv enum ReaderStep {
+    Done(ScanOutcome)
+    NeedsParse(RawScanParseJob)
+}
+
+priv fn scan_source_file_read_only(item: ScanItem, path_ctx: PathResolveContext, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags, frontend_flags_fp: bpurs_cache.Digest32, committed_at: i64, no_cache: bool, prev_manifest: bpurs_cache.BuildManifest, prev_by_path: Map<str, u64>) -> ReaderStep needs { std.sys.Fs } {
+    let errors: Vec<CompileResolvedDiag> = Vec.new()
+    if !no_cache && committed_at != 0i64 {
+        if candidate_abs_path(path_ctx, item.path) is .Some(cand_abs) {
+            if prev_by_path.get_view_str(cand_abs) is .Some(idx) {
+                let entry = prev_manifest.modules[idx]
+                if entry.source_flags_fp == frontend_flags_fp {
+                    if entry.source_stamp is .Some(sst) {
+                        if (try std.sys.Fs.stat(item.path)) is .Ok(st) && sst.matches_settled(st, committed_at) {
+                            let can_reuse_ffi = entry.has_foreign && entry.produced_targets.needs_js()
+                            let (foreign_js, has_foreign, foreign_fp, foreign_stamp) = scan_foreign_sibling(item.path, target_js, committed_at, can_reuse_ffi, entry.foreign_stamp, entry.fingerprints.foreign, mut errors)
+                            let ghe = bpurs_resolve.GraphHeaderEntry {
+                                source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() },
+                                module_name: entry.module_name.clone(),
+                                filename: item.path.clone(),
+                                header_span: bpurs_base.Span.empty(),
+                                imports: entry.direct_deps.clone(),
+                                import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
+                            }
+                            return .Done(ScanOutcome {
+                                file: .Some(ScannedSourceFile {
+                                    file_idx: item.file_idx,
+                                    rel_path: item.path.clone(),
+                                    abs_path: move cand_abs,
+                                    content: .None,
+                                    src_byte_len: st.len,
+                                    foreign_js: move foreign_js,
+                                    source_fp: entry.fingerprints.source,
+                                    foreign_fp,
+                                    has_foreign,
+                                    source_stamp: .Some(sst),
+                                    foreign_stamp,
+                                    header_cached: true,
+                                    header_entry: move ghe,
+                                    line_index_opt: .None,
+                                    preparsed: .None,
+                                }),
+                                errors: move errors,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let snap = match try snapshot_source_file(item.path) {
+        .Ok(s) => move s,
+        .Err(err) => return .Done(ScanOutcome { file: .None, errors: [scan_io_error(item.path.clone(), err.message())] }),
+    }
+    let source_view: [u8] = snap.content
+    let source_fp = bpurs_cache.fingerprint_source(source_view, frontend_flags)
+    let matched_idx: Option<u64> = if !no_cache {
+        if prev_by_path.get_view_str(snap.abs_path) is .Some(idx) && prev_manifest.modules[idx].fingerprints.source == source_fp {
+            .Some(idx)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let (can_reuse_ffi, cached_ffi_stamp, cached_ffi_fp): (bool, Option<bpurs_cache.FileStatStamp>, bpurs_cache.Digest32) = match matched_idx {
+        .Some(idx) => {
+            let e = prev_manifest.modules[idx]
+            (e.has_foreign && e.produced_targets.needs_js(), e.foreign_stamp, e.fingerprints.foreign)
+        },
+        .None => (false, .None, bpurs_cache.Digest32.zero()),
+    }
+    let (foreign_js, has_foreign, foreign_fp, foreign_stamp) = scan_foreign_sibling(item.path, target_js, committed_at, can_reuse_ffi, cached_ffi_stamp, cached_ffi_fp, mut errors)
+    if matched_idx is .Some(idx) {
+        let entry = prev_manifest.modules[idx]
+        let ghe = bpurs_resolve.GraphHeaderEntry {
+            source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() },
+            module_name: entry.module_name.clone(),
+            filename: snap.path.clone(),
+            header_span: bpurs_base.Span.empty(),
+            imports: entry.direct_deps.clone(),
+            import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
+        }
+        return .Done(ScanOutcome {
+            file: .Some(ScannedSourceFile {
+                file_idx: item.file_idx,
+                rel_path: move snap.path,
+                abs_path: move snap.abs_path,
+                content: .Some(move snap.content),
+                src_byte_len: snap.byte_len,
+                foreign_js: move foreign_js,
+                source_fp,
+                foreign_fp,
+                has_foreign,
+                source_stamp: snap.stat_stamp,
+                foreign_stamp,
+                header_cached: true,
+                header_entry: move ghe,
+                line_index_opt: .None,
+                preparsed: .None,
+            }),
+            errors: move errors,
+        })
+    }
+    .NeedsParse(RawScanParseJob {
+        file_idx: item.file_idx,
+        rel_path: move snap.path,
+        abs_path: move snap.abs_path,
+        content: move snap.content,
+        byte_len: snap.byte_len,
+        foreign_js: move foreign_js,
+        has_foreign,
+        source_fp,
+        foreign_fp,
+        source_stamp: snap.stat_stamp,
+        foreign_stamp,
+        errors: move errors,
+    })
+}
+
+/// Streaming bounded-reader scan: bounds filesystem readers to 3-4 threads (APFS sweet spot)
+/// while streaming uncached/changed files into full-core CST->AST parse workers for direct
+/// Stage A handoff (eliminating redundant header + full re-parsing on cold builds!).
+priv fn run_streaming_bounded_scan(scan_items: Vec<ScanItem>, path_ctx: PathResolveContext, target_js: bool, keep_cst: bool, frontend_flags: bpurs_cache.FrontendFlags, frontend_flags_fp: bpurs_cache.Digest32, committed_at: i64, no_cache: bool, prev_manifest: bpurs_cache.BuildManifest, prev_by_path: Map<str, u64>, jobs_flag: u64) -> Vec<ScanOutcome> needs { std.sys.Fs, std.tasks.Tasks } {
+    let total = scan_items.len()
+    if total == 0 { return Vec.new() }
+    if total == 1 || jobs_flag == 1 {
+        let out: Vec<ScanOutcome> = Vec.with_capacity(total)
+        let cst_budget: u64 = if keep_cst { 48u64 * 1024u64 * 1024u64 } else { 128u64 * 1024u64 * 1024u64 }
+        let used_bytes: u64 = 0
+        for item in scan_items {
+            match scan_source_file_read_only(item, path_ctx, target_js, frontend_flags, frontend_flags_fp, committed_at, no_cache, prev_manifest, prev_by_path) {
+                .Done(oc) => out.push(move oc),
+                .NeedsParse(raw) => {
+                    let allow = used_bytes + raw.byte_len <= cst_budget
+                    if allow { used_bytes += raw.byte_len }
+                    let (hdr_opt, li_opt, pp_opt, herrs) = preparse_file_for_stage_a(raw.file_idx, raw.rel_path, raw.content, keep_cst, allow)
+                    let errs = move raw.errors
+                    errs.append_move(move herrs)
+                    let file: Option<ScannedSourceFile> = match move hdr_opt {
+                        .Some(ghe) => .Some(ScannedSourceFile {
+                            file_idx: raw.file_idx,
+                            rel_path: move raw.rel_path,
+                            abs_path: move raw.abs_path,
+                            content: .Some(move raw.content),
+                            src_byte_len: raw.byte_len,
+                            foreign_js: move raw.foreign_js,
+                            source_fp: raw.source_fp,
+                            foreign_fp: raw.foreign_fp,
+                            has_foreign: raw.has_foreign,
+                            source_stamp: raw.source_stamp,
+                            foreign_stamp: raw.foreign_stamp,
+                            header_cached: false,
+                            header_entry: move ghe,
+                            line_index_opt: move li_opt,
+                            preparsed: move pp_opt,
+                        }),
+                        .None => .None,
+                    }
+                    out.push(ScanOutcome { file: move file, errors: move errs })
+                },
+            }
+        }
+        return out
+    }
+    let parse_workers = effective_worker_count(jobs_flag, total)
+    let reader_workers = std.num.min(4u64, std.num.max(1u64, std.num.min(total, parse_workers)))
+    let parse_ch: std.sync.Channel<RawScanParseJob> = std.sync.Channel.new(std.num.max(parse_workers * 2, 8))
+    defer std.sync.Channel.release(move parse_ch)
+    let next_idx = std.sync.Atomic.new(0u64)
+    let readers_done = std.sync.Atomic.new(0u64)
+    let preparsed_bytes = std.sync.Atomic.new(0u64)
+    let byte_budget: u64 = if keep_cst { 48u64 * 1024u64 * 1024u64 } else { 128u64 * 1024u64 * 1024u64 }
+    let all_outcomes: Vec<(u64, ScanOutcome)> = Vec.with_capacity(total)
+    scope {
+        let reader_handles: Vec<std.tasks.Task<Vec<(u64, ScanOutcome)>, std.tasks.NoError>> = Vec.new_linear()
+        let parser_handles: Vec<std.tasks.Task<Vec<(u64, ScanOutcome)>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..reader_workers {
+            Vec.push_linear(mut reader_handles, fork {
+                let local_done: Vec<(u64, ScanOutcome)> = Vec.new()
+                loop {
+                    let fi = next_idx.fetch_add(1u64, .AcqRel)
+                    if fi >= total { break }
+                    match scan_source_file_read_only(scan_items[fi], path_ctx, target_js, frontend_flags, frontend_flags_fp, committed_at, no_cache, prev_manifest, prev_by_path) {
+                        .Done(oc) => local_done.push((fi, move oc)),
+                        .NeedsParse(raw) => {
+                            let _ = parse_ch.send(move raw)
+                        },
+                    }
+                }
+                if readers_done.fetch_add(1u64, .AcqRel) + 1u64 == reader_workers {
+                    std.sync.Channel.close(parse_ch)
+                }
+                local_done
+            })
+        }
+        for _ in 0..parse_workers {
+            Vec.push_linear(mut parser_handles, fork {
+                let local_done: Vec<(u64, ScanOutcome)> = Vec.new()
+                loop {
+                    match try parse_ch.recv() {
+                        .Err(std.sync.ChannelClosed { .. }) => break,
+                        .Ok(raw) => {
+                            let fi = raw.file_idx
+                            let prev_b = preparsed_bytes.fetch_add(raw.byte_len, .AcqRel)
+                            let allow = prev_b + raw.byte_len <= byte_budget
+                            let (hdr_opt, li_opt, pp_opt, herrs) = preparse_file_for_stage_a(raw.file_idx, raw.rel_path, raw.content, keep_cst, allow)
+                            let errs = move raw.errors
+                            errs.append_move(move herrs)
+                            let file: Option<ScannedSourceFile> = match move hdr_opt {
+                                .Some(ghe) => .Some(ScannedSourceFile {
+                                    file_idx: raw.file_idx,
+                                    rel_path: move raw.rel_path,
+                                    abs_path: move raw.abs_path,
+                                    content: .Some(move raw.content),
+                                    src_byte_len: raw.byte_len,
+                                    foreign_js: move raw.foreign_js,
+                                    source_fp: raw.source_fp,
+                                    foreign_fp: raw.foreign_fp,
+                                    has_foreign: raw.has_foreign,
+                                    source_stamp: raw.source_stamp,
+                                    foreign_stamp: raw.foreign_stamp,
+                                    header_cached: false,
+                                    header_entry: move ghe,
+                                    line_index_opt: move li_opt,
+                                    preparsed: move pp_opt,
+                                }),
+                                .None => .None,
+                            }
+                            local_done.push((fi, ScanOutcome { file: move file, errors: move errs }))
+                        },
+                    }
+                }
+                local_done
+            })
+        }
+        Vec.drain_with(move reader_handles) { move h => all_outcomes.append_move(std.tasks.Task.join_ok(move h)) }
+        Vec.drain_with(move parser_handles) { move h => all_outcomes.append_move(std.tasks.Task.join_ok(move h)) }
+    }
+    all_outcomes.sort_by { (a, b: (u64, ScanOutcome)) -> std.Ordering => a.0.cmp(b.0) }
+    let ordered: Vec<ScanOutcome> = Vec.with_capacity(all_outcomes.len())
+    for pair in move all_outcomes {
+        ordered.push(move pair.1)
+    }
+    ordered
 }
 
 /// Evaluate fine-grained `opt_dep_reads` for a cached module against `prev_manifest`
@@ -381,10 +706,7 @@ priv fn eval_manifest_opt_dep_reads(output_dir: str, pe: bpurs_cache.ManifestMod
                 opt_disk_cache.insert(rec.dep_module.clone(), move dep_loaded)
             }
             if opt_disk_cache.get_view_str(rec.dep_module) is .Some(dc) {
-                let fh_opt: Option<bpurs_cache.Digest32> = match dc.decoded.find_fact_hash(rec.dep_module, rec.dep_symbol) {
-                    .Some(bytes) => .Some(bpurs_cache.Digest32.from_bytes(bytes)),
-                    .None => .None,
-                }
+                let fh_opt = dc.find_fact_hash_any(rec.dep_module, rec.dep_symbol)
                 current_facts.push(bpurs_cache.CurrentOptFact {
                     dep_module: rec.dep_module.clone(),
                     dep_symbol: rec.dep_symbol.clone(),
@@ -610,9 +932,8 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
     }
     let scan_items = [ScanItem { file_idx: fi, path: files[fi].clone() } for fi in 0..total_files]
     let no_cache = flags.no_cache
-    let outcomes = std.tasks.par_map_dynamic(scan_items, 8u64) { item =>
-        scan_source_file(item, path_ctx, target_js, frontend_flags, frontend_flags_fp, committed_at, no_cache, prev_manifest, prev_by_path)
-    }
+    let keep_cst_scan = flags.codegen.docs || flags.codegen.corefn
+    let outcomes = run_streaming_bounded_scan(scan_items, path_ctx, target_js, keep_cst_scan, frontend_flags, frontend_flags_fp, committed_at, no_cache, prev_manifest, prev_by_path, flags.jobs)
     let scanned: Vec<ScannedSourceFile> = Vec.with_capacity(total_files)
     let early_errors: Vec<CompileResolvedDiag> = Vec.new()
     for oc in move outcomes {
@@ -760,7 +1081,7 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
             if pmi_opt is .Some(mi) {
                 let pe = prev_manifest.modules[mi]
                 dstat_match = prev_manifest.check_dependencies(pe, prev_by_mod)
-                force_rc = !dstat_match.deps_complete || dstat_match.semantic_changed
+                force_rc = !dstat_match.deps_complete
                 if !force_rc {
                     for dep_n in pe.direct_deps {
                         if graph.find_node(dep_n) is .None {
@@ -795,6 +1116,35 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
             }
         }
     }
+    let topo_rank = Vec.filled(n, 0u32)
+    for pos in 0..graph.topo_order.len() {
+        topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
+    }
+    let direct_deps_all: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let direct_names_all: Vec<Vec<str>> = Vec.with_capacity(n)
+    for ni in 0..n {
+        let gnode = graph.nodes[ni]
+        let ddeps: Vec<u64> = Vec.with_capacity(gnode.dep_indices.len())
+        let dnames: Vec<str> = Vec.with_capacity(gnode.dep_indices.len())
+        for di in gnode.dep_indices {
+            let du = di.to_u64()
+            ddeps.push(du)
+            dnames.push(graph.nodes[du].module_name.clone())
+        }
+        ddeps.sort_by { (a, b: u64) -> std.Ordering => topo_rank[a].cmp(topo_rank[b]) }
+        dnames.sort()
+        direct_deps_all.push(move ddeps)
+        direct_names_all.push(move dnames)
+    }
+    let mod_names = [graph.nodes[i].module_name.clone() for i in 0..n]
+    let prev_sem_fps: Vec<Option<bpurs_cache.Digest32>> = Vec.with_capacity(n)
+    for ni in 0..n {
+        prev_sem_fps.push(match prev_mod_idx[ni] {
+            .Some(mi) => .Some(prev_manifest.modules[mi].fingerprints.semantic),
+            .None => .None,
+        })
+    }
+    let trans_bits = build_trans_dep_bits(n, mod_names, direct_deps_all, graph.topo_order)
     let all_noop = !no_cache
     let opt_disk_cache: Map<str, CachedOptFacts> = Map.new()
     let noop_refreshed: Vec<bpurs_cache.ManifestModuleEntry> = Vec.new()
@@ -810,6 +1160,15 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
                 break
             }
             let pe = prev_manifest.modules[mi]
+            let trans_sem_ok = if !dm.semantic_changed {
+                compute_trans_sem_fp_bits(trans_bits, nni, mod_names, prev_sem_fps) == .Some(pe.trans_sem_fp)
+            } else {
+                false
+            }
+            if !trans_sem_ok || dm.semantic_changed {
+                all_noop = false
+                break
+            }
             if !dm.opt_facts_changed && !dm.runtime_abi_changed && pe.fingerprints.source == sc.source_fp && (!cache_codegen.needs_js() || pe.produced_profile == cache_profile && pe.produced_abi_mode == cache_abi && pe.produced_fast_and_loose == flags.fast_and_loose && pe.produced_targets.needs_js() && pe.fingerprints.foreign == sc.foreign_fp && pe.has_foreign == sc.has_foreign) && pe.produced_targets.covers(cache_codegen) && pe.fingerprints.artifacts == artifacts_fp && disk_statuses[nni] == .Valid {
                 let stamp_changed = pe.source_stamp != sc.source_stamp || pe.foreign_stamp != sc.foreign_stamp || pe.source_flags_fp != frontend_flags_fp
                 if stamp_changed {
@@ -894,26 +1253,8 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
             stderr_bytes: move stderr,
         }
     }
-    let topo_rank = Vec.filled(n, 0u32)
-    for pos in 0..graph.topo_order.len() {
-        topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
-    }
-    let direct_deps_all: Vec<Vec<u64>> = Vec.with_capacity(n)
-    let direct_names_all: Vec<Vec<str>> = Vec.with_capacity(n)
     let prev_entries: Vec<Option<bpurs_cache.ManifestModuleEntry>> = Vec.with_capacity(n)
     for ni in 0..n {
-        let gnode = graph.nodes[ni]
-        let ddeps: Vec<u64> = Vec.with_capacity(gnode.dep_indices.len())
-        let dnames: Vec<str> = Vec.with_capacity(gnode.dep_indices.len())
-        for di in gnode.dep_indices {
-            let du = di.to_u64()
-            ddeps.push(du)
-            dnames.push(graph.nodes[du].module_name.clone())
-        }
-        ddeps.sort_by { (a, b: u64) -> std.Ordering => topo_rank[a].cmp(topo_rank[b]) }
-        dnames.sort()
-        direct_deps_all.push(move ddeps)
-        direct_names_all.push(move dnames)
         prev_entries.push(match prev_mod_idx[ni] {
             .Some(mi) => .Some(prev_manifest.modules[mi].clone()),
             .None => .None,
@@ -971,6 +1312,7 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
         let sc_content = scanned[scan_i].content.take()
         let sc_li = scanned[scan_i].line_index_opt.take()
         let sc_fjs = scanned[scan_i].foreign_js.take()
+        let sc_pp = scanned[scan_i].preparsed.take()
         let sc = scanned[scan_i]
         compile_nodes.push(CompileModuleNode {
             mod_idx: ci,
@@ -981,6 +1323,7 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
             src_byte_len: sc.src_byte_len,
             line_index: move sc_li,
             foreign_js: move sc_fjs,
+            preparsed: move sc_pp,
             direct_deps: direct_deps_all[ci].clone(),
             direct_names: direct_names_all[ci].clone(),
             trans_deps: trans_deps_all[ci].clone(),
@@ -1015,7 +1358,7 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
         workers: flags.jobs,
         max_active_bytes: 268435456u64,
     }
-    let dag_out = run_compile_dag_scheduler(compile_nodes, sched_cfg)
+    let dag_out = run_compile_dag_scheduler(mut compile_nodes, sched_cfg)
     for name in dag_out.unfinished_modules {
         if prev_by_mod.contains_str(name) {
             removed_modules.push(name.clone())
