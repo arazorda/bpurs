@@ -336,6 +336,79 @@ priv fn expr_has_rec_ord_compare(arena: bpurs_core.CoreArena, root: bpurs_core.C
     has_rec && has_cmp && !has_already_split
 }
 
+/// Returns `true` ONLY when every occurrence of `rec_var` inside `root` is a direct
+/// call passing `dict_param` unchanged as its first argument. Rejects polymorphic
+/// recursion (e.g. `poly (ordArray dict) ...`) and escaping self-references.
+priv fn all_self_calls_preserve_dict(arena: bpurs_core.CoreArena, root: bpurs_core.CoreExprId, rec_var: bpurs_core.CoreVarId, dict_param: bpurs_core.CoreVarId) -> bool {
+    let work: Vec<bpurs_core.CoreExprId> = [root]
+    let visited_joins = Vec.filled(arena.joins.len(), false)
+    while work.try_pop() is .Some(eid) {
+        if eid == bpurs_core.INVALID_CORE_EXPR { continue }
+        let node = arena.exprs[eid.raw.to_u64()]
+        match node.tag {
+            bpurs_core.CE_VAR => {
+                if node.a == rec_var.raw { return false }
+            },
+            bpurs_core.CE_APP => {
+                let fn_e = bpurs_core.CoreExprId { raw: node.a }
+                let arg_e = bpurs_core.CoreExprId { raw: node.b }
+                if is_ref(arena, fn_e, rec_var) {
+                    if !is_ref(arena, arg_e, dict_param) { return false }
+                } else {
+                    work.push(fn_e)
+                    work.push(arg_e)
+                }
+            },
+            bpurs_core.CE_UNCURRIED_APP => {
+                let fn_e = bpurs_core.CoreExprId { raw: node.a }
+                if is_ref(arena, fn_e, rec_var) {
+                    if node.c == 0u32 || !is_ref(arena, arena.expr_lists[node.b.to_u64()], dict_param) {
+                        return false
+                    }
+                    let start = node.b.to_u64()
+                    for i in (start + 1)..(start + node.c.to_u64()) {
+                        work.push(arena.expr_lists[i])
+                    }
+                } else {
+                    push_opt_children(arena, node, mut work)
+                }
+            },
+            bpurs_core.CE_JOIN => {
+                let jidx = node.a.to_u64()
+                if jidx < visited_joins.len() && !visited_joins[jidx] {
+                    visited_joins[jidx] = true
+                    work.push(arena.joins[jidx].body)
+                }
+                work.push(bpurs_core.CoreExprId { raw: node.b })
+            },
+            _ => {
+                if node.tag > bpurs_core.CE_VAR {
+                    push_opt_children(arena, node, mut work)
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn alloc_unique_ord_worker_name(orig_name: view str, suffix: view str, mut used_top_names: Set<str>) -> str {
+    let dollar = r"$"
+    let base = "${orig_name}${dollar}${suffix}"
+    if !used_top_names.contains_str(base) {
+        let _ = used_top_names.insert(base.clone())
+        return base
+    }
+    let n: u32 = 1u32
+    loop {
+        let cand = "${base}${dollar}${n}"
+        n += 1u32
+        if !used_top_names.contains_str(cand) {
+            let _ = used_top_names.insert(cand.clone())
+            return cand
+        }
+    }
+}
+
 priv fn build_ord_dispatch_call(mut arena: bpurs_core.CoreArena, target: bpurs_core.CoreVarId, params: Vec<bpurs_core.CoreVarId>, reg: bpurs_core.RegionId, sp: bpurs_base.Span) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
     let cur = arena.expr_var(target, sp)?
     for p in params {
@@ -352,10 +425,16 @@ priv fn split_recursive_ord_workers(mut arena: bpurs_core.CoreArena, mut m: bpur
     let has_int_fact = bpurs_core.query_dep_opt_fact(dep_facts, "Data.Ord", "ordInt", mut m.opt_dep_reads) is .Some(_)
     let has_str_fact = bpurs_core.query_dep_opt_fact(dep_facts, "Data.Ord", "ordString", mut m.opt_dep_reads) is .Some(_)
     if !has_int_fact || !has_str_fact { return }
-    let extra_groups: Vec<bpurs_core.CoreBindGroup> = []
+    let used_top_names: Set<str> = Set.new()
+    let has_top_names = false
+    let new_groups: Vec<bpurs_core.CoreBindGroup> = Vec.with_capacity(m.bind_groups.len())
+    let inserted_groups = false
     for gi in 0..m.bind_groups.len() {
-        if fuel.exhausted || fuel.growth_capped { break }
         let grp = m.bind_groups[gi]
+        if fuel.exhausted || fuel.growth_capped {
+            new_groups.push(grp)
+            continue
+        }
         let bs = grp.binds.start.to_u64()
         let blen = grp.binds.len.to_u64()
         for bi in bs..(bs + blen) {
@@ -372,6 +451,9 @@ priv fn split_recursive_ord_workers(mut arena: bpurs_core.CoreArena, mut m: bpur
             }
             let .Some(dpi) = dict_idx else { continue }
             let dict_param = params[dpi]
+            if grp.is_rec && !(blen == 1 && dpi == 0 && all_self_calls_preserve_dict(arena, body, b.var_id, dict_param)) {
+                continue
+            }
             let cost = bpurs_core.compute_expr_cost(arena, body, 180u16)
             if cost >= 180u16 || !can_clone_expr(arena, body, 96u32) { continue }
             if !fuel.can_grow(cost.to_u32() * 2u32) || !fuel.consume(cost.to_u32()) { continue }
@@ -420,12 +502,30 @@ priv fn split_recursive_ord_workers(mut arena: bpurs_core.CoreArena, mut m: bpur
                 arena.binds[bi].effect = rn.effect
                 arena.binds[bi].repr = rn.repr
             } else if blen == 1 && dpi == 0 {
-                // Top-level self-recursive `f dict ...`: build `f$ordInt` and `f$ordString`
+                // Top-level self-recursive `f dict ...` (verified monomorphic in `dict`):
+                // emit unique `f$ordInt`, `f$ordString`, `f$ordSlow` immediately before `gi`
                 // and dispatch ONCE on entry!
+                if !has_top_names {
+                    has_top_names = true
+                    for g2 in m.bind_groups {
+                        let s2 = g2.binds.start.to_u64()
+                        for b2i in s2..(s2 + g2.binds.len.to_u64()) {
+                            let _ = used_top_names.insert(arena.resolve_text(arena.vars[arena.binds[b2i].var_id.raw.to_u64()].name).to_owned())
+                        }
+                    }
+                    for dt in m.data_types {
+                        for c in dt.ctors {
+                            let _ = used_top_names.insert(arena.resolve_text(c.name).to_owned())
+                        }
+                    }
+                }
                 let orig_name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
-                let int_v = arena.alloc_var(arena.intern_text("${orig_name}_ordInt")?, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, b.repr, b.region_id, b.effect, params.len().to_u16(), bpurs_core.CoreVarFlags.default(), sp)?
-                let str_v = arena.alloc_var(arena.intern_text("${orig_name}_ordString")?, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, b.repr, b.region_id, b.effect, params.len().to_u16(), bpurs_core.CoreVarFlags.default(), sp)?
-                let slow_v = arena.alloc_var(arena.intern_text("${orig_name}_ordSlow")?, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, b.repr, b.region_id, b.effect, params.len().to_u16(), bpurs_core.CoreVarFlags.default(), sp)?
+                let int_name = alloc_unique_ord_worker_name(orig_name, "ordInt", mut used_top_names)
+                let str_name = alloc_unique_ord_worker_name(orig_name, "ordString", mut used_top_names)
+                let slow_name = alloc_unique_ord_worker_name(orig_name, "ordSlow", mut used_top_names)
+                let int_v = arena.alloc_var(arena.intern_text(int_name)?, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, b.repr, b.region_id, b.effect, params.len().to_u16(), bpurs_core.CoreVarFlags.default(), sp)?
+                let str_v = arena.alloc_var(arena.intern_text(str_name)?, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, b.repr, b.region_id, b.effect, params.len().to_u16(), bpurs_core.CoreVarFlags.default(), sp)?
+                let slow_v = arena.alloc_var(arena.intern_text(slow_name)?, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, b.repr, b.region_id, b.effect, params.len().to_u16(), bpurs_core.CoreVarFlags.default(), sp)?
                 let int_fn = clone_expr_alpha(mut arena, b.expr, [VarRemap { from: b.var_id, to: int_v }], [])?
                 let str_fn = clone_expr_alpha(mut arena, b.expr, [VarRemap { from: b.var_id, to: str_v }], [])?
                 let slow_fn = clone_expr_alpha(mut arena, b.expr, [VarRemap { from: b.var_id, to: slow_v }], [])?
@@ -453,27 +553,22 @@ priv fn split_recursive_ord_workers(mut arena: bpurs_core.CoreArena, mut m: bpur
                         let lat = if pi2 == params.len() - 1 { latent } else { bpurs_core.LatentEffect.PureValue }
                         rebuilt = arena.expr_lam(params[pi2], rebuilt, lat, bnode.region_id, sp)?
                     }
-                    extra_groups.push(bpurs_core.CoreBindGroup { is_rec: true, binds: arena.push_binds([bpurs_core.CoreBind { var_id: int_v, expr: int_fn, is_exported: false, ..b }])? })
-                    extra_groups.push(bpurs_core.CoreBindGroup { is_rec: true, binds: arena.push_binds([bpurs_core.CoreBind { var_id: str_v, expr: str_fn, is_exported: false, ..b }])? })
-                    extra_groups.push(bpurs_core.CoreBindGroup { is_rec: true, binds: arena.push_binds([bpurs_core.CoreBind { var_id: slow_v, expr: slow_fn, is_exported: false, ..b }])? })
+                    new_groups.push(bpurs_core.CoreBindGroup { is_rec: true, binds: arena.push_binds([bpurs_core.CoreBind { var_id: int_v, expr: int_fn, is_exported: false, ..b }])? })
+                    new_groups.push(bpurs_core.CoreBindGroup { is_rec: true, binds: arena.push_binds([bpurs_core.CoreBind { var_id: str_v, expr: str_fn, is_exported: false, ..b }])? })
+                    new_groups.push(bpurs_core.CoreBindGroup { is_rec: true, binds: arena.push_binds([bpurs_core.CoreBind { var_id: slow_v, expr: slow_fn, is_exported: false, ..b }])? })
+                    inserted_groups = true
                     let rn = arena.exprs[rebuilt.raw.to_u64()]
                     arena.binds[bi].expr = rebuilt
                     arena.binds[bi].effect = rn.effect
                     arena.binds[bi].repr = rn.repr
-                    m.bind_groups[gi].is_rec = false
+                    grp.is_rec = false
                 }
             }
         }
+        new_groups.push(grp)
     }
-    if !extra_groups.is_empty() {
-        let merged: Vec<bpurs_core.CoreBindGroup> = Vec.with_capacity(extra_groups.len() + m.bind_groups.len())
-        for eg in extra_groups {
-            merged.push(eg)
-        }
-        for og in m.bind_groups {
-            merged.push(og)
-        }
-        m.bind_groups = move merged
+    if inserted_groups {
+        m.bind_groups = move new_groups
     }
 }
 
