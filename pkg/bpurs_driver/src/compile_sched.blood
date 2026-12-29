@@ -168,23 +168,26 @@ pub fn WarmIfaceCache.put(mut cache: WarmIfaceCache, output_dir: view str, mod_n
     cache.mod_sem.insert(move key, sem_fp)
 }
 
+/// Always replace the cached slot so updated consumer-side `dep_reads` are never dropped
+/// even when the module's exported `opt_facts_fp` is unchanged.
 pub fn WarmIfaceCache.put_opt_facts(mut cache: WarmIfaceCache, output_dir: view str, mod_name: view str, move facts: std.sync.Shared<CachedOptFacts>) {
     let key = warm_cache_key(output_dir, mod_name)
-    let new_fp = facts.with { c => c.opt_facts_fp }
-    let unchanged = match cache.opt_slot.get_view_str(key) {
-        .Some(old_idx) => {
-            let ov = Vec.view_linear(cache.opt_facts)
-            old_idx < ov.len && ov[old_idx].with { c => c.opt_facts_fp } == new_fp
-        },
-        .None => false,
-    }
-    if unchanged {
-        std.sync.Shared.release(move facts)
-        return
-    }
     let slot = Vec.len_linear(cache.opt_facts)
     Vec.push_linear(mut cache.opt_facts, move facts)
     cache.opt_slot.insert(move key, slot)
+}
+
+/// Drop cached `OptFacts` entries belonging to `output_dir` (e.g. when an external build
+/// updated `<output_dir>/bpurs-manifest.bin` on disk).
+pub fn WarmIfaceCache.invalidate_opt_facts_for(mut cache: WarmIfaceCache, output_dir: view str) {
+    let prefix = "${output_dir}\n"
+    let stale: Vec<str> = Vec.new()
+    for k in cache.opt_slot.keys_view() {
+        if k.starts_with(prefix) { stale.push(k.clone()) }
+    }
+    for k in stale {
+        let _ = cache.opt_slot.remove(k)
+    }
 }
 
 pub fn WarmIfaceCache.put_source_payload(mut cache: WarmIfaceCache, key: view str, move payload: std.sync.Shared<CachedSourcePayload>) {
@@ -816,8 +819,9 @@ priv fn execute_stage_b_job(move job: CompileStageBJob, writes: std.sync.Channel
                                     let (final_psmi, final_fps) = finalize_psmi_stage_b_shared(move base_psmi, core, cmod, dep_opt_view, dep_facts)
                                     match try bpurs_cache.encode_psmi(mut final_psmi) {
                                         .Ok(pbytes) => {
+                                            let psmi_hash = bpurs_cache.Digest32.hash_bytes(pbytes.view_of())
                                             stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
-                                            let cached_opt = CachedOptFacts.from_section(module_name, final_fps.opt_facts, move final_psmi.opt_facts)
+                                            let cached_opt = CachedOptFacts.from_section(module_name, final_fps.opt_facts, move final_psmi.opt_facts, psmi_hash)
                                             final_fps_opt = .Some(move final_fps)
                                             opt_facts_opt = .Some(move cached_opt)
                                         },
@@ -836,9 +840,10 @@ priv fn execute_stage_b_job(move job: CompileStageBJob, writes: std.sync.Channel
         if (move bundle.psmi) is .Some(base) {
             match try bpurs_cache.encode_psmi(mut base) {
                 .Ok(pbytes) => {
+                    let psmi_hash = bpurs_cache.Digest32.hash_bytes(pbytes.view_of())
                     stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
                     let base_opt_fp = base.fingerprints.opt_facts
-                    let cached_opt = CachedOptFacts.from_section(module_name, base_opt_fp, move base.opt_facts)
+                    let cached_opt = CachedOptFacts.from_section(module_name, base_opt_fp, move base.opt_facts, psmi_hash)
                     final_fps_opt = .Some(move base.fingerprints)
                     opt_facts_opt = .Some(move cached_opt)
                 },
@@ -1036,19 +1041,23 @@ priv struct NodeEvalResult {
     priv needs_stamp_refresh: bool
 }
 
-priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: str, expected_fp: Option<bpurs_cache.Digest32>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) -> Option<u64> needs { std.sys.Fs } {
+priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: str, expected_fp: Option<bpurs_cache.Digest32>, expected_psmi_hash: Option<bpurs_cache.Digest32>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) -> Option<u64> needs { std.sys.Fs } {
     if opt_slot[m] != COMPILE_NO_SLOT {
         let slot = opt_slot[m]
-        if expected_fp is .Some(efp) {
-            let pv = Vec.view_linear(opt_pool)
-            if slot < pv.len && pv[slot].with({ c => c.opt_facts_fp }) != efp {
-                opt_slot[m] = COMPILE_NO_SLOT
-            } else {
-                return .Some(slot)
-            }
-        } else {
+        let pv = Vec.view_linear(opt_pool)
+        let valid = slot < pv.len
+            && (match expected_fp {
+                .Some(efp) => pv[slot].with({ c => c.opt_facts_fp }) == efp,
+                .None => true,
+            })
+            && (match expected_psmi_hash {
+                .Some(eph) => pv[slot].with({ c => c.psmi_hash }) == eph,
+                .None => true,
+            })
+        if valid {
             return .Some(slot)
         }
+        opt_slot[m] = COMPILE_NO_SLOT
     }
     if use_warm {
         let wk = warm_cache_key(output_dir, nodes[m].module_name)
@@ -1056,10 +1065,14 @@ priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: 
             let wv = Vec.view_linear(warm.opt_facts)
             if wslot < wv.len {
                 let fp_ok = match expected_fp {
-                    .Some(efp) => wv[wslot].with { c => c.opt_facts_fp } == efp,
+                    .Some(efp) => wv[wslot].with({ c => c.opt_facts_fp }) == efp,
                     .None => true,
                 }
-                if fp_ok {
+                let psmi_ok = match expected_psmi_hash {
+                    .Some(eph) => wv[wslot].with({ c => c.psmi_hash }) == eph,
+                    .None => true,
+                }
+                if fp_ok && psmi_ok {
                     let slot = Vec.len_linear(opt_pool)
                     Vec.push_linear(mut opt_pool, std.sync.Shared.share(wv[wslot]))
                     opt_slot[m] = slot
@@ -1070,6 +1083,7 @@ priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: 
     }
     let .Some(cached) = load_cached_opt_facts_decoded(output_dir, nodes[m].module_name) else { return .None }
     if expected_fp is .Some(efp) && cached.opt_facts_fp != efp { return .None }
+    if expected_psmi_hash is .Some(eph) && cached.psmi_hash != eph { return .None }
     let sh = std.sync.Shared.new(move cached)
     if use_warm {
         warm.put_opt_facts(output_dir, nodes[m].module_name, std.sync.Shared.share(sh))
@@ -1100,7 +1114,11 @@ priv fn eval_node_invalidation(m: u64, nodes: Vec<CompileModuleNode>, cfg: Compi
     let current_opt_facts: Vec<bpurs_cache.CurrentOptFact> = Vec.new()
     let opt_reads_available = true
     if finalized && cfg.cache_codegen.needs_js() && cfg.profile == .Release && !runtime_abi_changed && opt_facts_changed && pe.fingerprints.source == node.source_fp && pe.produced_profile == cfg.profile && pe.produced_abi_mode == cfg.abi_mode && pe.produced_fast_and_loose == cfg.fast_and_loose && pe.produced_targets.needs_js() {
-        match ensure_mod_opt_facts(m, nodes, cfg.output_dir, .Some(pe.fingerprints.opt_facts), mut opt_slot, mut opt_pool, mut warm, use_warm) {
+        let expected_self_psmi: Option<bpurs_cache.Digest32> = match pe.find_artifact(.ModulePsmi) {
+            .Some(rec) => .Some(rec.content_hash),
+            .None => .None,
+        }
+        match ensure_mod_opt_facts(m, nodes, cfg.output_dir, .Some(pe.fingerprints.opt_facts), expected_self_psmi, mut opt_slot, mut opt_pool, mut warm, use_warm) {
             .None => { opt_reads_available = false },
             .Some(mslot) => {
                 let unchanged_opt_mods: Set<str> = Set.new()
@@ -1126,7 +1144,7 @@ priv fn eval_node_invalidation(m: u64, nodes: Vec<CompileModuleNode>, cfg: Compi
                             .Some(dfp) => .Some(dfp.opt_facts),
                             .None => .None,
                         }
-                        match ensure_mod_opt_facts(di, nodes, cfg.output_dir, exp_dep_fp, mut opt_slot, mut opt_pool, mut warm, use_warm) {
+                        match ensure_mod_opt_facts(di, nodes, cfg.output_dir, exp_dep_fp, .None, mut opt_slot, mut opt_pool, mut warm, use_warm) {
                             .None => {
                                 opt_reads_available = false
                                 break
