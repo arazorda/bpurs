@@ -887,7 +887,7 @@ async function main() {
       assertEq(r1.status, 0, `build 1 failed: ${r1.stdout} ${r1.stderr}`);
       const jsB1 = fs.readFileSync(path.join(outIncr, "ModB", "index.js"), "utf8");
       assertTrue(!jsB1.includes("ModA.tinyAdd"), `tinyAdd should be inlined cross-module:\n${jsB1}`);
-      assertTrue(jsB1.includes("ModA.heavyPair$dollar2("), `heavyPair should use cross-module worker:\n${jsB1}`);
+      assertTrue(jsB1.includes("ModA.heavyPair$2("), `heavyPair should use cross-module worker:\n${jsB1}`);
 
       // Edit 11a: change body of inlined `ModA.tinyAdd` -> MUST invalidate & re-optimize `ModB`!
       writeFiles(proj, makeProj(100, 10));
@@ -909,7 +909,7 @@ async function main() {
       assertEq(evalRun(outIncr, 5), 120, "11a runtime run(5)");
 
       // Edit 11b: change body of non-inlined workerized `ModA.heavyPair` (same arity/effect!)
-      // -> `ModB` keeps calling `ModA.heavyPair$dollar2` (early cutoff!) AND matches clean byte-for-byte!
+      // -> `ModB` keeps calling `ModA.heavyPair$2` (early cutoff!) AND matches clean byte-for-byte!
       writeFiles(proj, makeProj(100, 500));
       const r3 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
       assertEq(r3.status, 0, `build 3 failed: ${r3.stdout} ${r3.stderr}`);

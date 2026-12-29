@@ -55,7 +55,7 @@ function libraries(tmp) {
     run(tmp, "spago", ["fetch"]);
     dir = path.join(tmp, ".spago/p");
   }
-  const deps = new Set(["arrays", "lists", "effect", "refs"]);
+  const deps = new Set(["arrays", "lists", "effect", "refs", "exceptions", "foreign-object", "unsafe-coerce"]);
   for (const name of deps) for (const dep of packages[name].dependencies) deps.add(dep);
   return [...deps].map(name => path.join(dir, name + "-" + packages[name].version, "src/**/*.purs"));
 }
@@ -259,6 +259,206 @@ result = do
   total <- steps
   pure [total, chain 2, branch 0, branch 199, branch 200]
 `,
+  // Fused `Effect`/`ST` code must keep the order, the number and the values of its steps.
+  Fusion: String.raw`
+import Control.Monad.ST as ST
+import Control.Monad.ST.Ref as STRef
+import Data.Array.ST as STA
+import Data.Either (either)
+import Data.Foldable (for_, traverse_)
+import Data.Maybe (Maybe(..))
+import Effect (Effect, forE, foreachE, whileE)
+import Effect.Exception (message, throw, try)
+import Effect.Ref as Ref
+import Effect.Uncurried (EffectFn2, mkEffectFn2, runEffectFn2)
+import Effect.Unsafe (unsafePerformEffect)
+import Foreign.Object as Object
+import Foreign.Object.ST as STO
+
+say :: Ref.Ref (Array String) -> String -> Effect Unit
+say out s = Ref.modify_ (_ <> [ s ]) out
+
+swap :: Ref.Ref Int -> Ref.Ref Int -> Effect Int
+swap a b = do
+  x <- Ref.read a
+  y <- Ref.read b
+  Ref.write y a
+  Ref.write x b
+  z <- Ref.read a
+  pure (x * 100 + y * 10 + z)
+
+addTwice :: EffectFn2 (Ref.Ref Int) Int Int
+addTwice = mkEffectFn2 \ref n -> do
+  first <- Ref.modify (_ + n) ref
+  second <- Ref.modify (_ + n) ref
+  pure (first * second)
+
+pick :: Boolean -> Ref.Ref (Array String) -> Effect Int
+pick c out = (if c then say out "yes" *> pure 1 else pure 2) <* say out "picked"
+
+choose :: Ref.Ref (Array String) -> Int -> Effect Unit
+choose out = case _ of
+  0 -> pure unit
+  1 -> say out "one"
+  n | n > 5 -> say out "many" *> say out (show n)
+  _ -> say out "few"
+
+effects :: Effect (Array String)
+effects = do
+  out <- Ref.new []
+  a <- Ref.new 1
+  b <- Ref.new 2
+  s <- swap a b
+  say out ("swap " <> show s)
+  t <- swap a a
+  say out ("alias " <> show t)
+  let twice = Ref.modify (_ * 3) b
+  p <- twice
+  q <- twice
+  say out (show [ p, q ])
+  forE 0 4 \i -> when (i /= 2) do
+    n <- Ref.modify (_ + i) a
+    say out ("for " <> show n)
+  foreachE [ "x", "y" ] (say out)
+  whileE (map (_ < 12) (Ref.read a)) do
+    v <- Ref.read a
+    Ref.write (v + 3) a
+    say out ("while " <> show v)
+  traverse_ (choose out) [ 0, 1, 2, 7 ]
+  for_ (Just 4) \n -> say out (show n)
+  r <- runEffectFn2 addTwice a 2
+  say out ("fn " <> show r)
+  c <- pick true out
+  d <- pick false out
+  say out (show (c + d))
+  e <- try do
+    say out "before"
+    _ <- throw "stop"
+    say out "after"
+  say out (either message show e)
+  -- Building an action runs nothing.
+  let unused = say out "never"
+  k <- pure (if d > 5 then unused else pure unit)
+  k
+  Ref.read out
+
+-- The old value is read before the write that follows it.
+fib :: Int -> Int
+fib n = ST.run do
+  a <- STRef.new 0
+  b <- STRef.new 1
+  ST.for 0 n \_ -> do
+    x <- STRef.read a
+    y <- STRef.read b
+    _ <- STRef.write y a
+    STRef.write (x + y) b
+  STRef.read a
+
+grid :: Array Int
+grid = STA.run do
+  arr <- STA.new
+  total <- STRef.new 0
+  ST.for 0 3 \i -> ST.for 0 3 \j -> when (i /= j) do
+    t <- STRef.modify (_ + i * j) total
+    void (STA.push t arr)
+  last <- STRef.read total
+  _ <- STA.push last arr
+  pure arr
+
+-- Each closure keeps the counter of its own iteration.
+closures :: Array Int
+closures = map (\f -> f 10) (STA.run do
+  arr <- STA.new
+  ST.foreach [ 1, 2, 3 ] \x -> do
+    r <- STRef.new x
+    v <- STRef.modify (_ * 2) r
+    void (STA.push (\y -> y + v) arr)
+  pure arr)
+
+object = Object.runST do
+  o <- STO.new
+  ST.foreach [ "a", "b", "a" ] \k -> do
+    old <- STO.peek k o
+    void (STO.poke k (case old of
+      Nothing -> 1
+      Just n -> n + 1) o)
+  pure o
+
+result =
+  { effects: unsafePerformEffect effects, fib: map fib [ 0, 1, 10, 30 ], grid, closures, object
+  , member: [ Object.member "a" object, Object.member "z" object, Object.member "toString" object ]
+  }
+`,
+  // `Eq`, `Ord` and `Show` of a record read its fields without a dictionary per field.
+  Records: String.raw`
+import Data.Maybe (Maybe(..))
+
+type R = { foo :: Int, bar :: String, "odd key" :: Boolean, n :: { x :: Number, y :: Array Int }, c :: Char }
+mk :: Int -> String -> R
+mk i s = { foo: i, bar: s, "odd key": i > 3, n: { x: if i == 9 then 0.0 / 0.0 else 1.5, y: [ i, 2 ] }, c: 'c' }
+
+newtype N = N { a :: Int, b :: Maybe Int }
+derive newtype instance Eq N
+derive newtype instance Ord N
+derive newtype instance Show N
+data P a = P { p :: a, q :: Array a }
+derive instance Eq a => Eq (P a)
+derive instance Ord a => Ord (P a)
+
+polyEq :: forall a. Eq a => a -> a -> Boolean
+polyEq a b = { l: a, m: [ b ] } == { l: b, m: [ a ] }
+polyShow :: forall a. Show a => a -> String
+polyShow a = show { l: a, m: [ a ], e: {} }
+wider :: forall r a. Ord a => { k :: a | r } -> { k :: a | r } -> { k :: Ordering, j :: Boolean }
+wider a b = { k: compare { k: a.k } { k: b.k }, j: { k: a.k } == { k: b.k } }
+
+values = [ mk 1 "a", mk 1 "a", mk 2 "a", mk 4 "b", mk 1 "b", mk 9 "a" ]
+all :: forall a. (R -> R -> a) -> Array (Array a)
+all f = map (\a -> map (f a) values) values
+result =
+  { cmp: show (all compare), eq: all (==), lt: all (<), ge: all (>=), max: show (all max)
+  , show: map show values
+  , newtypes: [ N { a: 1, b: Just 2 } == N { a: 1, b: Just 3 }, N { a: 1, b: Just 2 } < N { a: 1, b: Just 3 } ]
+  , shown: show (N { a: -1, b: Nothing })
+  , poly: [ polyEq (N { a: 1, b: Nothing }) (N { a: 1, b: Nothing }), polyEq 1.5 2.5, P { p: 1, q: [ 2 ] } < P { p: 1, q: [ 3 ] } ]
+  , polyShow: [ polyShow 1, polyShow { deep: "\"" } ]
+  , wider: show (wider { k: 1, z: "z" } { k: 2, z: "a" })
+  , literal: [ { a: 1, b: "x" } == { a: 1, b: "x" }, { a: 1, b: "x" } == { a: 1, b: "y" }, {} == {} ]
+  }
+`,
+  // A top-level record is one object, also when a newtype wraps it.
+  SharedRecords: String.raw`
+import Data.Array (sort, sortBy)
+import Data.Maybe (Maybe(..))
+
+foreign import unsafeRefEq :: forall a. a -> a -> Boolean
+
+data Category = Upper | Lower
+newtype Rule = Rule { cat :: Category, shift :: Int }
+newtype Block = Block { start :: Int, rule :: Rule }
+offset :: Int
+offset = 32
+upper :: Rule
+upper = Rule { cat: Upper, shift: offset }
+lower :: Rule
+lower = Rule { cat: Lower, shift: -offset }
+some :: Maybe Rule
+some = Just upper
+blocks :: Array Block
+blocks = [ Block { start: 1, rule: upper }, Block { start: 2, rule: lower }, Block { start: 3, rule: upper } ]
+same :: Block -> Rule -> Boolean
+same (Block b) r = unsafeRefEq b.rule r
+
+result =
+  { same: map (\b -> [ same b upper, same b lower ]) blocks
+  , some: case some of
+      Just r -> unsafeRefEq r upper
+      Nothing -> false
+  , sorted: sort [ 3, -2, 10, 2147483647, 0, -2147483648, 9 ]
+  , numbers: sort [ 3.5, -2.0, 10.0, 0.0, 9.0 ]
+  , down: sortBy (flip compare) [ "b", "a", "c" ]
+  }
+`,
   LargeList: `
 import Data.List as List
 result = List.length (List.range 1 100000)
@@ -323,6 +523,7 @@ function differential(tmp, deps) {
   for (const [name, body] of Object.entries(programs)) {
     fs.writeFileSync(path.join(name === "LongCode" ? tmp : src, name + ".purs"), `module ${name} where\nimport Prelude\n${body}\n`);
   }
+  fs.writeFileSync(path.join(src, "SharedRecords.js"), "export const unsafeRefEq = a => b => a === b;\n");
   function execute(bin, flags, out, reference) {
     const longCode = !flags.includes("--fast-and-loose");
     const names = Object.keys(programs).filter(name => longCode || name !== "LongCode");
@@ -348,6 +549,11 @@ function differential(tmp, deps) {
           `${mode} / ${runtime} / ${name}: ${JSON.stringify(actual[name])} vs ${JSON.stringify(reference[name])}`);
       }
     }
+    if (flags.includes("--release")) {
+      const code = name => fs.readFileSync(path.join(tmp, out, name, "index.js"), "utf8");
+      assert.doesNotMatch(code("Records"), /RowCons|RecordCons|FieldsCons/, `${mode}: a record instance was not specialized`);
+      assert.doesNotMatch(code("Fusion"), /Effect_Ref\.|ST_Internal\.(for|foreach|modify)/, `${mode}: a loop or ref was not fused`);
+    }
     const size = fs.statSync(path.join(tmp, out, "Continuations/index.js")).size;
     assert(size < 100_000, `${mode}: Continuations emitted ${size} bytes`);
     console.log(`  PASS ${mode} on Node and Bun (${names.length} programs)`);
@@ -361,6 +567,7 @@ function differential(tmp, deps) {
     a: 22, k: 8, aFold: 5, aTrav: 70, bFold: [4, 6, 8], bText: "234", bTrav: 12, bSeq: "untouched[(Just 5)]",
   });
   assert.deepEqual(ref.Shared, { n: 3, h: 1, used: [[1, 2, 3], [1, 2, 3], [1, 2, 3], []] });
+  assert.deepEqual(ref.SharedRecords.same, [[true, false], [false, true], [true, false]]);
   assert.deepEqual(ref.LongCode, [400, 400, 1, 200, 0]);
   assert.equal(ref.LargeList, 100000);
   let id = 0;

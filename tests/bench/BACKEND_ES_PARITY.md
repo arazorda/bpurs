@@ -1,15 +1,13 @@
 # `bpurs` Cross-Module Optimizer: `purs-backend-es` Snapshot Parity & Real-App Benchmarks
 
-- **Generated**: 2026-12-24T17:45:36.392Z
+- **Generated**: 2026-12-29T22:04:30.896Z
 - **Host**: darwin arm64 (Apple M4 Pro, 14 cores)
 - **Toolchain**:
-  - `bpurs`: release `--opt 3` binary (6.40 MiB)
+  - `bpurs`: release `--opt 3` binary (6.67 MB)
   - `purs`: `0.15.17 [development build; commit: UNKNOWN]`
   - `purs-backend-es`: `v1.4.3` (pinned commit `5e7643253ebc9db16f3c9ab702fa756bd3e41b80`)
   - `node` (V8): `v26.15.1`
   - `bun` (JSC): `1.4.5`
-
-Measured `eb19249` with Blood `0.0.22` (`609f4152`) and blood-ml `0.0.11` (`08c74f5c`). The suites ran sequentially on a shared host. We checked load before each group, but unrelated jobs resumed during testing. Treat small timing differences with caution.
 
 ## 1. Pinned `purs-backend-es` Snapshot Parity (`backend-es/test/snapshots`)
 
@@ -18,13 +16,32 @@ All **147/147 (100.0%)** snapshots compile cleanly across all 4 `bpurs` modes wi
 
 | Mode | Compiled | `--verify-ir` | Node Load | Node `main` / `@fails` | Node Value Parity | Bun Value Parity | Raw JS (147 snaps) | Minified Bundle (`bun build`) | vs `purs` Min | vs `backend-es` Min |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| purs 0.15.17 | 147/147 | — | 145/145 | 3/3 · 2/2 | 131/131 | 131/131 | 171.9 KiB | 95.8 KiB | +0.0% | +97.1% |
-| purs + purs-backend-es 1.4.3 | 147/147 | — | 145/145 | 3/3 · 2/2 | 128/131 | 128/131 | 78.3 KiB | 48.6 KiB | -49.3% | +0.0% |
-| purs + purs-backend-es 1.4.3 --int-tags | 147/147 | — | 145/145 | 3/3 · 2/2 | 128/131 | 128/131 | 80.0 KiB | 47.3 KiB | -50.7% | -2.8% |
-| bpurs --dev | 147/147 | 147/147 | 145/145 | 3/3 · 2/2 | 131/131 | 131/131 | 259.6 KiB | 131.3 KiB | +37.0% | +170.1% |
-| bpurs --release | 147/147 | 147/147 | 145/145 | 3/3 · 2/2 | 131/131 | 131/131 | 179.6 KiB | 79.1 KiB | -17.5% | +62.7% |
-| bpurs --release --fast-and-loose --abi=tagged-int | 147/147 | 147/147 | 145/145 | 3/3 · 2/2 | 131/131 | 131/131 | 185.3 KiB | 80.7 KiB | -15.8% | +66.0% |
-| bpurs --release --tier2 | 147/147 | 147/147 | 145/145 | 3/3 · 2/2 | 131/131 | 131/131 | 179.6 KiB | 79.1 KiB | -17.5% | +62.7% |
+| purs 0.15.17 | 147/147 | — | 145/145 | 3/3 · 2/2 | 132/132 | 132/132 | 171.9 KB | 95.8 KB | +0.0% | +97.1% |
+| purs + purs-backend-es 1.4.3 | 147/147 | — | 145/145 | 3/3 · 2/2 | 128/131 | 128/131 | 78.3 KB | 48.6 KB | -49.3% | +0.0% |
+| purs + purs-backend-es 1.4.3 --int-tags | 147/147 | — | 145/145 | 3/3 · 2/2 | 128/131 | 128/131 | 80.0 KB | 47.3 KB | -50.7% | -2.8% |
+| bpurs --dev | 147/147 | 147/147 | 145/145 | 3/3 · 2/2 | 131/131 | 131/131 | 258.6 KB | 110.2 KB | +15.0% | +126.6% |
+| bpurs --release | 147/147 | 147/147 | 145/145 | 3/3 · 2/2 | 131/131 | 131/131 | 124.4 KB | 71.4 KB | -25.5% | +46.8% |
+| bpurs --release --fast-and-loose --abi=tagged-int | 147/147 | 147/147 | 145/145 | 3/3 · 2/2 | 131/131 | 131/131 | 125.2 KB | 72.4 KB | -24.5% | +48.9% |
+| bpurs --release --tier2 | 147/147 | 147/147 | 145/145 | 3/3 · 2/2 | 131/131 | 131/131 | 123.6 KB | 71.0 KB | -25.9% | +46.0% |
+
+### Hot loops from the snapshots (best ns per call)
+
+| Benchmark | Engine | `purs` | `backend-es` | `bpurs --release` | `--tier2` | release vs `backend-es` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ST.for + modify (1000) | Node (V8) | 62315.8 | 8391.6 | 1008.1 | 1021.7 | 0.12x |
+| ST.for + if/modify (1000) | Node (V8) | 28208.3 | 7729.9 | 784 | 779.5 | 0.10x |
+| Halogen diffWithIxE (200) | Node (V8) | 12809.8 | 2136.4 | 401.4 | 394.7 | 0.19x |
+| Halogen diffWithKeyAndIxE (50) | Node (V8) | 6348.9 | 2555.8 | 2173 | 2190.4 | 0.85x |
+| Record Eq (3 fields) | Node (V8) | 72.4 | 11.7 | 14.1 | 13.7 | 1.21x |
+| Array pattern loop | Node (V8) | 19.5 | 11.8 | 21.3 | 21.3 | 1.81x |
+| Maybe of an enum | Node (V8) | 11.1 | 6.3 | 13.8 | 10.2 | 2.19x |
+| ST.for + modify (1000) | Bun (JSC) | 46036.9 | 9388.5 | 812.6 | 966.6 | 0.09x |
+| ST.for + if/modify (1000) | Bun (JSC) | 26127.4 | 2317.9 | 683.4 | 676.3 | 0.29x |
+| Halogen diffWithIxE (200) | Bun (JSC) | 18544.7 | 790.5 | 429.6 | 425.6 | 0.54x |
+| Halogen diffWithKeyAndIxE (50) | Bun (JSC) | 7065.1 | 468.2 | 413.4 | 410.6 | 0.88x |
+| Record Eq (3 fields) | Bun (JSC) | 69.6 | 6.3 | 10 | 9.7 | 1.59x |
+| Array pattern loop | Bun (JSC) | 50.6 | 15.5 | 38.9 | 40.3 | 2.51x |
+| Maybe of an enum | Bun (JSC) | 11 | 4.1 | 10.3 | 8.8 | 2.51x |
 
 ## 2. Real-App Multi-Module V8 (Node) & JSC (Bun) Throughput + Bundle Size (361-Module Corpus)
 
@@ -34,44 +51,32 @@ Benchmark harness (`RealAppBench.purs`) compiled alongside the full 360-module P
 
 | Mode | Compile Time | Node V8 Combined (ms) | Speedup vs `purs` | Bun JSC Combined (ms) | Speedup vs `purs` | `RealAppBench` Min (gz) | vs `purs` Min | `Main` Min (gz) | All 361 Raw JS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Stock purs 0.15.17 | 5459 ms | 26.11 ms | 1.00x | 24.95 ms | 1.00x | 37.9 KiB (9.4 KiB) | +0.0% | 22.0 KiB (5.9 KiB) | 2.63 MiB |
-| purs + purs-backend-es 1.4.3 | 7047 ms | 21.32 ms | 1.22x | 25.29 ms | 0.99x | 23.0 KiB (6.8 KiB) | -39.3% | 13.0 KiB (4.1 KiB) | 1.87 MiB |
-| purs + purs-backend-es 1.4.3 --int-tags | 7009 ms | 20.83 ms | 1.25x | 24.30 ms | 1.03x | 21.5 KiB (6.6 KiB) | -43.1% | 12.4 KiB (3.9 KiB) | 1.91 MiB |
-| bpurs --dev | 89 ms | 25.82 ms | 1.01x | 25.70 ms | 0.97x | 82.9 KiB (18.3 KiB) | +118.8% | 70.6 KiB (15.5 KiB) | 2.98 MiB |
-| bpurs --release | 140 ms | 16.86 ms | 1.55x | 20.68 ms | 1.21x | 23.2 KiB (7.4 KiB) | -38.8% | 13.2 KiB (4.5 KiB) | 2.28 MiB |
-| bpurs --release --fast-and-loose --abi=tagged-int | 135 ms | 19.60 ms | 1.33x | 23.49 ms | 1.06x | 24.3 KiB (7.5 KiB) | -35.8% | 13.9 KiB (4.6 KiB) | 2.34 MiB |
-| bpurs --release --tier2 | 138 ms | 16.77 ms | 1.56x | 22.14 ms | 1.13x | 23.2 KiB (7.4 KiB) | -38.8% | 13.2 KiB (4.5 KiB) | 2.28 MiB |
-
-### Exact RealAppBench bundle sizes and combined medians
-
-| Compiler | Build ms | V8 ms | JSC ms | Warm V8 µs/iter | Warm JSC µs/iter | Min / gzip B | Values per engine |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Stock purs 0.15.17` | 5,458.6 | 26.11 | 24.95 | 124.985 | 119.681 | 38,795 / 9,668 | 131/131 |
-| `purs + purs-backend-es 1.4.3` | 7,046.5 | 21.32 | 25.29 | 101.622 | 132.166 | 23,541 / 7,011 | 128/131 |
-| `purs + purs-backend-es 1.4.3 --int-tags` | 7,009.2 | 20.83 | 24.30 | 99.378 | 124.655 | 22,055 / 6,766 | 128/131 |
-| `bpurs --dev` | 89.3 | 25.82 | 25.70 | 124.408 | 119.249 | 84,866 / 18,766 | 131/131 |
-| `bpurs --release` | 140.2 | 16.86 | 20.68 | 80.226 | 86.586 | 23,758 / 7,628 | 131/131 |
-| `bpurs --release --fast-and-loose --abi=tagged-int` | 135.4 | 19.60 | 23.49 | 96.760 | 97.024 | 24,913 / 7,721 | 131/131 |
-| `bpurs --release --tier2` | 137.7 | 16.77 | 22.14 | 81.306 | 88.326 | 23,754 / 7,626 | 131/131 |
+| Stock purs 0.15.17 | 5477 ms | 26.72 ms | 1.00x | 24.94 ms | 1.00x | 37.9 KB (9.4 KB) | +0.0% | 22.0 KB (5.9 KB) | 2.63 MB |
+| purs + purs-backend-es 1.4.3 | 7121 ms | 21.02 ms | 1.27x | 27.41 ms | 0.91x | 23.0 KB (6.8 KB) | -39.3% | 13.0 KB (4.1 KB) | 1.87 MB |
+| purs + purs-backend-es 1.4.3 --int-tags | 7661 ms | 31.86 ms | 0.84x | 44.69 ms | 0.56x | 21.5 KB (6.6 KB) | -43.1% | 12.4 KB (3.9 KB) | 1.91 MB |
+| bpurs --dev | 104 ms | 29.35 ms | 0.91x | 27.31 ms | 0.91x | 40.9 KB (10.2 KB) | +8.0% | 23.3 KB (6.3 KB) | 2.94 MB |
+| bpurs --release | 135 ms | 11.52 ms | 2.32x | 11.83 ms | 2.11x | 22.4 KB (7.1 KB) | -40.8% | 13.3 KB (4.5 KB) | 1.69 MB |
+| bpurs --release --fast-and-loose --abi=tagged-int | 132 ms | 10.00 ms | 2.67x | 12.22 ms | 2.04x | 23.0 KB (7.3 KB) | -39.4% | 13.6 KB (4.6 KB) | 1.65 MB |
+| bpurs --release --tier2 | 156 ms | 10.98 ms | 2.43x | 12.04 ms | 2.07x | 22.4 KB (7.1 KB) | -40.8% | 13.3 KB (4.5 KB) | 1.69 MB |
 
 ### 2.2 Per-Workload Median Runtime (ms) — Node (V8) & Bun (JSC)
 
 | Mode | Engine | `BenchTarget` | `Argonaut` | `Parsing` | `OrderedCollections` | `Arrays` | **Combined** |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Stock purs 0.15.17 | Node (V8) | 1.26 | 2.27 | 3.50 | 13.41 | 7.80 | **26.11** |
-| Stock purs 0.15.17 | Bun (JSC) | 0.98 | 1.96 | 9.36 | 14.82 | 8.32 | **24.95** |
-| purs + purs-backend-es 1.4.3 | Node (V8) | 1.16 | 1.66 | 2.59 | 10.70 | 6.76 | **21.32** |
-| purs + purs-backend-es 1.4.3 | Bun (JSC) | 1.29 | 2.42 | 8.89 | 16.33 | 9.44 | **25.29** |
-| purs + purs-backend-es 1.4.3 --int-tags | Node (V8) | 1.11 | 1.56 | 2.66 | 10.09 | 6.74 | **20.83** |
-| purs + purs-backend-es 1.4.3 --int-tags | Bun (JSC) | 1.12 | 2.09 | 8.47 | 15.02 | 8.88 | **24.30** |
-| bpurs --dev | Node (V8) | 1.17 | 2.63 | 3.06 | 13.16 | 7.85 | **25.82** |
-| bpurs --dev | Bun (JSC) | 0.94 | 2.76 | 10.20 | 13.81 | 8.15 | **25.70** |
-| bpurs --release | Node (V8) | 0.88 | 2.45 | 2.43 | 8.39 | 4.38 | **16.86** |
-| bpurs --release | Bun (JSC) | 0.73 | 2.37 | 8.47 | 13.03 | 4.93 | **20.68** |
-| bpurs --release --fast-and-loose --abi=tagged-int | Node (V8) | 1.13 | 2.25 | 2.40 | 9.35 | 7.19 | **19.60** |
-| bpurs --release --fast-and-loose --abi=tagged-int | Bun (JSC) | 1.08 | 2.69 | 6.83 | 13.77 | 6.74 | **23.49** |
-| bpurs --release --tier2 | Node (V8) | 0.81 | 2.33 | 2.51 | 8.69 | 4.29 | **16.77** |
-| bpurs --release --tier2 | Bun (JSC) | 0.75 | 2.53 | 8.81 | 13.22 | 5.16 | **22.14** |
+| Stock purs 0.15.17 | Node (V8) | 1.21 | 2.27 | 3.39 | 13.47 | 8.08 | **26.72** |
+| Stock purs 0.15.17 | Bun (JSC) | 0.97 | 1.92 | 8.83 | 14.53 | 7.46 | **24.94** |
+| purs + purs-backend-es 1.4.3 | Node (V8) | 1.13 | 1.67 | 2.60 | 10.41 | 6.68 | **21.02** |
+| purs + purs-backend-es 1.4.3 | Bun (JSC) | 1.10 | 2.08 | 8.88 | 16.44 | 8.13 | **27.41** |
+| purs + purs-backend-es 1.4.3 --int-tags | Node (V8) | 2.41 | 2.62 | 5.22 | 14.50 | 7.97 | **31.86** |
+| purs + purs-backend-es 1.4.3 --int-tags | Bun (JSC) | 1.41 | 2.66 | 9.41 | 17.88 | 9.43 | **44.69** |
+| bpurs --dev | Node (V8) | 1.38 | 3.29 | 3.63 | 15.23 | 9.23 | **29.35** |
+| bpurs --dev | Bun (JSC) | 1.00 | 2.62 | 9.40 | 13.17 | 7.03 | **27.31** |
+| bpurs --release | Node (V8) | 0.53 | 0.94 | 2.26 | 7.74 | 1.03 | **11.52** |
+| bpurs --release | Bun (JSC) | 0.63 | 1.24 | 6.22 | 7.59 | 0.89 | **11.83** |
+| bpurs --release --fast-and-loose --abi=tagged-int | Node (V8) | 0.57 | 0.94 | 2.06 | 6.49 | 1.02 | **10.00** |
+| bpurs --release --fast-and-loose --abi=tagged-int | Bun (JSC) | 0.59 | 1.18 | 2.76 | 8.46 | 0.95 | **12.22** |
+| bpurs --release --tier2 | Node (V8) | 0.52 | 0.88 | 2.01 | 7.66 | 0.99 | **10.98** |
+| bpurs --release --tier2 | Bun (JSC) | 0.61 | 1.00 | 6.22 | 7.48 | 0.93 | **12.04** |
 
 ### 2.3 Warm steady-state median (µs/iter)
 
@@ -79,26 +84,24 @@ After the short benchmark, each workload (including Combined) runs 2000 addition
 
 | Mode | Engine | `BenchTarget` | `Argonaut` | `Parsing` | `OrderedCollections` | `Arrays` | **Combined** |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Stock purs 0.15.17 | Node (V8) | 5.40 | 6.53 | 10.64 | 63.31 | 37.59 | **124.98** |
-| Stock purs 0.15.17 | Bun (JSC) | 3.45 | 12.51 | 12.61 | 69.15 | 25.12 | **119.68** |
-| purs + purs-backend-es 1.4.3 | Node (V8) | 5.11 | 5.20 | 8.83 | 49.16 | 31.48 | **101.62** |
-| purs + purs-backend-es 1.4.3 | Bun (JSC) | 4.77 | 4.08 | 10.54 | 75.73 | 23.06 | **132.17** |
-| purs + purs-backend-es 1.4.3 --int-tags | Node (V8) | 5.10 | 5.32 | 9.27 | 48.02 | 30.91 | **99.38** |
-| purs + purs-backend-es 1.4.3 --int-tags | Bun (JSC) | 4.86 | 4.61 | 9.72 | 75.19 | 23.49 | **124.66** |
-| bpurs --dev | Node (V8) | 4.98 | 8.52 | 10.25 | 61.99 | 37.46 | **124.41** |
-| bpurs --dev | Bun (JSC) | 2.84 | 16.94 | 14.15 | 57.75 | 25.59 | **119.25** |
-| bpurs --release | Node (V8) | 3.54 | 6.66 | 7.96 | 40.95 | 19.27 | **80.23** |
-| bpurs --release | Bun (JSC) | 2.90 | 11.58 | 9.35 | 42.50 | 20.23 | **86.59** |
-| bpurs --release --fast-and-loose --abi=tagged-int | Node (V8) | 5.29 | 6.50 | 7.88 | 43.21 | 32.02 | **96.76** |
-| bpurs --release --fast-and-loose --abi=tagged-int | Bun (JSC) | 5.48 | 8.46 | 8.95 | 53.51 | 22.19 | **97.02** |
-| bpurs --release --tier2 | Node (V8) | 3.53 | 6.58 | 7.86 | 40.01 | 19.15 | **81.31** |
-| bpurs --release --tier2 | Bun (JSC) | 2.97 | 11.57 | 7.84 | 42.46 | 20.73 | **88.33** |
+| Stock purs 0.15.17 | Node (V8) | 5.39 | 6.72 | 11.30 | 65.17 | 37.44 | **129.09** |
+| Stock purs 0.15.17 | Bun (JSC) | 2.91 | 11.37 | 12.41 | 66.44 | 24.80 | **132.80** |
+| purs + purs-backend-es 1.4.3 | Node (V8) | 4.90 | 5.49 | 9.13 | 49.72 | 31.38 | **101.25** |
+| purs + purs-backend-es 1.4.3 | Bun (JSC) | 4.48 | 5.17 | 10.99 | 83.87 | 33.93 | **213.61** |
+| purs + purs-backend-es 1.4.3 --int-tags | Node (V8) | 5.68 | 8.69 | 14.43 | 75.00 | 55.84 | **191.15** |
+| purs + purs-backend-es 1.4.3 --int-tags | Bun (JSC) | 11.61 | 7.67 | 12.55 | 111.00 | 43.08 | **260.43** |
+| bpurs --dev | Node (V8) | 5.60 | 8.57 | 10.09 | 61.27 | 37.44 | **124.67** |
+| bpurs --dev | Bun (JSC) | 8.32 | 16.98 | 14.69 | 54.28 | 25.74 | **112.74** |
+| bpurs --release | Node (V8) | 0.66 | 2.04 | 7.54 | 36.91 | 5.05 | **55.91** |
+| bpurs --release | Bun (JSC) | 0.69 | 4.50 | 7.47 | 39.52 | 4.50 | **56.89** |
+| bpurs --release --fast-and-loose --abi=tagged-int | Node (V8) | 0.72 | 2.08 | 7.67 | 30.77 | 5.00 | **46.09** |
+| bpurs --release --fast-and-loose --abi=tagged-int | Bun (JSC) | 0.68 | 5.18 | 7.85 | 42.20 | 4.50 | **58.24** |
+| bpurs --release --tier2 | Node (V8) | 0.66 | 2.11 | 7.57 | 37.89 | 4.75 | **52.42** |
+| bpurs --release --tier2 | Bun (JSC) | 0.71 | 4.80 | 8.46 | 38.11 | 4.63 | **55.04** |
 
-### 2.4 Release and backend-es
+### 2.4 Honest Comparison Summary (`bpurs --release` vs `purs-backend-es 1.4.3`)
 
-After warmup, the combined workload took 80.226 µs on V8 and 86.586 µs on JSC with `bpurs --release`. The backend-es defaults took 101.622 and 132.166 µs respectively. The minified bpurs bundle was 217 bytes larger, or 617 bytes larger after gzip. The runtime figures below cover the shorter 200-iteration batches.
-
-- **Compile speed**: `bpurs --release --verify-ir` compiles and cross-module-optimizes all 361 modules in **140 ms** vs **7047 ms** for `purs + purs-backend-es` (**50.3x faster** end-to-end).
-- **V8 (Node) runtime**: `bpurs --release` = 16.86 ms (1.55x vs `purs`), `--fast-and-loose --abi=tagged-int` = 19.60 ms (1.33x), `--tier2` = 16.77 ms (1.56x), vs `purs-backend-es` = 21.32 ms (1.22x).
-- **JSC (Bun) runtime**: `bpurs --release` = 20.68 ms (1.21x vs `purs`), `--fast-and-loose --abi=tagged-int` = 23.49 ms (1.06x), `--tier2` = 22.14 ms (1.13x), vs `purs-backend-es` = 25.29 ms (0.99x).
-- **Bundle size**: `RealAppBench` minified bundle is 23.2 KiB (`bpurs --release`, -38.8% vs `purs`), 24.3 KiB (`--abi=tagged-int`), 23.2 KiB (`--tier2`), vs 23.0 KiB (`purs-backend-es`, -39.3% vs `purs`).
+- **Compile speed**: `bpurs --release --verify-ir` compiles and cross-module-optimizes all 361 modules in **135 ms** vs **7121 ms** for `purs + purs-backend-es` (**52.7x faster** end-to-end).
+- **V8 (Node) runtime**: `bpurs --release` = 11.52 ms (2.32x vs `purs`), `--fast-and-loose --abi=tagged-int` = 10.00 ms (2.67x), `--tier2` = 10.98 ms (2.43x), vs `purs-backend-es` = 21.02 ms (1.27x).
+- **JSC (Bun) runtime**: `bpurs --release` = 11.83 ms (2.11x vs `purs`), `--fast-and-loose --abi=tagged-int` = 12.22 ms (2.04x), `--tier2` = 12.04 ms (2.07x), vs `purs-backend-es` = 27.41 ms (0.91x).
+- **Bundle size**: `RealAppBench` minified bundle is 22.4 KB (`bpurs --release`, -40.8% vs `purs`), 23.0 KB (`--abi=tagged-int`), 22.4 KB (`--tier2`), vs 23.0 KB (`purs-backend-es`, -39.3% vs `purs`).

@@ -12,6 +12,7 @@
  *         * `@fails` recursive-init trap tests (`RecursiveBindingGroup01/02`)
  *         * Clean ESM load + exported primitive/record/array value equality across all 142+ snapshots
  *     - Emitted raw JS size & minified (`bun build --minify`) + gzipped bundle size
+ *     - Hot loops from a few snapshots (`snapshot_micro.mjs`)
  *
  *   Part B — Real-App Multi-Module 360-Module Corpus V8 (Node) & JSC (Bun) Benchmarks:
  *     - Exercises 5 real-app workloads across the 360-module corpus:
@@ -46,6 +47,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const MANIFEST_PATH = path.join(REPO_ROOT, "tests", "oracles", "manifest.json");
+
+/** Release output for all snapshots was 127,419 bytes when this was set. Lower it with the output. */
+const MAX_RELEASE_SNAPSHOT_BYTES = 132_000;
 
 function parseArgs(argv) {
   const opts = {
@@ -288,7 +292,7 @@ function evalSnapshotsInRuntime(runtime, outDir, snapNames, failsMap) {
           }
         }
         for (const k of Object.keys(mod).sort()) {
-          if (k === "main" || k.includes("$dollar")) continue;
+          if (k === "main" || /\$(\d|f$)/.test(k)) continue;
           const sv = safeVal(mod[k]);
           if (sv !== undefined) entry.values[k] = sv;
         }
@@ -589,11 +593,25 @@ function runSnapshotParity(tmpRoot) {
     }
   }
 
+  const micro = {};
+  for (const runtime of ["node", "bun"]) {
+    const keys = Object.keys(modeOutputs);
+    const res = runCmd(runtime, [path.join(__dirname, "snapshot_micro.mjs"), ...keys.map((k) => modeOutputs[k].outDir)]);
+    if (res.status !== 0) throw new Error(`snapshot_micro failed under ${runtime}:\n${res.stderr}`);
+    micro[runtime] = {};
+    for (const [name, byDir] of Object.entries(JSON.parse(res.stdout))) {
+      const ns = Object.fromEntries(keys.map((k) => [k, byDir[modeOutputs[k].outDir]]));
+      micro[runtime][name] = ns;
+      console.log(`  [micro ${runtime}] ${name}: bpurs ${ns.bpurs_release} ns, backend-es ${ns.bes_default} ns (${(ns.bpurs_release / ns.bes_default).toFixed(2)}x)`);
+    }
+  }
+
   return {
     totalSnapshots: allSnapNames.length,
     commonCompiledSnapshots: bpursSnapNames.length,
     frontendBlockedSnapshots: frontendFailures,
     modes: runtimeSummary,
+    micro,
   };
 }
 
@@ -1047,6 +1065,17 @@ function buildMarkdownReport(data) {
     lines.push("");
   }
 
+  lines.push("### Hot loops from the snapshots (best ns per call)");
+  lines.push("");
+  lines.push("| Benchmark | Engine | `purs` | `backend-es` | `bpurs --release` | `--tier2` | release vs `backend-es` |");
+  lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
+  for (const [runtime, engine] of [["node", "Node (V8)"], ["bun", "Bun (JSC)"]]) {
+    for (const [name, ns] of Object.entries(s.micro[runtime])) {
+      lines.push(`| ${name} | ${engine} | ${ns.purs} | ${ns.bes_default} | ${ns.bpurs_release} | ${ns.bpurs_tier2} | ${(ns.bpurs_release / ns.bes_default).toFixed(2)}x |`);
+    }
+  }
+  lines.push("");
+
   lines.push("## 2. Real-App Multi-Module V8 (Node) & JSC (Bun) Throughput + Bundle Size (361-Module Corpus)");
   lines.push("");
   lines.push(
@@ -1192,6 +1221,11 @@ function main() {
         console.error(`ERROR: Optimizer regression(s) in ${key} vs bpurs --dev:`, { newNodeFails, newBunFails });
         process.exit(1);
       }
+    }
+    const releaseBytes = snapshots.modes.bpurs_release.snapshotJsRawBytes;
+    if (releaseBytes > MAX_RELEASE_SNAPSHOT_BYTES) {
+      console.error(`ERROR: release snapshots emit ${releaseBytes} bytes of JS, over the limit of ${MAX_RELEASE_SNAPSHOT_BYTES}`);
+      process.exit(1);
     }
   } finally {
     if (!OPTS.keepTmp) {
