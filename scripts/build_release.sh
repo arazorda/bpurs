@@ -6,7 +6,7 @@
 #
 # Options:
 #   --opt <3|z>            Optimization level (also accepts 0|1|2|s; default: 3)
-#   --lto <full|thin|none> Link-time optimization mode (default: none)
+#   --lto <full|thin|none> Link-time optimization mode (default: thin)
 #   --strip                Strip symbols after linking (default: on)
 #   --no-strip             Keep debug/local symbols unstripped
 #   -o, --output <path>    Output binary path (default: ./bpurs)
@@ -20,7 +20,7 @@ if [[ ! -x "$BLOOD" ]] && command -v blood >/dev/null 2>&1; then
 fi
 
 OPT="3"
-LTO="none"
+LTO="thin"
 DO_STRIP=1
 OUT_PATH="./bpurs"
 
