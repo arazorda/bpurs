@@ -23,7 +23,7 @@ Prefer these built-in forms over verbose workarounds:
 - **Performance/stack traps to avoid** (tracked upstream):
   - Split nested `match` patterns through `Option<view V>` into two `match`es (`anomalyco/blood#3783` — nested `.Some(.Lst { items })` copies `items`).
   - Outline heavy cold `match` arms out of recursive functions (`@inline(never)` helper) so mutually exclusive arms do not sum additively into the recursive stack frame (`anomalyco/blood#4200`).
-  - Wrap multi-field payloads of `linear enum` variants in a single-arg `linear struct` / `struct` tuple variant (`.Foo(FooPayload)` instead of `.Foo { a, b }`): in Blood `0.0.26`, `match move` on a `linear enum` struct variant deep-clones every non-linear owned field before dropping the original.
+  - Wrap multi-field payloads of `linear enum` variants in a single-arg `linear struct` / `struct` tuple variant (`.Foo(FooPayload)` instead of `.Foo { a, b }`): in Blood `0.0.26`, `match move` on a `linear enum` struct variant deep-clones every non-linear owned field before dropping the original (`anomalyco/blood#2424`).
 
 ---
 
