@@ -43,14 +43,26 @@ priv struct DirectRead {
     priv called: bool
 }
 
+@derive(Copy)
+priv struct StableUseSite {
+    priv stmt_idx: u64
+    priv site: JsExprId
+    priv called: bool
+}
+
 priv struct Simplifier {
     priv uses: Vec<u32>
     priv writes: Vec<u32>
     priv aliases: Vec<u32>
-    priv import_aliases: Vec<u32>
+    priv is_import_alias: Vec<bool>
     priv top_level: Vec<bool>
     priv fail_name: u32
     priv runtime_lazy: u32
+    priv value_tid: u32
+    priv create_tid: u32
+    priv stable_sites: Vec<StableUseSite>
+    priv stable_stamps: Vec<u32>
+    priv stable_gen: u32
     priv again: bool
 }
 
@@ -464,7 +476,7 @@ priv fn push_if(mut js: JsArena, mut cx: Simplifier, node: JsStmtNode, move chos
         let inner = js.stmts[chosen[0].raw.to_u64()]
         if inner.tag == S_IF && inner.d == 0u32 {
             let both = js.expr_binary(.BinAnd, cond, JsExprId { raw: inner.a }, node.span)?
-            out.push(js.stmt_if(both, list_ids(js, if_then_range(inner)).view_of(), [], node.span)?)
+            out.push(js.stmt_if_existing_then(both, if_then_range(inner), node.span)?)
             return
         }
     }
@@ -508,16 +520,23 @@ priv fn stored_name(js: JsArena, s: JsStmtId) -> Option<u32> {
 }
 
 /// Append `s`. When it is the first store into a `let` declared in this same list, the store
-/// becomes the declaration.
-priv fn push_store(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out: Vec<JsStmtId>) fails { bpurs_base.InternalError } {
+/// becomes the declaration. Uses tombstones (`INVALID_JS_STMT`) to avoid O(N^2) Vec shifting.
+priv fn push_store(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out: Vec<JsStmtId>, mut has_tombstone: bool) fails { bpurs_base.InternalError } {
     let .Some(name) = stored_name(js, s) else {
         out.push(s)
         return
     }
     let decl: Option<u64> = .None
-    for i in 0u64..out.len() {
-        let d = js.stmts[out[i].raw.to_u64()]
-        if d.tag == S_VAR_DECL && d.a == name && d.b == INVALID_JS_EXPR.raw { decl = .Some(i) }
+    let idx = out.len()
+    while idx > 0 {
+        idx -= 1
+        let sid = out[idx]
+        if sid == INVALID_JS_STMT { continue }
+        let d = js.stmts[sid.raw.to_u64()]
+        if d.tag == S_VAR_DECL && d.a == name && d.b == INVALID_JS_EXPR.raw {
+            decl = .Some(idx)
+            break
+        }
     }
     let .Some(at) = decl else {
         out.push(s)
@@ -534,23 +553,58 @@ priv fn push_store(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out: Ve
     }
     cx.writes[name.to_u64()] = stores - inside
     let kind: JsVarKind = if stores == inside { .Const } else { .Let }
-    let _ = out.try_remove(at)
+    out[at] = INVALID_JS_STMT
+    has_tombstone = true
     out.push(js.stmt_var_decl(kind, JsTextId { raw: name }, .Some(value), js.stmts[s.raw.to_u64()].span)?)
 }
 
 /// The `const param = $slot` copies that open a loop body, and what the body does with them.
+/// Uses a `u64` bitmask for <= 64 loop parameters (zero allocation on branch cloning) with
+/// `Vec<bool>` fallback for > 64 parameters.
 priv struct LoopCopies {
     priv params: Vec<u32>
     priv slots: Vec<u32>
-    priv stale: Vec<bool>
-    priv keep: Vec<bool>
+    priv stale_mask: u64
+    priv keep_mask: u64
+    priv stale_extra: Vec<bool>
+    priv keep_extra: Vec<bool>
     priv closure: bool
+}
+
+@inline
+priv fn LoopCopies.set_stale(mut lc: LoopCopies, k: u64) {
+    if k < 64 {
+        lc.stale_mask = lc.stale_mask | (1u64 << k)
+    } else {
+        lc.stale_extra[k - 64] = true
+    }
+}
+
+@inline
+priv fn LoopCopies.is_stale(lc: LoopCopies, k: u64) -> bool {
+    if k < 64 { (lc.stale_mask & (1u64 << k)) != 0u64 } else { lc.stale_extra[k - 64] }
+}
+
+@inline
+priv fn LoopCopies.set_keep(mut lc: LoopCopies, k: u64) {
+    if k < 64 {
+        lc.keep_mask = lc.keep_mask | (1u64 << k)
+    } else {
+        lc.keep_extra[k - 64] = true
+    }
+}
+
+@inline
+priv fn LoopCopies.is_kept(lc: LoopCopies, k: u64) -> bool {
+    if k < 64 { (lc.keep_mask & (1u64 << k)) != 0u64 } else { lc.keep_extra[k - 64] }
 }
 
 /// A copy is redundant unless a closure outlives the iteration with it, or the body reads it
 /// after storing the next value.
 priv fn find_live_copies(js: JsArena, r: bpurs_base.SliceRange, mut lc: LoopCopies) {
-    let outer = lc.stale.clone()
+    let outer_mask = lc.stale_mask
+    let has_extra = !lc.stale_extra.is_empty()
+    let outer_extra: Vec<bool> = if has_extra { lc.stale_extra.clone() } else { [] }
     for i in r.start.to_u64()..(r.start.to_u64() + r.len.to_u64()) {
         let n = js.stmts[js.stmt_lists[i].raw.to_u64()]
         match n.tag {
@@ -563,7 +617,7 @@ priv fn find_live_copies(js: JsArena, r: bpurs_base.SliceRange, mut lc: LoopCopi
                     live_copies_expr(js, JsExprId { raw: n.a }, mut lc)
                 } else {
                     for k in 0u64..lc.slots.len() {
-                        if lc.slots[k] == lhs.a { lc.stale[k] = true }
+                        if lc.slots[k] == lhs.a { lc.set_stale(k) }
                     }
                 }
             },
@@ -586,7 +640,8 @@ priv fn find_live_copies(js: JsArena, r: bpurs_base.SliceRange, mut lc: LoopCopi
             _ => (),
         }
     }
-    lc.stale = move outer
+    lc.stale_mask = outer_mask
+    if has_extra { lc.stale_extra = move outer_extra }
 }
 
 priv fn find_live_copies_stmt(js: JsArena, s: JsStmtId, mut lc: LoopCopies) {
@@ -604,7 +659,7 @@ priv fn live_copies_expr(js: JsArena, e: JsExprId, mut lc: LoopCopies) {
     match n.tag {
         E_IDENT => {
             for k in 0u64..lc.params.len() {
-                if lc.params[k] == n.a && (lc.closure || lc.stale[k]) { lc.keep[k] = true }
+                if lc.params[k] == n.a && (lc.closure || lc.is_stale(k)) { lc.set_keep(k) }
             }
         },
         E_ARRAY_LIT => {
@@ -644,26 +699,192 @@ priv fn live_copies_expr(js: JsArena, e: JsExprId, mut lc: LoopCopies) {
     }
 }
 
+/// Collect which loop `params` (as a u64 bitmask) and whether any loop `slots` are referenced in `e`.
+priv fn collect_loop_expr_reads(js: JsArena, e: JsExprId, params: [u32], slots: [u32], mut param_mask: u64, mut reads_slot: bool) {
+    if e == INVALID_JS_EXPR || reads_slot { return }
+    let n = js.exprs[e.raw.to_u64()]
+    match n.tag {
+        E_IDENT => {
+            for k in 0u64..slots.len {
+                if slots[k] == n.a {
+                    reads_slot = true
+                    return
+                }
+            }
+            for k in 0u64..params.len {
+                if params[k] == n.a && k < 64 { param_mask = param_mask | (1u64 << k) }
+            }
+        },
+        E_ARRAY_LIT => {
+            for i in n.a.to_u64()..(n.a.to_u64() + n.b.to_u64()) {
+                collect_loop_expr_reads(js, js.expr_lists[i], params, slots, mut param_mask, mut reads_slot)
+            }
+        },
+        E_OBJECT_LIT => {
+            for i in n.a.to_u64()..(n.a.to_u64() + n.b.to_u64()) {
+                collect_loop_expr_reads(js, js.prop_lists[i].value, params, slots, mut param_mask, mut reads_slot)
+            }
+        },
+        E_MEMBER | E_PS_MEMBER | E_UNARY | E_PAREN => {
+            collect_loop_expr_reads(js, JsExprId { raw: n.a }, params, slots, mut param_mask, mut reads_slot)
+        },
+        E_INDEX | E_BINARY => {
+            collect_loop_expr_reads(js, JsExprId { raw: n.a }, params, slots, mut param_mask, mut reads_slot)
+            collect_loop_expr_reads(js, JsExprId { raw: n.b }, params, slots, mut param_mask, mut reads_slot)
+        },
+        E_TERNARY => {
+            collect_loop_expr_reads(js, JsExprId { raw: n.a }, params, slots, mut param_mask, mut reads_slot)
+            collect_loop_expr_reads(js, JsExprId { raw: n.b }, params, slots, mut param_mask, mut reads_slot)
+            collect_loop_expr_reads(js, JsExprId { raw: n.c }, params, slots, mut param_mask, mut reads_slot)
+        },
+        E_NEW => {
+            collect_loop_expr_reads(js, JsExprId { raw: n.a }, params, slots, mut param_mask, mut reads_slot)
+            for i in n.b.to_u64()..(n.b.to_u64() + n.c.to_u64()) {
+                collect_loop_expr_reads(js, js.expr_lists[i], params, slots, mut param_mask, mut reads_slot)
+            }
+        },
+        E_FUNCTION | E_IIFE | E_CALL | E_ASSIGN | E_RAW => {
+            reads_slot = true
+        },
+        _ => (),
+    }
+}
+
+/// Reorder a contiguous run `js.stmt_lists[start..end]` of independent loop-slot assignments so
+/// assignments whose RHS reads `param[k]` run BEFORE the assignment that overwrites `slot[k]`.
+priv fn reorder_assign_run(mut js: JsArena, cx: Simplifier, start: u64, end: u64, params: [u32], slots: [u32]) {
+    let m = end - start
+    if m < 2 || m > 32 || params.len > 64 { return }
+    let stmts_buf = [INVALID_JS_STMT; 32]
+    let slot_idx = [0u64; 32]
+    let reads_mask = [0u64; 32]
+    let seen_slots = 0u64
+    for r in 0u64..m {
+        let sid = js.stmt_lists[start + r]
+        let sn = js.stmts[sid.raw.to_u64()]
+        if sn.tag != S_ASSIGN { return }
+        let lhs = js.exprs[sn.a.to_u64()]
+        if lhs.tag != E_IDENT { return }
+        let sk_opt: Option<u64> = for k in 0u64..slots.len {
+            if slots[k] == lhs.a { break .Some(k) }
+        } else { .None }
+        let .Some(sk) = sk_opt else { return }
+        let bit = 1u64 << sk
+        if (seen_slots & bit) != 0u64 { return }
+        seen_slots = seen_slots | bit
+        let rhs = JsExprId { raw: sn.b }
+        if class_of(js, cx, rhs) == CLASS_EFFECT { return }
+        let pmask = 0u64
+        let rslot = false
+        collect_loop_expr_reads(js, rhs, params, slots, mut pmask, mut rslot)
+        if rslot { return }
+        stmts_buf[r] = sid
+        slot_idx[r] = sk
+        reads_mask[r] = pmask & (~bit)
+    }
+    let scheduled = [false; 32]
+    let order = [0u64; 32]
+    let changed = false
+    for step in 0u64..m {
+        let pick = m
+        for cand in 0u64..m {
+            if scheduled[cand] { continue }
+            let wbit = 1u64 << slot_idx[cand]
+            let blocked = for other in 0u64..m {
+                if !scheduled[other] && other != cand && (reads_mask[other] & wbit) != 0u64 { break true }
+            } else { false }
+            if !blocked {
+                pick = cand
+                break
+            }
+        }
+        if pick == m {
+            for cand in 0u64..m {
+                if !scheduled[cand] {
+                    pick = cand
+                    break
+                }
+            }
+        }
+        scheduled[pick] = true
+        order[step] = pick
+        if pick != step { changed = true }
+    }
+    if changed {
+        for step in 0u64..m {
+            js.stmt_lists[start + step] = stmts_buf[order[step]]
+        }
+    }
+}
+
+/// Walk a loop body (without entering nested loops or functions) and reorder independent
+/// contiguous back-edge slot assignment runs so loop parameter copies become dead.
+priv fn reorder_loop_backedges(mut js: JsArena, cx: Simplifier, r: bpurs_base.SliceRange, params: [u32], slots: [u32]) {
+    let start = r.start.to_u64()
+    let end = start + r.len.to_u64()
+    let i = start
+    while i < end {
+        let sn = js.stmts[js.stmt_lists[i].raw.to_u64()]
+        if sn.tag == S_ASSIGN {
+            let run_start = i
+            while i < end && js.stmts[js.stmt_lists[i].raw.to_u64()].tag == S_ASSIGN {
+                i += 1
+            }
+            if i - run_start >= 2 {
+                reorder_assign_run(mut js, cx, run_start, i, params, slots)
+            }
+            continue
+        }
+        match sn.tag {
+            S_BLOCK => reorder_loop_backedges(mut js, cx, range_of(sn.a, sn.b), params, slots),
+            S_IF => {
+                reorder_loop_backedges(mut js, cx, if_then_range(sn), params, slots)
+                reorder_loop_backedges(mut js, cx, if_else_range(sn), params, slots)
+            },
+            S_LABELED => {
+                let inner = js.stmts[sn.b.to_u64()]
+                if inner.tag == S_BLOCK {
+                    reorder_loop_backedges(mut js, cx, range_of(inner.a, inner.b), params, slots)
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+}
+
 /// Let the slot stand in for every redundant copy at the start of the loop body `r`.
-priv fn merge_loop_copies(js: JsArena, mut cx: Simplifier, r: bpurs_base.SliceRange) {
-    let lc = LoopCopies { params: [], slots: [], stale: [], keep: [], closure: false }
+/// Returns the number of aliases added.
+priv fn merge_loop_copies(mut js: JsArena, mut cx: Simplifier, r: bpurs_base.SliceRange) -> u32 {
+    let lc = LoopCopies { params: [], slots: [], stale_mask: 0u64, keep_mask: 0u64, stale_extra: [], keep_extra: [], closure: false }
     let inits: Vec<JsExprId> = []
     for i in r.start.to_u64()..(r.start.to_u64() + r.len.to_u64()) {
         let n = js.stmts[js.stmt_lists[i].raw.to_u64()]
         if n.tag != S_VAR_DECL || n.b == INVALID_JS_EXPR.raw { break }
         let v = js.exprs[n.b.to_u64()]
         if v.tag != E_IDENT || !cx.is_written(v.a) { break }
+        if lc.params.len() >= 64 {
+            lc.stale_extra.push(false)
+            lc.keep_extra.push(false)
+        }
         lc.params.push(n.a)
         lc.slots.push(v.a)
-        lc.stale.push(false)
-        lc.keep.push(false)
         inits.push(JsExprId { raw: n.b })
     }
-    if lc.params.is_empty() { return }
-    find_live_copies(js, range_of(r.start + lc.params.len().to_u32(), r.len - lc.params.len().to_u32()), mut lc)
-    for k in 0u64..lc.params.len() {
-        if !lc.keep[k] { cx.add_alias(js, lc.params[k], inits[k]) }
+    if lc.params.is_empty() { return 0u32 }
+    let body_rest = range_of(r.start + lc.params.len().to_u32(), r.len - lc.params.len().to_u32())
+    if lc.params.len() >= 2 && lc.params.len() <= 64 {
+        reorder_loop_backedges(mut js, cx, body_rest, lc.params.view_of(), lc.slots.view_of())
     }
+    find_live_copies(js, body_rest, mut lc)
+    let added = 0u32
+    for k in 0u64..lc.params.len() {
+        if !lc.is_kept(k) {
+            cx.add_alias(js, lc.params[k], inits[k])
+            added += 1u32
+        }
+    }
+    added
 }
 
 /// An expression that is no longer than a name and means the same everywhere.
@@ -674,7 +895,7 @@ priv fn is_atom(js: JsArena, cx: Simplifier, e: JsExprId) -> bool {
         E_IDENT => !cx.is_written(n.a),
         E_MEMBER => {
             let base = js.exprs[n.a.to_u64()]
-            base.tag == E_IDENT && cx.import_aliases.contains(base.a)
+            base.tag == E_IDENT && cx.is_import_alias[base.a.to_u64()]
         },
         _ => false,
     }
@@ -687,7 +908,7 @@ priv fn is_static_path(js: JsArena, cx: Simplifier, e: JsExprId) -> bool {
     loop {
         let n = js.exprs[cur.raw.to_u64()]
         if n.tag == E_IDENT {
-            return !cx.is_written(n.a) && (cx.top_level[n.a.to_u64()] || cx.import_aliases.contains(n.a))
+            return !cx.is_written(n.a) && (cx.top_level[n.a.to_u64()] || cx.is_import_alias[n.a.to_u64()])
         }
         if n.tag != E_MEMBER { return false }
         cur = JsExprId { raw: n.a }
@@ -749,13 +970,15 @@ priv fn fold_ternary(mut js: JsArena, at: u64) fails { bpurs_base.InternalError 
 priv fn beta_reduce(mut js: JsArena, mut cx: Simplifier, at: u64) fails { bpurs_base.InternalError } {
     let n = js.exprs[at]
     let desc = js.fn_descs[js.exprs[n.a.to_u64()].a.to_u64()]
-    let stmts: Vec<JsStmtId> = []
+    let stmts: Vec<JsStmtId> = Vec.with_capacity(desc.params.len.to_u64() + desc.body.len.to_u64())
     for i in 0u64..desc.params.len.to_u64() {
         let p = js.text_lists[desc.params.start.to_u64() + i]
         let kind: JsVarKind = if cx.is_written(p.raw) { .Let } else { .Const }
         stmts.push(js.stmt_var_decl(kind, p, .Some(js.expr_lists[n.b.to_u64() + i]), n.span)?)
     }
-    stmts.append_move(list_ids(js, desc.body))
+    for i in desc.body.start.to_u64()..(desc.body.start.to_u64() + desc.body.len.to_u64()) {
+        stmts.push(js.stmt_lists[i])
+    }
     let r = js.push_stmt_list(stmts.view_of())?
     js.exprs[at] = JsExprNode {
         tag: E_IIFE,
@@ -866,13 +1089,28 @@ priv fn simplify_expr(mut js: JsArena, mut cx: Simplifier, e: JsExprId) fails { 
 priv fn simplify_list(mut js: JsArena, mut cx: Simplifier, r: bpurs_base.SliceRange) -> Vec<JsStmtId> fails { bpurs_base.InternalError } {
     let out: Vec<JsStmtId> = Vec.with_capacity(r.len.to_u64())
     let dead = false
-    for s in list_ids(js, r) {
+    let has_tombstone = false
+    let start = r.start.to_u64()
+    let end = start + r.len.to_u64()
+    for i in start..end {
+        let s = js.stmt_lists[i]
         if dead {
             count_stmt(js, mut cx, s, false)
             continue
         }
-        simplify_stmt(mut js, mut cx, s, mut out)?
-        dead = !out.is_empty() && ends_control(js, cx, out[out.len() - 1])
+        simplify_stmt(mut js, mut cx, s, mut out, mut has_tombstone)?
+        dead = !out.is_empty() && out[out.len() - 1] != INVALID_JS_STMT && ends_control(js, cx, out[out.len() - 1])
+    }
+    if has_tombstone {
+        let write_idx = 0u64
+        for read_idx in 0u64..out.len() {
+            let sid = out[read_idx]
+            if sid != INVALID_JS_STMT {
+                out[write_idx] = sid
+                write_idx += 1
+            }
+        }
+        out.truncate(write_idx)
     }
     let placed = place_consts(mut js, mut cx, out)?
     if !placed.is_empty() {
@@ -889,11 +1127,20 @@ priv fn simplify_list(mut js: JsArena, mut cx: Simplifier, r: bpurs_base.SliceRa
 }
 
 /// The statements of a block-valued expression whose control always ends in a `return`.
-priv fn returning_body(js: JsArena, cx: Simplifier, e: JsExprId) -> Option<Vec<JsStmtId>> {
+priv fn returning_body(js: JsArena, cx: Simplifier, e: JsExprId) -> Option<bpurs_base.SliceRange> {
     if e == INVALID_JS_EXPR { return .None }
     let n = js.exprs[e.raw.to_u64()]
-    if n.tag != E_IIFE || !list_ends(js, cx, range_of(n.a, n.b)) { return .None }
-    .Some(list_ids(js, range_of(n.a, n.b)))
+    let r = range_of(n.a, n.b)
+    if n.tag != E_IIFE || !list_ends(js, cx, r) { return .None }
+    .Some(r)
+}
+
+/// Whether any statement in `r` can return from the function around it.
+priv fn list_may_return(js: JsArena, r: bpurs_base.SliceRange) -> bool {
+    for i in r.start.to_u64()..(r.start.to_u64() + r.len.to_u64()) {
+        if may_return(js, js.stmt_lists[i]) { return true }
+    }
+    false
 }
 
 /// Whether `s` can return from the function around it.
@@ -901,8 +1148,8 @@ priv fn may_return(js: JsArena, s: JsStmtId) -> bool {
     let n = js.stmts[s.raw.to_u64()]
     match n.tag {
         S_VAR_DECL | S_EXPR | S_ASSIGN | S_FN_DECL => false,
-        S_BLOCK => list_ids(js, range_of(n.a, n.b)).any { t => may_return(js, t) },
-        S_IF => list_ids(js, range_of(n.b, n.c + n.d)).any { t => may_return(js, t) },
+        S_BLOCK => list_may_return(js, range_of(n.a, n.b)),
+        S_IF => list_may_return(js, range_of(n.b, n.c + n.d)),
         S_LABELED => may_return(js, JsStmtId { raw: n.b }),
         _ => true,
     }
@@ -911,18 +1158,21 @@ priv fn may_return(js: JsArena, s: JsStmtId) -> bool {
 /// Turn `(() => { a; return b; })()` into the statements `a` and the value `b`.
 priv fn split_block_value(js: JsArena, cx: Simplifier, e: JsExprId, mut out: Vec<JsStmtId>) -> Option<JsExprId> {
     let body = returning_body(js, cx, e) ?? return .None
-    let last = js.stmts[body[body.len() - 1].raw.to_u64()]
+    if body.len == 0u32 { return .None }
+    let start = body.start.to_u64()
+    let last_idx = start + body.len.to_u64() - 1
+    let last = js.stmts[js.stmt_lists[last_idx].raw.to_u64()]
     if last.tag != S_RETURN || last.a == INVALID_JS_EXPR.raw { return .None }
-    for i in 0u64..(body.len() - 1) {
-        if may_return(js, body[i]) { return .None }
+    for i in start..last_idx {
+        if may_return(js, js.stmt_lists[i]) { return .None }
     }
-    for i in 0u64..(body.len() - 1) {
-        out.push(body[i])
+    for i in start..last_idx {
+        out.push(js.stmt_lists[i])
     }
     .Some(JsExprId { raw: last.a })
 }
 
-priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out: Vec<JsStmtId>) fails { bpurs_base.InternalError } {
+priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out: Vec<JsStmtId>, mut has_tombstone: bool) fails { bpurs_base.InternalError } {
     let at = s.raw.to_u64()
     let n = js.stmts[at]
     match n.tag {
@@ -962,13 +1212,15 @@ priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out:
             if lhs.tag == E_IDENT && rhs.tag == E_IDENT && lhs.a == rhs.a {
                 count_stmt(js, mut cx, s, false)
             } else {
-                push_store(mut js, mut cx, s, mut out)?
+                push_store(mut js, mut cx, s, mut out, mut has_tombstone)?
             }
         },
         S_RETURN | S_THROW => {
             simplify_expr(mut js, mut cx, JsExprId { raw: n.a })?
             if n.tag == S_RETURN && (returning_body(js, cx, JsExprId { raw: n.a }) is .Some(body)) {
-                out.append_move(body)
+                for i in body.start.to_u64()..(body.start.to_u64() + body.len.to_u64()) {
+                    out.push(js.stmt_lists[i])
+                }
                 return
             }
             out.push(s)
@@ -981,9 +1233,19 @@ priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out:
             push_if(mut js, mut cx, n, move chosen, move rest, mut out)?
         },
         S_WHILE_TRUE => {
-            merge_loop_copies(js, mut cx, range_of(n.b, n.c))
+            let _ = merge_loop_copies(mut js, mut cx, range_of(n.b, n.c))
             let body = simplify_list(mut js, mut cx, range_of(n.b, n.c))?
             let r = js.push_stmt_list(body.view_of())?
+            if !body.is_empty() {
+                let first = js.stmts[body[0].raw.to_u64()]
+                if first.tag == S_VAR_DECL && first.b != INVALID_JS_EXPR.raw {
+                    let v = js.exprs[first.b.to_u64()]
+                    if v.tag == E_IDENT && cx.is_written(v.a) && merge_loop_copies(mut js, mut cx, r) > 0u32 {
+                        let body2 = simplify_list(mut js, mut cx, r)?
+                        r = js.push_stmt_list(body2.view_of())?
+                    }
+                }
+            }
             js.stmts[at].b = r.start
             js.stmts[at].c = r.len
             out.push(s)
@@ -998,7 +1260,7 @@ priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out:
             if body.len() <= MAX_BLOCK_IFS {
                 if unlabel(mut js, mut cx, body, n.a)? is .Some(flat) {
                     for t in flat {
-                        push_store(mut js, mut cx, t, mut out)?
+                        push_store(mut js, mut cx, t, mut out, mut has_tombstone)?
                     }
                     return
                 }
@@ -1012,95 +1274,92 @@ priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out:
     }
 }
 
-@derive(Copy)
-priv struct StableUseSite {
-    priv stmt_idx: u64
-    priv site: JsExprId
-    priv called: bool
-}
-
-priv fn collect_stable_expr(js: JsArena, cx: Simplifier, stmt_idx: u64, e: JsExprId, mut sites: Map<u32, StableUseSite>) {
+priv fn collect_stable_expr(js: JsArena, mut cx: Simplifier, stmt_idx: u64, e: JsExprId) {
     if e == INVALID_JS_EXPR { return }
     let n = js.exprs[e.raw.to_u64()]
     match n.tag {
         E_IDENT => {
-            if cx.uses[n.a.to_u64()] == 1u32 {
-                sites.insert(n.a, StableUseSite { stmt_idx, site: e, called: false })
+            let idx = n.a.to_u64()
+            if cx.uses[idx] == 1u32 {
+                cx.stable_stamps[idx] = cx.stable_gen
+                cx.stable_sites[idx] = StableUseSite { stmt_idx, site: e, called: false }
             }
         },
         E_ARRAY_LIT => {
             for i in n.a.to_u64()..(n.a.to_u64() + n.b.to_u64()) {
-                collect_stable_expr(js, cx, stmt_idx, js.expr_lists[i], mut sites)
+                collect_stable_expr(js, mut cx, stmt_idx, js.expr_lists[i])
             }
         },
         E_OBJECT_LIT => {
             for i in n.a.to_u64()..(n.a.to_u64() + n.b.to_u64()) {
-                collect_stable_expr(js, cx, stmt_idx, js.prop_lists[i].value, mut sites)
+                collect_stable_expr(js, mut cx, stmt_idx, js.prop_lists[i].value)
             }
         },
-        E_MEMBER | E_PS_MEMBER | E_UNARY | E_PAREN => collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.a }, mut sites),
+        E_MEMBER | E_PS_MEMBER | E_UNARY | E_PAREN => collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.a }),
         E_INDEX | E_BINARY => {
-            collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.a }, mut sites)
-            collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.b }, mut sites)
+            collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.a })
+            collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.b })
         },
         E_TERNARY => {
-            collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.a }, mut sites)
-            collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.b }, mut sites)
-            collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.c }, mut sites)
+            collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.a })
+            collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.b })
+            collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.c })
         },
         E_ASSIGN => {
             if js.exprs[n.a.to_u64()].tag != E_IDENT {
-                collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.a }, mut sites)
+                collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.a })
             }
-            collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.b }, mut sites)
+            collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.b })
         },
         E_CALL => {
             let callee = JsExprId { raw: n.a }
             let cn = js.exprs[callee.raw.to_u64()]
             if cn.tag == E_IDENT {
-                if cx.uses[cn.a.to_u64()] == 1u32 {
-                    sites.insert(cn.a, StableUseSite { stmt_idx, site: callee, called: true })
+                let idx = cn.a.to_u64()
+                if cx.uses[idx] == 1u32 {
+                    cx.stable_stamps[idx] = cx.stable_gen
+                    cx.stable_sites[idx] = StableUseSite { stmt_idx, site: callee, called: true }
                 }
             } else {
-                collect_stable_expr(js, cx, stmt_idx, callee, mut sites)
+                collect_stable_expr(js, mut cx, stmt_idx, callee)
             }
             for i in n.b.to_u64()..(n.b.to_u64() + n.c.to_u64()) {
-                collect_stable_expr(js, cx, stmt_idx, js.expr_lists[i], mut sites)
+                collect_stable_expr(js, mut cx, stmt_idx, js.expr_lists[i])
             }
         },
         E_NEW => {
-            collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.a }, mut sites)
+            collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.a })
             for i in n.b.to_u64()..(n.b.to_u64() + n.c.to_u64()) {
-                collect_stable_expr(js, cx, stmt_idx, js.expr_lists[i], mut sites)
+                collect_stable_expr(js, mut cx, stmt_idx, js.expr_lists[i])
             }
         },
         _ => (),
     }
 }
 
-priv fn collect_stable_list(js: JsArena, cx: Simplifier, stmt_idx: u64, r: bpurs_base.SliceRange, mut sites: Map<u32, StableUseSite>) {
+priv fn collect_stable_list(js: JsArena, mut cx: Simplifier, stmt_idx: u64, r: bpurs_base.SliceRange) {
     for i in r.start.to_u64()..(r.start.to_u64() + r.len.to_u64()) {
-        collect_stable_stmt(js, cx, stmt_idx, js.stmt_lists[i], mut sites)
+        collect_stable_stmt(js, mut cx, stmt_idx, js.stmt_lists[i])
     }
 }
 
-priv fn collect_stable_stmt(js: JsArena, cx: Simplifier, stmt_idx: u64, id: JsStmtId, mut sites: Map<u32, StableUseSite>) {
+priv fn collect_stable_stmt(js: JsArena, mut cx: Simplifier, stmt_idx: u64, id: JsStmtId) {
     let n = js.stmts[id.raw.to_u64()]
     match n.tag {
-        S_VAR_DECL => if n.b != INVALID_JS_EXPR.raw { collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.b }, mut sites) },
-        S_EXPR | S_RETURN | S_THROW => if n.a != INVALID_JS_EXPR.raw { collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.a }, mut sites) },
+        S_VAR_DECL => if n.b != INVALID_JS_EXPR.raw { collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.b }) },
+        S_EXPR | S_RETURN | S_THROW => if n.a != INVALID_JS_EXPR.raw { collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.a }) },
         S_ASSIGN => {
             if js.exprs[n.a.to_u64()].tag != E_IDENT {
-                collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.a }, mut sites)
+                collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.a })
             }
-            collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.b }, mut sites)
+            collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.b })
         },
-        S_BLOCK => collect_stable_list(js, cx, stmt_idx, range_of(n.a, n.b), mut sites),
+        S_BLOCK => collect_stable_list(js, mut cx, stmt_idx, range_of(n.a, n.b)),
         S_IF => {
-            collect_stable_expr(js, cx, stmt_idx, JsExprId { raw: n.a }, mut sites)
-            collect_stable_list(js, cx, stmt_idx, range_of(n.b, n.c + n.d), mut sites)
+            collect_stable_expr(js, mut cx, stmt_idx, JsExprId { raw: n.a })
+            collect_stable_list(js, mut cx, stmt_idx, range_of(n.b, n.c + n.d))
         },
-        S_LABELED => collect_stable_stmt(js, cx, stmt_idx, JsStmtId { raw: n.b }, mut sites),
+        S_LABELED => collect_stable_stmt(js, mut cx, stmt_idx, JsStmtId { raw: n.b }),
         _ => (),
     }
 }
@@ -1109,12 +1368,24 @@ priv fn collect_stable_stmt(js: JsArena, cx: Simplifier, stmt_idx: u64, id: JsSt
 /// them collapses, and drop the unused ones.
 priv fn place_consts(mut js: JsArena, mut cx: Simplifier, stmts: Vec<JsStmtId>) -> Vec<JsStmtId> fails { bpurs_base.InternalError } {
     let use_fast_stable = stmts.len() >= 16u64
-    let stable_sites: Map<u32, StableUseSite> = if use_fast_stable { Map.with_capacity(stmts.len()) } else { Map.new() }
     if use_fast_stable {
+        if cx.stable_stamps.len() < cx.uses.len() {
+            cx.stable_stamps = Vec.filled(cx.uses.len(), 0u32)
+            cx.stable_sites = Vec.filled(cx.uses.len(), StableUseSite { stmt_idx: 0u64, site: INVALID_JS_EXPR, called: false })
+            cx.stable_gen = 0u32
+        }
+        cx.stable_gen += 1u32
+        if cx.stable_gen == 0u32 {
+            for k in 0u64..cx.stable_stamps.len() {
+                cx.stable_stamps[k] = 0u32
+            }
+            cx.stable_gen = 1u32
+        }
         for si in 0u64..stmts.len() {
-            collect_stable_stmt(js, cx, si, stmts[si], mut stable_sites)
+            collect_stable_stmt(js, mut cx, si, stmts[si])
         }
     }
+    let gen = cx.stable_gen
     let tail: Vec<JsStmtId> = Vec.with_capacity(stmts.len())
     let i = stmts.len()
     while i > 0 {
@@ -1137,9 +1408,11 @@ priv fn place_consts(mut js: JsArena, mut cx: Simplifier, stmts: Vec<JsStmtId>) 
         }
         if refs == 1u32 {
             if use_fast_stable && class == CLASS_STABLE && js.exprs[init.raw.to_u64()].tag != E_IDENT {
-                if stable_sites.get_cloned(n.a) is .Some(hit) && hit.stmt_idx > i {
+                let idx = n.a.to_u64()
+                if cx.stable_stamps[idx] == gen && cx.stable_sites[idx].stmt_idx > i {
+                    let hit = cx.stable_sites[idx]
                     js.exprs[hit.site.raw.to_u64()] = js.exprs[init.raw.to_u64()]
-                    cx.uses[n.a.to_u64()] = 0u32
+                    cx.uses[idx] = 0u32
                     if hit.called && js.exprs[init.raw.to_u64()].tag == E_FUNCTION { cx.again = true }
                     continue
                 }
@@ -1174,8 +1447,26 @@ priv fn place_consts(mut js: JsArena, mut cx: Simplifier, stmts: Vec<JsStmtId>) 
     tail
 }
 
+/// Whether `e` is a bundler-pure `E_MEMBER` read: either any member chain rooted at an imported
+/// module namespace (e.g. `Data_Maybe.Nothing.value`, `Data_Eq.eqInt.eq`) or a top-level local
+/// immutable ADT singleton/factory read (`Leaf.value`, `NUMCAT_LU.value`, `Just.create`).
+priv fn is_pure_member_read(js: JsArena, cx: Simplifier, e: JsExprId) -> bool {
+    let n = js.exprs[e.raw.to_u64()]
+    if n.tag != E_MEMBER { return false }
+    let cur = JsExprId { raw: n.a }
+    loop {
+        let cn = js.exprs[cur.raw.to_u64()]
+        if cn.tag == E_IDENT {
+            if cx.is_written(cn.a) { return false }
+            if cx.is_import_alias[cn.a.to_u64()] { return true }
+            return cx.top_level[cn.a.to_u64()] && (n.b == cx.value_tid || n.b == cx.create_tid)
+        }
+        if cn.tag != E_MEMBER { return false }
+        cur = JsExprId { raw: cn.a }
+    }
+}
+
 /// Whether bundlers can see that evaluating `e` has no effect, given PURE marks on its calls.
-/// They don't trust property reads, except on a module namespace.
 priv fn looks_pure(js: JsArena, cx: Simplifier, e: JsExprId) -> bool {
     let n = js.exprs[e.raw.to_u64()]
     match n.tag {
@@ -1193,11 +1484,13 @@ priv fn looks_pure(js: JsArena, cx: Simplifier, e: JsExprId) -> bool {
             }
             true
         },
-        E_MEMBER => is_atom(js, cx, e),
+        E_MEMBER => is_pure_member_read(js, cx, e),
         E_TERNARY => looks_pure(js, cx, JsExprId { raw: n.a })
             && looks_pure(js, cx, JsExprId { raw: n.b })
             && looks_pure(js, cx, JsExprId { raw: n.c }),
         E_CALL | E_NEW => {
+            let callee = js.exprs[n.a.to_u64()]
+            if callee.tag != E_MEMBER && !looks_pure(js, cx, JsExprId { raw: n.a }) { return false }
             for i in n.b.to_u64()..(n.b.to_u64() + n.c.to_u64()) {
                 if !looks_pure(js, cx, js.expr_lists[i]) { return false }
             }
@@ -1220,6 +1513,11 @@ priv fn mark_pure(mut js: JsArena, e: JsExprId) {
                 mark_pure(mut js, js.prop_lists[i].value)
             }
         },
+        E_MEMBER | E_PS_MEMBER | E_UNARY | E_PAREN => mark_pure(mut js, JsExprId { raw: n.a }),
+        E_INDEX | E_BINARY => {
+            mark_pure(mut js, JsExprId { raw: n.a })
+            mark_pure(mut js, JsExprId { raw: n.b })
+        },
         E_TERNARY => {
             mark_pure(mut js, JsExprId { raw: n.a })
             mark_pure(mut js, JsExprId { raw: n.b })
@@ -1227,6 +1525,7 @@ priv fn mark_pure(mut js: JsArena, e: JsExprId) {
         },
         E_CALL | E_NEW => {
             js.exprs[e.raw.to_u64()].flags = n.flags | EFLAG_PURE
+            mark_pure(mut js, JsExprId { raw: n.a })
             for i in n.b.to_u64()..(n.b.to_u64() + n.c.to_u64()) {
                 mark_pure(mut js, js.expr_lists[i])
             }
@@ -1355,11 +1654,9 @@ priv fn simplify_fully(mut js: JsArena, mut cx: Simplifier, e: JsExprId) fails {
 /// becomes the function alone when nothing reads `C.create`.
 priv fn flatten_constructors(js: JsArena, cx: Simplifier, exported: Vec<bool>, mut body: Vec<JsStmtId>) {
     let reads = Vec.filled(cx.uses.len(), 0u32)
+    let create_tid = cx.create_tid
     for n in js.exprs {
-        if n.tag == E_MEMBER
-            && js.exprs[n.a.to_u64()].tag == E_IDENT
-            && js.resolve_text(JsTextId { raw: n.b }) == "create"
-        {
+        if n.tag == E_MEMBER && n.b == create_tid && js.exprs[n.a.to_u64()].tag == E_IDENT {
             reads[js.exprs[n.a.to_u64()].a.to_u64()] += 1u32
         }
     }
@@ -1370,43 +1667,51 @@ priv fn flatten_constructors(js: JsArena, cx: Simplifier, exported: Vec<bool>, m
         }
         let init = js.exprs[n.b.to_u64()]
         if init.tag != E_IIFE || init.b != 3u32 { continue }
-        let stmts = list_ids(js, range_of(init.a, init.b))
-        let f = js.stmts[stmts[0].raw.to_u64()]
-        let set = js.stmts[stmts[1].raw.to_u64()]
+        let s0 = js.stmt_lists[init.a.to_u64()]
+        let s1 = js.stmt_lists[(init.a + 1u32).to_u64()]
+        let f = js.stmts[s0.raw.to_u64()]
+        let set = js.stmts[s1.raw.to_u64()]
         if f.tag == S_FN_DECL
             && set.tag == S_ASSIGN
             && js.fn_descs[f.a.to_u64()].name.raw == n.a
-            && is_create_of(js, set.a, n.a)
+            && is_create_of(js, set.a, n.a, create_tid)
         {
-            body[i] = stmts[0]
+            body[i] = s0
         }
     }
 }
 
-priv fn is_create_of(js: JsArena, target: u32, name: u32) -> bool {
+priv fn is_create_of(js: JsArena, target: u32, name: u32, create_tid: u32) -> bool {
     let m = js.exprs[target.to_u64()]
-    if m.tag != E_MEMBER { return false }
+    if m.tag != E_MEMBER || m.b != create_tid { return false }
     let o = js.exprs[m.a.to_u64()]
-    o.tag == E_IDENT && o.a == name && js.resolve_text(JsTextId { raw: m.b }) == "create"
+    o.tag == E_IDENT && o.a == name
 }
 
 pub fn simplify_module(mut js: JsArena, mut m: JsModule) fails { bpurs_base.InternalError } {
     let fail_name = js.intern_text(r"$fail")?.raw
     let runtime_lazy = js.intern_text(r"$runtime_lazy")?.raw
     let foreign_ns = js.intern_text(r"$foreign")?
+    let value_tid = js.intern_text("value")?.raw
+    let create_tid = js.intern_text("create")?.raw
     let n_texts = js.text_count()
     let cx = Simplifier {
         uses: Vec.filled(n_texts, 0u32),
         writes: Vec.filled(n_texts, 0u32),
         aliases: Vec.filled(n_texts, INVALID_JS_EXPR.raw),
-        import_aliases: [],
+        is_import_alias: Vec.filled(n_texts, false),
         top_level: Vec.filled(n_texts, false),
         fail_name,
         runtime_lazy,
+        value_tid,
+        create_tid,
+        stable_sites: [],
+        stable_stamps: [],
+        stable_gen: 0u32,
         again: false,
     }
     for imp in m.imports {
-        if (imp is .NamespaceImport { alias, .. }) { cx.import_aliases.push(alias.raw) }
+        if (imp is .NamespaceImport { alias, .. }) { cx.is_import_alias[alias.raw.to_u64()] = true }
     }
     for s in m.body {
         let n = js.stmts[s.raw.to_u64()]
@@ -1471,19 +1776,26 @@ pub fn simplify_module(mut js: JsArena, mut m: JsModule) fails { bpurs_base.Inte
 /// pure IIFE so bundlers (bun/esbuild/rollup) can tree-shake unused PureScript dev modules.
 pub fn mark_module_pure_initializers(mut js: JsArena, m: JsModule) fails { bpurs_base.InternalError } {
     let runtime_lazy = js.intern_text(r"$runtime_lazy")?.raw
+    let value_tid = js.intern_text("value")?.raw
+    let create_tid = js.intern_text("create")?.raw
     let n_texts = js.text_count()
     let cx = Simplifier {
         uses: Vec.filled(n_texts, 0u32),
         writes: Vec.filled(n_texts, 0u32),
         aliases: Vec.filled(n_texts, INVALID_JS_EXPR.raw),
-        import_aliases: Vec.with_capacity(m.imports.len()),
+        is_import_alias: Vec.filled(n_texts, false),
         top_level: Vec.filled(n_texts, false),
         fail_name: INVALID_JS_TEXT.raw,
         runtime_lazy,
+        value_tid,
+        create_tid,
+        stable_sites: [],
+        stable_stamps: [],
+        stable_gen: 0u32,
         again: false,
     }
     for imp in m.imports {
-        if imp is .NamespaceImport { alias, .. } { cx.import_aliases.push(alias.raw) }
+        if imp is .NamespaceImport { alias, .. } { cx.is_import_alias[alias.raw.to_u64()] = true }
     }
     for s in m.body {
         let n = js.stmts[s.raw.to_u64()]
@@ -1498,8 +1810,8 @@ pub fn mark_module_pure_initializers(mut js: JsArena, m: JsModule) fails { bpurs
         for e in js.exprs {
             if e.tag == E_MEMBER {
                 let base = js.exprs[e.a.to_u64()]
-                if base.tag == E_IDENT && !cx.top_level[base.a.to_u64()] && !cx.import_aliases.contains(base.a) {
-                    cx.import_aliases.push(base.a)
+                if base.tag == E_IDENT && !cx.top_level[base.a.to_u64()] {
+                    cx.is_import_alias[base.a.to_u64()] = true
                 }
             }
         }
