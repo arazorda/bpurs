@@ -630,28 +630,33 @@ pub fn count_module_uses(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule) 
 
 /// Fast O(subtree) check whether `target` is referenced anywhere in `eid` (zero O(nvars) allocation).
 pub fn expr_references_var(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target: bpurs_core.CoreVarId) -> bool {
+    find_reference(arena, eid, target, 65536u32) ?? true
+}
+
+/// Whether `eid` refers to `target`, or `.None` after `max_steps` nodes without an answer.
+priv fn find_reference(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target: bpurs_core.CoreVarId, max_steps: u32) -> Option<bool> {
     let root_idx = eid.raw.to_u64()
-    if root_idx >= arena.exprs.len() { return false }
+    if root_idx >= arena.exprs.len() { return .Some(false) }
     let root = arena.exprs[root_idx]
-    if root.tag < bpurs_core.CE_VAR { return false }
-    if root.tag == bpurs_core.CE_VAR { return bpurs_core.CoreVarId { raw: root.a } == target }
-    if root.tag == bpurs_core.CE_LAZY_FORCE { return arena.lazy_descs[root.a.to_u64()].var_id == target }
+    if root.tag < bpurs_core.CE_VAR { return .Some(false) }
+    if root.tag == bpurs_core.CE_VAR { return .Some(root.a == target.raw) }
+    if root.tag == bpurs_core.CE_LAZY_FORCE { return .Some(arena.lazy_descs[root.a.to_u64()].var_id == target) }
     let work: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(16)
     push_opt_children(arena, root, mut work)
     let steps: u32 = 1u32
     while work.try_pop() is .Some(cur) {
-        if steps >= 65536u32 { return true }
+        if steps >= max_steps { return .None }
         steps += 1u32
         let idx = cur.raw.to_u64()
         if idx >= arena.exprs.len() { continue }
         let node = arena.exprs[idx]
         match node.tag {
-            bpurs_core.CE_VAR => if node.a == target.raw { return true },
-            bpurs_core.CE_LAZY_FORCE => if arena.lazy_descs[node.a.to_u64()].var_id == target { return true },
+            bpurs_core.CE_VAR => if node.a == target.raw { return .Some(true) },
+            bpurs_core.CE_LAZY_FORCE => if arena.lazy_descs[node.a.to_u64()].var_id == target { return .Some(true) },
             _ => push_opt_children(arena, node, mut work),
         }
     }
-    false
+    .Some(false)
 }
 
 /// Whether `target` occurs at least twice in `eid` (conservatively true on huge subtrees).
@@ -1012,6 +1017,48 @@ priv fn use_log_used_since(log: UseLog, arena: bpurs_core.CoreArena, before: (u3
     seen && (log.dropped == before.1 || expr_references_var(arena, body, v))
 }
 
+/// The variables one growing expression refers to. Closing a chain of `let`s asks about each
+/// binder in turn; marking every part once keeps that linear in the chain.
+priv struct RefMarks {
+    priv seen: Vec<u32>
+    priv epoch: u32
+    priv live: bool
+    priv work: Vec<bpurs_core.CoreExprId>
+}
+
+priv fn ref_marks_new() -> RefMarks { RefMarks { seen: [], epoch: 0u32, live: false, work: [] } }
+
+priv fn ref_marks_add(mut marks: RefMarks, arena: bpurs_core.CoreArena, root: bpurs_core.CoreExprId) {
+    while marks.seen.len() < arena.vars.len() { marks.seen.push(0u32) }
+    marks.work.push(root)
+    while marks.work.try_pop() is .Some(cur) {
+        let node = arena.exprs[cur.raw.to_u64()]
+        match node.tag {
+            bpurs_core.CE_VAR => { marks.seen[node.a.to_u64()] = marks.epoch },
+            bpurs_core.CE_LAZY_FORCE => { marks.seen[arena.lazy_descs[node.a.to_u64()].var_id.raw.to_u64()] = marks.epoch },
+            _ => push_opt_children(arena, node, mut marks.work),
+        }
+    }
+}
+
+/// `use_log_used_since` for the body of a `let` chain that is closed from the inside out.
+/// While `marks.live`, the caller adds every right-hand side it puts around `body`.
+priv fn chain_var_used(log: UseLog, mut marks: RefMarks, arena: bpurs_core.CoreArena, before: (u32, u32, u32), body: bpurs_core.CoreExprId, v: bpurs_core.CoreVarId) -> bool {
+    if log.skipped == before.2 {
+        let idx = v.raw.to_u64()
+        if idx >= log.last.len() || log.last[idx] <= before.0 { return false }
+        if log.dropped == before.1 { return true }
+    }
+    if !marks.live {
+        // Most uses are close to the binder.
+        if find_reference(arena, body, v, 48u32) is .Some(used) { return used }
+        marks.epoch += 1u32
+        marks.live = true
+        ref_marks_add(mut marks, arena, body)
+    }
+    marks.seen[v.raw.to_u64()] == marks.epoch
+}
+
 /// Alpha-equivalence of closed pure expressions (including `CE_LAM`, `CE_UNCURRIED_LAM`,
 /// `CE_LET`, `CE_CASE`, `CE_CTOR_APP`, `CE_APP`, `CE_UNCURRIED_APP`, `CE_PRIM_OP`, etc.).
 /// Used to deduplicate hoisted closed lambdas in `cleanup.blood` across the entire module.
@@ -1363,4 +1410,19 @@ priv fn build_live_tier2_index(arena: bpurs_core.CoreArena, m: bpurs_core.CoreMo
         }
     }
     idx
+}
+
+/// Give every use of a variable the representation its binding now has.
+pub fn sync_var_reprs(mut arena: bpurs_core.CoreArena) {
+    for ei in 0u64..arena.exprs.len() {
+        if arena.exprs[ei].tag == bpurs_core.CE_VAR {
+            let vid = arena.exprs[ei].a.to_u64()
+            if vid < arena.vars.len() {
+                let vrepr = arena.vars[vid].repr
+                if !bpurs_core.reprs_agree(vrepr, arena.exprs[ei].repr) {
+                    arena.exprs[ei].repr = vrepr
+                }
+            }
+        }
+    }
 }

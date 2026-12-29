@@ -57,6 +57,7 @@ priv struct CoreJsCtx {
     priv uses: Vec<u32>
     priv needs_fail: bool = false
     priv needs_obj_insert: bool = false
+    priv needs_sort_ints: bool = false
     priv excluded: Vec<(u32, CoreAltPat)>
     priv current_mod: CoreTextId
     priv current_mod_str: str
@@ -143,10 +144,10 @@ priv fn build_var_js_names(core: CoreArena) -> Vec<str> {
 
 priv fn add_js_builtin_reserved_names(mut reserved: Set<str>) {
     let globals: [view str] = [
-        r"$foreign", r"$runtime_lazy", r"$fail", r"$objInsert",
+        r"$foreign", r"$runtime_lazy", r"$fail", r"$objInsert", r"$sortInts",
         "Error", "Math", "Object", "Array", "Number", "String", "Boolean",
         "undefined", "NaN", "Infinity", "Symbol", "BigInt", "JSON", "Reflect",
-        "RegExp", "Promise", "Function", "Map", "Set", "globalThis", "console",
+        "RegExp", "Promise", "Function", "Int32Array", "Map", "Set", "globalThis", "console",
         "arguments", "eval",
     ]
     for g in globals {
@@ -165,76 +166,140 @@ priv fn parse_u64_decimal(s: view str) -> Option<u64> {
     .Some(acc)
 }
 
+priv const NAME_FREE: u32 = 0u32
+priv const NAME_RESERVED: u32 = 0xFFFFFFFFu32
+
 priv struct LocalShortenCtx {
     priv n_orig_texts: u64
-    priv is_renamable: Vec<bool>
-    priv desired_base: Vec<str>
-    priv reserved: Set<str>
-    priv used_in_bind: Set<str>
-    priv synth_idx: u32
+    /// Number of binding occurrences per original text; `0` for texts that must keep their name.
+    priv binders: Vec<u32>
+    /// Per text id: `NAME_FREE`, `NAME_RESERVED`, or the epoch of the top-level statement using it.
+    priv taken: Vec<u32>
+    priv epoch: u32
+    /// Interned `$0`, `$1`, ...
+    priv synth_names: Vec<bpurs_js.JsTextId>
+    priv synth_idx: u64
     priv rename_map: Vec<bpurs_js.JsTextId>
+    /// Binders of the enclosing functions, innermost last.
+    priv scope_binders: Vec<u32>
     priv visited_stmt: Vec<bool>
     priv visited_expr: Vec<bool>
     priv visited_fn: Vec<bool>
 }
 
-priv fn shorten_tid(mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, tid: u32) -> u32 fails { bpurs_base.InternalError } {
-    let idx = tid.to_u64()
-    if idx >= scx.n_orig_texts || !scx.is_renamable[idx] { return tid }
-    let existing = scx.rename_map[idx]
-    if existing != bpurs_js.INVALID_JS_TEXT { return existing.raw }
-    let base: view str = scx.desired_base[idx]
-    let chosen: str = ""
-    if base.is_empty() || base == r"$" {
-        let dollar = r"$"
-        loop {
-            let cand = "${dollar}${scx.synth_idx}"
-            scx.synth_idx += 1u32
-            if !scx.reserved.contains_str(cand) && !scx.used_in_bind.contains_str(cand) {
-                chosen = move cand
-                break
-            }
-        }
-    } else if !scx.reserved.contains_str(base) && !scx.used_in_bind.contains_str(base) {
-        chosen = base.to_owned()
-    } else {
-        let n: u32 = 1u32
-        loop {
-            let cand = "${base}${n}"
-            n += 1u32
-            if !scx.reserved.contains_str(cand) && !scx.used_in_bind.contains_str(cand) {
-                chosen = move cand
-                break
-            }
-        }
-    }
-    let new_tid = js.intern_text(chosen)?
-    let _ = scx.used_in_bind.insert(move chosen)
-    scx.rename_map[idx] = new_tid
-    new_tid.raw
+priv fn LocalShortenCtx.is_free(scx: LocalShortenCtx, name: bpurs_js.JsTextId) -> bool {
+    let at = name.raw.to_u64()
+    if at >= scx.taken.len() { return true }
+    scx.taken[at] != NAME_RESERVED && scx.taken[at] != scx.epoch
 }
 
-priv fn shorten_fn_desc(mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, fn_idx: u64) fails { bpurs_base.InternalError } {
+priv fn LocalShortenCtx.set_taken(mut scx: LocalShortenCtx, name: bpurs_js.JsTextId, state: u32) {
+    let at = name.raw.to_u64()
+    let need = at + 1
+    if scx.taken.len() < need {
+        scx.taken.reserve(need - scx.taken.len())
+        while scx.taken.len() < need { scx.taken.push(NAME_FREE) }
+    }
+    scx.taken[at] = state
+}
+
+/// The short name to aim for, or `""` for a plain `$N`. The elaborator numbers its own binders
+/// (`dict21`, `__arg14`) across the whole module, so that suffix is dropped and renumbered here.
+priv fn shorten_base_name(core: CoreArena, s: view str) -> str {
+    let base: str = if s.starts_with(r"$__v") {
+        let vid = parse_u64_decimal(s[4..s.len()]) ?? return ""
+        core.resolve_text(core.vars[vid].name).to_owned()
+    } else if s.starts_with(r"$__p_") {
+        let bs: [u8] = s
+        let last_us = bs.len
+        while last_us > 5 {
+            last_us -= 1
+            if bs[last_us] == 95u8 { break }
+        }
+        s[5..last_us].clone()
+    } else {
+        ""
+    }
+    if base.starts_with(r"$") || base.starts_with("__") { return "" }
+    let bytes: [u8] = base
+    let n = bytes.len
+    while n > 0 && bytes[n - 1] >= 48u8 && bytes[n - 1] <= 57u8 { n -= 1 }
+    let stem = base[0..n]
+    if stem == "dict" || stem == "v" { return stem.clone() }
+    bpurs_js.ident_to_js(base)
+}
+
+priv fn pick_short_name(mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, base: view str) -> bpurs_js.JsTextId fails { bpurs_base.InternalError } {
+    if base.is_empty() {
+        loop {
+            if scx.synth_idx >= scx.synth_names.len() {
+                let dollar = r"$"
+                scx.synth_names.push(js.intern_text("${dollar}${scx.synth_idx}")?)
+            }
+            let cand = scx.synth_names[scx.synth_idx]
+            scx.synth_idx += 1u64
+            if scx.is_free(cand) { return cand }
+        }
+    }
+    let first = js.intern_text(base)?
+    if scx.is_free(first) { return first }
+    let n: u32 = 1u32
+    loop {
+        let cand = js.intern_text("${base}${n}")?
+        if scx.is_free(cand) { return cand }
+        n += 1u32
+    }
+}
+
+priv fn shorten_tid(core: CoreArena, mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, tid: u32) -> u32 fails { bpurs_base.InternalError } {
+    let idx = tid.to_u64()
+    if idx >= scx.n_orig_texts || scx.binders[idx] == 0u32 { return tid }
+    let existing = scx.rename_map[idx]
+    if existing != bpurs_js.INVALID_JS_TEXT { return existing.raw }
+    let base = shorten_base_name(core, js.resolve_text(bpurs_js.JsTextId { raw: tid }))
+    let chosen = pick_short_name(mut js, mut scx, base)?
+    scx.set_taken(chosen, scx.epoch)
+    scx.rename_map[idx] = chosen
+    chosen.raw
+}
+
+/// Close a function scope: names bound inside it are invisible outside, so later siblings may
+/// reuse them. Texts bound more than once keep their name for the whole statement.
+priv fn close_name_scope(mut scx: LocalShortenCtx, mark: u64, synth_mark: u64) {
+    while scx.scope_binders.len() > mark {
+        let tid = (scx.scope_binders.try_pop() ?? break).to_u64()
+        if tid < scx.n_orig_texts && scx.binders[tid] == 1u32 {
+            scx.set_taken(scx.rename_map[tid], NAME_FREE)
+        }
+    }
+    scx.synth_idx = synth_mark
+}
+
+priv fn shorten_fn_desc(core: CoreArena, mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, fn_idx: u64) fails { bpurs_base.InternalError } {
     if fn_idx >= scx.visited_fn.len() || scx.visited_fn[fn_idx] { return }
     scx.visited_fn[fn_idx] = true
     let desc = js.fn_descs[fn_idx]
     if desc.name != bpurs_js.INVALID_JS_TEXT {
-        let new_name = shorten_tid(mut js, mut scx, desc.name.raw)?
+        let new_name = shorten_tid(core, mut js, mut scx, desc.name.raw)?
         js.fn_descs[fn_idx].name = bpurs_js.JsTextId { raw: new_name }
     }
+    let mark = scx.scope_binders.len()
+    let synth_mark = scx.synth_idx
     let ps = desc.params.start.to_u64()
     for pi in ps..(ps + desc.params.len.to_u64()) {
         let old_p = js.text_lists[pi].raw
-        let new_p = shorten_tid(mut js, mut scx, old_p)?
+        let new_p = shorten_tid(core, mut js, mut scx, old_p)?
         js.text_lists[pi] = bpurs_js.JsTextId { raw: new_p }
+        scx.scope_binders.push(old_p)
     }
     let bs = desc.body.start.to_u64()
     for bi in bs..(bs + desc.body.len.to_u64()) {
-        shorten_stmt(mut js, mut scx, js.stmt_lists[bi])?
+        shorten_stmt(core, mut js, mut scx, js.stmt_lists[bi])?
     }
+    close_name_scope(mut scx, mark, synth_mark)
 }
 
-priv fn shorten_expr(mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, eid: bpurs_js.JsExprId) fails { bpurs_base.InternalError } {
+priv fn shorten_expr(core: CoreArena, mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, eid: bpurs_js.JsExprId) fails { bpurs_base.InternalError } {
     if eid == bpurs_js.INVALID_JS_EXPR { return }
     let at = eid.raw.to_u64()
     if at >= scx.visited_expr.len() || scx.visited_expr[at] { return }
@@ -242,97 +307,105 @@ priv fn shorten_expr(mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, eid: bp
     let n = js.exprs[at]
     match n.tag {
         bpurs_js.E_IDENT => {
-            let new_a = shorten_tid(mut js, mut scx, n.a)?
+            let new_a = shorten_tid(core, mut js, mut scx, n.a)?
             js.exprs[at].a = new_a
         },
         bpurs_js.E_ARRAY_LIT => {
             for i in n.a.to_u64()..(n.a.to_u64() + n.b.to_u64()) {
-                shorten_expr(mut js, mut scx, js.expr_lists[i])?
+                shorten_expr(core, mut js, mut scx, js.expr_lists[i])?
             }
         },
         bpurs_js.E_OBJECT_LIT => {
             for i in n.a.to_u64()..(n.a.to_u64() + n.b.to_u64()) {
-                shorten_expr(mut js, mut scx, js.prop_lists[i].value)?
+                shorten_expr(core, mut js, mut scx, js.prop_lists[i].value)?
             }
         },
         bpurs_js.E_MEMBER | bpurs_js.E_PS_MEMBER | bpurs_js.E_UNARY | bpurs_js.E_PAREN => {
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
         },
         bpurs_js.E_INDEX | bpurs_js.E_BINARY | bpurs_js.E_ASSIGN => {
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
         },
         bpurs_js.E_TERNARY => {
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.c })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.c })?
         },
         bpurs_js.E_CALL | bpurs_js.E_NEW => {
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
             for i in n.b.to_u64()..(n.b.to_u64() + n.c.to_u64()) {
-                shorten_expr(mut js, mut scx, js.expr_lists[i])?
+                shorten_expr(core, mut js, mut scx, js.expr_lists[i])?
             }
         },
-        bpurs_js.E_FUNCTION => shorten_fn_desc(mut js, mut scx, n.a.to_u64())?,
+        bpurs_js.E_FUNCTION => shorten_fn_desc(core, mut js, mut scx, n.a.to_u64())?,
         bpurs_js.E_IIFE => {
+            let mark = scx.scope_binders.len()
+            let synth_mark = scx.synth_idx
             for i in n.a.to_u64()..(n.a.to_u64() + n.b.to_u64()) {
-                shorten_stmt(mut js, mut scx, js.stmt_lists[i])?
+                shorten_stmt(core, mut js, mut scx, js.stmt_lists[i])?
             }
+            close_name_scope(mut scx, mark, synth_mark)
         },
         _ => (),
     }
 }
 
-priv fn shorten_stmt(mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, sid: bpurs_js.JsStmtId) fails { bpurs_base.InternalError } {
+/// Shorten one braced statement list as a scope of its own.
+priv fn shorten_block(core: CoreArena, mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, start: u64, len: u64) fails { bpurs_base.InternalError } {
+    let mark = scx.scope_binders.len()
+    let synth_mark = scx.synth_idx
+    for i in start..(start + len) {
+        shorten_stmt(core, mut js, mut scx, js.stmt_lists[i])?
+    }
+    close_name_scope(mut scx, mark, synth_mark)
+}
+
+priv fn shorten_stmt(core: CoreArena, mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, sid: bpurs_js.JsStmtId) fails { bpurs_base.InternalError } {
     let at = sid.raw.to_u64()
     if at >= scx.visited_stmt.len() || scx.visited_stmt[at] { return }
     scx.visited_stmt[at] = true
     let n = js.stmts[at]
     match n.tag {
         bpurs_js.S_VAR_DECL => {
-            let new_a = shorten_tid(mut js, mut scx, n.a)?
+            let new_a = shorten_tid(core, mut js, mut scx, n.a)?
             js.stmts[at].a = new_a
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
+            // `var` is visible past its block, so such a name stays taken for the whole statement.
+            if n.aux != bpurs_js.JsVarKind.Var.to_u8() { scx.scope_binders.push(n.a) }
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
         },
         bpurs_js.S_EXPR | bpurs_js.S_RETURN | bpurs_js.S_THROW => {
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
         },
         bpurs_js.S_ASSIGN => {
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
         },
         bpurs_js.S_BLOCK => {
-            for i in n.a.to_u64()..(n.a.to_u64() + n.b.to_u64()) {
-                shorten_stmt(mut js, mut scx, js.stmt_lists[i])?
-            }
+            shorten_block(core, mut js, mut scx, n.a.to_u64(), n.b.to_u64())?
         },
         bpurs_js.S_IF => {
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
-            for i in n.b.to_u64()..(n.b.to_u64() + (n.c + n.d).to_u64()) {
-                shorten_stmt(mut js, mut scx, js.stmt_lists[i])?
-            }
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
+            shorten_block(core, mut js, mut scx, n.b.to_u64(), n.c.to_u64())?
+            shorten_block(core, mut js, mut scx, (n.b + n.c).to_u64(), n.d.to_u64())?
         },
         bpurs_js.S_WHILE => {
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
-            for i in n.b.to_u64()..(n.b.to_u64() + n.c.to_u64()) {
-                shorten_stmt(mut js, mut scx, js.stmt_lists[i])?
-            }
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.a })?
+            shorten_block(core, mut js, mut scx, n.b.to_u64(), n.c.to_u64())?
         },
         bpurs_js.S_WHILE_TRUE => {
-            for i in n.b.to_u64()..(n.b.to_u64() + n.c.to_u64()) {
-                shorten_stmt(mut js, mut scx, js.stmt_lists[i])?
-            }
+            shorten_block(core, mut js, mut scx, n.b.to_u64(), n.c.to_u64())?
         },
         bpurs_js.S_FOR_IN => {
-            let new_a = shorten_tid(mut js, mut scx, n.a)?
+            let new_a = shorten_tid(core, mut js, mut scx, n.a)?
             js.stmts[at].a = new_a
-            shorten_expr(mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
+            shorten_expr(core, mut js, mut scx, bpurs_js.JsExprId { raw: n.b })?
             for i in n.c.to_u64()..(n.c.to_u64() + n.d.to_u64()) {
-                shorten_stmt(mut js, mut scx, js.stmt_lists[i])?
+                shorten_stmt(core, mut js, mut scx, js.stmt_lists[i])?
             }
         },
-        bpurs_js.S_FN_DECL => shorten_fn_desc(mut js, mut scx, n.a.to_u64())?,
-        bpurs_js.S_LABELED => shorten_stmt(mut js, mut scx, bpurs_js.JsStmtId { raw: n.b })?,
+        bpurs_js.S_FN_DECL => shorten_fn_desc(core, mut js, mut scx, n.a.to_u64())?,
+        bpurs_js.S_LABELED => shorten_stmt(core, mut js, mut scx, bpurs_js.JsStmtId { raw: n.b })?,
         _ => (),
     }
 }
@@ -344,81 +417,81 @@ priv fn shorten_stmt(mut js: bpurs_js.JsArena, mut scx: LocalShortenCtx, sid: bp
 @inline(never)
 priv fn shorten_js_local_names(core: CoreArena, mut js: bpurs_js.JsArena, jmod: bpurs_js.JsModule) fails { bpurs_base.InternalError } {
     let n_orig = js.text_count()
-    let is_renamable = Vec.filled(n_orig, false)
-    let desired_base: Vec<str> = Vec.with_capacity(n_orig)
-    let v_pfx = r"$__v"
-    let t_pfx = r"$__t_"
-    let j_pfx = r"$__j_"
-    let p_pfx = r"$__p_"
+    let binders = Vec.filled(n_orig, 0u32)
+    let taken = Vec.filled(n_orig, NAME_FREE)
     for ti in 0u64..n_orig {
         let s = js.resolve_text(bpurs_js.JsTextId { raw: ti.to_u32() })
-        if s.starts_with(v_pfx) {
-            if parse_u64_decimal(s[4..s.len()]) is .Some(vid) && vid < core.vars.len() && core.vars[vid].kind.is_lexical_binder() {
-                is_renamable[ti] = true
-                let orig = core.resolve_text(core.vars[vid].name)
-                if orig.starts_with(r"$") {
-                    desired_base.push(r"$")
-                } else {
-                    desired_base.push(bpurs_js.ident_to_js(orig))
-                }
-                continue
-            }
-        } else if s.starts_with(t_pfx) || s.starts_with(j_pfx) {
-            is_renamable[ti] = true
-            desired_base.push(r"$")
-            continue
-        } else if s.starts_with(p_pfx) {
-            let bs: [u8] = s
-            let last_us = bs.len
-            while last_us > 5 {
-                last_us -= 1
-                if bs[last_us] == 95u8 { break }
-            }
-            if last_us > 5 {
-                is_renamable[ti] = true
-                desired_base.push(s[5..last_us].clone())
-                continue
-            }
+        if !s.starts_with(r"$__") { continue }
+        let renamable = if s.starts_with(r"$__v") {
+            (parse_u64_decimal(s[4..s.len()]) is .Some(vid)) && vid < core.vars.len() && core.vars[vid].kind.is_lexical_binder()
+        } else {
+            s.starts_with(r"$__t_") || s.starts_with(r"$__j_") || s.starts_with(r"$__p_")
         }
-        desired_base.push("")
+        // `2` = bound more than once: safe for a text that has no visible binder at all.
+        if renamable { binders[ti] = 2u32 }
     }
-    let reserved: Set<str> = Set.with_capacity(64)
-    add_js_builtin_reserved_names(mut reserved)
-    for imp in jmod.imports {
-        if imp is .NamespaceImport { alias, .. } {
-            let _ = reserved.insert(js.resolve_text(alias).to_owned())
+    let seen_binder = Vec.filled(n_orig, false)
+    for d in js.fn_descs {
+        for pi in d.params.start.to_u64()..(d.params.start.to_u64() + d.params.len.to_u64()) {
+            count_binder(mut binders, mut seen_binder, js.text_lists[pi].raw)
         }
+    }
+    for st in js.stmts {
+        if st.tag == bpurs_js.S_VAR_DECL { count_binder(mut binders, mut seen_binder, st.a) }
+    }
+    let builtins: Set<str> = Set.with_capacity(48)
+    add_js_builtin_reserved_names(mut builtins)
+    for name in builtins.items_view() {
+        let id = js.intern_text(name)?.raw.to_u64()
+        let need = id + 1
+        if taken.len() < need {
+            taken.reserve(need - taken.len())
+            while taken.len() < need { taken.push(NAME_FREE) }
+        }
+        taken[id] = NAME_RESERVED
+    }
+    for imp in jmod.imports {
+        if imp is .NamespaceImport { alias, .. } { taken[alias.raw.to_u64()] = NAME_RESERVED }
     }
     for s in jmod.body {
         let n = js.stmts[s.raw.to_u64()]
         if n.tag == bpurs_js.S_VAR_DECL {
-            let _ = reserved.insert(js.resolve_text(bpurs_js.JsTextId { raw: n.a }).to_owned())
+            taken[n.a.to_u64()] = NAME_RESERVED
         } else if n.tag == bpurs_js.S_FN_DECL {
-            let _ = reserved.insert(js.resolve_text(js.fn_descs[n.a.to_u64()].name).to_owned())
+            taken[js.fn_descs[n.a.to_u64()].name.raw.to_u64()] = NAME_RESERVED
         }
     }
     for e in js.exprs {
-        if e.tag == bpurs_js.E_IDENT && e.a.to_u64() < n_orig && !is_renamable[e.a.to_u64()] {
-            let _ = reserved.insert(js.resolve_text(bpurs_js.JsTextId { raw: e.a }).to_owned())
+        if e.tag == bpurs_js.E_IDENT && e.a.to_u64() < n_orig && binders[e.a.to_u64()] == 0u32 {
+            taken[e.a.to_u64()] = NAME_RESERVED
         }
     }
     let scx = LocalShortenCtx {
         n_orig_texts: n_orig,
-        is_renamable: move is_renamable,
-        desired_base: move desired_base,
-        reserved: move reserved,
-        used_in_bind: Set.with_capacity(16),
-        synth_idx: 0u32,
+        binders: move binders,
+        taken: move taken,
+        epoch: 0u32,
+        synth_names: [],
+        synth_idx: 0u64,
         rename_map: Vec.filled(n_orig, bpurs_js.INVALID_JS_TEXT),
+        scope_binders: [],
         visited_stmt: Vec.filled(js.stmts.len(), false),
         visited_expr: Vec.filled(js.exprs.len(), false),
         visited_fn: Vec.filled(js.fn_descs.len(), false),
     }
     for s in jmod.body {
-        scx.used_in_bind.clear()
-        scx.synth_idx = 0u32
-        shorten_stmt(mut js, mut scx, s)?
+        scx.epoch += 1u32
+        scx.synth_idx = 0u64
+        scx.scope_binders.truncate(0)
+        shorten_stmt(core, mut js, mut scx, s)?
     }
+}
+
+priv fn count_binder(mut binders: Vec<u32>, mut seen: Vec<bool>, tid: u32) {
+    let at = tid.to_u64()
+    if at >= binders.len() || binders[at] == 0u32 { return }
+    binders[at] = if seen[at] { 2u32 } else { 1u32 }
+    seen[at] = true
 }
 
 priv fn emit_core_var_expr(core: CoreArena, mut js: bpurs_js.JsArena, vid: CoreVarId, mut ctx: CoreJsCtx, sp: bpurs_base.Span) -> bpurs_js.JsExprId fails { bpurs_base.InternalError } {
@@ -543,21 +616,60 @@ priv fn emit_sort_specialized(mut js: bpurs_js.JsArena, xs_e: bpurs_js.JsExprId,
         let slice_fn = js.expr_member(xs_e, "slice", sp)?
         js.expr_call(slice_fn, [], false, sp)?
     }
+    if is_int {
+        ctx.needs_sort_ints = true
+        return js.expr_call(js.expr_ident(r"$sortInts", sp)?, [target], false, sp)?
+    }
     let sort_fn = js.expr_member(target, "sort", sp)?
     let pa = js.intern_text(ctx.fresh_named_ident("a"))?
     let pb = js.intern_text(ctx.fresh_named_ident("b"))?
     let ea = js.expr_ident_id(pa, sp)?
     let eb = js.expr_ident_id(pb, sp)?
-    let cmp_e = if is_int {
-        js.expr_binary(.BinSub, ea, eb, sp)?
-    } else {
-        let lt = js.expr_binary(.BinLt, ea, eb, sp)?
-        let eq = js.expr_binary(.BinStrictEq, ea, eb, sp)?
-        let ge = js.expr_ternary(eq, js.expr_int(0i32, sp)?, js.expr_int(1i32, sp)?, sp)?
-        js.expr_ternary(lt, js.expr_int(-1i32, sp)?, ge, sp)?
-    }
+    let lt = js.expr_binary(.BinLt, ea, eb, sp)?
+    let eq = js.expr_binary(.BinStrictEq, ea, eb, sp)?
+    let ge = js.expr_ternary(eq, js.expr_int(0i32, sp)?, js.expr_int(1i32, sp)?, sp)?
+    let cmp_e = js.expr_ternary(lt, js.expr_int(-1i32, sp)?, ge, sp)?
     let cmp_fn = js.expr_fn(.None, [pa, pb], [js.stmt_return(cmp_e, sp)?], sp)?
     js.expr_call(sort_fn, [cmp_fn], false, sp)?
+}
+
+/// `$sortInts(xs)` sorts a fresh array in place through an `Int32Array`, which avoids a
+/// comparator call per comparison. FFI code can hand back values outside the int32 range,
+/// so any element that does not round-trip falls back to the comparator sort.
+priv fn build_sort_ints_helper(mut js: bpurs_js.JsArena) -> bpurs_js.JsStmtId fails { bpurs_base.InternalError } {
+    let xs = js.intern_text("xs")?
+    let a = js.intern_text("a")?
+    let b = js.intern_text("b")?
+    let xs_e = js.expr_ident_id(xs)?
+    let len_e = js.expr_ident("n")?
+    let t_e = js.expr_ident("t")?
+    let i_e = js.expr_ident("i")?
+    let j_e = js.expr_ident("j")?
+    let x_e = js.expr_ident("x")?
+    let one = js.expr_int(1i32)?
+    let zero = js.expr_int(0i32)?
+    let cmp_fn = js.expr_fn(.None, [a, b], [js.stmt_return(js.expr_binary(.BinSub, js.expr_ident_id(a)?, js.expr_ident_id(b)?)?)?])?
+    let slow = js.stmt_return(js.expr_call(js.expr_member(xs_e, "sort")?, [cmp_fn])?)?
+    let fill = js.stmt_while(js.expr_binary(.BinLt, i_e, len_e)?, [
+        js.stmt_const("x", js.expr_index(xs_e, i_e)?)?,
+        js.stmt_assign(js.expr_index(t_e, i_e)?, x_e)?,
+        js.stmt_if(js.expr_binary(.BinStrictNotEq, js.expr_index(t_e, i_e)?, x_e)?, [slow], [])?,
+        js.stmt_assign(i_e, js.expr_binary(.BinAdd, i_e, one)?)?,
+    ])?
+    let copy = js.stmt_while(js.expr_binary(.BinLt, j_e, len_e)?, [
+        js.stmt_assign(js.expr_index(xs_e, j_e)?, js.expr_index(t_e, j_e)?)?,
+        js.stmt_assign(j_e, js.expr_binary(.BinAdd, j_e, one)?)?,
+    ])?
+    js.stmt_fn_decl(js.intern_text(r"$sortInts")?, [xs], [
+        js.stmt_const("n", js.expr_member(xs_e, "length")?)?,
+        js.stmt_const("t", js.expr_new(js.expr_ident("Int32Array")?, [len_e], false)?)?,
+        js.stmt_let("i", zero)?,
+        fill,
+        js.stmt_expr(js.expr_call(js.expr_member(t_e, "sort")?, [])?)?,
+        js.stmt_let("j", zero)?,
+        copy,
+        js.stmt_return(xs_e)?,
+    ])?
 }
 
 priv fn emit_effect_fn_adapter(core: CoreArena, m: CoreModule, ps: bpurs_base.PsStrInterner, mut js: bpurs_js.JsArena, target: CoreExprId, args: [CoreExprId], arity: u64, mk: bool, sp: bpurs_base.Span, mut ctx: CoreJsCtx, mut out: Vec<bpurs_js.JsStmtId>) -> bpurs_js.JsExprId fails { bpurs_base.InternalError } {
@@ -659,6 +771,22 @@ priv fn try_emit_stdlib_intrinsic_call(core: CoreArena, m: CoreModule, ps: bpurs
             let arr_e = emit_core_let_rhs(core, m, ps, mut js, args[0], mut ctx, mut out)?
             return .Some(js.expr_member(arr_e, "length", sp)?)
         }
+        if vname == "refNew" && args.len == 1 {
+            let val_e = emit_core_let_rhs(core, m, ps, mut js, args[0], mut ctx, mut out)?
+            return .Some(js.expr_object([js.prop_utf8("value", val_e)?], sp)?)
+        }
+        if vname == "refGet" && args.len == 1 {
+            let ref_e = emit_core_let_rhs(core, m, ps, mut js, args[0], mut ctx, mut out)?
+            return .Some(js.expr_mutable_member(ref_e, "value", sp)?)
+        }
+        if vname == "refSet" && args.len == 2 {
+            let ref_e = emit_core_let_rhs(core, m, ps, mut js, args[0], mut ctx, mut out)?
+            let val_e = emit_core_let_rhs(core, m, ps, mut js, args[1], mut ctx, mut out)?
+            return .Some(js.expr_assign(js.expr_member(ref_e, "value", sp)?, val_e, sp)?)
+        }
+        if vname == "objectNew" && args.len == 0 {
+            return .Some(js.expr_object([], sp)?)
+        }
         if vname == "arraySortInt" && args.len == 1 {
             let xs_e = emit_core_let_rhs(core, m, ps, mut js, args[0], mut ctx, mut out)?
             return .Some(emit_sort_specialized(mut js, xs_e, true, mut ctx, sp, true)?)
@@ -687,6 +815,16 @@ priv fn try_emit_stdlib_intrinsic_call(core: CoreArena, m: CoreModule, ps: bpurs
             let i_e = emit_core_let_rhs(core, m, ps, mut js, args[2], mut ctx, mut out)?
             return .Some(js.expr_index(xs_e, i_e, sp)?)
         }
+    }
+    if mname == "Foreign.Object" && vname == "member" && args.len == 2 {
+        let k_e = emit_core_let_rhs(core, m, ps, mut js, args[0], mut ctx, mut out)?
+        let o_e = emit_core_let_rhs(core, m, ps, mut js, args[1], mut ctx, mut out)?
+        return .Some(js.expr_binary(.BinIn, k_e, o_e, sp)?)
+    }
+    if mname == "Foreign.Object.Unsafe" && vname == "unsafeIndex" && args.len == 2 {
+        let o_e = emit_core_let_rhs(core, m, ps, mut js, args[0], mut ctx, mut out)?
+        let k_e = emit_core_let_rhs(core, m, ps, mut js, args[1], mut ctx, mut out)?
+        return .Some(js.expr_index(o_e, k_e, sp)?)
     }
     if mname == "Foreign.Object" && (vname == "insert" || vname == r"insert$3") && args.len == 3 {
         let k_e = emit_core_let_rhs(core, m, ps, mut js, args[0], mut ctx, mut out)?
@@ -1810,7 +1948,7 @@ priv fn emit_let_chain(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsS
             }
             let rhs = emit_core_let_rhs(core, core_mod, ps, mut js, b.expr, mut ctx, mut out)?
             if ctx.uses[b.var_id.raw.to_u64()] == 0u32 {
-                out.push(js.stmt_expr(rhs, core_span_to_js(b.span))?)
+                if js.exprs[rhs.raw.to_u64()].tag != bpurs_js.E_IDENT { out.push(js.stmt_expr(rhs, core_span_to_js(b.span))?) }
             } else {
                 let vname = ctx.var_js_names[b.var_id.raw.to_u64()]
                 out.push(js.stmt_const(vname, rhs, core_span_to_js(b.span))?)
@@ -2491,6 +2629,9 @@ pub fn lower_core_to_js_module(core_arena: CoreArena, core_mod: CoreModule, ps: 
         let pm = js.intern_text("m")?
         let raw_body = js.expr_ident("({ ...m, [k]: v })")?
         jmod.add_stmt(js.stmt_fn_decl(fn_id, [pk, pv, pm], [js.stmt_return(raw_body)?])?)
+    }
+    if ctx.needs_sort_ints {
+        jmod.add_stmt(build_sort_ints_helper(mut js)?)
     }
     if ctx.needs_euclidean_ring_imp && !has_euclidean_ring_imp && mod_str != "Data.EuclideanRing" {
         let alias_id = js.intern_text(ctx.euclidean_ring_alias)?
