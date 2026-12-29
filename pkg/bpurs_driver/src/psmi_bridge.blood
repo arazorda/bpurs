@@ -2115,10 +2115,16 @@ pub linear struct LoadedCachedStageA {
     pub iface: std.sync.Shared<bpurs_typecheck.ModuleInterface>
 }
 
-/// Stage A lazy `.psmi` loader: reads `<output_dir>/<module_name>/module.psmi`, calls
-/// `bpurs_cache.decode_semantic_only` (NEVER reading `RuntimeAbi` or `OptFacts`), and
-/// reconstructs `(ModuleExports, Shared<ModuleInterface>)` losslessly.
-pub fn load_cached_stage_a_iface(output_dir: str, module_name: str) -> Option<LoadedCachedStageA> needs { std.sys.Fs } {
+/// Non-linear Stage A lazy `.psmi` decode result suitable for parallel `par_map_dynamic`.
+pub struct LoadedCachedStageARaw {
+    pub header: bpurs_cache.PsmiHeader
+    pub exports: bpurs_resolve.ModuleExports
+    pub iface: bpurs_typecheck.ModuleInterface
+}
+
+/// Non-linear Stage A lazy `.psmi` loader: reads `<output_dir>/<module_name>/module.psmi`,
+/// decodes ONLY Header + Semantic section, and returns raw `(header, exports, iface)`.
+pub fn load_cached_stage_a_raw(output_dir: str, module_name: str) -> Option<LoadedCachedStageARaw> needs { std.sys.Fs } {
     let rel = "${module_name}/module.psmi"
     let full = if output_dir.is_empty() { rel } else { std.path.join_in(std.path.host_flavor(), output_dir, rel) }
     let .Ok(bytes) = try bpurs_cache.read_psmi_bytes(full) else { return .None }
@@ -2126,14 +2132,26 @@ pub fn load_cached_stage_a_iface(output_dir: str, module_name: str) -> Option<Lo
     for ex in sem.exports {
         if ex.kind_tag == IFACE_BLOB_KIND_TAG && ex.name == IFACE_BLOB_EXPORT_NAME {
             let .Some((exports, iface)) = decode_cached_interface_blob(ex.type_blob.view_of()) else { return .None }
-            return .Some(LoadedCachedStageA {
+            return .Some(LoadedCachedStageARaw {
                 header: move hdr,
                 exports: move exports,
-                iface: std.sync.Shared.new(move iface),
+                iface: move iface,
             })
         }
     }
     .None
+}
+
+/// Stage A lazy `.psmi` loader: reads `<output_dir>/<module_name>/module.psmi`, calls
+/// `bpurs_cache.decode_semantic_only` (NEVER reading `RuntimeAbi` or `OptFacts`), and
+/// reconstructs `(ModuleExports, Shared<ModuleInterface>)` losslessly.
+pub fn load_cached_stage_a_iface(output_dir: str, module_name: str) -> Option<LoadedCachedStageA> needs { std.sys.Fs } {
+    let .Some(raw) = load_cached_stage_a_raw(output_dir, module_name) else { return .None }
+    .Some(LoadedCachedStageA {
+        header: move raw.header,
+        exports: move raw.exports,
+        iface: std.sync.Shared.new(move raw.iface),
+    })
 }
 
 priv fn is_prim_dep_mod(mod_name: view str) -> bool {
@@ -2149,6 +2167,106 @@ priv fn negative_dep_reason_from_tag(tag: u8) -> bpurs_cache.NegativeDepReason {
         4u8 => .PrivateHidden,
         _ => .OverInlineThreshold,
     }
+}
+
+/// Pre-decoded per-module optimization facts shared via `std.sync.Shared<CachedOptFacts>`
+/// across all consumer Stage-B jobs without per-consumer deep-cloning or redundant XOPT decode.
+pub struct CachedOptFacts {
+    pub module_name: str
+    pub opt_facts_fp: bpurs_cache.Digest32
+    pub section: bpurs_cache.OptFactsSection
+    pub decoded: bpurs_core.DepOptFacts
+}
+
+pub fn decode_single_dep_opt_facts(mod_name: view str, sec: bpurs_cache.OptFactsSection) -> bpurs_core.DepOptFacts {
+    let total: u64 = 0
+    let total_bytes: u64 = 0
+    for b in sec.bindings {
+        if !b.unfolding_bytes.is_empty() {
+            total += 1
+            total_bytes += b.unfolding_bytes.len()
+        }
+    }
+    let out = bpurs_core.DepOptFacts.with_capacity(total, total_bytes)
+    for b in sec.bindings {
+        if !b.unfolding_bytes.is_empty() {
+            let _ = out.decode_and_add(mod_name, b.name, b.arity.to_u16(), b.fact_hash.bytes, b.unfolding_bytes.view_of())
+        }
+    }
+    out
+}
+
+pub fn CachedOptFacts.from_section(module_name: view str, opt_facts_fp: bpurs_cache.Digest32, move section: bpurs_cache.OptFactsSection) -> CachedOptFacts {
+    let decoded = decode_single_dep_opt_facts(module_name, section)
+    CachedOptFacts {
+        module_name: module_name.to_owned(),
+        opt_facts_fp,
+        section: move section,
+        decoded: move decoded,
+    }
+}
+
+pub fn release_cached_opt_facts(move xs: Vec<std.sync.Shared<CachedOptFacts>>) {
+    Vec.drain_with(move xs) { move sh => std.sync.Shared.release(move sh) }
+}
+
+/// Merge pre-decoded per-dependency `DepOptFacts` tables into a single table for a consumer's
+/// Stage-B optimization pass via flat blob copy + offset adjustment (zero XOPT re-decoding!).
+pub fn merge_shared_dep_opt_facts(deps: [std.sync.Shared<CachedOptFacts>]) -> bpurs_core.DepOptFacts {
+    let total_facts: u64 = 0
+    let total_blob: u64 = 0
+    for sh in deps {
+        let (fc, bc) = sh.with { cached => (cached.decoded.facts.len(), cached.decoded.blob.len()) }
+        total_facts += fc
+        total_blob += bc
+    }
+    let out = bpurs_core.DepOptFacts.with_capacity(total_facts, total_blob)
+    for sh in deps {
+        sh.with { cached =>
+            let src = cached.decoded
+            if src.facts.is_empty() { return }
+            let blob_off = out.blob.len().to_u32()
+            out.blob.push_bytes(src.blob.view_of())
+            let df_off = out.dict_fields.len().to_u32()
+            for df in src.dict_fields {
+                out.dict_fields.push(bpurs_core.ImportedDictField {
+                    field_name: df.field_name.clone(),
+                    value_expr_range: bpurs_base.SliceRange {
+                        start: df.value_expr_range.start + blob_off,
+                        len: df.value_expr_range.len,
+                    },
+                })
+            }
+            for f in src.facts {
+                let ur = if f.unfolding_range.len > 0u32 {
+                    bpurs_base.SliceRange { start: f.unfolding_range.start + blob_off, len: f.unfolding_range.len }
+                } else {
+                    bpurs_base.SliceRange.empty()
+                }
+                let dfr = if f.dict_fields_range.len > 0u32 {
+                    bpurs_base.SliceRange { start: f.dict_fields_range.start + df_off, len: f.dict_fields_range.len }
+                } else {
+                    bpurs_base.SliceRange.empty()
+                }
+                out.add_fact(bpurs_core.ImportedOptFact {
+                    module_name: f.module_name.clone(),
+                    symbol_name: f.symbol_name.clone(),
+                    fact_hash: f.fact_hash,
+                    arity: f.arity,
+                    worker_abi: f.worker_abi.clone(),
+                    effect: f.effect,
+                    repr: f.repr,
+                    directive: f.directive,
+                    inline_cost: f.inline_cost,
+                    is_dict: f.is_dict,
+                    is_newtype_wrap: f.is_newtype_wrap,
+                    unfolding_range: ur,
+                    dict_fields_range: dfr,
+                })
+            }
+        }
+    }
+    out
 }
 
 /// Decode ready dependencies' `.psmi` `OptFactsSection`s into a `bpurs_core.DepOptFacts`
@@ -2176,22 +2294,21 @@ pub fn decode_dep_opt_facts(dep_opt_facts: Vec<(str, bpurs_cache.OptFactsSection
     out
 }
 
-/// Build finalized Stage-B `OptFactsSection` from post-optimization `CoreModule.opt_facts`
-/// and `CoreModule.opt_dep_reads`:
-/// - Emits compact `"XOPT"` cross-module payloads ONLY for exported bindings (so private
-/// helper edits that are not inlined into exported unfoldings never perturb `opt_facts`!).
-/// - Records BOTH positive (`Present { fact_hash }`) AND negative (`Absent { reason }`)
-/// cross-module opt reads so `Absent -> Present` transitions invalidate consumers while
-/// un-inlined private body edits preserve early cutoff!
-pub fn build_stage_b_opt_facts_section(core: bpurs_core.CoreArena, cmod: bpurs_core.CoreModule, dep_opt_facts: Vec<(str, bpurs_cache.OptFactsSection)>, dep_facts: bpurs_core.DepOptFacts) -> bpurs_cache.OptFactsSection {
+priv fn compute_opt_binding_fact_hash(eff_arity: u8, payload: [u8]) -> bpurs_cache.Digest32 {
+    if payload.len == 0 { return bpurs_cache.Digest32.zero() }
+    let fh = bpurs_cache.CanonicalHasher.new("bpurs.opt.fact_hash.v1")
+    fh.update_u8(eff_arity)
+    fh.update_bytes(payload)
+    fh.finish()
+}
+
+priv fn build_stage_b_exported_bindings(core: bpurs_core.CoreArena, cmod: bpurs_core.CoreModule) -> Vec<bpurs_cache.OptBindingFact> {
     let bindings: Vec<bpurs_cache.OptBindingFact> = Vec.with_capacity(cmod.opt_facts.len())
     for fact in cmod.opt_facts {
         if !fact.is_exported { continue }
         let bname = core.resolve_text(fact.name).to_owned()
         let payload = bpurs_core.encode_cross_module_opt_fact(core, cmod, fact)
         let has_payload = !payload.is_empty()
-        let fact_hash = if has_payload { bpurs_cache.Digest32.hash_bytes(payload.view_of()) } else { bpurs_cache.Digest32.zero() }
-        let unfolding_bytes = payload.into_vec()
         let eff_arity: u8 = if fact.worker_arity >= 2u16 {
             std.num.min(fact.worker_arity, 255u16).to_u8()
         } else if has_payload {
@@ -2199,6 +2316,8 @@ pub fn build_stage_b_opt_facts_section(core: bpurs_core.CoreArena, cmod: bpurs_c
         } else {
             0u8
         }
+        let fact_hash = compute_opt_binding_fact_hash(eff_arity, payload.view_of())
+        let unfolding_bytes = payload.into_vec()
         bindings.push(bpurs_cache.OptBindingFact {
             name: move bname,
             arity: eff_arity,
@@ -2209,7 +2328,10 @@ pub fn build_stage_b_opt_facts_section(core: bpurs_core.CoreArena, cmod: bpurs_c
             unfolding_bytes: move unfolding_bytes,
         })
     }
-    let seen_reads: Set<str> = Set.new()
+    bindings
+}
+
+priv fn collect_recorded_opt_reads_from_log(cmod: bpurs_core.CoreModule, mut seen_reads: Set<str>) -> Vec<bpurs_cache.OptDepRead> {
     let dep_reads: Vec<bpurs_cache.OptDepRead> = Vec.with_capacity(cmod.opt_dep_reads.rows.len() + 8)
     for r in cmod.opt_dep_reads.rows {
         if is_prim_dep_mod(r.dep_module) { continue }
@@ -2226,6 +2348,69 @@ pub fn build_stage_b_opt_facts_section(core: bpurs_core.CoreArena, cmod: bpurs_c
             outcome,
         })
     }
+    dep_reads
+}
+
+/// Build finalized Stage-B `OptFactsSection` from post-optimization `CoreModule.opt_facts`
+/// and `CoreModule.opt_dep_reads` using shared pre-decoded dep facts (zero cloning).
+pub fn build_stage_b_opt_facts_section_shared(core: bpurs_core.CoreArena, cmod: bpurs_core.CoreModule, dep_opt_facts: [std.sync.Shared<CachedOptFacts>], dep_facts: bpurs_core.DepOptFacts) -> bpurs_cache.OptFactsSection {
+    let bindings = build_stage_b_exported_bindings(core, cmod)
+    let seen_reads: Set<str> = Set.new()
+    let dep_reads = collect_recorded_opt_reads_from_log(cmod, mut seen_reads)
+    for v in core.vars {
+        if v.kind != .VarImported || v.module_name == bpurs_core.INVALID_CORE_TEXT || v.module_name == cmod.name { continue }
+        let dep_mod = core.resolve_text(v.module_name)
+        if is_prim_dep_mod(dep_mod) { continue }
+        let dep_sym = core.resolve_text(v.name)
+        let rkey = "${dep_mod}\n${dep_sym}"
+        if seen_reads.contains_str(rkey) { continue }
+        let outcome: bpurs_cache.OptReadOutcome = match dep_facts.find_fact_hash(dep_mod, dep_sym) {
+            .Some(fh) => .Present { fact_hash: bpurs_cache.Digest32.from_bytes(fh) },
+            .None => {
+                let found_absent: bpurs_cache.OptReadOutcome = .Absent { reason: .MissingUnfolding }
+                for sh in dep_opt_facts {
+                    let hit: Option<bpurs_cache.OptReadOutcome> = sh.with { (cached) -> Option<bpurs_cache.OptReadOutcome> =>
+                        if cached.module_name != dep_mod { return .None }
+                        for b in cached.section.bindings {
+                            if b.name == dep_sym {
+                                return .Some(if !b.unfolding_bytes.is_empty() {
+                                    bpurs_cache.OptReadOutcome.Present { fact_hash: b.fact_hash }
+                                } else {
+                                    bpurs_cache.OptReadOutcome.Absent { reason: .OverInlineThreshold }
+                                })
+                            }
+                        }
+                        .Some(bpurs_cache.OptReadOutcome.Absent { reason: .MissingUnfolding })
+                    }
+                    if hit is .Some(out_res) {
+                        found_absent = out_res
+                        break
+                    }
+                }
+                found_absent
+            },
+        }
+        let _ = seen_reads.insert(move rkey)
+        dep_reads.push(bpurs_cache.OptDepRead {
+            dep_module: dep_mod.to_owned(),
+            dep_symbol: dep_sym.to_owned(),
+            outcome,
+        })
+    }
+    bpurs_cache.OptFactsSection { bindings: move bindings, dep_reads: move dep_reads }
+}
+
+/// Build finalized Stage-B `OptFactsSection` from post-optimization `CoreModule.opt_facts`
+/// and `CoreModule.opt_dep_reads`:
+/// - Emits compact `"XOPT"` cross-module payloads ONLY for exported bindings (so private
+/// helper edits that are not inlined into exported unfoldings never perturb `opt_facts`!).
+/// - Records BOTH positive (`Present { fact_hash }`) AND negative (`Absent { reason }`)
+/// cross-module opt reads so `Absent -> Present` transitions invalidate consumers while
+/// un-inlined private body edits preserve early cutoff!
+pub fn build_stage_b_opt_facts_section(core: bpurs_core.CoreArena, cmod: bpurs_core.CoreModule, dep_opt_facts: Vec<(str, bpurs_cache.OptFactsSection)>, dep_facts: bpurs_core.DepOptFacts) -> bpurs_cache.OptFactsSection {
+    let bindings = build_stage_b_exported_bindings(core, cmod)
+    let seen_reads: Set<str> = Set.new()
+    let dep_reads = collect_recorded_opt_reads_from_log(cmod, mut seen_reads)
     for v in core.vars {
         if v.kind != .VarImported || v.module_name == bpurs_core.INVALID_CORE_TEXT || v.module_name == cmod.name { continue }
         let dep_mod = core.resolve_text(v.module_name)
@@ -2265,9 +2450,7 @@ pub fn build_stage_b_opt_facts_section(core: bpurs_core.CoreArena, cmod: bpurs_c
     bpurs_cache.OptFactsSection { bindings: move bindings, dep_reads: move dep_reads }
 }
 
-/// Update a Stage-A `PsmiModule` with finalized Stage-B `RuntimeAbiSection` worker arities,
-/// `OptFactsSection` summaries & positive/negative dep reads, and recomputed digests.
-pub fn finalize_psmi_stage_b(move psmi: bpurs_cache.PsmiModule, core: bpurs_core.CoreArena, cmod: bpurs_core.CoreModule, dep_opt_facts: Vec<(str, bpurs_cache.OptFactsSection)>, dep_facts: bpurs_core.DepOptFacts) -> (bpurs_cache.PsmiModule, bpurs_cache.Fingerprints6) {
+priv fn finalize_runtime_abi_worker_arities(mut psmi: bpurs_cache.PsmiModule, core: bpurs_core.CoreArena, cmod: bpurs_core.CoreModule) -> bpurs_cache.Digest32 {
     let worker_arities: Map<str, u8> = Map.new()
     for fact in cmod.opt_facts {
         if !fact.is_exported { continue }
@@ -2284,7 +2467,26 @@ pub fn finalize_psmi_stage_b(move psmi: bpurs_cache.PsmiModule, core: bpurs_core
             }
         }
     }
-    let runtime_abi_fp = bpurs_cache.fingerprint_runtime_abi(psmi.runtime_abi)
+    bpurs_cache.fingerprint_runtime_abi(psmi.runtime_abi)
+}
+
+/// Update a Stage-A `PsmiModule` with finalized Stage-B `RuntimeAbiSection` worker arities,
+/// `OptFactsSection` summaries & positive/negative dep reads, and recomputed digests (shared deps).
+pub fn finalize_psmi_stage_b_shared(move psmi: bpurs_cache.PsmiModule, core: bpurs_core.CoreArena, cmod: bpurs_core.CoreModule, dep_opt_facts: [std.sync.Shared<CachedOptFacts>], dep_facts: bpurs_core.DepOptFacts) -> (bpurs_cache.PsmiModule, bpurs_cache.Fingerprints6) {
+    let runtime_abi_fp = finalize_runtime_abi_worker_arities(mut psmi, core, cmod)
+    let opt_sec = build_stage_b_opt_facts_section_shared(core, cmod, dep_opt_facts, dep_facts)
+    let opt_facts_fp = bpurs_cache.fingerprint_opt_facts(opt_sec)
+    psmi.opt_facts = move opt_sec
+    psmi.fingerprints.runtime_abi = runtime_abi_fp
+    psmi.fingerprints.opt_facts = opt_facts_fp
+    let final_fps = psmi.fingerprints.clone()
+    (move psmi, move final_fps)
+}
+
+/// Update a Stage-A `PsmiModule` with finalized Stage-B `RuntimeAbiSection` worker arities,
+/// `OptFactsSection` summaries & positive/negative dep reads, and recomputed digests.
+pub fn finalize_psmi_stage_b(move psmi: bpurs_cache.PsmiModule, core: bpurs_core.CoreArena, cmod: bpurs_core.CoreModule, dep_opt_facts: Vec<(str, bpurs_cache.OptFactsSection)>, dep_facts: bpurs_core.DepOptFacts) -> (bpurs_cache.PsmiModule, bpurs_cache.Fingerprints6) {
+    let runtime_abi_fp = finalize_runtime_abi_worker_arities(mut psmi, core, cmod)
     let opt_sec = build_stage_b_opt_facts_section(core, cmod, dep_opt_facts, dep_facts)
     let opt_facts_fp = bpurs_cache.fingerprint_opt_facts(opt_sec)
     psmi.opt_facts = move opt_sec
@@ -2302,6 +2504,18 @@ pub fn load_cached_opt_facts(output_dir: str, module_name: str) -> Option<bpurs_
     let .Ok(hdr) = try bpurs_cache.decode_header(bytes.view_of()) else { return .None }
     match try bpurs_cache.decode_opt_facts(bytes.view_of(), hdr) {
         .Ok(sec) => .Some(move sec),
+        .Err(_) => .None,
+    }
+}
+
+/// Lazily decode `OptFactsSection` from `.psmi` and pre-decode its `DepOptFacts` table once.
+pub fn load_cached_opt_facts_decoded(output_dir: str, module_name: str) -> Option<CachedOptFacts> needs { std.sys.Fs } {
+    let rel = "${module_name}/module.psmi"
+    let full = if output_dir.is_empty() { rel } else { std.path.join_in(std.path.host_flavor(), output_dir, rel) }
+    let .Ok(bytes) = try bpurs_cache.read_psmi_bytes(full) else { return .None }
+    let .Ok(hdr) = try bpurs_cache.decode_header(bytes.view_of()) else { return .None }
+    match try bpurs_cache.decode_opt_facts(bytes.view_of(), hdr) {
+        .Ok(sec) => .Some(CachedOptFacts.from_section(module_name, hdr.fingerprints.opt_facts, move sec)),
         .Err(_) => .None,
     }
 }

@@ -18,11 +18,14 @@ priv struct ScannedSourceFile {
     priv file_idx: u64
     priv rel_path: str
     priv abs_path: str
-    priv content: str
+    priv content: Option<str>
+    priv src_byte_len: u64
     priv foreign_js: Option<str>
     priv source_fp: bpurs_cache.Digest32
     priv foreign_fp: bpurs_cache.Digest32
     priv has_foreign: bool
+    priv source_stamp: Option<bpurs_cache.FileStatStamp>
+    priv foreign_stamp: Option<bpurs_cache.FileStatStamp>
     priv header_cached: bool
     priv header_entry: bpurs_resolve.GraphHeaderEntry
     priv line_index_opt: Option<bpurs_base.LineIndex>
@@ -116,63 +119,200 @@ priv fn scan_io_error(move path: str, message: view str) -> CompileResolvedDiag 
     }
 }
 
+priv fn longest_common_dir_prefix(paths: Vec<str>) -> str {
+    if paths.is_empty() { return "" }
+    let first = paths[0]
+    let end = first.len()
+    for i in 1..paths.len() {
+        let p = paths[i]
+        let lim = std.num.min(end, p.len())
+        let j: u64 = 0
+        while j < lim && first.byte(j) == p.byte(j) {
+            j += 1
+        }
+        end = j
+    }
+    while end > 0 && first.byte(end - 1) != 47u8 {
+        end -= 1
+    }
+    if end == 0 { "" } else if end == 1 { "/" } else { first[0..(end - 1)].clone() }
+}
+
+priv struct PathResolveContext {
+    priv cwd: str
+    priv common_prefix: str
+    priv resolved_prefix: str
+}
+
+priv fn candidate_abs_path(ctx: PathResolveContext, path: view str) -> Option<str> {
+    if path.contains("..") { return .None }
+    if !ctx.common_prefix.is_empty() && !ctx.resolved_prefix.is_empty() {
+        let prefix_slash = if ctx.common_prefix == "/" { "/" } else { "${ctx.common_prefix}/" }
+        if (try path.strip_prefix(prefix_slash)) is .Ok(rest) {
+            if !rest.contains("/./") && !rest.ends_with("/.") {
+                return .Some(join_dir_child(ctx.resolved_prefix, rest))
+            }
+        }
+    }
+    if path.starts_with("/") {
+        if path.contains("/./") || path.ends_with("/.") { return .None }
+        return .Some(path.to_owned())
+    }
+    if ctx.cwd.is_empty() { return .None }
+    let trimmed: view str = path.strip_prefix("./") ?? path
+    if trimmed.contains("/./") || trimmed.ends_with("/.") { return .None }
+    .Some(join_dir_child(ctx.cwd, trimmed))
+}
+
+priv fn scan_foreign_sibling(purs_path: str, target_js: bool, committed_at: i64, has_cached_foreign: bool, cached_foreign_stamp: Option<bpurs_cache.FileStatStamp>, cached_foreign_fp: bpurs_cache.Digest32, mut errors: Vec<CompileResolvedDiag>) -> (Option<str>, bool, bpurs_cache.Digest32, Option<bpurs_cache.FileStatStamp>) needs { std.sys.Fs } {
+    if !target_js {
+        return (.None, false, bpurs_cache.fingerprint_foreign_bytes(false, .None, .EsmOnly), .None)
+    }
+    let .Some(js_path) = sibling_js_path(purs_path) else {
+        return (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None, .EsmOnly), .None)
+    }
+    let st_res = try std.sys.Fs.stat(js_path)
+    match st_res {
+        .Err(_) => (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None, .EsmOnly), .None),
+        .Ok(lst) => {
+            if lst.kind == .File {
+                if has_cached_foreign {
+                    if cached_foreign_stamp is .Some(fst) && fst.matches_settled(lst, committed_at) {
+                        return (.None, true, cached_foreign_fp, .Some(fst))
+                    }
+                }
+                match try snapshot_source_file(js_path) {
+                    .Ok(js_snap) => {
+                        let bytes: [u8] = js_snap.content
+                        let ffp = bpurs_cache.fingerprint_foreign_bytes(true, .Some(bytes), .EsmOnly)
+                        (.Some(move js_snap.content), true, ffp, js_snap.stat_stamp)
+                    },
+                    .Err(jerr) => {
+                        errors.push(scan_io_error(move js_path, jerr.message()))
+                        (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None, .EsmOnly), .None)
+                    },
+                }
+            } else if lst.kind == .Symlink {
+                if (try follow_stat(js_path)) is .Ok(fst) && fst.kind == .File {
+                    match try snapshot_source_file(js_path) {
+                        .Ok(js_snap) => {
+                            let bytes: [u8] = js_snap.content
+                            let ffp = bpurs_cache.fingerprint_foreign_bytes(true, .Some(bytes), .EsmOnly)
+                            (.Some(move js_snap.content), true, ffp, .None)
+                        },
+                        .Err(jerr) => {
+                            errors.push(scan_io_error(move js_path, jerr.message()))
+                            (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None, .EsmOnly), .None)
+                        },
+                    }
+                } else {
+                    (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None, .EsmOnly), .None)
+                }
+            } else {
+                (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None, .EsmOnly), .None)
+            }
+        },
+    }
+}
+
 /// Snapshot one source file and its FFI sibling, fingerprint both, and header-parse the
-/// module unless the manifest already knows this exact source. Files are independent, so
-/// `execute_compile` runs this on every worker and merges the outcomes in file order.
-priv fn scan_source_file(item: ScanItem, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags, no_cache: bool, prev_manifest: bpurs_cache.BuildManifest, prev_by_path: Map<str, u64>) -> ScanOutcome needs { std.sys.Fs } {
+/// module unless the manifest already knows this exact settled source. Files are independent,
+/// so `execute_compile` runs this on every worker and merges the outcomes in file order.
+priv fn scan_source_file(item: ScanItem, path_ctx: PathResolveContext, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags, frontend_flags_fp: bpurs_cache.Digest32, committed_at: i64, no_cache: bool, prev_manifest: bpurs_cache.BuildManifest, prev_by_path: Map<str, u64>) -> ScanOutcome needs { std.sys.Fs } {
     let errors: Vec<CompileResolvedDiag> = Vec.new()
+    if !no_cache && committed_at != 0i64 {
+        if candidate_abs_path(path_ctx, item.path) is .Some(cand_abs) {
+            if prev_by_path.get_view_str(cand_abs) is .Some(idx) {
+                let entry = prev_manifest.modules[idx]
+                if entry.source_flags_fp == frontend_flags_fp {
+                    if entry.source_stamp is .Some(sst) {
+                        if (try std.sys.Fs.stat(item.path)) is .Ok(st) && sst.matches_settled(st, committed_at) {
+                            let can_reuse_ffi = entry.has_foreign && entry.produced_targets.needs_js()
+                            let (foreign_js, has_foreign, foreign_fp, foreign_stamp) = scan_foreign_sibling(item.path, target_js, committed_at, can_reuse_ffi, entry.foreign_stamp, entry.fingerprints.foreign, mut errors)
+                            let ghe = bpurs_resolve.GraphHeaderEntry {
+                                source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() },
+                                module_name: entry.module_name.clone(),
+                                filename: item.path.clone(),
+                                header_span: bpurs_base.Span.empty(),
+                                imports: entry.direct_deps.clone(),
+                                import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
+                            }
+                            return ScanOutcome {
+                                file: .Some(ScannedSourceFile {
+                                    file_idx: item.file_idx,
+                                    rel_path: item.path.clone(),
+                                    abs_path: move cand_abs,
+                                    content: .None,
+                                    src_byte_len: st.len,
+                                    foreign_js: move foreign_js,
+                                    source_fp: entry.fingerprints.source,
+                                    foreign_fp,
+                                    has_foreign,
+                                    source_stamp: .Some(sst),
+                                    foreign_stamp,
+                                    header_cached: true,
+                                    header_entry: move ghe,
+                                    line_index_opt: .None,
+                                }),
+                                errors: move errors,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let snap = match try snapshot_source_file(item.path) {
         .Ok(s) => move s,
         .Err(err) => return ScanOutcome { file: .None, errors: [scan_io_error(item.path.clone(), err.message())] },
     }
     let source_view: [u8] = snap.content
     let source_fp = bpurs_cache.fingerprint_source(source_view, frontend_flags)
-    let foreign_js: Option<str> = .None
-    if target_js {
-        if sibling_js_path(item.path) is .Some(js_path) {
-            if (try follow_stat(js_path)) is .Ok(st) && st.kind == .File {
-                match try snapshot_source_file(js_path) {
-                    .Ok(js_snap) => { foreign_js = .Some(move js_snap.content) },
-                    .Err(jerr) => errors.push(scan_io_error(move js_path, jerr.message())),
-                }
-            }
-        }
-    }
-    let has_foreign = foreign_js is .Some(_)
-    let foreign_fp = match foreign_js {
-        .Some(text) => {
-            let bytes: [u8] = text
-            bpurs_cache.fingerprint_foreign_bytes(target_js, .Some(bytes), .EsmOnly)
-        },
-        .None => bpurs_cache.fingerprint_foreign_bytes(target_js, .None, .EsmOnly),
-    }
-    if !no_cache {
+    let matched_idx: Option<u64> = if !no_cache {
         if prev_by_path.get_view_str(snap.abs_path) is .Some(idx) && prev_manifest.modules[idx].fingerprints.source == source_fp {
-            let entry = prev_manifest.modules[idx]
-            let ghe = bpurs_resolve.GraphHeaderEntry {
-                source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() },
-                module_name: entry.module_name.clone(),
-                filename: snap.path.clone(),
-                header_span: bpurs_base.Span.empty(),
-                imports: entry.direct_deps.clone(),
-                import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
-            }
-            return ScanOutcome {
-                file: .Some(ScannedSourceFile {
-                    file_idx: item.file_idx,
-                    rel_path: move snap.path,
-                    abs_path: move snap.abs_path,
-                    content: move snap.content,
-                    foreign_js: move foreign_js,
-                    source_fp,
-                    foreign_fp,
-                    has_foreign,
-                    header_cached: true,
-                    header_entry: move ghe,
-                    line_index_opt: .None,
-                }),
-                errors: move errors,
-            }
+            .Some(idx)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let (can_reuse_ffi, cached_ffi_stamp, cached_ffi_fp): (bool, Option<bpurs_cache.FileStatStamp>, bpurs_cache.Digest32) = match matched_idx {
+        .Some(idx) => {
+            let e = prev_manifest.modules[idx]
+            (e.has_foreign && e.produced_targets.needs_js(), e.foreign_stamp, e.fingerprints.foreign)
+        },
+        .None => (false, .None, bpurs_cache.Digest32.zero()),
+    }
+    let (foreign_js, has_foreign, foreign_fp, foreign_stamp) = scan_foreign_sibling(item.path, target_js, committed_at, can_reuse_ffi, cached_ffi_stamp, cached_ffi_fp, mut errors)
+    if matched_idx is .Some(idx) {
+        let entry = prev_manifest.modules[idx]
+        let ghe = bpurs_resolve.GraphHeaderEntry {
+            source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() },
+            module_name: entry.module_name.clone(),
+            filename: snap.path.clone(),
+            header_span: bpurs_base.Span.empty(),
+            imports: entry.direct_deps.clone(),
+            import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
+        }
+        return ScanOutcome {
+            file: .Some(ScannedSourceFile {
+                file_idx: item.file_idx,
+                rel_path: move snap.path,
+                abs_path: move snap.abs_path,
+                content: .Some(move snap.content),
+                src_byte_len: snap.byte_len,
+                foreign_js: move foreign_js,
+                source_fp,
+                foreign_fp,
+                has_foreign,
+                source_stamp: snap.stat_stamp,
+                foreign_stamp,
+                header_cached: true,
+                header_entry: move ghe,
+                line_index_opt: .None,
+            }),
+            errors: move errors,
         }
     }
     let (hdr_opt, li_opt, herrs) = parse_header_for_file(item.file_idx, snap.path, snap.content)
@@ -182,11 +322,14 @@ priv fn scan_source_file(item: ScanItem, target_js: bool, frontend_flags: bpurs_
             file_idx: item.file_idx,
             rel_path: move snap.path,
             abs_path: move snap.abs_path,
-            content: move snap.content,
+            content: .Some(move snap.content),
+            src_byte_len: snap.byte_len,
             foreign_js: move foreign_js,
             source_fp,
             foreign_fp,
             has_foreign,
+            source_stamp: snap.stat_stamp,
+            foreign_stamp,
             header_cached: false,
             header_entry: move ghe,
             line_index_opt: move li_opt,
@@ -194,6 +337,63 @@ priv fn scan_source_file(item: ScanItem, target_js: bool, frontend_flags: bpurs_
         .None => .None,
     }
     ScanOutcome { file: move file, errors: move errors }
+}
+
+/// Evaluate fine-grained `opt_dep_reads` for a cached module against `prev_manifest`
+/// when a prior partial commit advanced a dependency's `opt_facts` digest.
+priv fn eval_manifest_opt_dep_reads(output_dir: str, pe: bpurs_cache.ManifestModuleEntry, prev_manifest: bpurs_cache.BuildManifest, prev_by_mod: Map<str, u64>, mut opt_disk_cache: Map<str, CachedOptFacts>) -> (Vec<bpurs_cache.OptDepRead>, Vec<bpurs_cache.CurrentOptFact>, bool) needs { std.sys.Fs } {
+    if !opt_disk_cache.contains_str(pe.module_name) {
+        let .Some(loaded) = load_cached_opt_facts_decoded(output_dir, pe.module_name) else {
+            return (Vec.new(), Vec.new(), false)
+        }
+        if loaded.opt_facts_fp != pe.fingerprints.opt_facts {
+            return (Vec.new(), Vec.new(), false)
+        }
+        opt_disk_cache.insert(pe.module_name.clone(), move loaded)
+    }
+    let unchanged_opt_mods: Set<str> = Set.new()
+    for dep in pe.dependencies {
+        if prev_by_mod.get_view_str(dep.module_name) is .Some(di) {
+            if prev_manifest.modules[di].fingerprints.opt_facts == dep.opt_facts {
+                let _ = unchanged_opt_mods.insert(dep.module_name.clone())
+            }
+        }
+    }
+    let reads_to_check: Vec<bpurs_cache.OptDepRead> = Vec.new()
+    if opt_disk_cache.get_view_str(pe.module_name) is .Some(cached) {
+        for r in cached.section.dep_reads {
+            if !unchanged_opt_mods.contains_str(r.dep_module) {
+                reads_to_check.push(r.clone())
+            }
+        }
+    }
+    let current_facts: Vec<bpurs_cache.CurrentOptFact> = Vec.with_capacity(reads_to_check.len())
+    for rec in reads_to_check {
+        if prev_by_mod.get_view_str(rec.dep_module) is .Some(di) {
+            let exp_fp = prev_manifest.modules[di].fingerprints.opt_facts
+            if !opt_disk_cache.contains_str(rec.dep_module) {
+                let .Some(dep_loaded) = load_cached_opt_facts_decoded(output_dir, rec.dep_module) else {
+                    return (Vec.new(), Vec.new(), false)
+                }
+                if dep_loaded.opt_facts_fp != exp_fp {
+                    return (Vec.new(), Vec.new(), false)
+                }
+                opt_disk_cache.insert(rec.dep_module.clone(), move dep_loaded)
+            }
+            if opt_disk_cache.get_view_str(rec.dep_module) is .Some(dc) {
+                let fh_opt: Option<bpurs_cache.Digest32> = match dc.decoded.find_fact_hash(rec.dep_module, rec.dep_symbol) {
+                    .Some(bytes) => .Some(bpurs_cache.Digest32.from_bytes(bytes)),
+                    .None => .None,
+                }
+                current_facts.push(bpurs_cache.CurrentOptFact {
+                    dep_module: rec.dep_module.clone(),
+                    dep_symbol: rec.dep_symbol.clone(),
+                    fact_hash: fh_opt,
+                })
+            }
+        }
+    }
+    (move reads_to_check, move current_facts, true)
 }
 
 priv fn format_resolved_compile_diags_text(label: view str, items: Vec<CompileResolvedDiag>, mut out: std.bytes.Bytes) {
@@ -386,12 +586,17 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
     let total_files = files.len()
     let target_js = flags.codegen.js || flags.codegen.sourcemaps
     let frontend_flags = build_frontend_flags(flags)
+    let frontend_flags_fp = bpurs_cache.fingerprint_frontend_flags(frontend_flags)
     let artifact_cfg = build_artifact_config(flags, this_build())
     let artifacts_fp = bpurs_cache.fingerprint_artifacts(artifact_cfg)
     let cache_codegen = driver_to_cache_codegen(flags.codegen)
     let cache_profile = driver_to_cache_profile(flags.mode)
     let cache_abi = driver_to_cache_abi(flags.abi)
     let committed_at = bpurs_cache.manifest_change_time(flags.output_dir)
+    let cwd = std.sys.Fs.resolve(".") ?? ""
+    let common_prefix = longest_common_dir_prefix(files)
+    let resolved_prefix = if common_prefix.is_empty() { "" } else { std.sys.Fs.resolve(common_prefix) ?? "" }
+    let path_ctx = PathResolveContext { cwd: cwd.clone(), common_prefix: move common_prefix, resolved_prefix: move resolved_prefix }
     let prev_manifest = if flags.no_cache {
         bpurs_cache.BuildManifest.empty()
     } else {
@@ -406,7 +611,7 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
     let scan_items = [ScanItem { file_idx: fi, path: files[fi].clone() } for fi in 0..total_files]
     let no_cache = flags.no_cache
     let outcomes = std.tasks.par_map_dynamic(scan_items, 8u64) { item =>
-        scan_source_file(item, target_js, frontend_flags, no_cache, prev_manifest, prev_by_path)
+        scan_source_file(item, path_ctx, target_js, frontend_flags, frontend_flags_fp, committed_at, no_cache, prev_manifest, prev_by_path)
     }
     let scanned: Vec<ScannedSourceFile> = Vec.with_capacity(total_files)
     let early_errors: Vec<CompileResolvedDiag> = Vec.new()
@@ -447,12 +652,19 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
         let need_recheck_graph = false
         for sc in mut scanned {
             if sc.header_cached {
-                let (hdr_opt, li_opt, _) = parse_header_for_file(sc.file_idx, sc.rel_path.clone(), sc.content.clone())
-                if (move hdr_opt) is .Some(ghe) {
-                    sc.header_entry = move ghe
-                    sc.line_index_opt = move li_opt
-                    sc.header_cached = false
-                    need_recheck_graph = true
+                if sc.content is .None {
+                    if (try snapshot_source_file(sc.rel_path)) is .Ok(snap) {
+                        sc.content = .Some(move snap.content)
+                    }
+                }
+                if sc.content is .Some(text) {
+                    let (hdr_opt, li_opt, _) = parse_header_for_file(sc.file_idx, sc.rel_path.clone(), text)
+                    if (move hdr_opt) is .Some(ghe) {
+                        sc.header_entry = move ghe
+                        sc.line_index_opt = move li_opt
+                        sc.header_cached = false
+                        need_recheck_graph = true
+                    }
                 }
             }
         }
@@ -476,13 +688,22 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
             let matched = false
             if d.span is .Some(fs) {
                 let fidx = fs.source.raw.to_u64()
-                for sc in scanned {
+                for sc in mut scanned {
                     if sc.file_idx == fidx {
+                        if sc.content is .None {
+                            if (try snapshot_source_file(sc.rel_path)) is .Ok(snap) {
+                                sc.content = .Some(move snap.content)
+                            }
+                        }
+                        let text = match sc.content {
+                            .Some(c) => c,
+                            .None => "",
+                        }
                         let li = match sc.line_index_opt {
                             .Some(idx) => idx.clone(),
-                            .None => bpurs_base.LineIndex.build(sc.content) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 },
+                            .None => bpurs_base.LineIndex.build(text) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 },
                         }
-                        resolved_graph_errs.push(resolve_diag_item(d, sc.content, li, sc.rel_path))
+                        resolved_graph_errs.push(resolve_diag_item(d, text, li, sc.rel_path))
                         matched = true
                         break
                     }
@@ -519,51 +740,40 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
     for sci in 0..scanned.len() {
         file_to_scan[scanned[sci].file_idx] = sci
     }
-    let topo_rank = Vec.filled(n, 0u32)
-    for pos in 0..graph.topo_order.len() {
-        topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
-    }
     let removed_modules = [pe.module_name.clone() for pe in prev_manifest.modules if graph.find_node(pe.module_name) is .None]
-    let direct_deps_all: Vec<Vec<u64>> = Vec.with_capacity(n)
-    let direct_names_all: Vec<Vec<str>> = Vec.with_capacity(n)
-    let prev_entries: Vec<Option<bpurs_cache.ManifestModuleEntry>> = Vec.with_capacity(n)
+    let prev_mod_idx: Vec<Option<u64>> = Vec.with_capacity(n)
     let force_rechecks: Vec<bool> = Vec.with_capacity(n)
+    let dep_statuses: Vec<bpurs_cache.DepMatchStatus> = Vec.with_capacity(n)
     for ni in 0..n {
         let gnode = graph.nodes[ni]
         let sc = scanned[file_to_scan[gnode.source_id.raw.to_u64()]]
-        let ddeps: Vec<u64> = Vec.with_capacity(gnode.dep_indices.len())
-        let dnames: Vec<str> = Vec.with_capacity(gnode.dep_indices.len())
-        for di in gnode.dep_indices {
-            let du = di.to_u64()
-            ddeps.push(du)
-            dnames.push(graph.nodes[du].module_name.clone())
-        }
-        ddeps.sort_by { (a, b: u64) -> std.Ordering => topo_rank[a].cmp(topo_rank[b]) }
-        dnames.sort()
-        let pe_opt: Option<bpurs_cache.ManifestModuleEntry> = if flags.no_cache {
+        let pmi_opt: Option<u64> = if flags.no_cache {
             .None
         } else if prev_by_mod.get_view_str(gnode.module_name) is .Some(mi) {
-            let e = prev_manifest.modules[mi]
-            if e.source_path == sc.abs_path { .Some(e.clone()) } else { .None }
+            if prev_manifest.modules[mi].source_path == sc.abs_path { .Some(mi) } else { .None }
         } else {
             .None
         }
         let force_rc = flags.no_cache
+        let dstat_match = bpurs_cache.DepMatchStatus {}
         if !force_rc {
-            if pe_opt is .Some(pe) {
-                force_rc = !prev_manifest.dependencies_match(pe, prev_by_mod)
-                for dep_n in pe.direct_deps {
-                    if graph.find_node(dep_n) is .None {
-                        force_rc = true
-                        break
+            if pmi_opt is .Some(mi) {
+                let pe = prev_manifest.modules[mi]
+                dstat_match = prev_manifest.check_dependencies(pe, prev_by_mod)
+                force_rc = !dstat_match.deps_complete || dstat_match.semantic_changed
+                if !force_rc {
+                    for dep_n in pe.direct_deps {
+                        if graph.find_node(dep_n) is .None {
+                            force_rc = true
+                            break
+                        }
                     }
                 }
             }
         }
-        direct_deps_all.push(move ddeps)
-        direct_names_all.push(move dnames)
-        prev_entries.push(move pe_opt)
+        prev_mod_idx.push(pmi_opt)
         force_rechecks.push(force_rc)
+        dep_statuses.push(dstat_match)
     }
     let verify_items = [vi for vi in 0..n]
     let out_dir = flags.output_dir.clone()
@@ -572,8 +782,9 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
     } else {
         std.tasks.par_map_dynamic(verify_items, 8u64) { m =>
             let sc = scanned[file_to_scan[graph.nodes[m].source_id.raw.to_u64()]]
-            match prev_entries[m] {
-                .Some(pe) => {
+            match prev_mod_idx[m] {
+                .Some(mi) => {
+                    let pe = prev_manifest.modules[mi]
                     if !force_rechecks[m] && pe.fingerprints.source == sc.source_fp {
                         bpurs_cache.verify_module_artifacts_on_disk(out_dir, pe, cache_codegen, sc.has_foreign, committed_at)
                     } else {
@@ -585,14 +796,38 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
         }
     }
     let all_noop = !no_cache
+    let opt_disk_cache: Map<str, CachedOptFacts> = Map.new()
+    let noop_refreshed: Vec<bpurs_cache.ManifestModuleEntry> = Vec.new()
     for nni in 0..n {
         if !all_noop { break }
         if force_rechecks[nni] {
             all_noop = false
         } else {
             let sc = scanned[file_to_scan[graph.nodes[nni].source_id.raw.to_u64()]]
+            let dm = dep_statuses[nni]
+            let .Some(mi) = prev_mod_idx[nni] else {
+                all_noop = false
+                break
+            }
+            let pe = prev_manifest.modules[mi]
+            if !dm.opt_facts_changed && !dm.runtime_abi_changed && pe.fingerprints.source == sc.source_fp && (!cache_codegen.needs_js() || pe.produced_profile == cache_profile && pe.produced_abi_mode == cache_abi && pe.produced_fast_and_loose == flags.fast_and_loose && pe.produced_targets.needs_js() && pe.fingerprints.foreign == sc.foreign_fp && pe.has_foreign == sc.has_foreign) && pe.produced_targets.covers(cache_codegen) && pe.fingerprints.artifacts == artifacts_fp && disk_statuses[nni] == .Valid {
+                let stamp_changed = pe.source_stamp != sc.source_stamp || pe.foreign_stamp != sc.foreign_stamp || pe.source_flags_fp != frontend_flags_fp
+                if stamp_changed {
+                    let ref_e = pe.clone()
+                    ref_e.source_stamp = sc.source_stamp
+                    ref_e.foreign_stamp = sc.foreign_stamp
+                    ref_e.source_flags_fp = frontend_flags_fp
+                    noop_refreshed.push(move ref_e)
+                }
+                continue
+            }
+            let (rec_reads, cur_facts, reads_avail): (Vec<bpurs_cache.OptDepRead>, Vec<bpurs_cache.CurrentOptFact>, bool) = if dm.opt_facts_changed && !dm.runtime_abi_changed && cache_codegen.needs_js() && cache_profile == .Release {
+                eval_manifest_opt_dep_reads(flags.output_dir, pe, prev_manifest, prev_by_mod, mut opt_disk_cache)
+            } else {
+                (Vec.new(), Vec.new(), true)
+            }
             let dec = bpurs_cache.evaluate_module_invalidation(bpurs_cache.EvalInput {
-                cached_entry: prev_entries[nni].clone(),
+                cached_entry: .Some(pe.clone()),
                 current_source_fp: sc.source_fp,
                 current_foreign_fp: sc.foreign_fp,
                 current_artifacts_fp: artifacts_fp,
@@ -601,12 +836,37 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
                 current_fast_and_loose: flags.fast_and_loose,
                 requested_targets: cache_codegen,
                 current_has_foreign: sc.has_foreign,
-                dep_changes: bpurs_cache.DepFingerprintChange { semantic_changed: false, runtime_abi_changed: false },
-                recorded_opt_reads: Vec.new(),
-                current_opt_facts: Vec.new(),
+                dep_changes: bpurs_cache.DepFingerprintChange {
+                    semantic_changed: false,
+                    runtime_abi_changed: dm.runtime_abi_changed,
+                    opt_facts_changed: dm.opt_facts_changed,
+                },
+                recorded_opt_reads: move rec_reads,
+                current_opt_facts: move cur_facts,
+                opt_reads_available: reads_avail,
                 disk_status: disk_statuses[nni].clone(),
             })
-            if dec.level != .Skip { all_noop = false }
+            if dec.level != .Skip {
+                all_noop = false
+            } else {
+                let stamp_changed = pe.source_stamp != sc.source_stamp || pe.foreign_stamp != sc.foreign_stamp || pe.source_flags_fp != frontend_flags_fp
+                if dm.opt_facts_changed || stamp_changed {
+                    let ref_e = pe.clone()
+                    if dm.opt_facts_changed {
+                        for dep in mut ref_e.dependencies {
+                            if prev_by_mod.get_view_str(dep.module_name) is .Some(di) {
+                                dep.opt_facts = prev_manifest.modules[di].fingerprints.opt_facts
+                            }
+                        }
+                    }
+                    if stamp_changed {
+                        ref_e.source_stamp = sc.source_stamp
+                        ref_e.foreign_stamp = sc.foreign_stamp
+                        ref_e.source_flags_fp = frontend_flags_fp
+                    }
+                    noop_refreshed.push(move ref_e)
+                }
+            }
         }
     }
     if all_noop && n > 0 {
@@ -614,8 +874,8 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
             let _ = bpurs_cache.invalidate_stock_cache_db(flags.output_dir) ?? .NotPresent
         }
         let _ = ensure_esm_package_json(flags.output_dir)
-        if !removed_modules.is_empty() {
-            match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, Vec.new(), removed_modules) {
+        if !noop_refreshed.is_empty() || !removed_modules.is_empty() {
+            match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, move noop_refreshed, removed_modules) {
                 .Ok(_) | .Err(_) => (),
             }
         }
@@ -633,6 +893,31 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
             stdout_bytes: move stdout,
             stderr_bytes: move stderr,
         }
+    }
+    let topo_rank = Vec.filled(n, 0u32)
+    for pos in 0..graph.topo_order.len() {
+        topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
+    }
+    let direct_deps_all: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let direct_names_all: Vec<Vec<str>> = Vec.with_capacity(n)
+    let prev_entries: Vec<Option<bpurs_cache.ManifestModuleEntry>> = Vec.with_capacity(n)
+    for ni in 0..n {
+        let gnode = graph.nodes[ni]
+        let ddeps: Vec<u64> = Vec.with_capacity(gnode.dep_indices.len())
+        let dnames: Vec<str> = Vec.with_capacity(gnode.dep_indices.len())
+        for di in gnode.dep_indices {
+            let du = di.to_u64()
+            ddeps.push(du)
+            dnames.push(graph.nodes[du].module_name.clone())
+        }
+        ddeps.sort_by { (a, b: u64) -> std.Ordering => topo_rank[a].cmp(topo_rank[b]) }
+        dnames.sort()
+        direct_deps_all.push(move ddeps)
+        direct_names_all.push(move dnames)
+        prev_entries.push(match prev_mod_idx[ni] {
+            .Some(mi) => .Some(prev_manifest.modules[mi].clone()),
+            .None => .None,
+        })
     }
     let prep_errors: Vec<CompileResolvedDiag> = Vec.new()
     if (try bpurs_cache.prepare_output_dir(flags.output_dir)) is .Err(cerr) {
@@ -682,19 +967,20 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
     let compile_nodes: Vec<CompileModuleNode> = Vec.with_capacity(n)
     for ci in 0..n {
         let gnode = graph.nodes[ci]
-        let sc = scanned[file_to_scan[gnode.source_id.raw.to_u64()]]
-        let li = match sc.line_index_opt {
-            .Some(idx) => idx.clone(),
-            .None => bpurs_base.LineIndex.build(sc.content) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 },
-        }
+        let scan_i = file_to_scan[gnode.source_id.raw.to_u64()]
+        let sc_content = scanned[scan_i].content.take()
+        let sc_li = scanned[scan_i].line_index_opt.take()
+        let sc_fjs = scanned[scan_i].foreign_js.take()
+        let sc = scanned[scan_i]
         compile_nodes.push(CompileModuleNode {
             mod_idx: ci,
             module_name: gnode.module_name.clone(),
             rel_path: sc.rel_path.clone(),
             abs_path: sc.abs_path.clone(),
-            src_text: sc.content.clone(),
-            line_index: move li,
-            foreign_js: sc.foreign_js.clone(),
+            src_text: move sc_content,
+            src_byte_len: sc.src_byte_len,
+            line_index: move sc_li,
+            foreign_js: move sc_fjs,
             direct_deps: direct_deps_all[ci].clone(),
             direct_names: direct_names_all[ci].clone(),
             trans_deps: trans_deps_all[ci].clone(),
@@ -702,6 +988,10 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
             source_fp: sc.source_fp,
             foreign_fp: sc.foreign_fp,
             has_foreign: sc.has_foreign,
+            source_stamp: sc.source_stamp,
+            foreign_stamp: sc.foreign_stamp,
+            source_flags_fp: frontend_flags_fp,
+            warm_source_key: .None,
             prev_entry: prev_entries[ci].clone(),
             disk_status: disk_statuses[ci].clone(),
             force_recheck: force_rechecks[ci],
@@ -710,7 +1000,7 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
     let sched_cfg = CompileSchedConfig {
         output_dir: flags.output_dir.clone(),
         map_root: source_map_root(flags.output_dir),
-        map_base: std.sys.Fs.resolve(".") ?? "",
+        map_base: cwd,
         source_base: "",
         codegen: flags.codegen,
         cache_codegen,
@@ -727,11 +1017,15 @@ pub fn execute_compile(flags: CommonFlags) -> CompileRunOutput needs { std.sys.C
     }
     let dag_out = run_compile_dag_scheduler(compile_nodes, sched_cfg)
     for name in dag_out.unfinished_modules {
-        removed_modules.push(name.clone())
+        if prev_by_mod.contains_str(name) {
+            removed_modules.push(name.clone())
+        }
     }
     let compiled_modules = dag_out.succeeded_entries.len()
-    if compiled_modules > 0 || !removed_modules.is_empty() {
-        match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, move dag_out.succeeded_entries, removed_modules) {
+    let entries_to_commit = move dag_out.succeeded_entries
+    entries_to_commit.append_move(move dag_out.refreshed_entries)
+    if !entries_to_commit.is_empty() || !removed_modules.is_empty() {
+        match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, move entries_to_commit, removed_modules) {
             .Ok(_) | .Err(_) => (),
         }
     }
