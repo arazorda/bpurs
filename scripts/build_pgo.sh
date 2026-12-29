@@ -15,17 +15,12 @@
 #   --strip                Strip symbols after linking (default: on)
 #   --no-strip             Keep symbols unstripped
 #   -o, --output <path>    Output binary path (default: ./bpurs)
-#   --skip-translate       Skip `blood-ml check` workspace translation
 #   --corpus <dir>         Path to PureScript training corpus (default: tests/oracles/.vendor/corpus)
 #   --keep-tmp             Keep temporary /tmp PGO workspace after completion
 #   -h, --help             Show this help message
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BLOOD_ML="${BLOOD_ML:-/Users/givigelashvili/Development/mlblood/blood-ml}"
-if [[ ! -x "$BLOOD_ML" ]] && command -v blood-ml >/dev/null 2>&1; then
-  BLOOD_ML="$(command -v blood-ml)"
-fi
 export BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
 if [[ ! -x "$BLOOD" ]] && command -v blood >/dev/null 2>&1; then
   BLOOD="$(command -v blood)"
@@ -35,12 +30,11 @@ OPT="3"
 LTO="none"
 DO_STRIP=1
 OUT_PATH="./bpurs"
-SKIP_TRANSLATE=0
 CORPUS_DIR=""
 KEEP_TMP=0
 
 usage() {
-  sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -78,10 +72,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     -o=*|--output=*)
       OUT_PATH="${1#*=}"
-      shift
-      ;;
-    --skip-translate)
-      SKIP_TRANSLATE=1
       shift
       ;;
     --corpus)
@@ -240,17 +230,6 @@ verify_dynamic_linkage() {
 
 cd "$ROOT_DIR"
 
-if [[ "$SKIP_TRANSLATE" -eq 0 ]]; then
-  if [[ ! -x "$BLOOD_ML" ]]; then
-    echo "ERROR: blood-ml not found (set BLOOD_ML=/path/to/blood-ml or pass --skip-translate)" >&2
-    exit 1
-  fi
-  echo "==> [pgo] 1/5 Running blood-ml check..."
-  "$BLOOD_ML" check
-else
-  echo "==> [pgo] 1/5 Skipping blood-ml check (--skip-translate)"
-fi
-
 if [[ ! -d "${CORPUS_DIR}/.spago/p" ]]; then
   if [[ "$CORPUS_DIR" == "$DEFAULT_CORPUS" ]]; then
     echo "==> [pgo] Corpus missing; running tests/oracles/setup.sh..."
@@ -261,10 +240,10 @@ if [[ ! -d "${CORPUS_DIR}/.spago/p" ]]; then
   fi
 fi
 
-echo "==> [pgo] 2/5 Building PGO-instrumented bpurs (--opt ${OPT} --lto ${BLOOD_LTO} --pgo generate=...)..."
+echo "==> [pgo] 1/4 Building PGO-instrumented bpurs (--opt ${OPT} --lto ${BLOOD_LTO} --pgo generate=...)..."
 "$BLOOD" build --release --opt "$OPT" --lto "$BLOOD_LTO" --pgo "generate=${PROF_DIR}" bpurs_cli.main -o "$INST_BIN"
 
-echo "==> [pgo] 3/5 Training instrumented bpurs on 360-module corpus (output in ${TRAIN_OUT})..."
+echo "==> [pgo] 2/4 Training instrumented bpurs on 360-module corpus (output in ${TRAIN_OUT})..."
 # `bpurs_cli.main` returns `u8` directly (avoiding `Process.exit` / anomalyco/blood#3822),
 # so libc `atexit` flushes standard `.profraw` profiles cleanly on exit without `%c`.
 CORPUS_GLOBS=( "${CORPUS_DIR}/.spago/p/*/src/**/*.purs" "${CORPUS_DIR}/src/**/*.purs" )
@@ -297,11 +276,11 @@ if [[ "${#PROFRAW_FILES[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-echo "==> [pgo] 4/5 Merging ${#PROFRAW_FILES[@]} profile files via ${LLVM_PROFDATA}..."
+echo "==> [pgo] 3/4 Merging ${#PROFRAW_FILES[@]} profile files via ${LLVM_PROFDATA}..."
 "$LLVM_PROFDATA" merge -output="$MERGED_PROFDATA" "${PROFRAW_FILES[@]}"
 "$LLVM_PROFDATA" show --topn=5 "$MERGED_PROFDATA" | sed 's/^/    /'
 
-echo "==> [pgo] 5/5 Building PGO-optimized bpurs (--opt ${OPT} --lto ${BLOOD_LTO} --pgo use=...)..."
+echo "==> [pgo] 4/4 Building PGO-optimized bpurs (--opt ${OPT} --lto ${BLOOD_LTO} --pgo use=...)..."
 "$BLOOD" build --release --opt "$OPT" --lto "$BLOOD_LTO" --pgo "use=${MERGED_PROFDATA}" bpurs_cli.main -o "$OUT_PATH"
 
 UNSTRIPPED_BYTES="$(file_size_bytes "$OUT_PATH")"

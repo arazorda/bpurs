@@ -10,15 +10,10 @@
 #   --strip                Strip symbols after linking (default: on)
 #   --no-strip             Keep debug/local symbols unstripped
 #   -o, --output <path>    Output binary path (default: ./bpurs)
-#   --skip-translate       Skip `blood-ml check` workspace translation
 #   -h, --help             Show this help message
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BLOOD_ML="${BLOOD_ML:-/Users/givigelashvili/Development/mlblood/blood-ml}"
-if [[ ! -x "$BLOOD_ML" ]] && command -v blood-ml >/dev/null 2>&1; then
-  BLOOD_ML="$(command -v blood-ml)"
-fi
 export BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
 if [[ ! -x "$BLOOD" ]] && command -v blood >/dev/null 2>&1; then
   BLOOD="$(command -v blood)"
@@ -28,10 +23,9 @@ OPT="3"
 LTO="none"
 DO_STRIP=1
 OUT_PATH="./bpurs"
-SKIP_TRANSLATE=0
 
 usage() {
-  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -69,10 +63,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     -o=*|--output=*)
       OUT_PATH="${1#*=}"
-      shift
-      ;;
-    --skip-translate)
-      SKIP_TRANSLATE=1
       shift
       ;;
     -h|--help)
@@ -181,15 +171,6 @@ verify_dynamic_linkage() {
 }
 
 cd "$ROOT_DIR"
-
-if [[ "$SKIP_TRANSLATE" -eq 0 ]]; then
-  if [[ ! -x "$BLOOD_ML" ]]; then
-    echo "ERROR: blood-ml not found (set BLOOD_ML=/path/to/blood-ml or pass --skip-translate)" >&2
-    exit 1
-  fi
-  echo "==> [bpurs] Running blood-ml check..."
-  "$BLOOD_ML" check
-fi
 
 echo "==> [bpurs] Building bpurs_cli.main (--release --opt ${OPT} --lto ${BLOOD_LTO})..."
 "$BLOOD" build --release --opt "$OPT" --lto "$BLOOD_LTO" bpurs_cli.main -o "$OUT_PATH"

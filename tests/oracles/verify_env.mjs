@@ -46,7 +46,6 @@ const toolChecks = [
   ["node", manifest.tools.node.path, manifest.tools.node.sizeBytes, manifest.tools.node.sha256],
   ["bun", manifest.tools.bun.path, manifest.tools.bun.sizeBytes, manifest.tools.bun.sha256],
   ["blood", manifest.tools.blood.path, manifest.tools.blood.sizeBytes, manifest.tools.blood.sha256],
-  ["blood-ml", manifest.tools.bloodMl.binaryPath, manifest.tools.bloodMl.sizeBytes, manifest.tools.bloodMl.sha256],
 ];
 
 for (const [name, binPath, expectedSize, expectedSha] of toolChecks) {
@@ -62,14 +61,6 @@ for (const [name, binPath, expectedSize, expectedSha] of toolChecks) {
   } else {
     pass(`${name}: size=${stat.size} sha256=${sha.slice(0, 16)}...`);
   }
-}
-
-// Verify blood-ml git commit
-const bmlGit = spawnSync("git", ["-C", manifest.tools.bloodMl.repoPath, "rev-parse", "HEAD"], { encoding: "utf8" });
-if (bmlGit.status === 0 && bmlGit.stdout.trim() === manifest.tools.bloodMl.gitCommit) {
-  pass(`blood-ml git HEAD = ${manifest.tools.bloodMl.gitCommit}`);
-} else {
-  fail(`blood-ml git HEAD mismatch: got ${(bmlGit.stdout || "").trim()}, expected ${manifest.tools.bloodMl.gitCommit}`);
 }
 
 console.log(`==> Empirically verifying purs 0.15.17 Unicode ${manifest.unicode.version} lexing boundary`);

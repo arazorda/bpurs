@@ -1,5 +1,7 @@
 # `bpurs` — Architecture & Implementation Plan (Rev 4)
 
+> **Toolchain Note:** While this plan was originally authored when `bpurs` was written in `blood-ml` (targeting Blood `0.0.20`–`0.0.22`), the codebase has since migrated completely off `blood-ml` to direct stock **Blood `0.0.26+`** (`pkg/*/src/*.blood`). The historical roadmap and design notes below are preserved for architectural reference.
+
 > A clean-room, ultra-fast, low-memory, small-binary PureScript compiler written in **blood-ml** (targeting **Blood 0.0.22+**), engineered for **100% compatibility with PureScript `0.15.17` projects** and **state-of-the-art JavaScript code generation**—establishing a reference-compatible executable baseline first, matching `purs-backend-es` in Tier 1, and surpassing it with structurally verified and differentially validated type-directed optimizations in Tier 2.
 
 ---

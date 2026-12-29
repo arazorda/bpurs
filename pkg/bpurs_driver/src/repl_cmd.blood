@@ -1,0 +1,392 @@
+namespace bpurs_driver
+
+priv const REPL_USAGE: str = """
+bpurs repl — interactive PureScript 0.15.17 REPL
+
+Usage:
+  bpurs repl [FLAGS] [GLOBS...]
+
+Options:
+  -o, --output DIR           Compiler output directory (default: temporary scratch dir)
+  --runtime node|bun         JavaScript runtime for expression evaluation (auto-detected)
+  --source-globs-file FILE   Read line-separated input .purs globs from FILE
+  -x, --exclude-files GLOB   Exclude matching .purs files
+  -h, --help                 Show this help text
+"""
+
+priv const REPL_HELP_TEXT: str = """
+The following commands are available:
+  <expr>          Evaluate a PureScript expression
+  let <x> = <e>   Bind a value in the current REPL session
+  import <Mod>    Import a module into the current REPL session
+  :type <expr>    Show the type of <expr> (alias :t)
+  :import <Mod>   Import a module into the current REPL session
+  :browse <Mod>   Browse all exported declarations of <Mod>
+  :clear          Reset session imports and bindings (alias :reset)
+  :help           Show this help message (alias :?)
+  :quit           Exit the REPL (alias :q)
+"""
+
+priv const REPL_SCRATCH_MOD: str = "BpursReplScratch"
+
+priv struct ReplSession {
+    priv globs: Vec<str>
+    priv source_globs_files: Vec<str>
+    priv exclude_files: Vec<str>
+    priv output_dir: str
+    priv scratch_dir: str
+    priv own_out_dir: bool
+    priv runtime_bin: str
+    priv imports: Vec<str>
+    priv bindings: Vec<str>
+}
+
+priv fn repl_join(a: view str, b: view str) -> str {
+    if a.is_empty() { b.to_owned() } else { std.path.join_in(std.path.host_flavor(), a.to_owned(), b.to_owned()) }
+}
+
+priv fn detect_js_runtime(preferred: view str) -> str needs { std.sys.Process } {
+    if !preferred.is_empty() { return preferred.to_owned() }
+    for bin in ["node", "bun"] {
+        let cmd = std.sys.command(bin)
+        cmd.args = ["--version"]
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) && (out.status == .Code { code: 0u8 }) {
+            return bin.clone()
+        }
+    }
+    "node"
+}
+
+priv fn build_repl_scratch_source(imports: Vec<str>, bindings: Vec<str>, expr_opt: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("module ${REPL_SCRATCH_MOD} where\n\n")
+    for imp in imports {
+        let trimmed = imp.trim()
+        if trimmed.starts_with("import ") {
+            out.push_str("${trimmed}\n")
+        } else if !trimmed.is_empty() {
+            out.push_str("import ${trimmed}\n")
+        }
+    }
+    if !imports.is_empty() { out.push_byte(10u8) }
+    for b in bindings {
+        out.push_str("${b}\n")
+    }
+    match expr_opt {
+        .Some(expr) => out.push_str("\nit = ${expr}\n"),
+        .None => out.push_str("\nreplOk = true\n"),
+    }
+    out.into_str_lossy()
+}
+
+priv fn repl_cleanup(sess: ReplSession) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(sess.scratch_dir) ?? ()
+    std.sys.Fs.remove_tree(repl_join(sess.output_dir, REPL_SCRATCH_MOD)) ?? ()
+    if sess.own_out_dir {
+        std.sys.Fs.remove_tree(sess.output_dir) ?? ()
+    }
+}
+
+priv fn init_repl_session(flags: ReplCliFlags, mut err_out: std.bytes.Bytes) -> Option<ReplSession> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let pid = std.sys.Process.pid()
+    let own_out_dir = flags.output_dir.is_empty()
+    let out_dir = if own_out_dir { ".bpurs-repl-${pid}-out" } else { flags.output_dir.clone() }
+    let scratch_dir = repl_join(out_dir, ".repl-scratch")
+    let runtime_bin = detect_js_runtime(flags.runtime)
+    if !flags.globs.is_empty() || !flags.source_globs_files.is_empty() {
+        let cflags = CommonFlags.default()
+        cflags.globs = flags.globs.clone()
+        cflags.source_globs_files = flags.source_globs_files.clone()
+        cflags.exclude_files = flags.exclude_files.clone()
+        cflags.output_dir = out_dir.clone()
+        cflags.codegen = CodegenTargets { js: true, sourcemaps: false, corefn: false, docs: false }
+        let init_res = execute_compile(cflags)
+        if init_res.exit_code != 0u8 {
+            err_out.push_bytes(init_res.stderr_bytes.view_of())
+            if own_out_dir { std.sys.Fs.remove_tree(out_dir) ?? () }
+            return .None
+        }
+    }
+    let init_imports: Vec<str> = Vec.new()
+    if std.sys.Fs.exists(repl_join(repl_join(out_dir, "Prelude"), "module.psmi")) ?? false {
+        init_imports.push("Prelude")
+    }
+    .Some(ReplSession {
+        globs: flags.globs.clone(),
+        source_globs_files: flags.source_globs_files.clone(),
+        exclude_files: flags.exclude_files.clone(),
+        output_dir: move out_dir,
+        scratch_dir: move scratch_dir,
+        own_out_dir,
+        runtime_bin: move runtime_bin,
+        imports: move init_imports,
+        bindings: Vec.new(),
+    })
+}
+
+priv fn compile_repl_scratch(sess: ReplSession, src: str, need_js: bool) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    std.sys.Fs.make_dir_all(sess.scratch_dir) ?? ()
+    let scratch_file = repl_join(sess.scratch_dir, "${REPL_SCRATCH_MOD}.purs")
+    if (try std.sys.Fs.write_atomic(scratch_file, src)) is .Err(err) {
+        return (false, "Failed to write REPL scratch module: ${err.kind.message()}\n")
+    }
+    let cflags = CommonFlags.default()
+    cflags.globs = sess.globs.clone()
+    cflags.globs.push(scratch_file)
+    cflags.source_globs_files = sess.source_globs_files.clone()
+    cflags.exclude_files = sess.exclude_files.clone()
+    cflags.output_dir = sess.output_dir.clone()
+    cflags.codegen = CodegenTargets { js: need_js, sourcemaps: false, corefn: false, docs: false }
+    let res = execute_compile(cflags)
+    if res.exit_code != 0u8 {
+        return (false, res.stderr_bytes.into_str_lossy())
+    }
+    (true, "")
+}
+
+priv fn lookup_repl_it_type(output_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(loaded) = load_cached_stage_a_iface(output_dir, REPL_SCRATCH_MOD) else { return .None }
+    let LoadedCachedStageA { iface, .. } = move loaded
+    defer std.sync.Shared.release(move iface)
+    let found: Option<str> = .None
+    let names = TypeNames.new()
+    std.sync.Shared.with(iface) { mi => names.prepare(output_dir, mi.arena) }
+    std.sync.Shared.with(iface) { mi =>
+        let a = mi.arena
+        for v in a.values {
+            if a.strings[v.name_ix.raw.to_u64()] == "it" {
+                found = .Some(format_promoted_type(a, names, v.scheme))
+                break
+            }
+        }
+    }
+    found
+}
+
+priv fn format_browse_module(output_dir: str, mod_name: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(loaded) = load_cached_stage_a_iface(output_dir, mod_name) else { return .None }
+    let LoadedCachedStageA { iface, .. } = move loaded
+    defer std.sync.Shared.release(move iface)
+    let out = std.bytes.Bytes.with_capacity(512)
+    let names = TypeNames.new()
+    std.sync.Shared.with(iface) { mi => names.prepare(output_dir, mi.arena) }
+    std.sync.Shared.with(iface) { mi =>
+        let a = mi.arena
+        for td in a.type_decls {
+            let tname = a.strings[td.name_ix.raw.to_u64()]
+            let ksig = format_promoted_type(a, names, td.kind)
+            out.push_str("data ${tname} :: ${ksig}\n")
+            let cstart = td.ctors.start.to_u64()
+            let cend = std.num.min(cstart + td.ctors.len.to_u64(), a.ctors.len())
+            for pos in cstart..cend {
+                let ct = a.ctors[pos]
+                let cname = a.strings[ct.name_ix.raw.to_u64()]
+                let csig = format_promoted_type(a, names, ct.ty)
+                out.push_str("  ${cname} :: ${csig}\n")
+            }
+        }
+        for syn in a.synonyms {
+            let sname = a.strings[syn.name_ix.raw.to_u64()]
+            let bsig = format_promoted_type(a, names, syn.body)
+            out.push_str("type ${sname} = ${bsig}\n")
+        }
+        for cls in a.classes {
+            let cname = a.strings[cls.name_ix.raw.to_u64()]
+            out.push_str("class ${cname}\n")
+            let mstart = cls.members.start.to_u64()
+            let mend = std.num.min(mstart + cls.members.len.to_u64(), a.class_members.len())
+            for pos in mstart..mend {
+                let cm = a.class_members[pos]
+                let mname = a.strings[cm.name_ix.raw.to_u64()]
+                let msig = format_promoted_type(a, names, cm.ty)
+                out.push_str("  ${mname} :: ${msig}\n")
+            }
+        }
+        for v in a.values {
+            let vname = a.strings[v.name_ix.raw.to_u64()]
+            let vsig = format_promoted_type(a, names, v.scheme)
+            out.push_str("${vname} :: ${vsig}\n")
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn eval_repl_js_module(sess: ReplSession, is_effect: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let js_rel = repl_join(repl_join(sess.output_dir, REPL_SCRATCH_MOD), "index.js")
+    let js_abs = std.sys.Fs.resolve(js_rel) ?? js_rel
+    let runner_path = repl_join(sess.scratch_dir, "_eval_runner.mjs")
+    let script = std.bytes.Bytes.with_capacity(512)
+    script.push_str("import { pathToFileURL } from 'node:url';\n")
+    script.push_str("const m = await import(pathToFileURL(")
+    p7_push_json_str(js_abs, mut script)
+    script.push_str(").href + '?t=' + Date.now());\n")
+    if is_effect {
+        script.push_str("const r = m.it();\nif (r !== undefined) console.log(typeof r === 'string' ? JSON.stringify(r) : r);\n")
+    } else {
+        script.push_str("const v = m.it;\nfunction fmt(x) {\n  if (x === null) return 'null';\n  if (x === undefined) return 'unit';\n  if (typeof x === 'string') return JSON.stringify(x);\n  if (typeof x === 'boolean' || typeof x === 'number') return String(x);\n  if (Array.isArray(x)) return '[' + x.map(fmt).join(', ') + ']';\n  if (typeof x === 'function') return '<function>';\n  if (typeof x === 'object') {\n    if (x.constructor && x.constructor.name && x.constructor.name !== 'Object') {\n      const vals = Object.keys(x).filter(k => k.startsWith('value')).sort().map(k => fmt(x[k]));\n      return vals.length ? x.constructor.name + ' ' + vals.join(' ') : x.constructor.name;\n    }\n    return '{ ' + Object.entries(x).map(([k, val]) => k + ': ' + fmt(val)).join(', ') + ' }';\n  }\n  return String(x);\n}\nconsole.log(fmt(v));\n")
+    }
+    if (try std.sys.Fs.write_atomic(runner_path, script.view_of())) is .Err(err) {
+        return (false, "Failed to write REPL runner: ${err.kind.message()}\n")
+    }
+    let cmd = std.sys.command(sess.runtime_bin)
+    cmd.args = [runner_path]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    match try std.sys.Process.run_status(cmd) {
+        .Err(err) => (false, "Failed to invoke JS runtime '${sess.runtime_bin}': ${err.kind.message()}\n"),
+        .Ok(out) => {
+            if (out.status == .Code { code: 0u8 }) {
+                (true, out.stdout)
+            } else {
+                (false, if !out.stderr.is_empty() { out.stderr } else { out.stdout })
+            }
+        },
+    }
+}
+
+/// Process a single REPL input line, returning `(should_continue, output_text)`.
+priv fn handle_repl_line(mut sess: ReplSession, raw_line: view str) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let line = raw_line.trim()
+    if line.is_empty() { return (true, "") }
+    if line == ":quit" || line == ":q" { return (false, "") }
+    if line == ":help" || line == ":?" { return (true, REPL_HELP_TEXT) }
+    if line == ":clear" || line == ":reset" {
+        sess.imports.clear()
+        sess.bindings.clear()
+        return (true, "Session cleared.\n")
+    }
+    if line.starts_with(":import ") {
+        let mod_spec = line[8..].trim()
+        if mod_spec.is_empty() { return (true, "Usage: :import <Module>\n") }
+        let test_imports = sess.imports.clone()
+        test_imports.push(mod_spec.clone())
+        let src = build_repl_scratch_source(test_imports, sess.bindings, .None)
+        let (ok, err_s) = compile_repl_scratch(sess, src, false)
+        if ok {
+            sess.imports = move test_imports
+            return (true, "")
+        }
+        return (true, err_s)
+    }
+    if line.starts_with("import ") {
+        let test_imports = sess.imports.clone()
+        test_imports.push(line.clone())
+        let src = build_repl_scratch_source(test_imports, sess.bindings, .None)
+        let (ok, err_s) = compile_repl_scratch(sess, src, false)
+        if ok {
+            sess.imports = move test_imports
+            return (true, "")
+        }
+        return (true, err_s)
+    }
+    if line.starts_with(":browse ") {
+        let mod_name = line[8..].trim()
+        if mod_name.is_empty() { return (true, "Usage: :browse <Module>\n") }
+        return match format_browse_module(sess.output_dir, mod_name) {
+            .Some(txt) => (true, move txt),
+            .None => (true, "Module '${mod_name}' is not loaded or compiled.\n"),
+        }
+    }
+    if line.starts_with(":type ") || line.starts_with(":t ") {
+        let expr = if line.starts_with(":type ") { line[6..].trim() } else { line[3..].trim() }
+        if expr.is_empty() { return (true, "Usage: :type <expr>\n") }
+        let src = build_repl_scratch_source(sess.imports, sess.bindings, .Some(expr))
+        let (ok, err_s) = compile_repl_scratch(sess, src, false)
+        if !ok { return (true, err_s) }
+        return match lookup_repl_it_type(sess.output_dir) {
+            .Some(ty_s) => (true, "${ty_s}\n"),
+            .None => (true, "Unable to determine type.\n"),
+        }
+    }
+    if line.starts_with("let ") {
+        let bind_decl = line[4..].trim()
+        if bind_decl.is_empty() { return (true, "Usage: let <name> = <expr>\n") }
+        let test_bindings = sess.bindings.clone()
+        test_bindings.push(bind_decl.clone())
+        let src = build_repl_scratch_source(sess.imports, test_bindings, .None)
+        let (ok, err_s) = compile_repl_scratch(sess, src, false)
+        if ok {
+            sess.bindings = move test_bindings
+            return (true, "")
+        }
+        return (true, err_s)
+    }
+    if line.starts_with(":") {
+        return (true, "Unknown REPL command '${line}'. Type :help for available commands.\n")
+    }
+    let src = build_repl_scratch_source(sess.imports, sess.bindings, .Some(line))
+    let (ok, err_s) = compile_repl_scratch(sess, src, true)
+    if !ok { return (true, err_s) }
+    let is_effect = match lookup_repl_it_type(sess.output_dir) {
+        .Some(ty_s) => ty_s.starts_with("Effect ") || ty_s.starts_with("Effect.Effect "),
+        .None => false,
+    }
+    let (_eok, eval_out) = eval_repl_js_module(sess, is_effect)
+    (true, move eval_out)
+}
+
+/// Read all remaining input from `Stdio.read_in` split into lines.
+priv fn read_stdin_all_lines() -> Vec<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Stdio.read_in(mut buf)? > 0 {
+        ()
+    }
+    buf.into_str_lossy().lines()
+}
+
+/// Execute `bpurs repl` over an explicit sequence of input lines (testable without blocking TTY).
+pub fn execute_repl_script(flags: ReplCliFlags, lines: Vec<str>) -> (u8, std.bytes.Bytes, std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let stdout = std.bytes.Bytes.with_capacity(512)
+    let stderr = std.bytes.Bytes.with_capacity(256)
+    let .Some(sess) = init_repl_session(flags, mut stderr) else {
+        return (1u8, move stdout, move stderr)
+    }
+    defer repl_cleanup(sess)
+    for line in lines {
+        let (cont, resp) = handle_repl_line(mut sess, line)
+        if !resp.is_empty() { stdout.push_str(resp) }
+        if !cont { break }
+    }
+    (0u8, move stdout, move stderr)
+}
+
+/// Run `bpurs repl` CLI subcommand (supports both interactive TTY and piped stdin).
+pub fn run_repl_cmd(flags: ReplCliFlags) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if flags.show_help {
+        std.sys.Stdio.write_out(REPL_USAGE)?
+        return 0u8
+    }
+    if !std.sys.Stdio.is_tty(0i32) {
+        let lines = read_stdin_all_lines()?
+        let (code, out_b, err_b) = execute_repl_script(flags, lines)
+        if !out_b.is_empty() { std.sys.Stdio.write_out(out_b.view_of())? }
+        if !err_b.is_empty() { std.sys.Stdio.write_err_bytes(err_b.view_of())? }
+        return code
+    }
+    let init_err = std.bytes.Bytes.with_capacity(256)
+    let .Some(sess) = init_repl_session(flags, mut init_err) else {
+        if !init_err.is_empty() { std.sys.Stdio.write_err_bytes(init_err.view_of())? }
+        return 1u8
+    }
+    defer repl_cleanup(sess)
+    std.sys.Stdio.write_out("bpurs ${BPURS_COMPAT_VERSION} REPL (type :help for commands, :quit to exit)\n")?
+    let line_buf = std.bytes.Bytes.with_capacity(256)
+    while true {
+        std.sys.Stdio.write_out("> ")?
+        line_buf.clear()
+        let n = std.sys.Stdio.read_in(mut line_buf)?
+        if n == 0 { break }
+        let txt = line_buf.to_str() ?? ""
+        let stop_now = for l in txt.lines() {
+            let (cont, resp) = handle_repl_line(mut sess, l)
+            if !resp.is_empty() { std.sys.Stdio.write_out(resp)? }
+            if !cont { break true }
+        } else {
+            false
+        }
+        if stop_now { break }
+    }
+    0u8
+}

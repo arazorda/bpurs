@@ -1,0 +1,1149 @@
+namespace bpurs_driver
+
+priv const DAEMON_USAGE: str = """
+bpurs daemon — persistent PureScript 0.15.17 build daemon
+
+Usage:
+  bpurs daemon start   [--port PORT] [--addr HOST:PORT] [--port-file FILE] [--allow-output-root DIR]
+  bpurs daemon compile [--port PORT] [--addr HOST:PORT] [--port-file FILE] [--cwd DIR] [COMPILE_FLAGS...] [GLOBS...]
+  bpurs daemon status  [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+  bpurs daemon stop    [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+
+Use --allow-remote on both ends for non-loopback IPv4 addresses. Use only
+trusted networks or an encrypted tunnel. The protocol sends a bearer token.
+Clients read FILE.token beside --port-file, or .bpurs-daemon-PORT.token in
+the working directory. Outputs must be inside the server working directory
+or the additional --allow-output-root directory.
+"""
+
+priv struct DaemonCachedFile {
+    priv rel_path: str
+    priv abs_path: str
+    priv mtime_ns: i64
+    priv ctime_ns: i64
+    priv size: u64
+    priv inode: u64
+    priv content: str
+    priv source_fp: bpurs_cache.Digest32
+    priv foreign_path: Option<str>
+    priv foreign_present: bool
+    priv foreign_mtime_ns: i64
+    priv foreign_ctime_ns: i64
+    priv foreign_size: u64
+    priv foreign_js: Option<str>
+    priv foreign_fp: bpurs_cache.Digest32
+    priv header_entry: bpurs_resolve.GraphHeaderEntry
+    priv line_index: bpurs_base.LineIndex
+}
+
+priv struct DaemonWorkspace {
+    priv output_dir: str
+    priv manifest: bpurs_cache.BuildManifest
+    priv manifest_mtime_ns: i64
+    priv manifest_size: u64
+    priv has_manifest_stat: bool
+    priv last_globs: Vec<str>
+    priv last_globs_files: Vec<str>
+    priv last_excludes: Vec<str>
+    priv trace: GlobTrace
+    priv outputs: Vec<PathStamp>
+    priv cached_files: Vec<str>
+    priv files_by_path: Map<str, DaemonCachedFile>
+    priv last_artifacts_fp: bpurs_cache.Digest32
+    priv last_frontend_flags: bpurs_cache.FrontendFlags
+    priv last_target_js: bool
+    priv last_module_count: u64
+    priv warm_ready: bool
+}
+
+/// Full daemon server state (linear because it owns `WarmIfaceCache` holding `Shared<ModuleInterface>`s).
+pub linear struct DaemonState {
+    pub workspaces: Map<str, DaemonWorkspace>
+    pub warm_ifaces: WarmIfaceCache
+    pub requests_served: u64
+    pub start_timer: std.time.Timer
+    pub bound_port: u16
+    priv build: str
+    priv token: str = ""
+    priv extra_root: str = ""
+}
+
+pub fn DaemonState.new(port: u16) -> DaemonState needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    DaemonState {
+        build: this_build(),
+        workspaces: Map.new(),
+        warm_ifaces: WarmIfaceCache.new(),
+        requests_served: 0,
+        start_timer: std.time.Timer.start(),
+        bound_port: port,
+    }
+}
+
+pub fn DaemonState.release(move state: DaemonState) {
+    let DaemonState { warm_ifaces, .. } = move state
+    WarmIfaceCache.release(move warm_ifaces)
+}
+
+priv fn daemon_total_cached_modules(workspaces: Map<str, DaemonWorkspace>) -> u64 {
+    let total: u64 = 0
+    for ws in workspaces.values_view() {
+        total += ws.files_by_path.len()
+    }
+    total
+}
+
+priv fn daemon_manifest_stat(output_dir: view str) -> Option<(i64, u64)> needs { std.sys.Fs } {
+    let mpath = if output_dir.is_empty() {
+        bpurs_cache.MANIFEST_FILENAME.clone()
+    } else {
+        std.path.join_in(std.path.host_flavor(), output_dir.to_owned(), bpurs_cache.MANIFEST_FILENAME.clone())
+    }
+    match try std.sys.Fs.stat(mpath) {
+        .Ok(st) => .Some((st.modified.ns, st.len)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn resolve_flags_against_cwd(move flags: CommonFlags, cwd: view str) -> CommonFlags {
+    if cwd.is_empty() { return flags }
+    let out = move flags
+    out.globs = [resolve_path_against(cwd, g) for g in out.globs]
+    out.source_globs_files = [resolve_path_against(cwd, gf) for gf in out.source_globs_files]
+    out.output_dir = resolve_path_against(cwd, out.output_dir)
+    if !out.bundle_out.is_empty() && out.bundle_out != "-" {
+        out.bundle_out = resolve_path_against(cwd, out.bundle_out)
+    }
+    out
+}
+
+priv fn daemon_scan_single_file(file_idx: u64, path: str, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags) -> (Option<DaemonCachedFile>, Vec<CompileResolvedDiag>) needs { std.sys.Fs } {
+    let errs: Vec<CompileResolvedDiag> = Vec.new()
+    let st = match try follow_stat(path) {
+        .Ok(s) => s,
+        .Err(err) => {
+            errs.push(CompileResolvedDiag {
+                severity: .Error,
+                code: .ErrorParsingModule,
+                message: "  Failed to stat source file '${path}': ${err.kind.message()}\n",
+                filename: .Some(path.clone()),
+                module_name: .None,
+                primary: .None,
+                all_spans: Vec.new(),
+            })
+            return (.None, move errs)
+        },
+    }
+    let snap = match try snapshot_source_file(path) {
+        .Ok(s) => move s,
+        .Err(err) => {
+            errs.push(CompileResolvedDiag {
+                severity: .Error,
+                code: .ErrorParsingModule,
+                message: "  ${err.message()}\n",
+                filename: .Some(path.clone()),
+                module_name: .None,
+                primary: .None,
+                all_spans: Vec.new(),
+            })
+            return (.None, move errs)
+        },
+    }
+    let source_fp = bpurs_cache.fingerprint_source(snap.content, frontend_flags)
+    let foreign_path = sibling_js_path(path)
+    let foreign_present = false
+    let foreign_mtime_ns: i64 = 0i64
+    let foreign_ctime_ns: i64 = 0i64
+    let foreign_size: u64 = 0
+    let foreign_js: Option<str> = .None
+    if target_js {
+        if foreign_path is .Some(js_path) {
+            if (try follow_stat(js_path)) is .Ok(jst) && jst.kind == .File {
+                match try snapshot_source_file(js_path) {
+                    .Ok(js_snap) => {
+                        foreign_present = true
+                        foreign_mtime_ns = jst.modified.ns
+                        foreign_ctime_ns = jst.changed.ns
+                        foreign_size = jst.len
+                        foreign_js = .Some(move js_snap.content)
+                    },
+                    .Err(jerr) => {
+                        errs.push(CompileResolvedDiag {
+                            severity: .Error,
+                            code: .ErrorParsingModule,
+                            message: "  ${jerr.message()}\n",
+                            filename: .Some(js_path.clone()),
+                            module_name: .None,
+                            primary: .None,
+                            all_spans: Vec.new(),
+                        })
+                        return (.None, move errs)
+                    },
+                }
+            }
+        }
+    }
+    let foreign_fp = match foreign_js {
+        .Some(text) => {
+            let bytes: [u8] = text
+            bpurs_cache.fingerprint_foreign_bytes(target_js, .Some(bytes), .EsmOnly)
+        },
+        .None => bpurs_cache.fingerprint_foreign_bytes(target_js, .None, .EsmOnly),
+    }
+    let (hdr_opt, li_opt, herrs) = parse_header_for_file(file_idx, snap.path, snap.content)
+    if !herrs.is_empty() { return (.None, move herrs) }
+    let .Some(ghe) = move hdr_opt else { return (.None, move errs) }
+    let li = (move li_opt) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 }
+    (
+        .Some(DaemonCachedFile {
+            rel_path: move snap.path,
+            abs_path: move snap.abs_path,
+            mtime_ns: st.modified.ns,
+            ctime_ns: st.changed.ns,
+            size: st.len,
+            inode: st.inode,
+            content: move snap.content,
+            source_fp,
+            foreign_path: move foreign_path,
+            foreign_present,
+            foreign_mtime_ns,
+            foreign_ctime_ns,
+            foreign_size,
+            foreign_js: move foreign_js,
+            foreign_fp,
+            header_entry: move ghe,
+            line_index: move li,
+        }),
+        move errs,
+    )
+}
+
+/// Stamps of everything `manifest` says was written. What is missing or has
+/// another length gets a stamp that never holds.
+priv fn daemon_output_stamps(output_dir: str, manifest: bpurs_cache.BuildManifest) -> Vec<PathStamp> needs { std.sys.Fs, std.tasks.Tasks } {
+    let expected: Vec<PathStamp> = Vec.with_capacity(manifest.modules.len() * 4 + 1)
+    expected.push(PathStamp {
+        path: std.path.join_in(std.path.host_flavor(), output_dir, "package.json"),
+        modified: 0i64,
+        changed: 0i64,
+        inode: 0,
+        len: 0,
+    })
+    for entry in manifest.modules {
+        for artifact in entry.artifacts {
+            expected.push(PathStamp {
+                path: std.path.join_in(std.path.host_flavor(), output_dir, artifact.relative_path),
+                modified: 0i64,
+                changed: 0i64,
+                inode: 0,
+                len: artifact.byte_len,
+            })
+        }
+    }
+    let package_json = expected[0].path.clone()
+    std.tasks.par_map_dynamic(expected, 32u64) { want =>
+        match try std.sys.Fs.stat(want.path) {
+            .Ok(st) => if st.len == want.len || want.path == package_json { PathStamp.from_stat(want.path, st) } else { want.clone() },
+            .Err(_) => want.clone(),
+        }
+    }
+}
+
+/// The warm fast path skips hashing, so each output must still be the very
+/// file that was hashed.
+priv fn daemon_outputs_untouched(outputs: Vec<PathStamp>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let same = std.tasks.par_map_dynamic(outputs, 32u64) { was =>
+        if (try std.sys.Fs.stat(was.path)) is .Ok(st) { st.kind == .File && was.matches(st) } else { false }
+    }
+    !same.is_empty() && same.all({ ok => ok })
+}
+
+/// A directory that changed within the last second may change again without
+/// a new time on file systems that keep whole seconds.
+priv fn GlobTrace.settle(mut trace: GlobTrace, looked_at: i64) {
+    for dir in trace.dirs {
+        if dir.modified % 1000000000 == 0 && dir.modified > looked_at - 1000000000 || dir.changed % 1000000000 == 0 && dir.changed > looked_at - 1000000000 {
+            trace.complete = false
+        }
+    }
+}
+
+priv fn GlobTrace.holds(trace: GlobTrace) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    trace.complete && std.tasks.par_map_dynamic(trace.dirs, 32u64, { dir => dir.holds() }).all({ ok => ok })
+}
+
+priv fn DaemonCachedFile.is_current(cached: DaemonCachedFile, target_js: bool) -> bool needs { std.sys.Fs } {
+    let same = match try follow_stat(cached.rel_path) {
+        .Ok(st) => st.modified.ns == cached.mtime_ns && st.changed.ns == cached.ctime_ns && st.len == cached.size && st.inode == cached.inode,
+        .Err(_) => false,
+    }
+    if !same || !target_js { return same }
+    match cached.foreign_path {
+        .Some(path) => match try follow_stat(path) {
+            .Ok(st) => cached.foreign_present && st.modified.ns == cached.foreign_mtime_ns && st.changed.ns == cached.foreign_ctime_ns && st.len == cached.foreign_size,
+            .Err(_) => !cached.foreign_present,
+        },
+        .None => true,
+    }
+}
+
+priv fn daemon_compile_error(msg: str) -> CompileRunOutput {
+    let err = std.bytes.Bytes.new()
+    err.push_str("bpurs daemon compile: ${msg}\n")
+    CompileRunOutput {
+        exit_code: 1u8,
+        total_files: 0,
+        compiled_modules: 0,
+        skipped_modules: 0,
+        error_count: 1u32,
+        warning_count: 0u32,
+        elapsed_ms: 0,
+        stdout_bytes: std.bytes.Bytes.new(),
+        stderr_bytes: move err,
+    }
+}
+
+/// Execute a warm incremental compile against `state`, updating in-memory workspace state
+/// and `WarmIfaceCache` (`Shared<ModuleInterface>`).
+pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_output: str = "", source_base: str = "", map_base: str = "") -> CompileRunOutput needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if flags.bundle {
+        return daemon_compile_error("--bundle is unsupported. Use bpurs compile --bundle or bpurs bundle.")
+    }
+    let timer = std.time.Timer.start()
+    let stdout = std.bytes.Bytes.with_capacity(512)
+    let stderr = std.bytes.Bytes.with_capacity(512)
+    if flags.globs.is_empty() && flags.source_globs_files.is_empty() {
+        let msg = "bpurs compile: No input files."
+        if flags.json_errors {
+            let bag = bpurs_base.DiagBag.new()
+            bag.push(bpurs_base.Diagnostic.error(.Custom("NoInputFiles"), .None, "  ${msg}\n"))
+            bpurs_base.render_json_errors_into(bag, { _ => .None }, mut stdout)
+            stdout.push_byte(10u8)
+        } else {
+            stderr.push_str("${msg}\n")
+        }
+        return CompileRunOutput {
+            exit_code: 1u8,
+            total_files: 0,
+            compiled_modules: 0,
+            skipped_modules: 0,
+            error_count: 1u32,
+            warning_count: 0u32,
+            elapsed_ms: timer.elapsed_ms(),
+            stdout_bytes: move stdout,
+            stderr_bytes: move stderr,
+        }
+    }
+    let target_js = flags.codegen.js || flags.codegen.sourcemaps
+    let frontend_flags = build_frontend_flags(flags)
+    let artifact_cfg = build_artifact_config(flags, state.build)
+    let artifacts_fp = bpurs_cache.fingerprint_artifacts(artifact_cfg)
+    let cache_codegen = driver_to_cache_codegen(flags.codegen)
+    let cache_profile = driver_to_cache_profile(flags.mode)
+    let cache_abi = driver_to_cache_abi(flags.abi)
+    let out_key = std.sys.Fs.resolve(flags.output_dir) ?? flags.output_dir.clone()
+    let has_ws = false
+    let ws = match state.workspaces.remove(out_key) {
+        .Some(existing) => {
+            has_ws = true
+            move existing
+        },
+        .None => DaemonWorkspace {
+            output_dir: flags.output_dir.clone(),
+            manifest: bpurs_cache.BuildManifest.empty(),
+            manifest_mtime_ns: 0i64,
+            manifest_size: 0,
+            has_manifest_stat: false,
+            last_globs: Vec.new(),
+            last_globs_files: Vec.new(),
+            last_excludes: Vec.new(),
+            trace: GlobTrace { dirs: Vec.new(), complete: false },
+            outputs: Vec.new(),
+            cached_files: Vec.new(),
+            files_by_path: Map.new(),
+            last_artifacts_fp: bpurs_cache.Digest32.zero(),
+            last_frontend_flags: frontend_flags.clone(),
+            last_target_js: target_js,
+            last_module_count: 0,
+            warm_ready: false,
+        },
+    }
+    let manifest_matches_disk = match daemon_manifest_stat(flags.output_dir) {
+        .Some((mt, sz)) => ws.has_manifest_stat && ws.manifest_mtime_ns == mt && ws.manifest_size == sz,
+        .None => false,
+    }
+    let can_reuse_file_list = has_ws && ws.last_globs == flags.globs && ws.last_globs_files == flags.source_globs_files && ws.last_excludes == flags.exclude_files && ws.trace.holds()
+    let file_set_changed = false
+    if !can_reuse_file_list {
+        let trace = GlobTrace.new()
+        let looked_at = std.sys.Clock.wall().ns
+        match try discover_source_files_traced(flags.globs, flags.source_globs_files, flags.exclude_files, mut trace) {
+            .Ok(fs) => {
+                trace.settle(looked_at)
+                fs.sort()
+                file_set_changed = fs != ws.cached_files
+                ws.cached_files = move fs
+                ws.trace = move trace
+                ws.last_globs = flags.globs.clone()
+                ws.last_globs_files = flags.source_globs_files.clone()
+                ws.last_excludes = flags.exclude_files.clone()
+            },
+            .Err(err) => {
+                state.workspaces.insert(out_key, move ws)
+                let msg = err.message()
+                if flags.json_errors {
+                    let bag = bpurs_base.DiagBag.new()
+                    bag.push(bpurs_base.Diagnostic.error(.ErrorParsingModule, .None, "  ${msg}\n"))
+                    bpurs_base.render_json_errors_into(bag, { _ => .None }, mut stdout)
+                    stdout.push_byte(10u8)
+                } else {
+                    stderr.push_str("bpurs compile: ${msg}\n")
+                }
+                return CompileRunOutput {
+                    exit_code: 1u8,
+                    total_files: 0,
+                    compiled_modules: 0,
+                    skipped_modules: 0,
+                    error_count: 1u32,
+                    warning_count: 0u32,
+                    elapsed_ms: timer.elapsed_ms(),
+                    stdout_bytes: move stdout,
+                    stderr_bytes: move stderr,
+                }
+            },
+        }
+    }
+    let total_files = ws.cached_files.len()
+    let flags_unchanged = has_ws && ws.warm_ready && !flags.no_cache && manifest_matches_disk && ws.last_artifacts_fp == artifacts_fp && ws.last_frontend_flags == frontend_flags && ws.last_target_js == target_js
+    let reusable = has_ws && ws.last_frontend_flags == frontend_flags && ws.last_target_js == target_js
+    let current = std.tasks.par_map_dynamic(ws.cached_files, 16u64) { path =>
+        if !reusable {
+            false
+        } else if ws.files_by_path.get_view(path) is .Some(cached) {
+            cached.is_current(target_js)
+        } else {
+            false
+        }
+    }
+    let trust_daemon_disk = has_ws && ws.warm_ready && manifest_matches_disk && daemon_outputs_untouched(ws.outputs)
+    if trust_daemon_disk && flags_unchanged && !file_set_changed && total_files > 0 && current.all({ ok => ok }) {
+        if bpurs_cache.has_stock_cache_db(flags.output_dir) ?? false {
+            let _ = bpurs_cache.invalidate_stock_cache_db(flags.output_dir) ?? .NotPresent
+        }
+        let skipped = ws.last_module_count
+        state.workspaces.insert(out_key, move ws)
+        if flags.json_errors {
+            stdout.push_str("{\"warnings\":[],\"errors\":[]}\n")
+        }
+        return CompileRunOutput {
+            exit_code: 0u8,
+            total_files,
+            compiled_modules: 0,
+            skipped_modules: skipped,
+            error_count: 0u32,
+            warning_count: 0u32,
+            elapsed_ms: timer.elapsed_ms(),
+            stdout_bytes: move stdout,
+            stderr_bytes: move stderr,
+        }
+    }
+    ws.last_frontend_flags = frontend_flags.clone()
+    ws.last_target_js = target_js
+    let scanned_files: Vec<DaemonCachedFile> = Vec.with_capacity(total_files)
+    let early_errors: Vec<CompileResolvedDiag> = Vec.new()
+    let new_files_map: Map<str, DaemonCachedFile> = Map.new()
+    for fi in 0..total_files {
+        let path = ws.cached_files[fi]
+        let cached_opt: Option<DaemonCachedFile> = if current[fi] { ws.files_by_path.remove(path) } else { .None }
+        match move cached_opt {
+            .Some(cached) => {
+                cached.header_entry.source_id = bpurs_base.SourceId { raw: fi.to_u32() }
+                new_files_map.insert(path.clone(), cached.clone())
+                scanned_files.push(move cached)
+            },
+            .None => {
+                let (cf_opt, cerrs) = daemon_scan_single_file(fi, path, target_js, frontend_flags)
+                early_errors.append_move(move cerrs)
+                if (move cf_opt) is .Some(cf) {
+                    new_files_map.insert(path.clone(), cf.clone())
+                    scanned_files.push(move cf)
+                }
+            },
+        }
+    }
+    if !early_errors.is_empty() {
+        ws.files_by_path = move new_files_map
+        ws.warm_ready = false
+        state.workspaces.insert(out_key, move ws)
+        let err_cnt = early_errors.len().to_u32()
+        render_compile_diags_output(Vec.new(), diags_within(early_errors, source_base), flags.json_errors, mut stdout, mut stderr)
+        return CompileRunOutput {
+            exit_code: 1u8,
+            total_files,
+            compiled_modules: 0,
+            skipped_modules: 0,
+            error_count: err_cnt,
+            warning_count: 0u32,
+            elapsed_ms: timer.elapsed_ms(),
+            stdout_bytes: move stdout,
+            stderr_bytes: move stderr,
+        }
+    }
+    let prev_manifest = if flags.no_cache {
+        bpurs_cache.BuildManifest.empty()
+    } else if has_ws && manifest_matches_disk {
+        ws.manifest.clone()
+    } else {
+        read_manifest(flags.output_dir)
+    }
+    let prev_by_mod: Map<str, u64> = Map.new()
+    for pmi in 0..prev_manifest.modules.len() {
+        prev_by_mod.insert(prev_manifest.modules[pmi].module_name.clone(), pmi)
+    }
+    let header_entries = [
+        bpurs_resolve.GraphHeaderEntry {
+            source_id: sc.header_entry.source_id,
+            module_name: sc.header_entry.module_name.clone(),
+            filename: sc.header_entry.filename.clone(),
+            header_span: sc.header_entry.header_span,
+            imports: sc.header_entry.imports.clone(),
+            import_spans: sc.header_entry.import_spans.clone(),
+        }
+        for sc in scanned_files
+    ]
+    let graph_diags = bpurs_base.DiagBag.new(128u32, 128u32)
+    let graph = bpurs_resolve.build_module_graph(header_entries, .CompileStrict, mut graph_diags)
+    if graph_diags.has_errors() {
+        let resolved_graph_errs: Vec<CompileResolvedDiag> = Vec.with_capacity(graph_diags.errors.len())
+        for d in graph_diags.errors {
+            let matched = false
+            if d.span is .Some(fs) {
+                let fidx = fs.source.raw.to_u64()
+                if fidx < scanned_files.len() {
+                    resolved_graph_errs.push(resolve_diag_item(d, scanned_files[fidx].content, scanned_files[fidx].line_index, scanned_files[fidx].rel_path))
+                    matched = true
+                }
+            }
+            if !matched {
+                resolved_graph_errs.push(CompileResolvedDiag {
+                    severity: .Error,
+                    code: d.code.clone(),
+                    message: d.message.clone(),
+                    filename: d.filename.clone(),
+                    module_name: d.module_name.clone(),
+                    primary: .None,
+                    all_spans: Vec.new(),
+                })
+            }
+        }
+        ws.files_by_path = move new_files_map
+        ws.warm_ready = false
+        state.workspaces.insert(out_key, move ws)
+        let err_cnt = resolved_graph_errs.len().to_u32()
+        render_compile_diags_output(Vec.new(), diags_within(resolved_graph_errs, source_base), flags.json_errors, mut stdout, mut stderr)
+        return CompileRunOutput {
+            exit_code: 1u8,
+            total_files,
+            compiled_modules: 0,
+            skipped_modules: 0,
+            error_count: err_cnt,
+            warning_count: 0u32,
+            elapsed_ms: timer.elapsed_ms(),
+            stdout_bytes: move stdout,
+            stderr_bytes: move stderr,
+        }
+    }
+    for node in graph.nodes {
+        let dir = std.path.join_in(std.path.host_flavor(), flags.output_dir, node.module_name)
+        match try std.sys.Fs.lstat(dir) {
+            .Ok(st) => {
+                if st.kind == .Symlink { return daemon_compile_error("Refusing symlinked module directory '${dir}'") }
+            },
+            .Err(err) => {
+                if err.kind != .NotFound { return daemon_compile_error("Cannot check module directory '${dir}'") }
+            },
+        }
+    }
+    let n = graph.nodes.len()
+    let topo_rank = Vec.filled(n, 0u32)
+    for pos in 0..graph.topo_order.len() {
+        topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
+    }
+    let removed_modules = [pe.module_name.clone() for pe in prev_manifest.modules if graph.find_node(pe.module_name) is .None]
+    let direct_deps_all: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let direct_names_all: Vec<Vec<str>> = Vec.with_capacity(n)
+    let prev_entries: Vec<Option<bpurs_cache.ManifestModuleEntry>> = Vec.with_capacity(n)
+    let disk_statuses: Vec<bpurs_cache.DiskVerifyResult> = Vec.with_capacity(n)
+    let force_rechecks: Vec<bool> = Vec.with_capacity(n)
+    let all_noop = !flags.no_cache
+    for ni in 0..n {
+        let gnode = graph.nodes[ni]
+        let sc = scanned_files[gnode.source_id.raw.to_u64()]
+        let ddeps: Vec<u64> = Vec.with_capacity(gnode.dep_indices.len())
+        let dnames: Vec<str> = Vec.with_capacity(gnode.dep_indices.len())
+        for di in gnode.dep_indices {
+            let du = di.to_u64()
+            ddeps.push(du)
+            dnames.push(graph.nodes[du].module_name.clone())
+        }
+        ddeps.sort_by { (a, b: u64) -> std.Ordering => topo_rank[a].cmp(topo_rank[b]) }
+        dnames.sort()
+        let pe_opt: Option<bpurs_cache.ManifestModuleEntry> = if flags.no_cache {
+            .None
+        } else if prev_by_mod.get_view_str(gnode.module_name) is .Some(mi) {
+            let e = prev_manifest.modules[mi]
+            if e.source_path == sc.abs_path { .Some(e.clone()) } else { .None }
+        } else {
+            .None
+        }
+        let force_rc = flags.no_cache
+        if !force_rc {
+            if pe_opt is .Some(pe) {
+                force_rc = !prev_manifest.dependencies_match(pe, prev_by_mod)
+                for dep_n in pe.direct_deps {
+                    if graph.find_node(dep_n) is .None {
+                        force_rc = true
+                        break
+                    }
+                }
+            }
+        }
+        let dstat: bpurs_cache.DiskVerifyResult = if force_rc || trust_daemon_disk {
+            .Valid
+        } else if pe_opt is .Some(pe) && pe.fingerprints.source == sc.source_fp {
+            bpurs_cache.verify_module_artifacts_on_disk(flags.output_dir, pe, cache_codegen, sc.foreign_present)
+        } else {
+            .Valid
+        }
+        if all_noop {
+            if force_rc {
+                all_noop = false
+            } else {
+                let dec = bpurs_cache.evaluate_module_invalidation(bpurs_cache.EvalInput {
+                    cached_entry: pe_opt.clone(),
+                    current_source_fp: sc.source_fp,
+                    current_foreign_fp: sc.foreign_fp,
+                    current_artifacts_fp: artifacts_fp,
+                    current_profile: cache_profile,
+                    current_abi_mode: cache_abi,
+                    current_fast_and_loose: flags.fast_and_loose,
+                    requested_targets: cache_codegen,
+                    current_has_foreign: sc.foreign_present,
+                    dep_changes: bpurs_cache.DepFingerprintChange { semantic_changed: false, runtime_abi_changed: false },
+                    recorded_opt_reads: Vec.new(),
+                    current_opt_facts: Vec.new(),
+                    disk_status: dstat.clone(),
+                })
+                if dec.level != .Skip { all_noop = false }
+            }
+        }
+        direct_deps_all.push(move ddeps)
+        direct_names_all.push(move dnames)
+        prev_entries.push(move pe_opt)
+        disk_statuses.push(move dstat)
+        force_rechecks.push(force_rc)
+    }
+    if all_noop && n > 0 {
+        if bpurs_cache.has_stock_cache_db(flags.output_dir) ?? false {
+            let _ = bpurs_cache.invalidate_stock_cache_db(flags.output_dir) ?? .NotPresent
+        }
+        let _ = ensure_esm_package_json(flags.output_dir)
+        let updated_manifest = if !removed_modules.is_empty() {
+            match try bpurs_cache.commit_partial_manifest(flags.output_dir, prev_manifest.clone(), Vec.new(), removed_modules) {
+                .Ok(m) => move m,
+                .Err(_) => move prev_manifest,
+            }
+        } else {
+            move prev_manifest
+        }
+        let (mt, sz, has_ms) = match daemon_manifest_stat(flags.output_dir) {
+            .Some((m, s)) => (m, s, true),
+            .None => (0i64, 0u64, false),
+        }
+        ws.manifest = move updated_manifest
+        ws.manifest_mtime_ns = mt
+        ws.manifest_size = sz
+        ws.has_manifest_stat = has_ms
+        ws.outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
+        ws.files_by_path = move new_files_map
+        ws.last_artifacts_fp = artifacts_fp
+        ws.last_module_count = n
+        ws.warm_ready = true
+        state.workspaces.insert(out_key, move ws)
+        if flags.json_errors {
+            stdout.push_str("{\"warnings\":[],\"errors\":[]}\n")
+        }
+        return CompileRunOutput {
+            exit_code: 0u8,
+            total_files,
+            compiled_modules: 0,
+            skipped_modules: n,
+            error_count: 0u32,
+            warning_count: 0u32,
+            elapsed_ms: timer.elapsed_ms(),
+            stdout_bytes: move stdout,
+            stderr_bytes: move stderr,
+        }
+    }
+    let _ = bpurs_cache.prepare_output_dir(flags.output_dir) ?? .NotPresent
+    let _ = ensure_esm_package_json(flags.output_dir)
+    let trans_deps_all = compute_canonical_transitive_deps(n, direct_deps_all, topo_rank)
+    let compile_nodes: Vec<CompileModuleNode> = Vec.with_capacity(n)
+    for ci in 0..n {
+        let gnode = graph.nodes[ci]
+        let sc = scanned_files[gnode.source_id.raw.to_u64()]
+        compile_nodes.push(CompileModuleNode {
+            mod_idx: ci,
+            module_name: gnode.module_name.clone(),
+            rel_path: sc.rel_path.clone(),
+            abs_path: sc.abs_path.clone(),
+            src_text: sc.content.clone(),
+            line_index: sc.line_index.clone(),
+            foreign_js: sc.foreign_js.clone(),
+            direct_deps: direct_deps_all[ci].clone(),
+            direct_names: direct_names_all[ci].clone(),
+            trans_deps: trans_deps_all[ci].clone(),
+            topo_rank: topo_rank[ci],
+            source_fp: sc.source_fp,
+            foreign_fp: sc.foreign_fp,
+            has_foreign: sc.foreign_present,
+            prev_entry: prev_entries[ci].clone(),
+            disk_status: disk_statuses[ci].clone(),
+            force_recheck: force_rechecks[ci],
+        })
+    }
+    let sched_cfg = CompileSchedConfig {
+        output_dir: flags.output_dir.clone(),
+        map_root: source_map_root(if map_output.is_empty() { flags.output_dir } else { map_output }),
+        map_base: map_base.clone(),
+        source_base: source_base.clone(),
+        codegen: flags.codegen,
+        cache_codegen,
+        profile: cache_profile,
+        abi_mode: cache_abi,
+        fast_and_loose: flags.fast_and_loose,
+        tier2: flags.tier2,
+        verify_ir: flags.verify_ir,
+        artifacts_fp,
+        no_prefix: flags.no_prefix,
+        comments: flags.comments,
+        workers: flags.jobs,
+        max_active_bytes: 268435456u64,
+    }
+    let dag_out = run_compile_dag_scheduler_with_warm(compile_nodes, sched_cfg, mut state.warm_ifaces, true)
+    let compiled_modules = dag_out.succeeded_entries.len()
+    for name in dag_out.unfinished_modules {
+        removed_modules.push(name.clone())
+    }
+    let updated_manifest = if compiled_modules > 0 || !removed_modules.is_empty() {
+        match try bpurs_cache.commit_partial_manifest(flags.output_dir, prev_manifest.clone(), move dag_out.succeeded_entries, removed_modules) {
+            .Ok(m) => move m,
+            .Err(_) => move prev_manifest,
+        }
+    } else {
+        move prev_manifest
+    }
+    let (mt, sz, has_ms) = match daemon_manifest_stat(flags.output_dir) {
+        .Some((m, s)) => (m, s, true),
+        .None => (0i64, 0u64, false),
+    }
+    ws.manifest = move updated_manifest
+    ws.manifest_mtime_ns = mt
+    ws.manifest_size = sz
+    ws.has_manifest_stat = has_ms
+    ws.outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
+    ws.files_by_path = move new_files_map
+    ws.last_artifacts_fp = artifacts_fp
+    ws.last_module_count = n
+    ws.warm_ready = !dag_out.has_errors
+    state.workspaces.insert(out_key, move ws)
+    let compiled_total = dag_out.compiled_order.len()
+    for pi in 0..compiled_total {
+        let mid = dag_out.compiled_order[pi]
+        stderr.push_str("[${pi + 1} of ${compiled_total}] Compiling ${graph.nodes[mid].module_name}\n")
+    }
+    let err_count = dag_out.errors.len().to_u32()
+    let warn_count = dag_out.warnings.len().to_u32()
+    let exit_code: u8 = if dag_out.has_errors { 1u8 } else { 0u8 }
+    render_compile_diags_output(dag_out.warnings, dag_out.errors, flags.json_errors, mut stdout, mut stderr)
+    CompileRunOutput {
+        exit_code,
+        total_files,
+        compiled_modules,
+        skipped_modules: dag_out.skipped_count,
+        error_count: err_count,
+        warning_count: warn_count,
+        elapsed_ms: timer.elapsed_ms(),
+        stdout_bytes: move stdout,
+        stderr_bytes: move stderr,
+    }
+}
+
+priv fn daemon_json_field_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(sub) => sub.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn daemon_encode_status_json(state: DaemonState) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Process } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ok\":true,\"status\":\"running\",\"pid\":")
+    out.push_u64(std.sys.Process.pid().to_u64())
+    out.push_str(",\"port\":")
+    out.push_u64(state.bound_port.to_u64())
+    out.push_str(",\"uptime_ms\":")
+    out.push_u64(state.start_timer.elapsed_ms())
+    out.push_str(",\"requests_served\":")
+    out.push_u64(state.requests_served)
+    out.push_str(",\"cached_workspaces\":")
+    out.push_u64(state.workspaces.len())
+    out.push_str(",\"cached_modules\":")
+    out.push_u64(daemon_total_cached_modules(state.workspaces))
+    out.push_str(",\"cached_ifaces\":")
+    out.push_u64(state.warm_ifaces.count())
+    out.push_str("}\n")
+    out
+}
+
+priv fn daemon_request_error(message: str) -> (bool, std.bytes.Bytes) {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":false,\"exit_code\":1,\"error\":")
+    p7_push_json_str(message, mut out)
+    out.push_str("}\n")
+    (false, move out)
+}
+
+priv fn daemon_has_traversal(path: str) -> bool {
+    if !path.contains("..") { return false }
+    for component in path.replace("\\", "/").split("/") {
+        if component == ".." { return true }
+    }
+    false
+}
+
+priv fn daemon_inside_root(path: str, root: str) -> bool {
+    !root.is_empty() && (path == root || path.starts_with(if root.ends_with("/") { root } else { "${root}/" }))
+}
+
+priv fn daemon_checked_output(path: str, extra_root: str) -> Option<str> needs { std.sys.Fs } {
+    if daemon_has_traversal(path) { return .None }
+    let workspace = std.sys.Fs.resolve(".") ?? return .None
+    let canonical = std.sys.Fs.resolve(path) ?? return .None
+    if daemon_inside_root(canonical, workspace) || daemon_inside_root(canonical, extra_root) {
+        .Some(move canonical)
+    } else {
+        .None
+    }
+}
+
+/// Handle a single JSON request line against `state`, returning `(should_stop, response_bytes)`.
+pub fn handle_daemon_request_line(mut state: DaemonState, req_line: view str) -> (bool, std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let trimmed = req_line.trim()
+    if trimmed.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(64)
+        out.push_str("{\"ok\":false,\"error\":\"empty request\"}\n")
+        return (false, move out)
+    }
+    let root = match try std.json.Value.parse(trimmed) {
+        .Ok(v) => move v,
+        .Err(_) => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            out.push_str("{\"ok\":false,\"error\":\"invalid JSON request\"}\n")
+            return (false, move out)
+        },
+    }
+    let supplied = daemon_json_field_str(root, "token")
+    if state.token.is_empty() || !std.crypto.ct_eq(state.token, supplied) {
+        return daemon_request_error("authentication failed")
+    }
+    let cmd = daemon_json_field_str(root, "cmd")
+    state.requests_served += 1
+    match cmd {
+        "status" => (false, daemon_encode_status_json(state)),
+        "stop" => {
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":true,\"status\":\"stopping\",\"requests_served\":")
+            out.push_u64(state.requests_served)
+            out.push_str("}\n")
+            (true, move out)
+        },
+        "compile" => {
+            let cwd = daemon_json_field_str(root, "cwd")
+            let cargs: Vec<str> = Vec.new()
+            if root.get_view("args") is .Some(arr) {
+                for ai in 0..arr.len() {
+                    if arr.at_view(ai) is .Some(av) {
+                        if av.as_str() is .Some(s) { cargs.push(move s) }
+                    }
+                }
+            }
+            let cleaned = strip_rts_args(cargs)
+            let parsed_flags = match try parse_common_flags(cleaned.view_of()) {
+                .Ok(f) => move f,
+                .Err(err) => return daemon_request_error(err.message),
+            }
+            if daemon_has_traversal(cwd) || daemon_has_traversal(parsed_flags.output_dir) {
+                return daemon_request_error("Path traversal is not allowed in daemon output paths")
+            }
+            let map_output = parsed_flags.output_dir.clone()
+            let source_base = if parsed_flags.globs.any({ g => g.starts_with("/") }) { "" } else { cwd.clone() }
+            let resolved_flags = resolve_flags_against_cwd(move parsed_flags, cwd)
+            let .Some(checked_out) = daemon_checked_output(resolved_flags.output_dir, state.extra_root) else {
+                return daemon_request_error("Output outside daemon workspace. Configure --allow-output-root at startup.")
+            }
+            resolved_flags.output_dir = move checked_out
+            let res = daemon_execute_compile(mut state, resolved_flags, map_output, source_base, cwd)
+            let out_s = res.stdout_bytes.into_str_lossy()
+            let err_s = res.stderr_bytes.into_str_lossy()
+            let resp = std.bytes.Bytes.with_capacity(256 + out_s.len() + err_s.len())
+            resp.push_str("{\"ok\":")
+            resp.push_str(if res.exit_code == 0u8 { "true" } else { "false" })
+            resp.push_str(",\"exit_code\":")
+            resp.push_u64(res.exit_code.to_u64())
+            resp.push_str(",\"compiled\":")
+            resp.push_u64(res.compiled_modules)
+            resp.push_str(",\"skipped\":")
+            resp.push_u64(res.skipped_modules)
+            resp.push_str(",\"errors\":")
+            resp.push_u64(res.error_count.to_u64())
+            resp.push_str(",\"warnings\":")
+            resp.push_u64(res.warning_count.to_u64())
+            resp.push_str(",\"server_ms\":")
+            resp.push_u64(res.elapsed_ms)
+            resp.push_str(",\"stdout\":")
+            p7_push_json_str(out_s, mut resp)
+            resp.push_str(",\"stderr\":")
+            p7_push_json_str(err_s, mut resp)
+            resp.push_str("}\n")
+            (false, move resp)
+        },
+        _ => {
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":false,\"error\":")
+            p7_push_json_str("unknown daemon command '${cmd}'", mut out)
+            out.push_str("}\n")
+            (false, move out)
+        },
+    }
+}
+
+priv fn daemon_token_path(conn: DaemonConnFlags, port: u16) -> str {
+    if conn.port_file.is_empty() { ".bpurs-daemon-${port}.token" } else { "${conn.port_file}.token" }
+}
+
+/// Create the temporary inode with mode 0600 before writing any secret bytes.
+priv fn daemon_publish_token(path: str, token: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384u32)?
+    match try file.write_all(token) {
+        .Ok(()) => std.sys.AtomicFile.commit(move file)?,
+        .Err(err) => {
+            std.sys.AtomicFile.abort(move file)
+            fail err
+        },
+    }
+}
+
+priv fn daemon_remove_file(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if conn.show_help {
+        std.sys.Stdio.write_out(DAEMON_USAGE)?
+        return 0u8
+    }
+    let watcher = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move watcher) ?? ()
+    serve_daemon(conn, watcher)?
+}
+
+priv fn serve_daemon(conn: DaemonConnFlags, watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    let listen_port: u16 = if conn.has_port { conn.port } else if !conn.port_file.is_empty() { 0u16 } else { 4242u16 }
+    let ip = match try validate_daemon_addr(conn) {
+        .Ok(v) => v,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(err.message)
+            return 1u8
+        },
+    }
+    let extra_root = if conn.allow_output_root.is_empty() { "" } else { std.sys.Fs.resolve(conn.allow_output_root)? }
+    let entropy = match try std.sys.Random.bytes(32) {
+        .Ok(bytes) => move bytes,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Cannot generate daemon authentication token")
+            return 1u8
+        },
+    }
+    let token = bpurs_cache.Digest32.hash_bytes(entropy.view_of()).to_hex()
+    let queue = RequestQueue.listen(std.sys.SocketAddr.v4(ip, listen_port), "daemon")?
+    defer queue.close()
+    let pollable = queue.watch_shutdown(watcher)?
+    let actual_port = queue.port
+    let token_file = daemon_token_path(conn, actual_port)
+    daemon_publish_token(token_file, token)?
+    defer daemon_remove_file(token_file)
+    if !conn.port_file.is_empty() {
+        let pb = std.bytes.Bytes.with_capacity(16)
+        pb.push_u64(actual_port.to_u64())
+        pb.push_byte(10u8)
+        std.sys.Fs.write_atomic(conn.port_file, pb.view_of())?
+    }
+    defer if !conn.port_file.is_empty() { daemon_remove_file(conn.port_file) }
+    std.sys.Stdio.write_out("bpurs daemon listening on ${ip.text()}:${actual_port}\n") ?? ()
+    let state = DaemonState.new(actual_port)
+    state.token = move token
+    state.extra_root = move extra_root
+    let stopping = false
+    while !stopping {
+        match try std.sys.Signals.try_recv(watcher) {
+            .Ok(.None) => (),
+            _ => break,
+        }
+        let next_req = queue.wait_request(!pollable)
+        let .Some(request) = move next_req else { continue }
+        let Request { fd, line } = move request
+        let (stop_now, resp) = handle_daemon_request_line(mut state, line)
+        net_write_response(fd, resp) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        if stop_now { stopping = true }
+        let DaemonState { workspaces, warm_ifaces, requests_served, start_timer, bound_port, build: started_as, token: secret, extra_root: allowed } = move state
+        let compacted = WarmIfaceCache.compact_if_needed(move warm_ifaces)
+        state = DaemonState {
+            workspaces: move workspaces,
+            warm_ifaces: move compacted,
+            requests_served,
+            start_timer,
+            bound_port,
+            build: move started_as,
+            token: move secret,
+            extra_root: move allowed,
+        }
+    }
+    DaemonState.release(move state)
+    0u8
+}
+
+priv fn daemon_roundtrip(conn: DaemonConnFlags, req_bytes: [u8]) -> (bool, str) needs { std.sys.Fs, std.sys.Net } {
+    let port = match try resolve_port_with_file(conn.port, conn.has_port, conn.port_file) {
+        .Ok(p) => p,
+        .Err(err) => return (false, err.message),
+    }
+    let ip = match try validate_daemon_addr(conn) {
+        .Ok(v) => v,
+        .Err(err) => return (false, err.message),
+    }
+    let addr = std.sys.SocketAddr.v4(ip, port)
+    let path = daemon_token_path(conn, port)
+    let token = match try std.sys.Fs.read_regular_bounded_nofollow(path, 64) {
+        .Ok(b) => b.into_str_lossy(),
+        .Err(_) => return (false, "Cannot read daemon token '${path}'"),
+    }
+    if token.len() != 64 { return (false, "Invalid daemon token file") }
+    let authenticated = std.bytes.Bytes.with_capacity(req_bytes.len + 80)
+    authenticated.push_str("{\"token\":")
+    p7_push_json_str(token, mut authenticated)
+    authenticated.push_byte(44u8)
+    authenticated.push_bytes(req_bytes[1..req_bytes.len])
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(f) => move f,
+        .Err(err) => return (false, "Failed to connect to bpurs daemon on ${ip.text()}:${port}: ${err.kind.message()}"),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try net_write_line(fd, authenticated.view_of())) is .Err(err) {
+        return (false, "Failed to send request to bpurs daemon: ${err.kind.message()}")
+    }
+    std.sys.Net.shutdown_write(fd) ?? ()
+    match try net_read_line(fd) {
+        .Ok(line) => {
+            match try std.json.Value.parse(line) {
+                .Ok(v) => {
+                    let err = daemon_json_field_str(v, "error")
+                    if !err.is_empty() { return (false, move err) }
+                },
+                .Err(_) => return (false, "Invalid response from daemon"),
+            }
+            (true, move line)
+        },
+        .Err(err) => (false, "Failed to read response from bpurs daemon: ${err.kind.message()}"),
+    }
+}
+
+priv fn run_daemon_status(conn: DaemonConnFlags) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    if conn.show_help {
+        std.sys.Stdio.write_out(DAEMON_USAGE)?
+        return 0u8
+    }
+    let (ok, resp) = daemon_roundtrip(conn, "{\"cmd\":\"status\"}\n")
+    if !ok {
+        std.sys.Stdio.eprintln("bpurs daemon status: ${resp}")
+        return 1u8
+    }
+    std.sys.Stdio.write_out("${resp}\n")?
+    0u8
+}
+
+priv fn run_daemon_stop(conn: DaemonConnFlags) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    if conn.show_help {
+        std.sys.Stdio.write_out(DAEMON_USAGE)?
+        return 0u8
+    }
+    let (ok, resp) = daemon_roundtrip(conn, "{\"cmd\":\"stop\"}\n")
+    if !ok {
+        std.sys.Stdio.eprintln("bpurs daemon stop: ${resp}")
+        return 1u8
+    }
+    std.sys.Stdio.write_out("${resp}\n")?
+    0u8
+}
+
+priv fn run_daemon_compile(conn: DaemonConnFlags, explicit_cwd: str, compile_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let cwd = if !explicit_cwd.is_empty() { explicit_cwd } else { std.sys.Fs.resolve(".") ?? "" }
+    let req = std.bytes.Bytes.with_capacity(256 + compile_args.len() * 32)
+    req.push_str("{\"cmd\":\"compile\",\"cwd\":")
+    p7_push_json_str(cwd, mut req)
+    req.push_str(",\"args\":[")
+    for i in 0..compile_args.len() {
+        if i > 0 { req.push_byte(44u8) }
+        p7_push_json_str(compile_args[i], mut req)
+    }
+    req.push_str("]}\n")
+    let (ok, resp_line) = daemon_roundtrip(conn, req.view_of())
+    if !ok {
+        std.sys.Stdio.eprintln("bpurs daemon compile: ${resp_line}")
+        return 1u8
+    }
+    let parsed = match try std.json.Value.parse(resp_line) {
+        .Ok(v) => move v,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bpurs daemon compile: invalid JSON response from daemon")
+            return 1u8
+        },
+    }
+    let out_s = daemon_json_field_str(parsed, "stdout")
+    let err_s = daemon_json_field_str(parsed, "stderr")
+    let top_err = daemon_json_field_str(parsed, "error")
+    if !out_s.is_empty() { std.sys.Stdio.write_out(out_s)? }
+    if !err_s.is_empty() { std.sys.Stdio.write_err_bytes(err_s)? }
+    if !top_err.is_empty() {
+        std.sys.Stdio.eprintln("bpurs daemon compile: ${top_err}")
+    }
+    match parsed.get_view("exit_code") {
+        .Some(ev) => (ev.as_u64() ?? 1).to_u8(),
+        .None => 1u8,
+    }
+}
+
+/// Dispatch `bpurs daemon <start|compile|status|stop>`.
+pub fn run_daemon_cmd(move cmd: DaemonCliCommand) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    match move cmd {
+        .DaemonHelp => {
+            std.sys.Stdio.write_out(DAEMON_USAGE)?
+            0u8
+        },
+        .DaemonStart(conn) => provide { std.sys.Signals.Live } { run_daemon_start(conn)? },
+        .DaemonStatus(conn) => run_daemon_status(conn)?,
+        .DaemonStop(conn) => run_daemon_stop(conn)?,
+        .DaemonCompile { conn, cwd, compile_args } => run_daemon_compile(conn, cwd, compile_args)?,
+    }
+}

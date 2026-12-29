@@ -1,0 +1,922 @@
+namespace bpurs_elab
+
+pub const COREFN_VERSION: str = "0.15.17"
+
+@inline
+priv fn cfn_push_str(s: view str, mut out: std.bytes.Bytes) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+priv fn cfn_push_dict_ident(cls: view str, mut out: std.bytes.Bytes) {
+    let bytes: [u8] = cls
+    let plain = for b in bytes {
+        if b < 32u8 || b == 34u8 || b == 92u8 { break false }
+    } else { true }
+    if plain {
+        out.push_byte(34u8)
+        out.push_bytes(bytes)
+        out.push_str("$$Dict\"")
+    } else {
+        cfn_push_str("${cls}$$Dict", mut out)
+    }
+}
+
+/// Stream a PureScript `PSString` matching `0.15.17` `corefn.json`:
+/// - UTF-8 fast path -> standard JSON string
+/// - UTF-16 lone-surrogate slow path -> JSON array of UTF-16 code units (`[55296, ...]`)
+priv fn cfn_push_ps_str(ps: bpurs_base.PsStrInterner, id: bpurs_base.PsStrId, mut out: std.bytes.Bytes) {
+    match ps.as_utf8(id) {
+        .Some(s) => cfn_push_str(s, mut out),
+        .None => {
+            let units = ps.to_utf16_vec(id)
+            out.push_byte(91u8)
+            for i in 0..units.len() {
+                if i > 0 { out.push_byte(44u8) }
+                out.push_u64(units[i].to_u64())
+            }
+            out.push_byte(93u8)
+        },
+    }
+}
+
+/// Stream a dotted module name (`"Data.Maybe"`) as a JSON string array (`["Data","Maybe"]`).
+priv fn cfn_push_mod_name_array(mod_name: view str, mut out: std.bytes.Bytes) {
+    let bytes: [u8] = mod_name
+    let n = bytes.len
+    out.push_str("[\"")
+    let start = 0u64
+    for i in 0..n {
+        let b = bytes[i]
+        if b == 46u8 {
+            if i > start { out.push_bytes(bytes[start..i]) }
+            out.push_str("\",\"")
+            start = i + 1
+        } else if b < 32u8 || b == 34u8 || b == 92u8 {
+            if i > start { out.push_bytes(bytes[start..i]) }
+            out.push_byte(92u8)
+            if b == 34u8 || b == 92u8 { out.push_byte(b) } else {
+                out.push_str("u00")
+                out.push_hex(b.to_u64(), 2, .Lower)
+            }
+            start = i + 1
+        }
+    }
+    if n > start { out.push_bytes(bytes[start..n]) }
+    out.push_str("\"]")
+}
+
+/// Stream `{"start":[l1,c1],"end":[l2,c2]}` for `span`.
+priv fn cfn_push_span(span: bpurs_base.Span, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes) {
+    if has_elab_span(span) && (line_index is .Some(li)) {
+        let (sp, ep) = li.span_positions(src, span)
+        out.push_str("{\"end\":[")
+        out.push_u64(ep.line.to_u64())
+        out.push_byte(44u8)
+        out.push_u64(ep.col.to_u64())
+        out.push_str("],\"start\":[")
+        out.push_u64(sp.line.to_u64())
+        out.push_byte(44u8)
+        out.push_u64(sp.col.to_u64())
+        out.push_str("]}")
+    } else {
+        out.push_str("{\"end\":[0,0],\"start\":[0,0]}")
+    }
+}
+
+priv fn cfn_push_ann_null(span: bpurs_base.Span, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"meta\":null,\"sourceSpan\":")
+    cfn_push_span(span, line_index, src, mut out)
+    out.push_byte(125u8)
+}
+
+priv fn cfn_push_ann_newtype(span: bpurs_base.Span, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"meta\":{\"metaType\":\"IsNewtype\"},\"sourceSpan\":")
+    cfn_push_span(span, line_index, src, mut out)
+    out.push_byte(125u8)
+}
+
+priv fn cfn_push_ann_foreign(span: bpurs_base.Span, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"meta\":{\"metaType\":\"IsForeign\"},\"sourceSpan\":")
+    cfn_push_span(span, line_index, src, mut out)
+    out.push_byte(125u8)
+}
+
+priv fn cfn_push_ann_ctor(is_product: bool, arity: u32, span: bpurs_base.Span, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"meta\":{\"constructorType\":")
+    out.push_str(if is_product { "\"ProductType\"" } else { "\"SumType\"" })
+    out.push_str(",\"identifiers\":[")
+    for i in 0..arity.to_u64() {
+        if i > 0 { out.push_byte(44u8) }
+        out.push_str("\"value")
+        out.push_u64(i)
+        out.push_byte(34u8)
+    }
+    out.push_str("],\"metaType\":\"IsConstructor\"},\"sourceSpan\":")
+    cfn_push_span(span, line_index, src, mut out)
+    out.push_byte(125u8)
+}
+
+/// Stream a binder into CoreFn JSON.
+priv fn cfn_emit_binder(arena: ElabArena, ps: bpurs_base.PsStrInterner, bid: ElabBinderId, mut c: CoreFnSource, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes, depth: u32) fails { bpurs_base.InternalError } {
+    if depth > 512u32 { fail bpurs_base.InternalError.new("bpurs_elab.corefn", "Binder exceeds CoreFn nesting limit") }
+    let node = arena.binders[bid.raw.to_u64()]
+    match node.tag {
+        EB_WILDCARD => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binderType\":\"NullBinder\"}")
+        },
+        EB_VAR => {
+            c.locals.push((ElabTextId { raw: node.a }, node.span.start))
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binderType\":\"VarBinder\",\"identifier\":")
+            cfn_push_str(arena.resolve_text(ElabTextId { raw: node.a }), mut out)
+            out.push_byte(125u8)
+        },
+        EB_LIT_INT => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binderType\":\"LiteralBinder\",\"literal\":{\"literalType\":\"IntLiteral\",\"value\":")
+            out.push_i64(node.a.to_i32().to_i64())
+            out.push_str("}}")
+        },
+        EB_LIT_NUM => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binderType\":\"LiteralBinder\",\"literal\":{\"literalType\":\"NumberLiteral\",\"value\":")
+            bpurs_js.emit_js_f64_into(arena.f64s[node.a.to_u64()], mut out)
+            out.push_str("}}")
+        },
+        EB_LIT_CHAR => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binderType\":\"LiteralBinder\",\"literal\":{\"literalType\":\"CharLiteral\",\"value\":")
+            cfn_push_str(std.text.from_scalar(node.a), mut out)
+            out.push_str("}}")
+        },
+        EB_LIT_STR => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binderType\":\"LiteralBinder\",\"literal\":{\"literalType\":\"StringLiteral\",\"value\":")
+            cfn_push_ps_str(ps, bpurs_base.PsStrId { raw: node.a }, mut out)
+            out.push_str("}}")
+        },
+        EB_LIT_BOOL => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binderType\":\"LiteralBinder\",\"literal\":{\"literalType\":\"BooleanLiteral\",\"value\":")
+            out.push_str(if node.a != 0u32 { "true" } else { "false" })
+            out.push_str("}}")
+        },
+        EB_CTOR => {
+            let desc = arena.ctor_binders[node.a.to_u64()]
+            out.push_str("{\"annotation\":")
+            if desc.is_newtype {
+                cfn_push_ann_newtype(node.span, line_index, src, mut out)
+            } else {
+                cfn_push_ann_ctor(desc.siblings == 1u32, desc.arity, node.span, line_index, src, mut out)
+            }
+            out.push_str(",\"binderType\":\"ConstructorBinder\",\"binders\":[")
+            let s = desc.sub_binders.start.to_u64()
+            for i in 0..desc.sub_binders.len.to_u64() {
+                if i > 0 { out.push_byte(44u8) }
+                cfn_emit_binder(arena, ps, arena.binder_lists[s + i], mut c, line_index, src, mut out, depth + 1u32)?
+            }
+            c.referenced.insert(if desc.module_name == INVALID_ELAB_TEXT { c.module_id } else { desc.module_name })
+            let mstr = if desc.module_name != INVALID_ELAB_TEXT { arena.resolve_text(desc.module_name) } else { arena.resolve_text(c.module_id) }
+            out.push_str("],\"constructorName\":{\"identifier\":")
+            cfn_push_str(arena.resolve_text(desc.ctor_name), mut out)
+            out.push_str(",\"moduleName\":")
+            cfn_push_mod_name_array(mstr, mut out)
+            out.push_str("},\"typeName\":{\"identifier\":")
+            cfn_push_str(arena.resolve_text(desc.type_name), mut out)
+            out.push_str(",\"moduleName\":")
+            cfn_push_mod_name_array(mstr, mut out)
+            out.push_str("}}")
+        },
+        EB_NAMED => {
+            c.locals.push((ElabTextId { raw: node.a }, node.span.start))
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binder\":")
+            cfn_emit_binder(arena, ps, ElabBinderId { raw: node.b }, mut c, line_index, src, mut out, depth + 1u32)?
+            out.push_str(",\"binderType\":\"NamedBinder\",\"identifier\":")
+            cfn_push_str(arena.resolve_text(ElabTextId { raw: node.a }), mut out)
+            out.push_byte(125u8)
+        },
+        EB_ARRAY => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binderType\":\"LiteralBinder\",\"literal\":{\"literalType\":\"ArrayLiteral\",\"value\":[")
+            let s = node.a.to_u64()
+            for i in 0..node.b.to_u64() {
+                if i > 0 { out.push_byte(44u8) }
+                cfn_emit_binder(arena, ps, arena.binder_lists[s + i], mut c, line_index, src, mut out, depth + 1u32)?
+            }
+            out.push_str("]}}")
+        },
+        EB_RECORD => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"binderType\":\"LiteralBinder\",\"literal\":{\"literalType\":\"ObjectLiteral\",\"value\":[")
+            let s = node.a.to_u64()
+            for i in 0..node.b.to_u64() {
+                if i > 0 { out.push_byte(44u8) }
+                let fb = arena.field_binders[s + i]
+                out.push_byte(91u8)
+                if fb.use_ps { cfn_push_ps_str(ps, fb.key_ps, mut out) } else { cfn_push_str(arena.resolve_text(fb.key_text), mut out) }
+                out.push_byte(44u8)
+                cfn_emit_binder(arena, ps, fb.binder, mut c, line_index, src, mut out, depth + 1u32)?
+                out.push_byte(93u8)
+            }
+            out.push_str("]}}")
+        },
+        _ => fail bpurs_base.InternalError.new("bpurs_elab.corefn", "Unexpected node tag ${node.tag}"),
+    }
+}
+
+/// Stream a single `ElabBindGroup` into CoreFn JSON (`NonRec` or `Rec`).
+priv fn cfn_emit_bind_group(arena: ElabArena, ps: bpurs_base.PsStrInterner, grp: ElabBindGroup, mut c: CoreFnSource, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes, depth: u32) fails { bpurs_base.InternalError } {
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    if !grp.is_rec && blen == 1 {
+        let b = arena.binds[bs]
+        out.push_str("{\"annotation\":")
+        let span = if b.is_hoisted_cse {
+            NO_ELAB_SPAN
+        } else if c.signatures.get_view(b.span.start) is .Some(s) {
+            s.to_owned()
+        } else {
+            b.span
+        }
+        cfn_push_ann_null(span, line_index, src, mut out)
+        out.push_str(",\"bindType\":\"NonRec\",\"expression\":")
+        cfn_emit_expr(arena, ps, b.expr, mut c, line_index, src, mut out, depth + 1u32)?
+        out.push_str(",\"identifier\":")
+        if b.is_hoisted_cse && (c.hoisted.get_view(b.name) is .Some(name)) {
+            cfn_push_str(name, mut out)
+        } else {
+            cfn_push_str(arena.resolve_text(b.name), mut out)
+        }
+        out.push_byte(125u8)
+    } else {
+        out.push_str("{\"bindType\":\"Rec\",\"binds\":[")
+        for i in 0..blen {
+            if i > 0 { out.push_byte(44u8) }
+            let b = arena.binds[bs + i]
+            out.push_str("{\"annotation\":")
+            let span = if b.is_hoisted_cse {
+                NO_ELAB_SPAN
+            } else if c.signatures.get_view(b.span.start) is .Some(s) {
+                s.to_owned()
+            } else {
+                b.span
+            }
+            cfn_push_ann_null(span, line_index, src, mut out)
+            out.push_str(",\"expression\":")
+            cfn_emit_expr(arena, ps, b.expr, mut c, line_index, src, mut out, depth + 1u32)?
+            out.push_str(",\"identifier\":")
+            cfn_push_str(arena.resolve_text(b.name), mut out)
+            out.push_byte(125u8)
+        }
+        out.push_str("]}")
+    }
+}
+
+@derive(Copy)
+priv enum CoreFnWork {
+    Emit(ElabExprId)
+    EmitArgument(ElabExprId)
+    CloseAbs
+    CloseApp
+    CloseLet(u64)
+}
+
+/// Stream an `ElabExprId` directly into CoreFn JSON.
+priv fn cfn_emit_expr(arena: ElabArena, ps: bpurs_base.PsStrInterner, eid: ElabExprId, mut c: CoreFnSource, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes, depth: u32) fails { bpurs_base.InternalError } {
+    let work: Vec<CoreFnWork> = [.Emit(eid)]
+    loop {
+        let .Some(item) = work.try_pop() else { break }
+        match item {
+            .CloseAbs => {
+                c.locals.truncate(c.locals.len() - 1)
+                out.push_str(",\"type\":\"Abs\"}")
+            },
+            .CloseApp => out.push_str(",\"type\":\"App\"}"),
+            .CloseLet(mark) => {
+                c.locals.truncate(mark)
+                out.push_str(",\"type\":\"Let\"}")
+            },
+            .EmitArgument(id) => {
+                let node = arena.exprs[id.raw.to_u64()]
+                out.push_str(",\"annotation\":")
+                if (node.flags & EEFLAG_DICT_APP) != 0u8 {
+                    out.push_str("{\"meta\":{\"metaType\":\"IsSyntheticApp\"},\"sourceSpan\":")
+                    cfn_push_span(c.operators.get_view(node.span.start) ?? node.span, line_index, src, mut out)
+                    out.push_byte(125u8)
+                } else {
+                    cfn_push_ann_null(node.span, line_index, src, mut out)
+                }
+                out.push_str(",\"argument\":")
+                work.push(.CloseApp)
+                work.push(.Emit(ElabExprId { raw: node.b }))
+            },
+            .Emit(id) => {
+                let node = arena.exprs[id.raw.to_u64()]
+                match node.tag {
+                    EE_ABS => {
+                        out.push_str("{\"annotation\":")
+                        if (node.flags & EEFLAG_NEWTYPE) != 0u8 {
+                            cfn_push_ann_newtype(node.span, line_index, src, mut out)
+                        } else {
+                            cfn_push_ann_null(c.signatures.get_view(node.span.start) ?? node.span, line_index, src, mut out)
+                        }
+                        let start = node.span.start
+                        if start.to_u64() < src.len() && src.byte(start.to_u64()) == 92u8 { start += 1u32 }
+                        c.locals.push((ElabTextId { raw: node.a }, start))
+                        out.push_str(",\"argument\":")
+                        cfn_push_str(arena.resolve_text(ElabTextId { raw: node.a }), mut out)
+                        out.push_str(",\"body\":")
+                        work.push(.CloseAbs)
+                        work.push(.Emit(ElabExprId { raw: node.b }))
+                    },
+                    EE_APP => {
+                        out.push_str("{\"abstraction\":")
+                        work.push(.EmitArgument(id))
+                        work.push(.Emit(ElabExprId { raw: node.a }))
+                    },
+                    EE_LET => {
+                        out.push_str("{\"annotation\":")
+                        cfn_push_ann_null(node.span, line_index, src, mut out)
+                        out.push_str(",\"binds\":[")
+                        let gs = node.a.to_u64()
+                        let glen = node.b.to_u64()
+                        let mark = c.locals.len()
+                        for i in gs..(gs + glen) {
+                            let bs = arena.bind_groups[i].binds
+                            let bstart = bs.start.to_u64()
+                            for j in bstart..(bstart + bs.len.to_u64()) {
+                                c.locals.push((arena.binds[j].name, arena.binds[j].span.start))
+                            }
+                        }
+                        for gi in 0..glen {
+                            if gi > 0 { out.push_byte(44u8) }
+                            cfn_emit_bind_group(arena, ps, arena.bind_groups[gs + gi], mut c, line_index, src, mut out, depth + 1u32)?
+                        }
+                        out.push_str("],\"expression\":")
+                        work.push(.CloseLet(mark))
+                        work.push(.Emit(ElabExprId { raw: node.c }))
+                    },
+                    _ => cfn_emit_non_spine(arena, ps, id, mut c, line_index, src, mut out, depth)?,
+                }
+            },
+        }
+    }
+}
+
+priv fn cfn_emit_non_spine(arena: ElabArena, ps: bpurs_base.PsStrInterner, eid: ElabExprId, mut c: CoreFnSource, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes, depth: u32) fails { bpurs_base.InternalError } {
+    if depth > 512u32 { fail bpurs_base.InternalError.new("bpurs_elab.corefn", "Expression exceeds CoreFn nesting limit") }
+    let node = arena.exprs[eid.raw.to_u64()]
+    match node.tag {
+        EE_LIT_INT => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"type\":\"Literal\",\"value\":{\"literalType\":\"IntLiteral\",\"value\":")
+            out.push_i64(node.a.to_i32().to_i64())
+            out.push_str("}}")
+        },
+        EE_LIT_NUM => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"type\":\"Literal\",\"value\":{\"literalType\":\"NumberLiteral\",\"value\":")
+            bpurs_js.emit_js_f64_into(arena.f64s[node.a.to_u64()], mut out)
+            out.push_str("}}")
+        },
+        EE_LIT_CHAR => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"type\":\"Literal\",\"value\":{\"literalType\":\"CharLiteral\",\"value\":")
+            cfn_push_str(std.text.from_scalar(node.a), mut out)
+            out.push_str("}}")
+        },
+        EE_LIT_STR => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"type\":\"Literal\",\"value\":{\"literalType\":\"StringLiteral\",\"value\":")
+            cfn_push_ps_str(ps, bpurs_base.PsStrId { raw: node.a }, mut out)
+            out.push_str("}}")
+        },
+        EE_LIT_BOOL => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"type\":\"Literal\",\"value\":{\"literalType\":\"BooleanLiteral\",\"value\":")
+            out.push_str(if node.a != 0u32 { "true" } else { "false" })
+            out.push_str("}}")
+        },
+        EE_LIT_ARRAY => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"type\":\"Literal\",\"value\":{\"literalType\":\"ArrayLiteral\",\"value\":[")
+            let s = node.a.to_u64()
+            for i in 0..node.b.to_u64() {
+                if i > 0 { out.push_byte(44u8) }
+                cfn_emit_expr(arena, ps, arena.expr_lists[s + i], mut c, line_index, src, mut out, depth + 1u32)?
+            }
+            out.push_str("]}}")
+        },
+        EE_LIT_OBJECT => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"type\":\"Literal\",\"value\":{\"literalType\":\"ObjectLiteral\",\"value\":[")
+            let s = node.a.to_u64()
+            for i in 0..node.b.to_u64() {
+                if i > 0 { out.push_byte(44u8) }
+                let f = arena.field_lists[s + i]
+                out.push_byte(91u8)
+                if f.use_ps { cfn_push_ps_str(ps, f.key_ps, mut out) } else { cfn_push_str(arena.resolve_text(f.key_text), mut out) }
+                out.push_byte(44u8)
+                cfn_emit_expr(arena, ps, f.value, mut c, line_index, src, mut out, depth + 1u32)?
+                out.push_byte(93u8)
+            }
+            out.push_str("]}}")
+        },
+        EE_VAR => {
+            let kind = elab_var_kind_from_u8(node.aux)
+            let name = ElabTextId { raw: node.b }
+            let hoisted = kind == .VarTopLevel && c.hoisted.contains(name)
+            if kind != .VarLocal && !hoisted {
+                c.referenced.insert(if node.a == INVALID_ELAB_TEXT.raw { c.module_id } else { ElabTextId { raw: node.a } })
+            }
+            out.push_str("{\"annotation\":")
+            match kind {
+                .VarNewtypeCtor => cfn_push_ann_newtype(node.span, line_index, src, mut out),
+                .VarImported | .VarForeign => {
+                    if (node.flags & EEFLAG_EVIDENCE) != 0u8 {
+                        cfn_push_ann_null(NO_ELAB_SPAN, line_index, src, mut out)
+                    } else {
+                        cfn_push_ann_foreign(node.span, line_index, src, mut out)
+                    }
+                },
+                .VarAdtCtor => cfn_push_ann_ctor((node.flags & EEFLAG_PRODUCT_CTOR) != 0u8, node.c, node.span, line_index, src, mut out),
+                _ => cfn_push_ann_null(if hoisted || (node.flags & EEFLAG_EVIDENCE) != 0u8 { NO_ELAB_SPAN } else { node.span }, line_index, src, mut out),
+            }
+            out.push_str(",\"type\":\"Var\",\"value\":{\"identifier\":")
+            if hoisted && (c.hoisted.get_view(name) is .Some(alias)) {
+                cfn_push_str(alias, mut out)
+            } else {
+                cfn_push_str(arena.resolve_text(name), mut out)
+            }
+            match kind {
+                .VarLocal => {
+                    let start = if (node.flags & EEFLAG_EVIDENCE) != 0u8 { NO_ELAB_SPAN.start } else { cfn_position(c, name) }
+                    out.push_str(",\"sourcePos\":[")
+                    if start != NO_ELAB_SPAN.start && (line_index is .Some(li)) {
+                        let pos = li.pos_of_offset(src, start)
+                        out.push_u64(pos.line.to_u64())
+                        out.push_byte(44u8)
+                        out.push_u64(pos.col.to_u64())
+                    } else {
+                        out.push_str("0,0")
+                    }
+                    out.push_byte(93u8)
+                },
+                .VarTopLevel | .VarForeign => {
+                    out.push_str(",\"moduleName\":")
+                    cfn_push_mod_name_array(arena.resolve_text(c.module_id), mut out)
+                },
+                _ => {
+                    let mstr = if node.a != INVALID_ELAB_TEXT.raw { arena.resolve_text(ElabTextId { raw: node.a }) } else { arena.resolve_text(c.module_id) }
+                    out.push_str(",\"moduleName\":")
+                    cfn_push_mod_name_array(mstr, mut out)
+                },
+            }
+            out.push_str("}}")
+        },
+        EE_CASE => {
+            let desc = arena.case_descs[node.a.to_u64()]
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"caseAlternatives\":[")
+            let as_ = desc.alts.start.to_u64()
+            for ai in 0..desc.alts.len.to_u64() {
+                if ai > 0 { out.push_byte(44u8) }
+                let alt = arena.case_alts[as_ + ai]
+                let mark = c.locals.len()
+                out.push_str("{\"binders\":[")
+                let bs = alt.binders.start.to_u64()
+                for bi in 0..alt.binders.len.to_u64() {
+                    if bi > 0 { out.push_byte(44u8) }
+                    cfn_emit_binder(arena, ps, arena.binder_lists[bs + bi], mut c, line_index, src, mut out, depth + 1u32)?
+                }
+                if alt.is_guarded {
+                    out.push_str("],\"expressions\":[")
+                    let gstart = alt.guards.start.to_u64()
+                    for gi in 0..alt.guards.len.to_u64() {
+                        if gi > 0 { out.push_byte(44u8) }
+                        let ge = arena.guarded_exprs[gstart + gi]
+                        out.push_str("{\"expression\":")
+                        cfn_emit_expr(arena, ps, ge.body, mut c, line_index, src, mut out, depth + 1u32)?
+                        out.push_str(",\"guard\":")
+                        cfn_emit_expr(arena, ps, ge.guard, mut c, line_index, src, mut out, depth + 1u32)?
+                        out.push_byte(125u8)
+                    }
+                    out.push_str("],\"isGuarded\":true}")
+                } else {
+                    out.push_str("],\"expression\":")
+                    cfn_emit_expr(arena, ps, alt.body, mut c, line_index, src, mut out, depth + 1u32)?
+                    out.push_str(",\"isGuarded\":false}")
+                }
+                c.locals.truncate(mark)
+            }
+            out.push_str("],\"caseExpressions\":[")
+            let ss = desc.scrutinees.start.to_u64()
+            for si in 0..desc.scrutinees.len.to_u64() {
+                if si > 0 { out.push_byte(44u8) }
+                cfn_emit_expr(arena, ps, arena.expr_lists[ss + si], mut c, line_index, src, mut out, depth + 1u32)?
+            }
+            out.push_str("],\"type\":\"Case\"}")
+        },
+        EE_ACCESSOR => {
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"expression\":")
+            cfn_emit_expr(arena, ps, ElabExprId { raw: node.a }, mut c, line_index, src, mut out, depth + 1u32)?
+            out.push_str(",\"fieldName\":")
+            if node.aux != 0u8 {
+                cfn_push_ps_str(ps, bpurs_base.PsStrId { raw: node.b }, mut out)
+            } else {
+                cfn_push_str(arena.resolve_text(ElabTextId { raw: node.b }), mut out)
+            }
+            out.push_str(",\"type\":\"Accessor\"}")
+        },
+        EE_OBJECT_UPDATE => {
+            let desc = arena.update_descs[node.a.to_u64()]
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(node.span, line_index, src, mut out)
+            out.push_str(",\"copy\":")
+            if desc.is_closed {
+                out.push_byte(91u8)
+                let cs = desc.copy_fields.start.to_u64()
+                for ci in 0..desc.copy_fields.len.to_u64() {
+                    if ci > 0 { out.push_byte(44u8) }
+                    let lbl = arena.label_lists[cs + ci]
+                    if lbl.use_ps { cfn_push_ps_str(ps, lbl.key_ps, mut out) } else { cfn_push_str(arena.resolve_text(lbl.key_text), mut out) }
+                }
+                out.push_byte(93u8)
+            } else {
+                out.push_str("null")
+            }
+            out.push_str(",\"expression\":")
+            cfn_emit_expr(arena, ps, desc.target, mut c, line_index, src, mut out, depth + 1u32)?
+            out.push_str(",\"type\":\"ObjectUpdate\",\"updates\":[")
+            let us = desc.updates.start.to_u64()
+            for ui in 0..desc.updates.len.to_u64() {
+                if ui > 0 { out.push_byte(44u8) }
+                let f = arena.field_lists[us + ui]
+                out.push_byte(91u8)
+                if f.use_ps { cfn_push_ps_str(ps, f.key_ps, mut out) } else { cfn_push_str(arena.resolve_text(f.key_text), mut out) }
+                out.push_byte(44u8)
+                cfn_emit_expr(arena, ps, f.value, mut c, line_index, src, mut out, depth + 1u32)?
+                out.push_byte(93u8)
+            }
+            out.push_str("]}")
+        },
+        EE_DICT_CTOR => {
+            let desc = arena.dict_descs[node.a.to_u64()]
+            let ps_s = desc.dict_params.start.to_u64()
+            let ps_len = desc.dict_params.len.to_u64()
+            let mark = c.locals.len()
+            for pi in ps_s..(ps_s + ps_len) {
+                out.push_str("{\"annotation\":")
+                cfn_push_ann_null(node.span, line_index, src, mut out)
+                out.push_str(",\"argument\":")
+                cfn_push_str(arena.resolve_text(arena.text_lists[pi]), mut out)
+                out.push_str(",\"body\":")
+                c.locals.push((arena.text_lists[pi], NO_ELAB_SPAN.start))
+            }
+            let wrap = desc.class_module != INVALID_ELAB_TEXT && desc.class_name != INVALID_ELAB_TEXT
+            let synthetic = (node.flags & EEFLAG_EVIDENCE) != 0u8
+            let span = if synthetic { NO_ELAB_SPAN } else { node.span }
+            if wrap {
+                c.referenced.insert(desc.class_module)
+                let cls = arena.resolve_text(desc.class_name)
+                out.push_str("{\"abstraction\":{\"annotation\":")
+                cfn_push_ann_newtype(span, line_index, src, mut out)
+                out.push_str(",\"type\":\"Var\",\"value\":{\"identifier\":")
+                cfn_push_dict_ident(cls, mut out)
+                out.push_str(",\"moduleName\":")
+                cfn_push_mod_name_array(arena.resolve_text(desc.class_module), mut out)
+                out.push_str("}},\"annotation\":")
+                if synthetic {
+                    out.push_str("{\"meta\":{\"metaType\":\"IsSyntheticApp\"},\"sourceSpan\":")
+                    cfn_push_span(node.span, line_index, src, mut out)
+                    out.push_byte(125u8)
+                } else {
+                    cfn_push_ann_null(span, line_index, src, mut out)
+                }
+                out.push_str(",\"argument\":")
+            }
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(span, line_index, src, mut out)
+            out.push_str(",\"type\":\"Literal\",\"value\":{\"literalType\":\"ObjectLiteral\",\"value\":[")
+            let ms = desc.members.start.to_u64()
+            for mi in 0..desc.members.len.to_u64() {
+                if mi > 0 { out.push_byte(44u8) }
+                let f = arena.field_lists[ms + mi]
+                out.push_byte(91u8)
+                if f.use_ps { cfn_push_ps_str(ps, f.key_ps, mut out) } else { cfn_push_str(arena.resolve_text(f.key_text), mut out) }
+                out.push_byte(44u8)
+                cfn_emit_expr(arena, ps, f.value, mut c, line_index, src, mut out, depth + 1u32)?
+                out.push_byte(93u8)
+            }
+            out.push_str("]}}")
+            if wrap { out.push_str(",\"type\":\"App\"}") }
+            c.locals.truncate(mark)
+            for _ in 0..ps_len {
+                out.push_str(",\"type\":\"Abs\"}")
+            }
+        },
+        EE_DICT_PROJ => {
+            if node.aux == 0u8 && (c.selectors.get_view(node.span.start) is .Some(cls)) {
+                cfn_selector(arena.resolve_text(c.module_id), cls, arena.resolve_text(ElabTextId { raw: node.b }), node.span, line_index, src, mut out)
+            } else if node.aux != 0u8 {
+                out.push_str("{\"abstraction\":{\"annotation\":")
+                cfn_push_ann_null(node.span, line_index, src, mut out)
+                out.push_str(",\"expression\":")
+                cfn_emit_expr(arena, ps, ElabExprId { raw: node.a }, mut c, line_index, src, mut out, depth + 1u32)?
+                out.push_str(",\"fieldName\":")
+                cfn_push_str(arena.resolve_text(ElabTextId { raw: node.b }), mut out)
+                out.push_str(",\"type\":\"Accessor\"},\"annotation\":")
+                cfn_push_ann_null(node.span, line_index, src, mut out)
+                out.push_str(",\"argument\":{\"annotation\":")
+                cfn_push_ann_null(node.span, line_index, src, mut out)
+                out.push_str(",\"type\":\"Var\",\"value\":{\"identifier\":\"undefined\",\"moduleName\":[\"Prim\"]}},\"type\":\"App\"}")
+            } else {
+                out.push_str("{\"annotation\":")
+                cfn_push_ann_null(node.span, line_index, src, mut out)
+                out.push_str(",\"expression\":")
+                cfn_emit_expr(arena, ps, ElabExprId { raw: node.a }, mut c, line_index, src, mut out, depth + 1u32)?
+                out.push_str(",\"fieldName\":")
+                cfn_push_str(arena.resolve_text(ElabTextId { raw: node.b }), mut out)
+                out.push_str(",\"type\":\"Accessor\"}")
+            }
+        },
+        EE_CONSTRUCTOR => {
+            let desc = arena.ctor_descs[node.a.to_u64()]
+            if desc.is_newtype {
+                out.push_str("{\"annotation\":")
+                cfn_push_ann_newtype(node.span, line_index, src, mut out)
+                out.push_str(",\"argument\":\"x\",\"body\":{\"annotation\":")
+                cfn_push_ann_null(node.span, line_index, src, mut out)
+                out.push_str(",\"type\":\"Var\",\"value\":{\"identifier\":\"x\",\"sourcePos\":[0,0]}},\"type\":\"Abs\"}")
+            } else {
+                out.push_str("{\"annotation\":")
+                cfn_push_ann_null(node.span, line_index, src, mut out)
+                out.push_str(",\"constructorName\":")
+                cfn_push_str(arena.resolve_text(desc.ctor_name), mut out)
+                out.push_str(",\"fieldNames\":[")
+                let fs = desc.fields.start.to_u64()
+                let flen = desc.fields.len.to_u64()
+                if flen > 0 {
+                    for fi in 0..flen {
+                        if fi > 0 { out.push_byte(44u8) }
+                        cfn_push_str(arena.resolve_text(arena.text_lists[fs + fi]), mut out)
+                    }
+                } else {
+                    for k in 0..desc.arity.to_u64() {
+                        if k > 0 { out.push_byte(44u8) }
+                        out.push_str("\"value")
+                        out.push_u64(k)
+                        out.push_byte(34u8)
+                    }
+                }
+                out.push_str("],\"type\":\"Constructor\",\"typeName\":")
+                cfn_push_str(arena.resolve_text(desc.type_name), mut out)
+                out.push_byte(125u8)
+            }
+        },
+        _ => fail bpurs_base.InternalError.new("bpurs_elab.corefn", "Unexpected node tag ${node.tag}"),
+    }
+}
+
+/// Stock selectors unwrap the class newtype with a case before projecting
+/// a field. Both binders are compiler-generated and have no source position.
+priv fn cfn_selector(mod_name: view str, cls: view str, field: view str, span: bpurs_base.Span, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"annotation\":")
+    cfn_push_ann_null(span, line_index, src, mut out)
+    out.push_str(",\"caseAlternatives\":[{\"binders\":[{\"annotation\":")
+    cfn_push_ann_newtype(span, line_index, src, mut out)
+    out.push_str(",\"binderType\":\"ConstructorBinder\",\"binders\":[{\"annotation\":")
+    cfn_push_ann_null(span, line_index, src, mut out)
+    out.push_str(",\"binderType\":\"VarBinder\",\"identifier\":\"v\"}]")
+    for key in ["constructorName", "typeName"] {
+        out.push_byte(44u8)
+        cfn_push_str(key, mut out)
+        out.push_str(":{\"identifier\":")
+        cfn_push_dict_ident(cls, mut out)
+        out.push_str(",\"moduleName\":")
+        cfn_push_mod_name_array(mod_name, mut out)
+        out.push_byte(125u8)
+    }
+    out.push_str("}],\"expression\":{\"annotation\":")
+    cfn_push_ann_null(span, line_index, src, mut out)
+    out.push_str(",\"expression\":{\"annotation\":")
+    cfn_push_ann_null(span, line_index, src, mut out)
+    out.push_str(",\"type\":\"Var\",\"value\":{\"identifier\":\"v\",\"sourcePos\":[0,0]}},\"fieldName\":")
+    cfn_push_str(field, mut out)
+    out.push_str(",\"type\":\"Accessor\"},\"isGuarded\":false}],\"caseExpressions\":[{\"annotation\":")
+    cfn_push_ann_null(span, line_index, src, mut out)
+    out.push_str(",\"type\":\"Var\",\"value\":{\"identifier\":\"dict\",\"sourcePos\":[0,0]}}],\"type\":\"Case\"}")
+}
+
+priv fn cfn_newtype(name: view str, span: bpurs_base.Span, is_class: bool, line_index: Option<view bpurs_base.LineIndex>, src: view str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"annotation\":")
+    if is_class {
+        out.push_str("{\"meta\":{\"metaType\":\"IsTypeClassConstructor\"},\"sourceSpan\":")
+        cfn_push_span(span, line_index, src, mut out)
+        out.push_byte(125u8)
+    } else {
+        cfn_push_ann_null(span, line_index, src, mut out)
+    }
+    out.push_str(",\"bindType\":\"NonRec\",\"expression\":{\"annotation\":")
+    cfn_push_ann_newtype(span, line_index, src, mut out)
+    out.push_str(",\"argument\":\"x\",\"body\":{\"annotation\":")
+    cfn_push_ann_null(span, line_index, src, mut out)
+    out.push_str(",\"type\":\"Var\",\"value\":{\"identifier\":\"x\",\"sourcePos\":[0,0]}},\"type\":\"Abs\"},\"identifier\":")
+    if is_class { cfn_push_dict_ident(name, mut out) } else { cfn_push_str(name, mut out) }
+    out.push_byte(125u8)
+}
+
+/// Stream PureScript `0.15.17`-compatible `corefn.json` directly into `out`.
+pub fn emit_corefn_json_into(arena: ElabArena, ps: bpurs_base.PsStrInterner, m: ElabModule, line_index: Option<view bpurs_base.LineIndex>, source_text: view str, mut out: std.bytes.Bytes) {
+    let assert .Ok(_) = try emit_corefn_json_checked_into(arena, ps, m, line_index, source_text, mut out)
+}
+
+pub fn emit_corefn_json_checked_into(arena: ElabArena, ps: bpurs_base.PsStrInterner, m: ElabModule, line_index: Option<view bpurs_base.LineIndex>, source_text: view str, mut out: std.bytes.Bytes) fails { bpurs_base.InternalError } {
+    let c = corefn_source(arena, m, source_text)?
+    emit_corefn_json_with_source_into(arena, ps, m, mut c, line_index, source_text, mut out)?
+}
+
+pub fn emit_corefn_json_with_source_into(arena: ElabArena, ps: bpurs_base.PsStrInterner, m: ElabModule, mut c: CoreFnSource, line_index: Option<view bpurs_base.LineIndex>, source_text: view str, mut out: std.bytes.Bytes) fails { bpurs_base.InternalError } {
+    out.push_str("{\"builtWith\":\"")
+    out.push_str(COREFN_VERSION)
+    out.push_str("\",\"comments\":[")
+    for ci in 0..c.comments.len() {
+        if ci > 0 { out.push_byte(44u8) }
+        match c.comments[ci] {
+            .LineComment(txt) => {
+                out.push_str("{\"LineComment\":")
+                cfn_push_str(txt, mut out)
+                out.push_byte(125u8)
+            },
+            .BlockComment(txt) => {
+                out.push_str("{\"BlockComment\":")
+                cfn_push_str(txt, mut out)
+                out.push_byte(125u8)
+            },
+        }
+    }
+    out.push_str("],\"decls\":[")
+    let decl_written = 0u64
+    for dt in m.data_types {
+        let dt_name = arena.resolve_text(dt.name)
+        for ctor in dt.ctors {
+            if decl_written > 0 { out.push_byte(44u8) }
+            decl_written += 1
+            let cname = arena.resolve_text(ctor.name)
+            let cspan = dt.span
+            out.push_str("{\"annotation\":")
+            cfn_push_ann_null(cspan, line_index, source_text, mut out)
+            out.push_str(",\"bindType\":\"NonRec\",\"expression\":{\"annotation\":")
+            cfn_push_ann_null(cspan, line_index, source_text, mut out)
+            out.push_str(",\"constructorName\":")
+            cfn_push_str(cname, mut out)
+            out.push_str(",\"fieldNames\":[")
+            for fi in 0..ctor.arity.to_u64() {
+                if fi > 0 { out.push_byte(44u8) }
+                out.push_str("\"value")
+                out.push_u64(fi)
+                out.push_byte(34u8)
+            }
+            out.push_str("],\"type\":\"Constructor\",\"typeName\":")
+            cfn_push_str(dt_name, mut out)
+            out.push_str("},\"identifier\":")
+            cfn_push_str(cname, mut out)
+            out.push_byte(125u8)
+        }
+    }
+    for (name, span) in c.classes {
+        if decl_written > 0 { out.push_byte(44u8) }
+        decl_written += 1
+        cfn_newtype(name, span, true, line_index, source_text, mut out)
+    }
+    for nt in m.newtypes {
+        if decl_written > 0 { out.push_byte(44u8) }
+        decl_written += 1
+        cfn_newtype(arena.resolve_text(nt.ctor_name), nt.span, false, line_index, source_text, mut out)
+    }
+    for grp in m.bind_groups {
+        if decl_written > 0 { out.push_byte(44u8) }
+        decl_written += 1
+        cfn_emit_bind_group(arena, ps, grp, mut c, line_index, source_text, mut out, 0u32)?
+    }
+    out.push_str("],\"exports\":[")
+    for ei in 0..c.exports.len() {
+        if ei > 0 { out.push_byte(44u8) }
+        cfn_push_str(arena.resolve_text(c.exports[ei]), mut out)
+    }
+    out.push_str("],\"foreign\":[")
+    for fi in 0..m.foreigns.len() {
+        if fi > 0 { out.push_byte(44u8) }
+        cfn_push_str(arena.resolve_text(m.foreigns[fi].name), mut out)
+    }
+    out.push_str("],\"imports\":[")
+    let imports: Vec<ElabImport> = Vec.new()
+    if !c.classes.is_empty() { c.referenced.insert(m.name) }
+    for id in arena.corefn_dependencies {
+        c.referenced.insert(id)
+        if !m.imports.any({ imp => imp.module_name == id }) {
+            push_unique_import(mut imports, ElabImport { module_name: id, alias: INVALID_ELAB_TEXT, span: c.module_span })
+        }
+    }
+    for imp in m.imports {
+        let used = c.referenced.contains(imp.module_name)
+        if !used && imp.span == m.source_meta.module_span && arena.resolve_text(imp.module_name) != "Prim" && line_index.is_some() { continue }
+        if imp.module_name == m.name && !used { continue }
+        let span = if used || imp.span == m.source_meta.module_span {
+            c.module_span
+        } else if c.import_spans.get_view_str(arena.resolve_text(imp.module_name)) is .Some(s) {
+            s.to_owned()
+        } else {
+            imp.span
+        }
+        imports.push(ElabImport { module_name: imp.module_name, alias: imp.alias, span })
+    }
+    imports.sort_by { a, b => arena.resolve_text(a.module_name).cmp(arena.resolve_text(b.module_name)) }
+    for ii in 0..imports.len() {
+        if ii > 0 { out.push_byte(44u8) }
+        out.push_str("{\"annotation\":")
+        cfn_push_ann_null(imports[ii].span, line_index, source_text, mut out)
+        out.push_str(",\"moduleName\":")
+        cfn_push_mod_name_array(arena.resolve_text(imports[ii].module_name), mut out)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"moduleName\":")
+    cfn_push_mod_name_array(arena.resolve_text(c.module_id), mut out)
+    out.push_str(",\"modulePath\":")
+    cfn_push_str(m.source_meta.module_path, mut out)
+    out.push_str(",\"reExports\":{")
+    let entries = if arena.corefn_reexports.is_empty() { m.re_exports.clone() } else { arena.corefn_reexports.clone() }
+    entries.sort_by { a, b =>
+        if a.source_module != b.source_module {
+            arena.resolve_text(a.source_module).cmp(arena.resolve_text(b.source_module))
+        } else if a.name == INVALID_ELAB_TEXT || b.name == INVALID_ELAB_TEXT {
+            a.name.raw.cmp(b.name.raw)
+        } else {
+            let pa = arena.reexport_parents.get_view(a.name) ?? a.name
+            let pb = arena.reexport_parents.get_view(b.name) ?? b.name
+            if pa != pb { arena.resolve_text(pa).cmp(arena.resolve_text(pb)) } else { arena.resolve_text(a.name).cmp(arena.resolve_text(b.name)) }
+        }
+    }
+    let ri = 0u64
+    while ri < entries.len() {
+        if ri > 0 { out.push_byte(44u8) }
+        let sm = entries[ri].source_module
+        cfn_push_str(arena.resolve_text(sm), mut out)
+        out.push_str(":[")
+        let first = true
+        while ri < entries.len() && entries[ri].source_module == sm {
+            let name = entries[ri].name
+            ri += 1
+            if name == INVALID_ELAB_TEXT { continue }
+            if !first { out.push_byte(44u8) }
+            first = false
+            cfn_push_str(arena.resolve_text(name), mut out)
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str("},\"sourceSpan\":")
+    cfn_push_span(c.module_span, line_index, source_text, mut out)
+    out.push_byte(125u8)
+}
+
+/// Emit `corefn.json` directly into an owned `std.bytes.Bytes` buffer using a pre-built `CoreFnSource`.
+pub fn emit_corefn_json_with_source_bytes(arena: ElabArena, ps: bpurs_base.PsStrInterner, m: ElabModule, mut c: CoreFnSource, line_index: Option<view bpurs_base.LineIndex> = .None, source_text: view str = "", initial_capacity: u64 = 0) -> std.bytes.Bytes {
+    let est = if initial_capacity > 0 { initial_capacity } else { source_text.len() * 12 + 4096 }
+    let out = std.bytes.Bytes.with_capacity(est)
+    let assert .Ok(_) = try emit_corefn_json_with_source_into(arena, ps, m, mut c, line_index, source_text, mut out)
+    out
+}
+
+/// Emit `corefn.json` directly into an owned `std.bytes.Bytes` buffer.
+pub fn emit_corefn_json_bytes(arena: ElabArena, ps: bpurs_base.PsStrInterner, m: ElabModule, line_index: Option<view bpurs_base.LineIndex> = .None, source_text: view str = "", initial_capacity: u64 = 0) -> std.bytes.Bytes {
+    let est = if initial_capacity > 0 { initial_capacity } else { source_text.len() * 12 + 2048 }
+    let out = std.bytes.Bytes.with_capacity(est)
+    emit_corefn_json_into(arena, ps, m, line_index, source_text, mut out)
+    out
+}
+
+pub fn emit_corefn_json_str(arena: ElabArena, ps: bpurs_base.PsStrInterner, m: ElabModule, line_index: Option<view bpurs_base.LineIndex> = .None, source_text: view str = "") -> str {
+    emit_corefn_json_bytes(arena, ps, m, line_index, source_text).into_str_lossy()
+}

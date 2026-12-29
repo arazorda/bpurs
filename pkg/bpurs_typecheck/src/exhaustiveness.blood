@@ -1,0 +1,687 @@
+namespace bpurs_typecheck
+
+priv const EXHAUST_FUEL_LIMIT: u32 = 4096u32
+
+priv enum Pat {
+    PatWild
+    PatBool { val: bool }
+    PatInt { val: i64 }
+    PatNum { val: f64 }
+    PatChar { cp: u32 }
+    PatStr { str_id: bpurs_base.PsStrId }
+    PatCtor { mod_name: str, ctor_name: str, args: Vec<Pat> }
+    PatArray { elems: Vec<Pat> }
+    PatRecord { fields: Vec<(bpurs_base.PsStrId, Pat)> }
+}
+
+priv struct CtorSig {
+    priv mod_name: str
+    priv ctor_name: str
+    priv arity: u32
+}
+
+priv enum TypeCtorDomain {
+    DomainFinite { ctors: Vec<CtorSig> }
+    DomainBool
+    DomainRecord
+    DomainInfinite
+}
+
+priv fn lower_ast_binder_to_pat(arena: bpurs_resolve.ResolvedArena, syms: bpurs_base.SymInterner, strs: bpurs_base.PsStrInterner, bid: bpurs_syntax.BinderId, mut ctx: CheckCtx, depth: u32) -> Pat fails { TypeError } {
+    if depth >= 128u32 { return .PatWild }
+    let node = arena.binder(bid)
+    match node.tag {
+        bpurs_resolve.RES_BINDER_WILDCARD | bpurs_resolve.RES_BINDER_VAR => .PatWild,
+        bpurs_resolve.RES_BINDER_NAMED => {
+            lower_ast_binder_to_pat(arena, syms, strs, bpurs_syntax.BinderId { raw: node.b }, mut ctx, depth + 1u32)?
+        },
+        bpurs_resolve.RES_BINDER_TYPED => {
+            lower_ast_binder_to_pat(arena, syms, strs, bpurs_syntax.BinderId { raw: node.a }, mut ctx, depth + 1u32)?
+        },
+        bpurs_resolve.RES_BINDER_BOOL => .PatBool { val: node.a != 0u32 },
+        bpurs_resolve.RES_BINDER_INT => {
+            let raw_v = arena.ints[node.b.to_u64()].clone()
+            let val = if node.a != 0u32 { raw_v.negate() } else { move raw_v }
+            let iv = match val.to_i32_checked() {
+                .Some(v32) => v32.to_i64(),
+                .None => 0i64,
+            }
+            .PatInt { val: iv }
+        },
+        bpurs_resolve.RES_BINDER_NUMBER => {
+            let raw_f = arena.floats[node.b.to_u64()]
+            .PatNum { val: if node.a != 0u32 { 0.0 - raw_f } else { raw_f } }
+        },
+        bpurs_resolve.RES_BINDER_CHAR => .PatChar { cp: node.a },
+        bpurs_resolve.RES_BINDER_STRING => {
+            .PatStr { str_id: copy_ps_str_to_ctx(strs, bpurs_base.PsStrId { raw: node.a }, mut ctx)? }
+        },
+        bpurs_resolve.RES_BINDER_CON => {
+            let ex = node.a.to_u64()
+            let q = arena.names[arena.extra[ex].to_u64()]
+            let arg_ids = arena.slice_u32(bpurs_base.SliceRange { start: arena.extra[ex + 1], len: arena.extra[ex + 2] })
+            let sub_pats: Vec<Pat> = Vec.with_capacity(arg_ids.len)
+            for aid in arg_ids {
+                sub_pats.push(lower_ast_binder_to_pat(arena, syms, strs, bpurs_syntax.BinderId { raw: aid }, mut ctx, depth + 1u32)?)
+            }
+            .PatCtor { mod_name: res_sym_str(syms, q.module_sym), ctor_name: res_sym_str(syms, q.name_sym), args: move sub_pats }
+        },
+        bpurs_resolve.RES_BINDER_ARRAY => {
+            let elem_ids = arena.slice_u32(bpurs_base.SliceRange { start: node.a, len: node.b })
+            let elems: Vec<Pat> = Vec.with_capacity(elem_ids.len)
+            for eid in elem_ids {
+                elems.push(lower_ast_binder_to_pat(arena, syms, strs, bpurs_syntax.BinderId { raw: eid }, mut ctx, depth + 1u32)?)
+            }
+            .PatArray { elems: move elems }
+        },
+        bpurs_resolve.RES_BINDER_RECORD => {
+            let fids = arena.slice_u32(bpurs_base.SliceRange { start: node.a, len: node.b })
+            let fields: Vec<(bpurs_base.PsStrId, Pat)> = Vec.with_capacity(fids.len)
+            for fid in fids {
+                let rf = arena.rec_fields[fid.to_u64()]
+                let lbl = label_to_ctx_ps_str(syms, strs, rf.label, mut ctx)?
+                let fp = lower_ast_binder_to_pat(arena, syms, strs, bpurs_syntax.BinderId { raw: rf.value_id }, mut ctx, depth + 1u32)?
+                fields.push((lbl, move fp))
+            }
+            .PatRecord { fields: move fields }
+        },
+        _ => .PatWild,
+    }
+}
+
+/// Determine the constructor domain of a scrutinee type (Boolean, local/imported ADT/newtype,
+/// Record, or infinite/unknown domain).
+priv fn lookup_type_ctor_domain(kenv: KindEnv, deps: Vec<std.sync.Shared<ModuleInterface>>, mut ctx: CheckCtx, ty: LocalTypeId) -> TypeCtorDomain fails { TypeError } {
+    let (head, _) = unwind_type_app_spine(mut ctx, ty)?
+    match ctx.types[head.raw.to_u64()] {
+        .Record => .DomainRecord,
+        .TypeCon { con, .. } => {
+            if con == kenv.prim.con_boolean { return .DomainBool }
+            if con == kenv.prim.con_record { return .DomainRecord }
+            for td in kenv.type_decls {
+                if td.con_ref == con && !td.is_synonym && !td.is_class && !td.is_foreign {
+                    let ctors = [CtorSig { mod_name: kenv.module_name.clone(), ctor_name: c.name.clone(), arity: c.arity } for c in td.ctors]
+                    return .DomainFinite { ctors: move ctors }
+                }
+            }
+            if con is .ForeignType { iface, ty: fty } {
+                let di = iface.raw.to_u64()
+                if di < deps.len() {
+                    let dep_ctors: Option<Vec<CtorSig>> = deps[di].with { mi =>
+                        for ti in 0..mi.arena.type_decls.len() {
+                            let matches_node = if ti < mi.arena.type_decl_nodes.len() {
+                                mi.arena.type_decl_nodes[ti].raw == fty.raw
+                            } else {
+                                ti.to_u32() == fty.raw
+                            }
+                            if matches_node {
+                                let is_f = ti < mi.arena.type_decl_is_foreign.len() && mi.arena.type_decl_is_foreign[ti]
+                                if is_f { return Option<Vec<CtorSig>>.None }
+                                let td = mi.arena.type_decls[ti]
+                                let cstart = td.ctors.start.to_u64()
+                                let out = [CtorSig {
+                                    mod_name: mi.module_name.clone(),
+                                    ctor_name: mi.arena.strings[mi.arena.ctors[cstart + ci].name_ix.raw.to_u64()].clone(),
+                                    arity: mi.arena.ctors[cstart + ci].arity,
+                                } for ci in 0..td.ctors.len.to_u64()]
+                                return .Some(move out)
+                            }
+                        }
+                        .None
+                    }
+                    if move dep_ctors is .Some(cs) {
+                        return .DomainFinite { ctors: move cs }
+                    }
+                }
+            }
+            .DomainInfinite
+        },
+        _ => .DomainInfinite,
+    }
+}
+
+/// Look up constructor field types `(arg_ty_0, ..., arg_ty_{k-1})` for specializing a column type.
+priv fn ctor_sub_types(kenv: KindEnv, deps: Vec<std.sync.Shared<ModuleInterface>>, mut ctx: CheckCtx, col_ty: LocalTypeId, mod_name: view str, ctor_name: view str, arity: u32) -> Vec<LocalTypeId> fails { TypeError } {
+    let out: Vec<LocalTypeId> = Vec.with_capacity(arity.to_u64())
+    let (head, targs) = unwind_type_app_spine(mut ctx, col_ty)?
+    if mod_name == kenv.module_name {
+        if ctx.types[head.raw.to_u64()] is .TypeCon { con, .. } {
+            for td in kenv.type_decls {
+                if td.con_ref != con { continue }
+                for ci in 0..td.ctors.len() {
+                    if td.ctors[ci].name == ctor_name && ci < td.ctor_fields.len() {
+                        let bs = [p.binder for p in td.param_binders]
+                        for raw_f in td.ctor_fields[ci] {
+                            let fty = if bs.len() == targs.len() {
+                                subst_many(mut ctx, raw_f, bs.view_of(), targs.view_of(), 0u32)?
+                            } else {
+                                raw_f
+                            }
+                            out.push(fty)
+                        }
+                        return move out
+                    }
+                }
+                break
+            }
+        }
+    } else if find_dep_iface(deps, mod_name) is .Some(iface_ix) {
+        let c_pid_opt: Option<PromotedTypeId> = deps[iface_ix.raw.to_u64()].with { mi =>
+            for c in mi.arena.ctors {
+                if mi.arena.strings[c.name_ix.raw.to_u64()] == ctor_name {
+                    return .Some(c.ty)
+                }
+            }
+            .None
+        }
+        if c_pid_opt is .Some(c_pid) {
+            let cur = import_promoted_type(deps, iface_ix, c_pid, mut ctx)?
+            for _ in 0..64 {
+                cur = expand_synonym_head(mut ctx, cur, 0u32)?
+                if ctx.types[cur.raw.to_u64()] is .Forall { body, .. } {
+                    cur = body
+                } else {
+                    break
+                }
+            }
+            let raw_fields: Vec<LocalTypeId> = Vec.with_capacity(arity.to_u64())
+            for _ in 0..arity.to_u64() {
+                cur = expand_synonym_head(mut ctx, cur, 0u32)?
+                if ctx.types[cur.raw.to_u64()] is .Fun { dom, cod } {
+                    raw_fields.push(dom)
+                    cur = cod
+                } else {
+                    raw_fields.push(ctx.kind_type)
+                }
+            }
+            let (_, ret_args) = unwind_type_app_spine(mut ctx, cur)?
+            let bs: Vec<BinderId> = Vec.new()
+            let vals: Vec<LocalTypeId> = Vec.new()
+            let lim = std.num.min(ret_args.len(), targs.len())
+            for ri in 0..lim {
+                let ra = ctx.deref(ret_args[ri])
+                if ctx.types[ra.raw.to_u64()] is .BoundVar { id, .. } {
+                    bs.push(id)
+                    vals.push(targs[ri])
+                }
+            }
+            for rf in raw_fields {
+                let ft = if !bs.is_empty() {
+                    subst_many(mut ctx, rf, bs.view_of(), vals.view_of(), 0u32)?
+                } else {
+                    rf
+                }
+                out.push(ft)
+            }
+            return move out
+        }
+    }
+    Vec.filled(arity.to_u64(), ctx.kind_type)
+}
+
+priv fn record_field_types(mut ctx: CheckCtx, col_ty: LocalTypeId, labels: Vec<bpurs_base.PsStrId>) -> Vec<LocalTypeId> fails { TypeError } {
+    let exp = expand_synonym_head(mut ctx, col_ty, 0u32)?
+    let row_opt: Option<RowId> = match ctx.types[exp.raw.to_u64()] {
+        .Record { row_id } => .Some(row_id),
+        .TypeApp { arg, .. } => {
+            let aexp = expand_synonym_head(mut ctx, arg, 0u32)?
+            if ctx.types[aexp.raw.to_u64()] is .Row { row_id } { .Some(row_id) } else { .None }
+        },
+        _ => .None,
+    }
+    let .Some(rid) = row_opt else { return Vec.filled(labels.len(), ctx.kind_type) }
+    let norm = normalize_row_id(mut ctx, rid, 0u32)?
+    let out: Vec<LocalTypeId> = Vec.with_capacity(labels.len())
+    for lbl in labels {
+        let found = for f in norm.fields {
+            if ctx.ps_strings.cmp_utf16(f.label, lbl) == .Equal { break f.ty }
+        } else { ctx.kind_type }
+        out.push(found)
+    }
+    move out
+}
+
+priv fn array_elem_type(mut ctx: CheckCtx, col_ty: LocalTypeId) -> LocalTypeId fails { TypeError } {
+    let (_, args) = unwind_type_app_spine(mut ctx, col_ty)?
+    if args.len() == 1 { args[0] } else { ctx.kind_type }
+}
+
+priv fn row_tail(row: Vec<Pat>) -> Vec<Pat> {
+    if row.len() <= 1 { return Vec.new() }
+    [row[i].clone() for i in 1..row.len()]
+}
+
+priv fn prepend_pats_to_tail(prefix: Vec<Pat>, row: Vec<Pat>) -> Vec<Pat> {
+    let tail_len = if row.len() > 1 { row.len() - 1 } else { 0 }
+    let out: Vec<Pat> = Vec.with_capacity(prefix.len() + tail_len)
+    for p in prefix { out.push(p.clone()) }
+    for j in 1..row.len() { out.push(row[j].clone()) }
+    move out
+}
+
+priv fn prepend_wilds_to_tail(n_wilds: u64, row: Vec<Pat>) -> Vec<Pat> {
+    let tail_len = if row.len() > 1 { row.len() - 1 } else { 0 }
+    let out: Vec<Pat> = Vec.with_capacity(n_wilds + tail_len)
+    for _ in 0..n_wilds { out.push(.PatWild) }
+    for j in 1..row.len() { out.push(row[j].clone()) }
+    move out
+}
+
+priv fn tys_tail(tys: Vec<LocalTypeId>) -> Vec<LocalTypeId> {
+    if tys.len() <= 1 { return Vec.new() }
+    tys.view_of()[1..tys.len()].to_vec()
+}
+
+priv fn prepend_tys_to_tail(prefix: Vec<LocalTypeId>, tys: Vec<LocalTypeId>) -> Vec<LocalTypeId> {
+    let tail_len = if tys.len() > 1 { tys.len() - 1 } else { 0 }
+    let out: Vec<LocalTypeId> = Vec.with_capacity(prefix.len() + tail_len)
+    for t in prefix { out.push(t) }
+    for j in 1..tys.len() { out.push(tys[j]) }
+    move out
+}
+
+priv fn specialize_matrix_ctor(matrix: Vec<Vec<Pat>>, mod_name: view str, ctor_name: view str, arity: u64) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    for row in matrix {
+        if row.is_empty() { continue }
+        match row[0] {
+            .PatWild => out.push(prepend_wilds_to_tail(arity, row)),
+            .PatCtor { mod_name: rm, ctor_name: rc, args } => {
+                if rm == mod_name && rc == ctor_name && args.len() == arity {
+                    out.push(prepend_pats_to_tail(args, row))
+                }
+            },
+            _ => (),
+        }
+    }
+    move out
+}
+
+priv fn specialize_matrix_bool(matrix: Vec<Vec<Pat>>, target: bool) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    for row in matrix {
+        if row.is_empty() { continue }
+        match row[0] {
+            .PatWild => out.push(row_tail(row)),
+            .PatBool { val } => {
+                if val == target { out.push(row_tail(row)) }
+            },
+            _ => (),
+        }
+    }
+    move out
+}
+
+priv fn specialize_matrix_int(matrix: Vec<Vec<Pat>>, target: i64) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    for row in matrix {
+        if row.is_empty() { continue }
+        match row[0] {
+            .PatWild => out.push(row_tail(row)),
+            .PatInt { val } => {
+                if val == target { out.push(row_tail(row)) }
+            },
+            _ => (),
+        }
+    }
+    move out
+}
+
+priv fn specialize_matrix_num(matrix: Vec<Vec<Pat>>, target: f64) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    for row in matrix {
+        if row.is_empty() { continue }
+        match row[0] {
+            .PatWild => out.push(row_tail(row)),
+            .PatNum { val } => {
+                if val == target { out.push(row_tail(row)) }
+            },
+            _ => (),
+        }
+    }
+    move out
+}
+
+priv fn specialize_matrix_char(matrix: Vec<Vec<Pat>>, target: u32) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    for row in matrix {
+        if row.is_empty() { continue }
+        match row[0] {
+            .PatWild => out.push(row_tail(row)),
+            .PatChar { cp } => {
+                if cp == target { out.push(row_tail(row)) }
+            },
+            _ => (),
+        }
+    }
+    move out
+}
+
+priv fn specialize_matrix_str(matrix: Vec<Vec<Pat>>, target: bpurs_base.PsStrId) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    for row in matrix {
+        if row.is_empty() { continue }
+        match row[0] {
+            .PatWild => out.push(row_tail(row)),
+            .PatStr { str_id } => {
+                if str_id == target { out.push(row_tail(row)) }
+            },
+            _ => (),
+        }
+    }
+    move out
+}
+
+priv fn specialize_matrix_array(matrix: Vec<Vec<Pat>>, target_len: u64) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    for row in matrix {
+        if row.is_empty() { continue }
+        match row[0] {
+            .PatWild => out.push(prepend_wilds_to_tail(target_len, row)),
+            .PatArray { elems } => {
+                if elems.len() == target_len {
+                    out.push(prepend_pats_to_tail(elems, row))
+                }
+            },
+            _ => (),
+        }
+    }
+    move out
+}
+
+priv fn record_pat_lookup(fields: Vec<(bpurs_base.PsStrId, Pat)>, lbl: bpurs_base.PsStrId) -> Pat {
+    for (flbl, fpat) in fields {
+        if flbl == lbl { return fpat.clone() }
+    }
+    .PatWild
+}
+
+priv fn collect_matrix_record_labels(matrix: Vec<Vec<Pat>>, mut labels: Vec<bpurs_base.PsStrId>) {
+    for row in matrix {
+        if !row.is_empty() && row[0] is .PatRecord { fields: mf } {
+            for (lbl, _) in mf {
+                if !labels.contains(lbl) { labels.push(lbl) }
+            }
+        }
+    }
+}
+
+priv fn specialize_matrix_record(matrix: Vec<Vec<Pat>>, labels: Vec<bpurs_base.PsStrId>) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    for row in matrix {
+        if row.is_empty() { continue }
+        match row[0] {
+            .PatWild => out.push(prepend_wilds_to_tail(labels.len(), row)),
+            .PatRecord { fields } => {
+                let expanded = [record_pat_lookup(fields, lbl) for lbl in labels]
+                out.push(prepend_pats_to_tail(expanded, row))
+            },
+            _ => (),
+        }
+    }
+    move out
+}
+
+priv fn default_matrix(matrix: Vec<Vec<Pat>>) -> Vec<Vec<Pat>> {
+    let out: Vec<Vec<Pat>> = Vec.new()
+    for row in matrix {
+        if !row.is_empty() && row[0] is .PatWild {
+            out.push(row_tail(row))
+        }
+    }
+    move out
+}
+
+priv fn matrix_col0_has_ctor(matrix: Vec<Vec<Pat>>, mod_name: view str, ctor_name: view str) -> bool {
+    for row in matrix {
+        if !row.is_empty() && row[0] is .PatCtor { mod_name: rm, ctor_name: rc, .. } && rm == mod_name && rc == ctor_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matrix_col0_has_bool(matrix: Vec<Vec<Pat>>, target: bool) -> bool {
+    for row in matrix {
+        if !row.is_empty() && row[0] is .PatBool { val } && val == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pat_is_useful(kenv: KindEnv, deps: Vec<std.sync.Shared<ModuleInterface>>, mut ctx: CheckCtx, matrix: Vec<Vec<Pat>>, query: Vec<Pat>, col_tys: Vec<LocalTypeId>, mut fuel: u32, depth: u32) -> bool fails { TypeError } {
+    if fuel == 0u32 || depth >= 64u32 { return true }
+    fuel -= 1u32
+    if matrix.is_empty() { return true }
+    if query.is_empty() { return false }
+    let rest_tys = tys_tail(col_tys)
+    let col0_ty = if !col_tys.is_empty() { col_tys[0] } else { ctx.kind_type }
+    match query[0] {
+        .PatCtor { mod_name, ctor_name, args } => {
+            let spec_m = specialize_matrix_ctor(matrix, mod_name, ctor_name, args.len())
+            let spec_q = prepend_pats_to_tail(args, query)
+            let sub_tys = ctor_sub_types(kenv, deps, mut ctx, col0_ty, mod_name, ctor_name, args.len().to_u32())?
+            let spec_tys = prepend_tys_to_tail(sub_tys, col_tys)
+            pat_is_useful(kenv, deps, mut ctx, spec_m, spec_q, spec_tys, mut fuel, depth + 1u32)?
+        },
+        .PatBool { val } => {
+            pat_is_useful(kenv, deps, mut ctx, specialize_matrix_bool(matrix, val), row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+        },
+        .PatInt { val } => {
+            pat_is_useful(kenv, deps, mut ctx, specialize_matrix_int(matrix, val), row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+        },
+        .PatNum { val } => {
+            pat_is_useful(kenv, deps, mut ctx, specialize_matrix_num(matrix, val), row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+        },
+        .PatChar { cp } => {
+            pat_is_useful(kenv, deps, mut ctx, specialize_matrix_char(matrix, cp), row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+        },
+        .PatStr { str_id } => {
+            pat_is_useful(kenv, deps, mut ctx, specialize_matrix_str(matrix, str_id), row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+        },
+        .PatArray { elems } => {
+            let spec_m = specialize_matrix_array(matrix, elems.len())
+            let spec_q = prepend_pats_to_tail(elems, query)
+            let elem_ty = array_elem_type(mut ctx, col0_ty)?
+            let etys = Vec.filled(elems.len(), elem_ty)
+            let spec_tys = prepend_tys_to_tail(etys, col_tys)
+            pat_is_useful(kenv, deps, mut ctx, spec_m, spec_q, spec_tys, mut fuel, depth + 1u32)?
+        },
+        .PatRecord { fields } => {
+            let labels: Vec<bpurs_base.PsStrId> = Vec.new()
+            for (lbl, _) in fields {
+                if !labels.contains(lbl) { labels.push(lbl) }
+            }
+            collect_matrix_record_labels(matrix, mut labels)
+            let spec_m = specialize_matrix_record(matrix, labels)
+            let q_exp = [record_pat_lookup(fields, lbl) for lbl in labels]
+            let ftys = record_field_types(mut ctx, col0_ty, labels)?
+            let spec_q = prepend_pats_to_tail(q_exp, query)
+            let spec_tys = prepend_tys_to_tail(ftys, col_tys)
+            pat_is_useful(kenv, deps, mut ctx, spec_m, spec_q, spec_tys, mut fuel, depth + 1u32)?
+        },
+        .PatWild => {
+            let domain = lookup_type_ctor_domain(kenv, deps, mut ctx, col0_ty)?
+            match move domain {
+                .DomainBool => {
+                    if matrix_col0_has_bool(matrix, true) && matrix_col0_has_bool(matrix, false) {
+                        let sm_t = specialize_matrix_bool(matrix, true)
+                        if pat_is_useful(kenv, deps, mut ctx, sm_t, row_tail(query), rest_tys, mut fuel, depth + 1u32)? {
+                            return true
+                        }
+                        let sm_f = specialize_matrix_bool(matrix, false)
+                        pat_is_useful(kenv, deps, mut ctx, sm_f, row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+                    } else {
+                        pat_is_useful(kenv, deps, mut ctx, default_matrix(matrix), row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+                    }
+                },
+                .DomainRecord => {
+                    let labels: Vec<bpurs_base.PsStrId> = Vec.new()
+                    collect_matrix_record_labels(matrix, mut labels)
+                    if labels.is_empty() {
+                        return pat_is_useful(kenv, deps, mut ctx, default_matrix(matrix), row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+                    }
+                    let spec_m = specialize_matrix_record(matrix, labels)
+                    let spec_q = prepend_wilds_to_tail(labels.len(), query)
+                    let ftys = record_field_types(mut ctx, col0_ty, labels)?
+                    let spec_tys = prepend_tys_to_tail(ftys, col_tys)
+                    pat_is_useful(kenv, deps, mut ctx, spec_m, spec_q, spec_tys, mut fuel, depth + 1u32)?
+                },
+                .DomainFinite { ctors } => {
+                    if ctors.is_empty() { return false }
+                    let complete = for cs in ctors {
+                        if !matrix_col0_has_ctor(matrix, cs.mod_name, cs.ctor_name) { break false }
+                    } else { true }
+                    if complete {
+                        for cs in ctors {
+                            let spec_m = specialize_matrix_ctor(matrix, cs.mod_name, cs.ctor_name, cs.arity.to_u64())
+                            let spec_q = prepend_wilds_to_tail(cs.arity.to_u64(), query)
+                            let sub_tys = ctor_sub_types(kenv, deps, mut ctx, col0_ty, cs.mod_name, cs.ctor_name, cs.arity)?
+                            let spec_tys = prepend_tys_to_tail(sub_tys, col_tys)
+                            if pat_is_useful(kenv, deps, mut ctx, spec_m, spec_q, spec_tys, mut fuel, depth + 1u32)? {
+                                return true
+                            }
+                        }
+                        false
+                    } else {
+                        pat_is_useful(kenv, deps, mut ctx, default_matrix(matrix), row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+                    }
+                },
+                .DomainInfinite => {
+                    pat_is_useful(kenv, deps, mut ctx, default_matrix(matrix), row_tail(query), rest_tys, mut fuel, depth + 1u32)?
+                },
+            }
+        },
+    }
+}
+
+/// Returns `true` if `guarded` unconditionally covers its branch (either `.AstUnguarded`
+/// or a guarded branch where EVERY guard is irrefutable: `true`/`otherwise` or an
+/// exhaustive pattern guard such as `x <- e`, `{ a } <- e`, `Cons x _ <- step xs`!).
+priv fn guarded_is_exhaustive(arena: bpurs_resolve.ResolvedArena, syms: bpurs_base.SymInterner, strs: bpurs_base.PsStrInterner, deps: Vec<std.sync.Shared<ModuleInterface>>, guarded: bpurs_syntax.AstGuarded, kenv: KindEnv, env: InferEnv, mut ctx: CheckCtx) -> bool fails { TypeError } {
+    match guarded {
+        .AstUnguarded(_) => true,
+        .AstGuardedBranches(gr) => {
+            for gbid in arena.slice_u32(gr) {
+                let gb = arena.guarded_branches[gbid.to_u64()]
+                let gids = arena.slice_u32(gb.guards)
+                let all_irrefutable = gids.len > 0
+                for gid in gids {
+                    if !all_irrefutable { break }
+                    match arena.guards[gid.to_u64()].kind {
+                        .AstGuardExpr(ge) => {
+                            let gn = arena.expr(ge)
+                            let is_true = gn.tag == bpurs_resolve.RES_EXPR_BOOL && gn.a != 0u32
+                                || gn.tag == bpurs_resolve.RES_EXPR_VAR && res_sym_str(syms, arena.names[gn.a.to_u64()].name_sym) == "otherwise"
+                            if !is_true { all_irrefutable = false }
+                        },
+                        .AstGuardPattern { binder, expr } => {
+                            let pat = lower_ast_binder_to_pat(arena, syms, strs, binder, mut ctx, 0u32)?
+                            if !(pat is .PatWild) {
+                                let g_ty_opt: Option<LocalTypeId> = if expr.raw.to_u64() < env.expr_types.len() {
+                                    env.expr_types[expr.raw.to_u64()]
+                                } else {
+                                    .None
+                                }
+                                match g_ty_opt {
+                                    .Some(g_ty) => {
+                                        let covered: Vec<Vec<Pat>> = [[move pat]]
+                                        let wild_row: Vec<Pat> = [.PatWild]
+                                        let col_tys: Vec<LocalTypeId> = [g_ty]
+                                        let fuel = EXHAUST_FUEL_LIMIT
+                                        if pat_is_useful(kenv, deps, mut ctx, covered, wild_row, col_tys, mut fuel, 0u32)? {
+                                            all_irrefutable = false
+                                        }
+                                    },
+                                    .None => { all_irrefutable = false },
+                                }
+                            }
+                        },
+                    }
+                }
+                if all_irrefutable { return true }
+            }
+            false
+        },
+    }
+}
+
+/// Detect whether a `RES_EXPR_CASE` was synthesized by `bpurs_resolve.combine_value_equations`
+/// for top-level / local function equations (scrutinees are synthetic `__argN` variables).
+priv fn is_synthesized_fn_eq_case(arena: bpurs_resolve.ResolvedArena, syms: bpurs_base.SymInterner, sids: [u32]) -> bool {
+    if sids.len == 0 { return false }
+    let sn = arena.expr(bpurs_syntax.ExprId { raw: sids[0] })
+    if sn.tag != bpurs_resolve.RES_EXPR_VAR { return false }
+    let q = arena.names[sn.a.to_u64()]
+    q.is_local && res_sym_str(syms, q.name_sym).starts_with("__arg")
+}
+
+/// The same case can be checked more than once during inference. Consult
+/// the actual bag so speculative diagnostics that were rolled back do not count.
+priv fn warn_overlap_once(kenv: KindEnv, span: bpurs_base.Span, mut diags: bpurs_base.DiagBag) {
+    let site = bpurs_base.FullSpan.new(kenv.source_id, span)
+    for w in diags.warnings {
+        if w.span == .Some(site) && w.code == .Custom("OverlappingPattern") { return }
+    }
+    emit_tc_warning(kenv, .Custom("OverlappingPattern"), span, "  A case expression contains redundant/overlapping cases.\n", mut diags)
+}
+
+/// Check exhaustiveness and redundant/overlapping clauses on a `RES_EXPR_CASE` expression.
+/// - Emits `OverlappingPattern` warning for any redundant branch.
+/// - Emits wanted `Prim.Partial` constraint if any input is uncovered!
+pub fn check_case_exhaustiveness(resolved: bpurs_resolve.ResolvedModule, syms: bpurs_base.SymInterner, strs: bpurs_base.PsStrInterner, deps: Vec<std.sync.Shared<ModuleInterface>>, eid: bpurs_syntax.ExprId, sids: [u32], cbids: [u32], scrut_tys: Vec<LocalTypeId>, kenv: KindEnv, mut env: InferEnv, mut ctx: CheckCtx, mut diags: bpurs_base.DiagBag) fails { TypeError } {
+    let arena = resolved.arena
+    let sp = arena.expr_span(eid)
+    let is_fn_eq = is_synthesized_fn_eq_case(arena, syms, sids)
+    let diag_span = if is_fn_eq { kenv.current_sig_span ?? sp } else { sp }
+    let covered: Vec<Vec<Pat>> = Vec.new()
+    let warned_overlap = false
+    for cbid in cbids {
+        let cb = arena.case_branches[cbid.to_u64()]
+        let pbids = arena.slice_u32(cb.binders)
+        let row: Vec<Pat> = Vec.with_capacity(scrut_tys.len())
+        for pi in 0..scrut_tys.len() {
+            if pi < pbids.len {
+                row.push(lower_ast_binder_to_pat(arena, syms, strs, bpurs_syntax.BinderId { raw: pbids[pi] }, mut ctx, 0u32)?)
+            } else {
+                row.push(.PatWild)
+            }
+        }
+        let fuel = EXHAUST_FUEL_LIMIT
+        if !warned_overlap && !pat_is_useful(kenv, deps, mut ctx, covered, row, scrut_tys, mut fuel, 0u32)? {
+            warned_overlap = true
+            warn_overlap_once(kenv, diag_span, mut diags)
+        }
+        if guarded_is_exhaustive(arena, syms, strs, deps, cb.guarded, kenv, env, mut ctx)? {
+            covered.push(move row)
+        }
+    }
+    let wild_row = [Pat.PatWild for _ in 0..scrut_tys.len()]
+    let fuel2 = EXHAUST_FUEL_LIMIT
+    if pat_is_useful(kenv, deps, mut ctx, covered, wild_row, scrut_tys, mut fuel2, 0u32)? {
+        let empty_k: [LocalTypeId; 0] = []
+        let empty_a: [LocalTypeId; 0] = []
+        let (pcid, pevid) = ctx.alloc_constraint(kenv.prim.con_partial, empty_k, empty_a, .Some(bpurs_base.FullSpan.new(kenv.source_id, diag_span)))?
+        env.wanted.push(WantedConstraint { cid: pcid, ev_id: pevid, expr_id: eid, span: diag_span, level: ctx.current_level })
+    }
+}
+
+/// Check a single refutable binder (e.g. inside `lambda` or `let pat = expr`) for exhaustiveness;
+/// emits a wanted `Prim.Partial` constraint if the binder does not cover all inputs of `scrut_ty`.
+pub fn check_single_binder_exhaustiveness(resolved: bpurs_resolve.ResolvedModule, syms: bpurs_base.SymInterner, strs: bpurs_base.PsStrInterner, deps: Vec<std.sync.Shared<ModuleInterface>>, bid: bpurs_syntax.BinderId, scrut_ty: LocalTypeId, kenv: KindEnv, mut env: InferEnv, mut ctx: CheckCtx) fails { TypeError } {
+    let pat = lower_ast_binder_to_pat(resolved.arena, syms, strs, bid, mut ctx, 0u32)?
+    if pat is .PatWild { return }
+    let covered: Vec<Vec<Pat>> = [[move pat]]
+    let wild_row: Vec<Pat> = [.PatWild]
+    let col_tys: Vec<LocalTypeId> = [scrut_ty]
+    let fuel = EXHAUST_FUEL_LIMIT
+    if pat_is_useful(kenv, deps, mut ctx, covered, wild_row, col_tys, mut fuel, 0u32)? {
+        let bsp = resolved.arena.binder_span(bid)
+        let diag_span = kenv.current_sig_span ?? bsp
+        let empty_k: [LocalTypeId; 0] = []
+        let empty_a: [LocalTypeId; 0] = []
+        let (pcid, pevid) = ctx.alloc_constraint(kenv.prim.con_partial, empty_k, empty_a, .Some(bpurs_base.FullSpan.new(kenv.source_id, diag_span)))?
+        env.wanted.push(WantedConstraint { cid: pcid, ev_id: pevid, expr_id: bpurs_syntax.ExprId { raw: 0u32 }, span: diag_span, level: ctx.current_level })
+    }
+}

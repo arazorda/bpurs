@@ -1,0 +1,1699 @@
+namespace bpurs_js
+
+/// Configuration for native whole-program ESM bundling.
+pub struct BundleConfig {
+    pub output_dir: str = ""
+    pub entry_module: str
+    pub entry_ident: str
+    pub run_main: bool = false
+    pub minify_whitespace: bool = false
+    pub preserve_pure_comments: bool = false
+}
+
+/// Summary statistics reported alongside every emitted bundle.
+@derive(Copy, Eq)
+pub struct BundleStats {
+    pub modules_total: u32
+    pub modules_kept: u32
+    pub decls_total: u32
+    pub decls_kept: u32
+    pub output_bytes: u64
+}
+
+/// Bundler output: standalone ESM JavaScript bytes + tree-shaking metrics.
+pub struct BundleResult {
+    pub js: std.bytes.Bytes
+    pub stats: BundleStats
+}
+
+/// Pure in-memory module input for `bundle_modules`.
+pub struct BundleInputModule {
+    pub module_name: str
+    pub index_js: str
+    pub foreign_js: Option<str> = .None
+}
+
+pub fn BundleInputModule.new(move module_name: str, move index_js: str) -> BundleInputModule {
+    BundleInputModule { module_name: move module_name, index_js: move index_js, foreign_js: .None }
+}
+
+pub fn BundleInputModule.with_foreign(move module_name: str, move index_js: str, move foreign_js: str) -> BundleInputModule {
+    BundleInputModule { module_name: move module_name, index_js: move index_js, foreign_js: .Some(move foreign_js) }
+}
+
+priv fn is_relative_specifier(spec: view str) -> bool {
+    spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".."
+}
+
+/// Resolve a relative ESM specifier (e.g. `"../Data.Maybe/index.js"`, `"./foreign.js"`)
+/// against a canonical unit key (e.g. `"Main/index.js"`, `"Foreign/foreign.js"`).
+/// Returns `.None` for bare/external specifiers (e.g. `"node:fs"`).
+priv fn resolve_relative_unit_key(from_key: view str, spec: view str) -> Option<str> {
+    if !is_relative_specifier(spec) { return .None }
+    let from_b: [u8] = from_key
+    let spec_b: [u8] = spec
+    let segs: Vec<(bool, u64, u64)> = []
+    let start = 0u64
+    for i in 0..from_b.len {
+        if from_b[i] == 47u8 {
+            if i > start { segs.push((true, start, i)) }
+            start = i + 1
+        }
+    }
+    let s_start = 0u64
+    for j in 0..(spec_b.len + 1) {
+        if j == spec_b.len || spec_b[j] == 47u8 {
+            if j > s_start {
+                let seg = spec_b[s_start..j]
+                if bytes_eq_str(seg, ".") {
+                    ()
+                } else if bytes_eq_str(seg, "..") {
+                    if !segs.is_empty() { let _ = segs.pop() ?? (false, 0u64, 0u64) }
+                } else {
+                    segs.push((false, s_start, j))
+                }
+            }
+            s_start = j + 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(from_b.len + spec_b.len)
+    for k in 0..segs.len() {
+        if k > 0 { out.push_byte(47u8) }
+        let (is_from, lo, hi) = segs[k]
+        out.push_bytes(if is_from { from_b[lo..hi] } else { spec_b[lo..hi] })
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Derive the canonical flat bundle prefix for a unit key:
+/// - `"Main/index.js"` -> `"Main"`
+/// - `"Data.Maybe/index.js"` -> `"Data_Maybe"`
+/// - `"Foreign/foreign.js"` -> `"Foreign$foreign"`
+priv fn unit_key_to_prefix(unit_key: view str) -> str {
+    if unit_key.ends_with("/index.js") && unit_key.len() > 9 {
+        return module_name_to_js(unit_key[0..(unit_key.len() - 9)])
+    }
+    if unit_key.ends_with("/foreign.js") && unit_key.len() > 11 {
+        let base = module_name_to_js(unit_key[0..(unit_key.len() - 11)])
+        return "${base}$$foreign"
+    }
+    let bytes: [u8] = unit_key
+    let end = if unit_key.ends_with(".js") && bytes.len > 3 { bytes.len - 3 } else { bytes.len }
+    let out = std.bytes.Bytes.with_capacity(end + 4)
+    for b in bytes[0..end] {
+        if b == 47u8 {
+            out.push_byte(36u8)
+        } else if b == 46u8 {
+            out.push_byte(95u8)
+        } else if is_ascii_js_ident_continue(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn strip_trailing_slash(p: view str) -> view str from { p } {
+    let bytes: [u8] = p
+    let end = bytes.len
+    while end > 1 && bytes[end - 1] == 47u8 {
+        end -= 1
+    }
+    p[0..end]
+}
+
+/// Collect all relative dependency unit keys referenced by a parsed module in source order.
+priv fn collect_module_dep_keys(m: ParsedJsModule) -> Vec<str> {
+    let deps: Vec<str> = []
+    for imp in m.imports {
+        let spec = match imp {
+            .ImpNamespace { specifier, .. } => specifier.clone(),
+            .ImpNamed { specifier, .. } => specifier.clone(),
+            .ImpDefault { specifier, .. } => specifier.clone(),
+            .ImpSideEffect { specifier } => specifier.clone(),
+        }
+        if resolve_relative_unit_key(m.unit_key, spec) is .Some(k) {
+            deps.push(move k)
+        }
+    }
+    for reexp in m.reexports {
+        let spec = match reexp {
+            .ReExpNamed { specifier, .. } => specifier.clone(),
+            .ReExpStar { specifier } => specifier.clone(),
+        }
+        if resolve_relative_unit_key(m.unit_key, spec) is .Some(k) {
+            deps.push(move k)
+        }
+    }
+    deps
+}
+
+priv struct DiscoveredGraph {
+    priv units: Vec<ParsedJsModule>
+    priv unit_by_key: std.Map<str, u32>
+    priv topo_order: Vec<u32>
+    priv entry_unit: u32
+}
+
+priv fn dfs_discover_from_dir(
+    root_dir: view str,
+    move key: str,
+    mut units: Vec<ParsedJsModule>,
+    mut unit_by_key: std.Map<str, u32>,
+    mut colors: Vec<u8>,
+    mut topo_order: Vec<u32>,
+    depth: u32,
+) -> u32 needs { std.sys.Fs } fails { bpurs_base.InternalError } {
+    if depth > 256u32 {
+        fail bpurs_base.InternalError.new("bpurs_js.bundle", "module graph nesting exceeds 256 levels at ${key}")
+    }
+    if unit_by_key.get_view_str(key) is .Some(existing) { return existing }
+    let path = "${root_dir}/${key}"
+    let src = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError => fail bpurs_base.InternalError.new("bpurs_js.bundle", "failed to read module file: ${path}"),
+        std.Malformed => fail bpurs_base.InternalError.new("bpurs_js.bundle", "invalid UTF-8 in module file: ${path}"),
+    }
+    let is_foreign = !key.ends_with("/index.js")
+    let parsed = parse_js_module(key.clone(), is_foreign, move src)?
+    let dep_keys = collect_module_dep_keys(parsed)
+    let my_idx = units.len().to_u32()
+    units.push(move parsed)
+    unit_by_key.insert(key, my_idx)
+    colors.push(1u8)
+    for dk in move dep_keys {
+        let skip_cycle = match unit_by_key.get_view_str(dk) {
+            .Some(existing_idx) => colors[existing_idx.to_u64()] != 0u8,
+            .None => false,
+        }
+        if !skip_cycle {
+            let _ = dfs_discover_from_dir(root_dir, move dk, mut units, mut unit_by_key, mut colors, mut topo_order, depth + 1u32)?
+        }
+    }
+    colors[my_idx.to_u64()] = 2u8
+    topo_order.push(my_idx)
+    my_idx
+}
+
+priv fn discover_graph_from_dir(cfg: BundleConfig) -> DiscoveredGraph needs { std.sys.Fs } fails { bpurs_base.InternalError } {
+    if cfg.output_dir.is_empty() {
+        fail bpurs_base.InternalError.new("bpurs_js.bundle", "bundle_from_dir requires non-empty output_dir")
+    }
+    if cfg.entry_module.is_empty() {
+        fail bpurs_base.InternalError.new("bpurs_js.bundle", "bundle config requires non-empty entry_module")
+    }
+    let root = strip_trailing_slash(cfg.output_dir)
+    let entry_key = "${cfg.entry_module}/index.js"
+    let units: Vec<ParsedJsModule> = []
+    let unit_by_key: std.Map<str, u32> = std.Map.new()
+    let colors: Vec<u8> = []
+    let topo_order: Vec<u32> = []
+    let entry_unit = dfs_discover_from_dir(root, move entry_key, mut units, mut unit_by_key, mut colors, mut topo_order, 0u32)?
+    DiscoveredGraph { units: move units, unit_by_key: move unit_by_key, topo_order: move topo_order, entry_unit }
+}
+
+priv struct RawUnitInput {
+    priv is_foreign: bool
+    priv src: str
+}
+
+priv fn dfs_discover_in_memory(
+    raw_map: std.Map<str, RawUnitInput>,
+    move key: str,
+    mut units: Vec<ParsedJsModule>,
+    mut unit_by_key: std.Map<str, u32>,
+    mut colors: Vec<u8>,
+    mut topo_order: Vec<u32>,
+    depth: u32,
+) -> u32 fails { bpurs_base.InternalError } {
+    if depth > 256u32 {
+        fail bpurs_base.InternalError.new("bpurs_js.bundle", "module graph nesting exceeds 256 levels at ${key}")
+    }
+    if unit_by_key.get_view_str(key) is .Some(existing) { return existing }
+    let (is_foreign, src) = match raw_map.get_view_str(key) {
+        .Some(entry) => (entry.is_foreign, entry.src.clone()),
+        .None => fail bpurs_base.InternalError.new("bpurs_js.bundle", "missing module in bundle_modules input: ${key}"),
+    }
+    let parsed = parse_js_module(key.clone(), is_foreign, move src)?
+    let dep_keys = collect_module_dep_keys(parsed)
+    let my_idx = units.len().to_u32()
+    units.push(move parsed)
+    unit_by_key.insert(key, my_idx)
+    colors.push(1u8)
+    for dk in move dep_keys {
+        let skip_cycle = match unit_by_key.get_view_str(dk) {
+            .Some(existing_idx) => colors[existing_idx.to_u64()] != 0u8,
+            .None => false,
+        }
+        if !skip_cycle {
+            let _ = dfs_discover_in_memory(raw_map, move dk, mut units, mut unit_by_key, mut colors, mut topo_order, depth + 1u32)?
+        }
+    }
+    colors[my_idx.to_u64()] = 2u8
+    topo_order.push(my_idx)
+    my_idx
+}
+
+priv fn discover_graph_in_memory(modules: Vec<BundleInputModule>, cfg: BundleConfig) -> DiscoveredGraph fails { bpurs_base.InternalError } {
+    if cfg.entry_module.is_empty() {
+        fail bpurs_base.InternalError.new("bpurs_js.bundle", "bundle config requires non-empty entry_module")
+    }
+    let raw_map: std.Map<str, RawUnitInput> = std.Map.new()
+    for m in modules {
+        raw_map.insert("${m.module_name}/index.js", RawUnitInput { is_foreign: false, src: m.index_js.clone() })
+        if m.foreign_js is .Some(fjs) {
+            raw_map.insert("${m.module_name}/foreign.js", RawUnitInput { is_foreign: true, src: fjs.clone() })
+        }
+    }
+    let entry_key = "${cfg.entry_module}/index.js"
+    let units: Vec<ParsedJsModule> = []
+    let unit_by_key: std.Map<str, u32> = std.Map.new()
+    let colors: Vec<u8> = []
+    let topo_order: Vec<u32> = []
+    let entry_unit = dfs_discover_in_memory(raw_map, move entry_key, mut units, mut unit_by_key, mut colors, mut topo_order, 0u32)?
+    DiscoveredGraph { units: move units, unit_by_key: move unit_by_key, topo_order: move topo_order, entry_unit }
+}
+
+priv struct NamedTarget {
+    priv target_unit: u32
+    priv orig_name: str
+}
+
+priv struct ExtBindingRef {
+    priv ext_idx: u32
+    priv flat_name: str
+}
+
+priv enum ExtImportDecl {
+    ExtNamespace { flat_name: str, specifier: str }
+    ExtNamed { flat_name: str, orig_name: str, specifier: str }
+    ExtDefault { flat_name: str, specifier: str }
+    ExtSideEffect { specifier: str }
+}
+
+priv struct UnitBindingInfo {
+    priv prefix: str
+    priv local_decl_id: std.Map<str, u32>
+    priv local_flat: std.Map<str, str>
+    priv local_exports: std.Map<str, str>
+    priv reexports: std.Map<str, NamedTarget>
+    priv star_reexports: Vec<u32>
+    priv ns_imports: std.Map<str, u32>
+    priv named_imports: std.Map<str, NamedTarget>
+    priv ext_bindings: std.Map<str, ExtBindingRef>
+    priv ext_ns_aliases: std.Map<str, ExtBindingRef>
+}
+
+priv const RTOK_ORIG: u8 = 0u8
+
+priv const RTOK_TEXT: u8 = 1u8
+
+priv const RTOK_SHORTHAND: u8 = 2u8
+
+priv struct RewrittenTok {
+    priv kind: u8 = RTOK_ORIG
+    priv orig_idx: u32
+    priv text: str = ""
+    priv val_text: str = ""
+    priv is_ident: bool = false
+    priv pure_before: bool = false
+    priv nl_before: bool = false
+}
+
+@inline
+priv fn RewrittenTok.orig(idx: u64, is_ident: bool = false) -> RewrittenTok {
+    RewrittenTok { orig_idx: idx.to_u32(), is_ident }
+}
+
+@inline
+priv fn RewrittenTok.renamed(idx: u64, move text: str, tok: JsTok) -> RewrittenTok {
+    RewrittenTok {
+        kind: RTOK_TEXT,
+        orig_idx: idx.to_u32(),
+        text: move text,
+        is_ident: true,
+        pure_before: tok.has_pure_before,
+        nl_before: tok.has_newline_before,
+    }
+}
+
+@inline
+priv fn RewrittenTok.shorthand(idx: u64, move key: str, move val: str, tok: JsTok) -> RewrittenTok {
+    RewrittenTok {
+        kind: RTOK_SHORTHAND,
+        orig_idx: idx.to_u32(),
+        text: move key,
+        val_text: move val,
+        is_ident: true,
+        pure_before: tok.has_pure_before,
+        nl_before: tok.has_newline_before,
+    }
+}
+
+priv struct GlobalDecl {
+    priv unit_idx: u32
+    priv decl_idx: u32
+    priv is_pure: bool
+    priv is_synth: bool = false
+    priv synth_code: str = ""
+    priv deps: Vec<u32> = []
+    priv ext_deps: Vec<u32> = []
+    priv rewritten: Vec<RewrittenTok> = []
+}
+
+priv enum ExportTarget {
+    TargetDecl { decl_id: u32, flat_name: str }
+    TargetExternal { ext_idx: u32, flat_name: str }
+    TargetUnresolved
+}
+
+priv fn alloc_unique_flat_name(mut used: std.Set<str>, move candidate: str) -> str {
+    if !is_js_reserved(candidate) && used.insert_str_view(candidate) {
+        return candidate
+    }
+    let idx = 1u32
+    loop {
+        let next_cand = "${candidate}$$${idx}"
+        if !is_js_reserved(next_cand) && used.insert_str_view(next_cand) {
+            return next_cand
+        }
+        idx += 1u32
+    }
+}
+
+priv fn resolve_export_target(infos: Vec<UnitBindingInfo>, unit_idx: u32, exp_name: view str, depth: u32) -> ExportTarget {
+    if depth > 64u32 { return .TargetUnresolved }
+    let info = infos[unit_idx.to_u64()]
+    if info.local_exports.get_view_str(exp_name) is .Some(local_name) {
+        if info.local_decl_id.get_view_str(local_name) is .Some(did) {
+            let fname = match info.local_flat.get_view_str(local_name) {
+                .Some(f) => f.to_owned(),
+                .None => local_name.to_owned(),
+            }
+            return .TargetDecl { decl_id: did, flat_name: move fname }
+        }
+        if info.named_imports.get_view_str(local_name) is .Some(nt) {
+            let tu = nt.target_unit
+            let on = nt.orig_name.clone()
+            return resolve_export_target(infos, tu, on, depth + 1u32)
+        }
+        if info.ext_bindings.get_view_str(local_name) is .Some(eb) {
+            return .TargetExternal { ext_idx: eb.ext_idx, flat_name: eb.flat_name.clone() }
+        }
+    }
+    if info.reexports.get_view_str(exp_name) is .Some(rt) {
+        let tu = rt.target_unit
+        let on = rt.orig_name.clone()
+        return resolve_export_target(infos, tu, on, depth + 1u32)
+    }
+    for dep_u in info.star_reexports {
+        let res = resolve_export_target(infos, dep_u, exp_name, depth + 1u32)
+        match res {
+            .TargetUnresolved => (),
+            _ => return res,
+        }
+    }
+    .TargetUnresolved
+}
+
+/// Collect all exported names of a unit (used only when a namespace alias escapes as a bare object).
+priv fn collect_unit_export_names(infos: Vec<UnitBindingInfo>, unit_idx: u32, mut out: Vec<str>, mut seen: std.Set<str>, depth: u32) {
+    if depth > 32u32 { return }
+    let info = infos[unit_idx.to_u64()]
+    for k in info.local_exports.keys_view() {
+        if seen.insert_str_view(k) { out.push(k.clone()) }
+    }
+    for k in info.reexports.keys_view() {
+        if seen.insert_str_view(k) { out.push(k.clone()) }
+    }
+    for dep_u in info.star_reexports {
+        collect_unit_export_names(infos, dep_u, mut out, mut seen, depth + 1u32)
+    }
+}
+
+priv const SFRAME_FN: u8 = 0u8
+
+priv const SFRAME_BLOCK: u8 = 1u8
+
+priv const SFRAME_OBJ: u8 = 2u8
+
+priv const SFRAME_CLASS: u8 = 3u8
+
+priv const SFRAME_PAREN: u8 = 4u8
+
+priv const SFRAME_BRACKET: u8 = 5u8
+
+priv const SFRAME_ARROW_EXPR: u8 = 6u8
+
+priv const SFRAME_LOOP: u8 = 7u8
+
+priv const SFRAME_TEMPLATE: u8 = 8u8
+
+priv const SFRAME_NONE: u8 = 255u8
+
+priv struct ScopeFrame {
+    priv kind: u8
+    priv names: Vec<str> = []
+    priv body_kind: u8 = SFRAME_NONE
+    priv end: u64 = 0
+    priv conditionals: u32 = 0u32
+}
+
+priv fn is_name_shadowed_bytes(scopes: Vec<ScopeFrame>, name: [u8]) -> bool {
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        for n in scopes[i].names {
+            let nb: [u8] = n
+            if nb.len == name.len && std.bytes.eq(nb, name) { return true }
+        }
+    }
+    false
+}
+
+priv fn current_frame_kind(scopes: Vec<ScopeFrame>) -> u8 {
+    if scopes.is_empty() || scopes[scopes.len() - 1].kind == SFRAME_LOOP { SFRAME_BLOCK } else { scopes[scopes.len() - 1].kind }
+}
+
+priv fn push_unique_u32(mut xs: Vec<u32>, v: u32) {
+    for x in xs {
+        if x == v { return }
+    }
+    xs.push(v)
+}
+
+/// Reserved words are legal property names, including in binding patterns.
+priv fn is_property_name(bytes: [u8], toks: Vec<JsTok>, i: u64, lo: u64, hi: u64) -> bool {
+    i > lo && (is_tok_byte(bytes, toks[i - 1], B_DOT) || is_tok_punct(bytes, toks[i - 1], "?."))
+        || i + 1 < hi && is_tok_byte(bytes, toks[i + 1], B_COLON)
+}
+
+/// A module and each function own their var bindings, even below statement
+/// blocks. Parameter lists, methods, arrows and class static blocks are barriers.
+priv fn prescan_hoisted_vars(src: view str, bytes: [u8], toks: Vec<JsTok>, lo: u64, hi: u64, mut names: Vec<str>) {
+    let i = lo
+    while i < hi {
+        let t = toks[i]
+        if t.kind == BTOK_TPL_HEAD || is_tok_byte(bytes, t, B_LBRACK) {
+            i = after_group(bytes, toks, i, hi)
+            continue
+        }
+        if t.kind == BTOK_IDENT && is_property_name(bytes, toks, i, lo, hi) {
+            i += 1
+            continue
+        }
+        if is_tok_ident(bytes, t, "function") || is_tok_ident(bytes, t, "class") {
+            i = scan_simple_end(bytes, toks, i, hi)
+            continue
+        }
+        if is_tok_byte(bytes, t, B_LPAREN) {
+            let next = after_group(bytes, toks, i, hi)
+            let for_header = i > lo && (is_tok_ident(bytes, toks[i - 1], "for")
+                || i >= lo + 2 && is_tok_ident(bytes, toks[i - 1], "await") && is_tok_ident(bytes, toks[i - 2], "for"))
+            if for_header && i + 1 < next && is_tok_ident(bytes, toks[i + 1], "var") {
+                let _ = collect_declarators(src, bytes, toks, i + 2, next - 1, mut names, false)
+            }
+            i = next
+            continue
+        }
+        if is_tok_byte(bytes, t, B_LBRACE) && i > lo
+            && (is_tok_punct(bytes, toks[i - 1], "=>") || is_lbrace_object_literal(bytes, toks, i, lo, SFRAME_BLOCK))
+        {
+            i = after_group(bytes, toks, i, hi)
+            continue
+        }
+        if is_tok_ident(bytes, t, "var") {
+            i = collect_declarators(src, bytes, toks, i + 1, hi, mut names, true)
+            continue
+        }
+        i += 1
+    }
+}
+
+/// In strict ES modules a block function is lexical, just like let/const/class.
+priv fn prescan_block_scoped(src: view str, bytes: [u8], toks: Vec<JsTok>, lo: u64, hi: u64, mut names: Vec<str>) {
+    let i = lo
+    while i < hi {
+        let t = toks[i]
+        if is_group_open(bytes, t) {
+            i = after_group(bytes, toks, i, hi)
+            continue
+        }
+        if t.kind == BTOK_IDENT && is_property_name(bytes, toks, i, lo, hi) {
+            i += 1
+            continue
+        }
+        if is_tok_ident(bytes, t, "let") || is_tok_ident(bytes, t, "const") {
+            i = collect_declarators(src, bytes, toks, i + 1, hi, mut names, true)
+            continue
+        }
+        if is_tok_ident(bytes, t, "class") || is_tok_ident(bytes, t, "function") {
+            let start = i
+            if start > lo && is_tok_ident(bytes, toks[start - 1], "async") { start -= 1 }
+            let at_stmt_start = start == lo || toks[start].has_newline_before || {
+                let pb = tok_punct_byte(bytes, toks[start - 1])
+                pb == B_SEMI || pb == B_RBRACE || pb == B_COLON
+            }
+            if at_stmt_start {
+                let k = i + 1
+                if k < hi && is_tok_byte(bytes, toks[k], B_STAR) { k += 1 }
+                if k < hi && toks[k].kind == BTOK_IDENT { names.push(tok_owned(src, toks[k])) }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Determine if `{` at `pos` opens an object literal rather than a block/fn/class body.
+priv fn is_lbrace_object_literal(bytes: [u8], toks: Vec<JsTok>, pos: u64, decl_start: u64, fk: u8) -> bool {
+    if pos <= decl_start { return false }
+    let prev = toks[pos - 1]
+    if prev.kind == BTOK_TPL_HEAD || prev.kind == BTOK_TPL_MID { return true }
+    if prev.kind == BTOK_PUNCT {
+        let ps = tok_bytes(bytes, prev)
+        if ps.len == 1 {
+            return match ps[0] {
+                B_EQ | B_LPAREN | B_LBRACK | B_COMMA | B_QMARK
+                | 43u8 | 45u8 | 42u8 | 47u8 | 37u8 | 33u8 | 126u8 | 60u8 | 62u8 | 124u8 | 38u8 | 94u8 => true,
+                B_COLON => fk == SFRAME_OBJ || fk == SFRAME_PAREN || fk == SFRAME_BRACKET,
+                _ => false,
+            }
+        }
+        return bytes_eq_str(ps, "+=")
+            || bytes_eq_str(ps, "-=")
+            || bytes_eq_str(ps, "*=")
+            || bytes_eq_str(ps, "/=")
+            || bytes_eq_str(ps, "&&")
+            || bytes_eq_str(ps, "||")
+            || bytes_eq_str(ps, "??")
+            || bytes_eq_str(ps, "==")
+            || bytes_eq_str(ps, "===")
+            || bytes_eq_str(ps, "!=")
+            || bytes_eq_str(ps, "!==")
+            || bytes_eq_str(ps, "<=")
+            || bytes_eq_str(ps, ">=")
+            || bytes_eq_str(ps, "...")
+    }
+    if prev.kind == BTOK_IDENT {
+        let ps = tok_bytes(bytes, prev)
+        if toks[pos].has_newline_before && (bytes_eq_str(ps, "return") || bytes_eq_str(ps, "yield")) { return false }
+        return bytes_eq_str(ps, "const")
+            || bytes_eq_str(ps, "let")
+            || bytes_eq_str(ps, "var")
+            || bytes_eq_str(ps, "return")
+            || bytes_eq_str(ps, "throw")
+            || bytes_eq_str(ps, "yield")
+            || bytes_eq_str(ps, "await")
+            || bytes_eq_str(ps, "typeof")
+            || bytes_eq_str(ps, "void")
+            || bytes_eq_str(ps, "in")
+            || bytes_eq_str(ps, "of")
+            || bytes_eq_str(ps, "new")
+    }
+    false
+}
+
+/// Lazily synthesize a namespace object declaration `var Mod$ns = { exp1: Flat1, ... };`
+/// when an imported namespace alias `M` escapes as a bare value (not `M.prop` / `M["prop"]`).
+@inline(never)
+priv fn get_or_create_ns_object_decl(
+    target_unit: u32,
+    infos: Vec<UnitBindingInfo>,
+    mut used_flat_names: std.Set<str>,
+    mut ns_obj_decls: std.Map<u32, (u32, str)>,
+    mut all_decls: Vec<GlobalDecl>,
+) -> (u32, str) {
+    if ns_obj_decls.get_view(target_unit) is .Some(pair) { return (pair.0, pair.1.clone()) }
+    let tprefix = infos[target_unit.to_u64()].prefix
+    let ns_flat = alloc_unique_flat_name(mut used_flat_names, "${tprefix}$$ns")
+    let exp_names: Vec<str> = []
+    let seen: std.Set<str> = std.Set.new()
+    collect_unit_export_names(infos, target_unit, mut exp_names, mut seen, 0u32)
+    let deps: Vec<u32> = []
+    let ext_deps: Vec<u32> = []
+    let code = std.bytes.Bytes.with_capacity(64 + exp_names.len() * 24)
+    code.push_str("var ")
+    code.push_str(ns_flat)
+    code.push_str(" = {")
+    let first = true
+    for en in exp_names {
+        match resolve_export_target(infos, target_unit, en, 0u32) {
+            .TargetDecl { decl_id, flat_name } => {
+                if !first { code.push_str(", ") }
+                first = false
+                emit_js_prop_key_into(en, mut code)
+                code.push_str(": ")
+                code.push_str(flat_name)
+                push_unique_u32(mut deps, decl_id)
+            },
+            .TargetExternal { ext_idx, flat_name } => {
+                if !first { code.push_str(", ") }
+                first = false
+                emit_js_prop_key_into(en, mut code)
+                code.push_str(": ")
+                code.push_str(flat_name)
+                push_unique_u32(mut ext_deps, ext_idx)
+            },
+            .TargetUnresolved => (),
+        }
+    }
+    code.push_str("};")
+    let did = all_decls.len().to_u32()
+    all_decls.push(GlobalDecl {
+        unit_idx: target_unit,
+        decl_idx: 0xFFFFFFFFu32,
+        is_pure: true,
+        is_synth: true,
+        synth_code: code.into_str_lossy(),
+        deps: move deps,
+        ext_deps: move ext_deps,
+    })
+    let pair = (did, ns_flat.clone())
+    ns_obj_decls.insert(target_unit, (did, move ns_flat))
+    pair
+}
+
+priv fn push_renamed_ident(
+    mut out: Vec<RewrittenTok>,
+    idx: u64,
+    src: view str,
+    bytes: [u8],
+    tok: JsTok,
+    move flat_name: str,
+    is_shorthand_prop: bool,
+) {
+    let fb: [u8] = flat_name
+    if is_shorthand_prop && !std.bytes.eq(fb, tok_bytes(bytes, tok)) {
+        out.push(RewrittenTok.shorthand(idx, tok_owned(src, tok), move flat_name, tok))
+    } else {
+        out.push(RewrittenTok.renamed(idx, move flat_name, tok))
+    }
+}
+
+/// Outlined `BTOK_IDENT` rewriting helper for `rewrite_and_analyze_decl` (keeps the main loop's
+/// stack frame and L1I footprint small, and performs all context/shadowing checks on raw `[u8]`).
+@inline(never)
+priv fn rewrite_ident_token(
+    src: view str,
+    bytes: [u8],
+    toks: Vec<JsTok>,
+    info: UnitBindingInfo,
+    infos: Vec<UnitBindingInfo>,
+    my_decl_id: u32,
+    i: u64,
+    d_start: u64,
+    d_end: u64,
+    scopes: Vec<ScopeFrame>,
+    mut used_flat_names: std.Set<str>,
+    mut ns_obj_decls: std.Map<u32, (u32, str)>,
+    mut all_decls: Vec<GlobalDecl>,
+    mut deps: Vec<u32>,
+    mut ext_deps: Vec<u32>,
+    mut out: Vec<RewrittenTok>,
+) -> u64 {
+    let t = toks[i]
+    let name_bytes = tok_bytes(bytes, t)
+    if i > d_start {
+        let prev = toks[i - 1]
+        if is_tok_byte(bytes, prev, B_DOT)
+            || is_tok_punct(bytes, prev, "?.")
+            || is_tok_ident(bytes, prev, "break")
+            || is_tok_ident(bytes, prev, "continue")
+        {
+            out.push(RewrittenTok.orig(i, true))
+            return i + 1
+        }
+    }
+    let cur_fk = current_frame_kind(scopes)
+    if (cur_fk == SFRAME_BLOCK || cur_fk == SFRAME_FN) && i + 1 < d_end && is_tok_byte(bytes, toks[i + 1], B_COLON) {
+        let at_stmt_start = i == d_start || {
+            let pb = tok_punct_byte(bytes, toks[i - 1])
+            pb == B_SEMI || pb == B_LBRACE || pb == B_RBRACE || pb == B_COLON
+        }
+        if at_stmt_start {
+            out.push(RewrittenTok.orig(i, true))
+            return i + 1
+        }
+    }
+    if cur_fk == SFRAME_CLASS && i + 1 < d_end {
+        let next_b = tok_punct_byte(bytes, toks[i + 1])
+        if next_b == B_LPAREN || next_b == B_EQ || next_b == B_SEMI {
+            let at_member_start = i > d_start && {
+                let prev = toks[i - 1]
+                let pb = tok_punct_byte(bytes, prev)
+                pb == B_LBRACE
+                    || pb == B_SEMI
+                    || pb == B_RBRACE
+                    || is_tok_ident(bytes, prev, "static")
+                    || is_tok_ident(bytes, prev, "get")
+                    || is_tok_ident(bytes, prev, "set")
+                    || is_tok_ident(bytes, prev, "async")
+            }
+            if at_member_start {
+                out.push(RewrittenTok.orig(i, true))
+                return i + 1
+            }
+        }
+    }
+    let is_shorthand_prop = false
+    if cur_fk == SFRAME_OBJ && i >= d_start + 2 && i + 1 < d_end && is_tok_byte(bytes, toks[i + 1], B_LPAREN) {
+        let prev = toks[i - 1]
+        let prev_star = is_tok_byte(bytes, prev, B_STAR)
+        let modifier = prev_star
+            || is_tok_ident(bytes, prev, "get")
+            || is_tok_ident(bytes, prev, "set")
+            || is_tok_ident(bytes, prev, "async")
+        let start = if prev_star && i >= d_start + 3 && is_tok_ident(bytes, toks[i - 2], "async") { i - 3 } else { i - 2 }
+        let sb = tok_punct_byte(bytes, toks[start])
+        if modifier && (sb == B_LBRACE || sb == B_COMMA) {
+            out.push(RewrittenTok.orig(i, true))
+            return i + 1
+        }
+    }
+    if cur_fk == SFRAME_OBJ && i > d_start {
+        let pb = tok_punct_byte(bytes, toks[i - 1])
+        if pb == B_LBRACE || pb == B_COMMA {
+            if i + 1 < d_end {
+                let nb = tok_punct_byte(bytes, toks[i + 1])
+                if nb == B_COLON || nb == B_LPAREN {
+                    out.push(RewrittenTok.orig(i, true))
+                    return i + 1
+                }
+                if (bytes_eq_str(name_bytes, "get") || bytes_eq_str(name_bytes, "set") || bytes_eq_str(name_bytes, "async"))
+                    && nb != B_COMMA
+                    && nb != B_RBRACE
+                    && nb != B_EQ
+                {
+                    out.push(RewrittenTok.orig(i, true))
+                    return i + 1
+                }
+                if nb == B_COMMA || nb == B_RBRACE || nb == B_EQ { is_shorthand_prop = true }
+            }
+        }
+    }
+    if is_name_shadowed_bytes(scopes, name_bytes) {
+        out.push(RewrittenTok.orig(i, true))
+        return i + 1
+    }
+    if info.ns_imports.lookup_bytes(name_bytes) is .Some(dep_unit) {
+        if i + 2 < d_end && is_tok_byte(bytes, toks[i + 1], B_DOT) && toks[i + 2].kind == BTOK_IDENT {
+            let prop = tok_text(src, toks[i + 2])
+            match resolve_export_target(infos, dep_unit, prop, 0u32) {
+                .TargetDecl { decl_id, flat_name } => {
+                    if decl_id != my_decl_id { push_unique_u32(mut deps, decl_id) }
+                    out.push(RewrittenTok.renamed(i, move flat_name, t))
+                    return i + 3
+                },
+                .TargetExternal { ext_idx, flat_name } => {
+                    push_unique_u32(mut ext_deps, ext_idx)
+                    out.push(RewrittenTok.renamed(i, move flat_name, t))
+                    return i + 3
+                },
+                .TargetUnresolved => (),
+            }
+        }
+        if i + 3 < d_end
+            && is_tok_byte(bytes, toks[i + 1], B_LBRACK)
+            && toks[i + 2].kind == BTOK_STR
+            && is_tok_byte(bytes, toks[i + 3], B_RBRACK)
+        {
+            let prop = unescape_js_str_tok(bytes, toks[i + 2])
+            match resolve_export_target(infos, dep_unit, prop, 0u32) {
+                .TargetDecl { decl_id, flat_name } => {
+                    if decl_id != my_decl_id { push_unique_u32(mut deps, decl_id) }
+                    out.push(RewrittenTok.renamed(i, move flat_name, t))
+                    return i + 4
+                },
+                .TargetExternal { ext_idx, flat_name } => {
+                    push_unique_u32(mut ext_deps, ext_idx)
+                    out.push(RewrittenTok.renamed(i, move flat_name, t))
+                    return i + 4
+                },
+                .TargetUnresolved => (),
+            }
+        }
+        let (ns_did, ns_flat) = get_or_create_ns_object_decl(dep_unit, infos, mut used_flat_names, mut ns_obj_decls, mut all_decls)
+        push_unique_u32(mut deps, ns_did)
+        push_renamed_ident(mut out, i, src, bytes, t, move ns_flat, is_shorthand_prop)
+        return i + 1
+    }
+    if info.named_imports.contains_bytes(name_bytes) {
+        if info.named_imports.get_view_str(tok_text(src, t)) is .Some(nt) {
+            let dep_u = nt.target_unit
+            let orig_n = nt.orig_name.clone()
+            match resolve_export_target(infos, dep_u, orig_n, 0u32) {
+                .TargetDecl { decl_id, flat_name } => {
+                    if decl_id != my_decl_id { push_unique_u32(mut deps, decl_id) }
+                    push_renamed_ident(mut out, i, src, bytes, t, move flat_name, is_shorthand_prop)
+                    return i + 1
+                },
+                .TargetExternal { ext_idx, flat_name } => {
+                    push_unique_u32(mut ext_deps, ext_idx)
+                    push_renamed_ident(mut out, i, src, bytes, t, move flat_name, is_shorthand_prop)
+                    return i + 1
+                },
+                .TargetUnresolved => (),
+            }
+        }
+    }
+    if info.ext_bindings.contains_bytes(name_bytes) {
+        if info.ext_bindings.get_view_str(tok_text(src, t)) is .Some(eb) {
+            push_unique_u32(mut ext_deps, eb.ext_idx)
+            push_renamed_ident(mut out, i, src, bytes, t, eb.flat_name.clone(), is_shorthand_prop)
+            return i + 1
+        }
+    }
+    if info.ext_ns_aliases.contains_bytes(name_bytes) {
+        if info.ext_ns_aliases.get_view_str(tok_text(src, t)) is .Some(eb) {
+            push_unique_u32(mut ext_deps, eb.ext_idx)
+            push_renamed_ident(mut out, i, src, bytes, t, eb.flat_name.clone(), is_shorthand_prop)
+            return i + 1
+        }
+    }
+    if info.local_decl_id.lookup_bytes(name_bytes) is .Some(target_did) {
+        if target_did != my_decl_id { push_unique_u32(mut deps, target_did) }
+        let flat_name = info.local_flat.lookup_bytes(name_bytes) ?? tok_owned(src, t)
+        push_renamed_ident(mut out, i, src, bytes, t, move flat_name, is_shorthand_prop)
+        return i + 1
+    }
+    out.push(RewrittenTok.orig(i, true))
+    i + 1
+}
+
+/// Rewrite one top-level declaration `my_decl_id`, populating its rewritten token stream
+/// and recording every transitive declaration & external-import dependency.
+priv fn rewrite_and_analyze_decl(
+    units: Vec<ParsedJsModule>,
+    infos: Vec<UnitBindingInfo>,
+    my_decl_id: u32,
+    unit_idx: u32,
+    decl_idx: u32,
+    mut used_flat_names: std.Set<str>,
+    mut ns_obj_decls: std.Map<u32, (u32, str)>,
+    mut all_decls: Vec<GlobalDecl>,
+) {
+    let unit = units[unit_idx.to_u64()]
+    let info = infos[unit_idx.to_u64()]
+    let pdecl = unit.decls[decl_idx.to_u64()]
+    let src = unit.src
+    let bytes: [u8] = src
+    let toks = unit.toks
+    let d_start = pdecl.tok_start.to_u64()
+    let d_end = pdecl.tok_end.to_u64()
+    let out: Vec<RewrittenTok> = Vec.with_capacity(d_end - d_start + 4)
+    let deps: Vec<u32> = []
+    let ext_deps: Vec<u32> = []
+    let scopes: Vec<ScopeFrame> = [ScopeFrame { kind: SFRAME_BLOCK }]
+    let conditional_value = d_end
+    let pending_kind = SFRAME_NONE
+    let pending_names: Vec<str> = []
+    let i = d_start
+    if pdecl.kind == BDECL_FN && i < d_end {
+        if i < d_end && is_tok_ident(bytes, toks[i], "async") {
+            out.push(RewrittenTok.orig(i, true))
+            i += 1
+        }
+        if i < d_end && is_tok_ident(bytes, toks[i], "function") {
+            out.push(RewrittenTok.orig(i, true))
+            i += 1
+        }
+        if i < d_end && is_tok_byte(bytes, toks[i], B_STAR) {
+            out.push(RewrittenTok.orig(i))
+            i += 1
+        }
+        if i < d_end && toks[i].kind == BTOK_IDENT {
+            if info.local_flat.lookup_bytes(tok_bytes(bytes, toks[i])) is .Some(flat) {
+                out.push(RewrittenTok { kind: RTOK_TEXT, orig_idx: i.to_u32(), text: move flat, is_ident: true })
+            } else {
+                out.push(RewrittenTok.orig(i, true))
+            }
+            i += 1
+        }
+        if i < d_end && is_tok_byte(bytes, toks[i], B_LPAREN) { pending_kind = SFRAME_FN }
+    } else if pdecl.kind == BDECL_CLASS && i < d_end {
+        out.push(RewrittenTok.orig(i, true))
+        i += 1
+        if i < d_end && toks[i].kind == BTOK_IDENT {
+            if info.local_flat.lookup_bytes(tok_bytes(bytes, toks[i])) is .Some(flat) {
+                out.push(RewrittenTok { kind: RTOK_TEXT, orig_idx: i.to_u32(), text: move flat, is_ident: true })
+            } else {
+                out.push(RewrittenTok.orig(i, true))
+            }
+            i += 1
+        }
+        pending_kind = SFRAME_CLASS
+        pending_names = []
+    }
+    while i < d_end {
+        let t = toks[i]
+        let pb = tok_punct_byte(bytes, t)
+        while !scopes.is_empty() {
+            let top = scopes.len() - 1
+            if scopes[top].kind == SFRAME_LOOP {
+                if i < scopes[top].end { break }
+            } else if scopes[top].kind == SFRAME_ARROW_EXPR {
+                let asi = t.has_newline_before && i > d_start && tok_can_end_expr(bytes, toks[i - 1]) && !tok_continues_expr(bytes, t)
+                let outer_colon = pb == B_COLON && scopes[top].conditionals == 0u32
+                let ends_arrow = asi
+                    || outer_colon
+                    || t.kind == BTOK_TPL_MID
+                    || t.kind == BTOK_TPL_TAIL
+                    || pb == B_COMMA
+                    || pb == B_SEMI
+                    || pb == B_RPAREN
+                    || pb == B_RBRACK
+                    || pb == B_RBRACE
+                if !ends_arrow { break }
+            } else {
+                break
+            }
+            let _ = scopes.pop() ?? ScopeFrame { kind: SFRAME_NONE }
+        }
+        if !scopes.is_empty() {
+            let top = scopes.len() - 1
+            if pb == B_QMARK {
+                scopes[top].conditionals += 1u32
+            } else if pb == B_COLON && scopes[top].conditionals > 0u32 {
+                scopes[top].conditionals -= 1u32
+                conditional_value = i + 1
+            }
+        }
+        if t.kind == BTOK_TPL_HEAD {
+            scopes.push(ScopeFrame { kind: SFRAME_TEMPLATE })
+        } else if t.kind == BTOK_TPL_TAIL {
+            let _ = scopes.pop() ?? ScopeFrame { kind: SFRAME_NONE }
+        }
+        if t.kind == BTOK_IDENT {
+            if is_tok_ident(bytes, t, "function") && !is_property_name(bytes, toks, i, d_start, d_end) {
+                out.push(RewrittenTok.orig(i, true))
+                i += 1
+                if i < d_end && is_tok_byte(bytes, toks[i], B_STAR) {
+                    out.push(RewrittenTok.orig(i))
+                    i += 1
+                }
+                let fn_names: Vec<str> = []
+                if i < d_end && toks[i].kind == BTOK_IDENT {
+                    fn_names.push(tok_owned(src, toks[i]))
+                    out.push(RewrittenTok.orig(i, true))
+                    i += 1
+                }
+                if i < d_end && is_tok_byte(bytes, toks[i], B_LPAREN) {
+                    pending_kind = SFRAME_FN
+                    pending_names = move fn_names
+                }
+                continue
+            }
+            if is_tok_ident(bytes, t, "class")
+                && !is_property_name(bytes, toks, i, d_start, d_end)
+                && i + 1 < d_end
+                && !is_tok_byte(bytes, toks[i + 1], B_LPAREN)
+            {
+                out.push(RewrittenTok.orig(i, true))
+                i += 1
+                let cn: Vec<str> = []
+                if i < d_end && toks[i].kind == BTOK_IDENT {
+                    cn.push(tok_owned(src, toks[i]))
+                    out.push(RewrittenTok.orig(i, true))
+                    i += 1
+                }
+                pending_kind = SFRAME_CLASS
+                pending_names = move cn
+                continue
+            }
+            if is_tok_ident(bytes, t, "catch")
+                && i > d_start
+                && is_tok_byte(bytes, toks[i - 1], B_RBRACE)
+                && i + 1 < d_end
+                && is_tok_byte(bytes, toks[i + 1], B_LPAREN)
+            {
+                pending_kind = SFRAME_BLOCK
+            }
+            if is_tok_ident(bytes, t, "for") && !is_property_name(bytes, toks, i, d_start, d_end) {
+                let lp = i + 1
+                if lp < d_end && is_tok_ident(bytes, toks[lp], "await") { lp += 1 }
+                if lp + 1 < d_end
+                    && is_tok_byte(bytes, toks[lp], B_LPAREN)
+                    && (is_tok_ident(bytes, toks[lp + 1], "let") || is_tok_ident(bytes, toks[lp + 1], "const"))
+                {
+                    let cp = find_matching_close(bytes, toks, lp, d_end)
+                    let loop_names: Vec<str> = []
+                    let _ = collect_declarators(src, bytes, toks, lp + 2, cp, mut loop_names, false)
+                    let stop = scan_stmt_end(bytes, toks, cp + 1, d_end)
+                    scopes.push(ScopeFrame { kind: SFRAME_LOOP, names: move loop_names, end: stop })
+                }
+            }
+            if i + 1 < d_end && is_tok_punct(bytes, toks[i + 1], "=>") {
+                let pname = tok_owned(src, t)
+                out.push(RewrittenTok.orig(i, true))
+                out.push(RewrittenTok.orig(i + 1))
+                let pvec: Vec<str> = [move pname]
+                if i + 2 < d_end && is_tok_byte(bytes, toks[i + 2], B_LBRACE) {
+                    pending_kind = SFRAME_FN
+                    pending_names = move pvec
+                } else {
+                    scopes.push(ScopeFrame { kind: SFRAME_ARROW_EXPR, names: move pvec })
+                }
+                i += 2
+                continue
+            }
+            i = rewrite_ident_token(
+                src, bytes, toks, info, infos, my_decl_id, i, d_start, d_end, scopes,
+                mut used_flat_names, mut ns_obj_decls, mut all_decls, mut deps, mut ext_deps, mut out,
+            )
+            continue
+        }
+        if pb == B_LPAREN {
+            let cp = find_matching_close(bytes, toks, i, d_end)
+            let params: Vec<str> = []
+            let body_kind = SFRAME_NONE
+            if pending_kind == SFRAME_FN || pending_kind == SFRAME_BLOCK {
+                body_kind = pending_kind
+                params = move pending_names
+                pending_names = []
+                pending_kind = SFRAME_NONE
+            } else if cp + 1 < d_end && is_tok_punct(bytes, toks[cp + 1], "=>") {
+                body_kind = if cp + 2 < d_end && is_tok_byte(bytes, toks[cp + 2], B_LBRACE) { SFRAME_FN } else { SFRAME_ARROW_EXPR }
+            } else if cp + 1 < d_end && is_tok_byte(bytes, toks[cp + 1], B_LBRACE) {
+                let fk = current_frame_kind(scopes)
+                if fk == SFRAME_OBJ || fk == SFRAME_CLASS { body_kind = SFRAME_FN }
+            }
+            if body_kind != SFRAME_NONE {
+                let _ = collect_declarators(src, bytes, toks, i + 1, cp, mut params, false)
+                if body_kind == SFRAME_BLOCK
+                    && cp == i + 2
+                    && cp + 1 < d_end
+                    && !params.is_empty()
+                    && pdecl.kind == BDECL_SIDE_EFFECT
+                    && !(scopes.any { frame => frame.kind == SFRAME_FN })
+                {
+                    let vars: Vec<str> = []
+                    let close = find_matching_close(bytes, toks, cp + 1, d_end)
+                    prescan_hoisted_vars(src, bytes, toks, cp + 2, close, mut vars)
+                    if (vars.any { name => name == params[0] }) { params.clear() }
+                }
+            }
+            scopes.push(ScopeFrame { kind: SFRAME_PAREN, names: move params, body_kind })
+            out.push(RewrittenTok.orig(i))
+            i += 1
+            continue
+        }
+        if pb == B_LBRACK {
+            scopes.push(ScopeFrame { kind: SFRAME_BRACKET })
+            out.push(RewrittenTok.orig(i))
+            i += 1
+            continue
+        }
+        if pb == B_LBRACE {
+            let close_b = find_matching_close(bytes, toks, i, d_end)
+            if current_frame_kind(scopes) == SFRAME_CLASS && i > d_start && is_tok_ident(bytes, toks[i - 1], "static") {
+                pending_kind = SFRAME_FN
+            }
+            if pending_kind != SFRAME_NONE {
+                let fk = pending_kind
+                let fnames = move pending_names
+                pending_kind = SFRAME_NONE
+                pending_names = []
+                if fk == SFRAME_FN {
+                    prescan_hoisted_vars(src, bytes, toks, i + 1, close_b, mut fnames)
+                    prescan_block_scoped(src, bytes, toks, i + 1, close_b, mut fnames)
+                } else if fk == SFRAME_BLOCK {
+                    prescan_block_scoped(src, bytes, toks, i + 1, close_b, mut fnames)
+                }
+                scopes.push(ScopeFrame { kind: fk, names: move fnames })
+            } else if i == conditional_value || is_lbrace_object_literal(bytes, toks, i, d_start, current_frame_kind(scopes)) {
+                scopes.push(ScopeFrame { kind: SFRAME_OBJ })
+            } else {
+                let bnames: Vec<str> = []
+                prescan_block_scoped(src, bytes, toks, i + 1, close_b, mut bnames)
+                scopes.push(ScopeFrame { kind: SFRAME_BLOCK, names: move bnames })
+            }
+            out.push(RewrittenTok.orig(i))
+            i += 1
+            continue
+        }
+        if pb == B_RPAREN || pb == B_RBRACK || pb == B_RBRACE {
+            let frame = scopes.pop() ?? ScopeFrame { kind: SFRAME_NONE }
+            if frame.body_kind == SFRAME_ARROW_EXPR {
+                scopes.push(ScopeFrame { kind: SFRAME_ARROW_EXPR, names: move frame.names })
+            } else if frame.body_kind != SFRAME_NONE {
+                pending_kind = frame.body_kind
+                pending_names = move frame.names
+            }
+            out.push(RewrittenTok.orig(i))
+            i += 1
+            continue
+        }
+        out.push(RewrittenTok.orig(i))
+        i += 1
+    }
+    all_decls[my_decl_id.to_u64()].deps = move deps
+    all_decls[my_decl_id.to_u64()].ext_deps = move ext_deps
+    all_decls[my_decl_id.to_u64()].rewritten = move out
+}
+
+@inline
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_js_ident_continue(b) || b >= 128u8
+}
+
+/// Returns true iff concatenating a token ending with `pb` and a token starting with `cb`
+/// would merge them into a single JS token.
+@inline
+priv fn bytes_need_min_space(pb: u8, cb: u8, prev_is_num: bool) -> bool {
+    if is_word_byte(pb) && is_word_byte(cb) { return true }
+    if prev_is_num && cb == B_DOT { return true }
+    if pb == 43u8 && cb == 43u8 { return true }
+    if pb == 45u8 && cb == 45u8 { return true }
+    pb == 47u8 && (cb == 47u8 || cb == 42u8)
+}
+
+@derive(Copy)
+priv struct EmitTokSummary {
+    priv is_empty: bool = true
+    priv first_byte: u8 = 0u8
+    priv last_byte: u8 = 0u8
+    priv is_num: bool = false
+    priv can_end: bool = true
+    priv is_asi_kw: bool = false
+    priv is_sep_punct: bool = false
+    priv is_spaced_bin_assign: bool = false
+    priv no_space_before_lbrace: bool = false
+    priv space_before_lparen_kw: bool = false
+    priv is_semi: bool = false
+    priv is_close_or_sep: bool = false
+    priv is_rbrace: bool = false
+    priv is_lbrace: bool = false
+    priv is_lparen: bool = false
+}
+
+@inline(never)
+priv fn classify_emit_bytes(b: [u8], is_num: bool, can_end: bool) -> EmitTokSummary {
+    if b.len == 0 { return EmitTokSummary { is_num, can_end } }
+    let first_byte = b[0]
+    let last_byte = b[b.len - 1]
+    if b.len == 1 {
+        let ch = b[0]
+        return match ch {
+            B_SEMI => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end, is_sep_punct: true, is_semi: true, is_close_or_sep: true },
+            B_COMMA => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end, is_sep_punct: true, is_close_or_sep: true },
+            B_COLON => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end, is_sep_punct: true, no_space_before_lbrace: true, is_close_or_sep: true },
+            B_RPAREN | B_RBRACK => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end, is_close_or_sep: true },
+            B_RBRACE => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end, is_close_or_sep: true, is_rbrace: true },
+            B_LBRACE => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end, no_space_before_lbrace: true, is_lbrace: true },
+            B_LPAREN => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end, no_space_before_lbrace: true, is_lparen: true },
+            B_LBRACK => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end, no_space_before_lbrace: true },
+            B_EQ | B_QMARK | 43u8 | 45u8 | 42u8 | 47u8 | 37u8 | 124u8 | 38u8 | 94u8 | 60u8 | 62u8 => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end, is_spaced_bin_assign: true },
+            _ => EmitTokSummary { is_empty: false, first_byte, last_byte, is_num, can_end },
+        }
+    }
+    let is_asi_kw = bytes_eq_str(b, "return")
+        || bytes_eq_str(b, "throw")
+        || bytes_eq_str(b, "break")
+        || bytes_eq_str(b, "continue")
+        || bytes_eq_str(b, "yield")
+    let space_before_lparen_kw = bytes_eq_str(b, "function")
+        || bytes_eq_str(b, "if")
+        || bytes_eq_str(b, "while")
+        || bytes_eq_str(b, "for")
+        || bytes_eq_str(b, "switch")
+        || bytes_eq_str(b, "catch")
+    let is_spaced_bin_assign = bytes_eq_str(b, "+=")
+        || bytes_eq_str(b, "-=")
+        || bytes_eq_str(b, "*=")
+        || bytes_eq_str(b, "/=")
+        || bytes_eq_str(b, "%=")
+        || bytes_eq_str(b, "&&")
+        || bytes_eq_str(b, "||")
+        || bytes_eq_str(b, "??")
+        || bytes_eq_str(b, "==")
+        || bytes_eq_str(b, "!=")
+        || bytes_eq_str(b, "===")
+        || bytes_eq_str(b, "!==")
+        || bytes_eq_str(b, "<=")
+        || bytes_eq_str(b, ">=")
+        || bytes_eq_str(b, "<<")
+        || bytes_eq_str(b, ">>")
+        || bytes_eq_str(b, ">>>")
+        || bytes_eq_str(b, "=>")
+    EmitTokSummary {
+        is_empty: false,
+        first_byte,
+        last_byte,
+        is_num,
+        can_end,
+        is_asi_kw,
+        is_spaced_bin_assign,
+        space_before_lparen_kw,
+    }
+}
+
+priv fn emit_indent_spaces(level: u32, mut out: std.bytes.Bytes) {
+    let pad: [u8] = "                                "
+    let remaining = (level * 4u32).to_u64()
+    while remaining >= 32 {
+        out.push_bytes(pad)
+        remaining -= 32
+    }
+    if remaining > 0 { out.push_bytes(pad[0..remaining]) }
+}
+
+/// Stream one kept `GlobalDecl` directly into `out` with zero per-token heap allocations.
+@inline(never)
+priv fn emit_global_decl_into(units: Vec<ParsedJsModule>, decl: GlobalDecl, cfg: BundleConfig, mut out: std.bytes.Bytes) {
+    if decl.is_synth {
+        out.push_str(decl.synth_code)
+        if !cfg.minify_whitespace { out.push_byte(10u8) }
+        return
+    }
+    let unit = units[decl.unit_idx.to_u64()]
+    let bytes: [u8] = unit.src
+    let toks = unit.toks
+    let rtoks = decl.rewritten
+    if rtoks.is_empty() { return }
+    let brace_indent = 0u32
+    let has_prev = false
+    let prev = EmitTokSummary {}
+    for rt in rtoks {
+        let orig_tok = toks[rt.orig_idx.to_u64()]
+        let nl_before = if rt.kind == RTOK_ORIG { orig_tok.has_newline_before } else { rt.nl_before }
+        let pure_before = if rt.kind == RTOK_ORIG { orig_tok.has_pure_before } else { rt.pure_before }
+        let cur = match rt.kind {
+            RTOK_ORIG => classify_emit_bytes(tok_bytes(bytes, orig_tok), orig_tok.kind == BTOK_NUM, tok_can_end_expr(bytes, orig_tok)),
+            RTOK_TEXT => {
+                let tb: [u8] = rt.text
+                classify_emit_bytes(tb, false, true)
+            },
+            _ => {
+                let kb: [u8] = rt.text
+                let vb: [u8] = rt.val_text
+                EmitTokSummary {
+                    is_empty: false,
+                    first_byte: if kb.len > 0 { kb[0] } else { B_COLON },
+                    last_byte: if vb.len > 0 { vb[vb.len - 1] } else { B_COLON },
+                    is_num: false,
+                    can_end: true,
+                }
+            },
+        }
+        if has_prev {
+            if cfg.minify_whitespace {
+                if cfg.preserve_pure_comments && pure_before {
+                    if !prev.is_empty && bytes_need_min_space(prev.last_byte, 47u8, prev.is_num) { out.push_byte(32u8) }
+                    out.push_str("/* #__PURE__ */ ")
+                } else if nl_before && prev.is_asi_kw && !cur.is_semi {
+                    out.push_byte(10u8)
+                } else if nl_before && prev.can_end && !tok_continues_expr(bytes, orig_tok) && !cur.is_close_or_sep {
+                    out.push_byte(10u8)
+                } else if !prev.is_empty && !cur.is_empty && bytes_need_min_space(prev.last_byte, cur.first_byte, prev.is_num) {
+                    out.push_byte(32u8)
+                }
+            } else {
+                if cur.is_rbrace && brace_indent > 0u32 { brace_indent -= 1u32 }
+                if nl_before {
+                    out.push_byte(10u8)
+                    emit_indent_spaces(brace_indent, mut out)
+                } else {
+                    let need_sp = (!prev.is_empty && !cur.is_empty && bytes_need_min_space(prev.last_byte, cur.first_byte, prev.is_num))
+                        || prev.is_sep_punct
+                        || prev.is_spaced_bin_assign
+                        || cur.is_spaced_bin_assign
+                        || cur.is_lbrace && !prev.no_space_before_lbrace
+                        || prev.space_before_lparen_kw && cur.is_lparen
+                    if need_sp { out.push_byte(32u8) }
+                }
+                if cfg.preserve_pure_comments && pure_before { out.push_str("/* #__PURE__ */ ") }
+            }
+        } else if cfg.preserve_pure_comments && pure_before {
+            out.push_str("/* #__PURE__ */ ")
+        }
+        match rt.kind {
+            RTOK_ORIG => out.push_bytes(tok_bytes(bytes, orig_tok)),
+            RTOK_TEXT => out.push_str(rt.text),
+            _ => {
+                out.push_str(rt.text)
+                if cfg.minify_whitespace { out.push_byte(B_COLON) } else { out.push_str(": ") }
+                out.push_str(rt.val_text)
+            },
+        }
+        if !cfg.minify_whitespace && cur.is_lbrace { brace_indent += 1u32 }
+        prev = cur
+        has_prev = true
+    }
+    if !prev.is_semi { out.push_byte(B_SEMI) }
+    if !cfg.minify_whitespace { out.push_byte(10u8) }
+}
+
+priv fn emit_external_import_into(ext: ExtImportDecl, minify: bool, mut out: std.bytes.Bytes) {
+    match ext {
+        .ExtNamespace { flat_name, specifier } => {
+            out.push_str("import * as ")
+            out.push_str(flat_name)
+            out.push_str(" from ")
+            emit_js_string_utf8_into(specifier, mut out)
+            out.push_byte(B_SEMI)
+        },
+        .ExtNamed { flat_name, orig_name, specifier } => {
+            out.push_str("import {")
+            if !minify { out.push_byte(32u8) }
+            out.push_str(orig_name)
+            if orig_name != flat_name {
+                out.push_str(" as ")
+                out.push_str(flat_name)
+            }
+            if !minify { out.push_byte(32u8) }
+            out.push_str("} from ")
+            emit_js_string_utf8_into(specifier, mut out)
+            out.push_byte(B_SEMI)
+        },
+        .ExtDefault { flat_name, specifier } => {
+            out.push_str("import ")
+            out.push_str(flat_name)
+            out.push_str(" from ")
+            emit_js_string_utf8_into(specifier, mut out)
+            out.push_byte(B_SEMI)
+        },
+        .ExtSideEffect { specifier } => {
+            out.push_str("import ")
+            emit_js_string_utf8_into(specifier, mut out)
+            out.push_byte(B_SEMI)
+        },
+    }
+    if !minify { out.push_byte(10u8) }
+}
+
+/// Phase 1 helper: register declarations, exports, re-exports, and imports for one module unit.
+@inline(never)
+priv fn build_unit_binding_info(
+    ui: u64,
+    u: ParsedJsModule,
+    unit_by_key: std.Map<str, u32>,
+    mut used_flat_names: std.Set<str>,
+    mut all_decls: Vec<GlobalDecl>,
+    mut ext_imports: Vec<ExtImportDecl>,
+) -> UnitBindingInfo {
+    let prefix = unit_key_to_prefix(u.unit_key)
+    let local_decl_id: std.Map<str, u32> = std.Map.new()
+    let local_flat: std.Map<str, str> = std.Map.new()
+    let local_exports: std.Map<str, str> = std.Map.new()
+    let reexports: std.Map<str, NamedTarget> = std.Map.new()
+    let star_reexports: Vec<u32> = []
+    let ns_imports: std.Map<str, u32> = std.Map.new()
+    let named_imports: std.Map<str, NamedTarget> = std.Map.new()
+    let ext_bindings: std.Map<str, ExtBindingRef> = std.Map.new()
+    let ext_ns_aliases: std.Map<str, ExtBindingRef> = std.Map.new()
+    for di in 0..u.decls.len() {
+        let d = u.decls[di]
+        let gid = all_decls.len().to_u32()
+        all_decls.push(GlobalDecl { unit_idx: ui.to_u32(), decl_idx: di.to_u32(), is_pure: d.is_pure })
+        for bname in d.bound_names {
+            if local_decl_id.get_view_str(bname) is .Some(previous) {
+                if previous != gid {
+                    all_decls[previous.to_u64()].is_pure = false
+                    all_decls[gid.to_u64()].is_pure = false
+                }
+            } else {
+                let flat = alloc_unique_flat_name(mut used_flat_names, "${prefix}_${bname}")
+                local_decl_id.insert(bname.clone(), gid)
+                local_flat.insert(bname.clone(), move flat)
+            }
+        }
+    }
+    for sp in u.local_exports {
+        local_exports.insert(sp.exported.clone(), sp.local.clone())
+    }
+    for reexp in u.reexports {
+        match reexp {
+            .ReExpNamed { specs, specifier } => {
+                if resolve_relative_unit_key(u.unit_key, specifier) is .Some(dep_key) {
+                    if unit_by_key.get_view_str(dep_key) is .Some(dep_u) {
+                        for sp in specs {
+                            reexports.insert(sp.exported.clone(), NamedTarget { target_unit: dep_u, orig_name: sp.local.clone() })
+                        }
+                    }
+                }
+            },
+            .ReExpStar { specifier } => {
+                if resolve_relative_unit_key(u.unit_key, specifier) is .Some(dep_key) {
+                    if unit_by_key.get_view_str(dep_key) is .Some(dep_u) { star_reexports.push(dep_u) }
+                }
+            },
+        }
+    }
+    for imp in u.imports {
+        match imp {
+            .ImpNamespace { alias, specifier } => {
+                if resolve_relative_unit_key(u.unit_key, specifier) is .Some(dep_key) {
+                    if unit_by_key.get_view_str(dep_key) is .Some(dep_u) { ns_imports.insert(alias.clone(), dep_u) }
+                } else {
+                    let ext_idx = ext_imports.len().to_u32()
+                    let flat = alloc_unique_flat_name(mut used_flat_names, "${prefix}_${alias}")
+                    ext_imports.push(.ExtNamespace { flat_name: flat.clone(), specifier: specifier.clone() })
+                    ext_ns_aliases.insert(alias.clone(), ExtBindingRef { ext_idx, flat_name: move flat })
+                }
+            },
+            .ImpNamed { specs, specifier } => {
+                if resolve_relative_unit_key(u.unit_key, specifier) is .Some(dep_key) {
+                    if unit_by_key.get_view_str(dep_key) is .Some(dep_u) {
+                        for sp in specs {
+                            named_imports.insert(sp.exported.clone(), NamedTarget { target_unit: dep_u, orig_name: sp.local.clone() })
+                        }
+                    }
+                } else {
+                    for sp in specs {
+                        let ext_idx = ext_imports.len().to_u32()
+                        let flat = alloc_unique_flat_name(mut used_flat_names, "${prefix}_${sp.exported}")
+                        ext_imports.push(.ExtNamed { flat_name: flat.clone(), orig_name: sp.local.clone(), specifier: specifier.clone() })
+                        ext_bindings.insert(sp.exported.clone(), ExtBindingRef { ext_idx, flat_name: move flat })
+                    }
+                }
+            },
+            .ImpDefault { local, specifier } => {
+                if resolve_relative_unit_key(u.unit_key, specifier) is .Some(dep_key) {
+                    if unit_by_key.get_view_str(dep_key) is .Some(dep_u) {
+                        named_imports.insert(local.clone(), NamedTarget { target_unit: dep_u, orig_name: "default" })
+                    }
+                } else {
+                    let ext_idx = ext_imports.len().to_u32()
+                    let flat = alloc_unique_flat_name(mut used_flat_names, "${prefix}_${local}")
+                    ext_imports.push(.ExtDefault { flat_name: flat.clone(), specifier: specifier.clone() })
+                    ext_bindings.insert(local.clone(), ExtBindingRef { ext_idx, flat_name: move flat })
+                }
+            },
+            .ImpSideEffect { specifier } => {
+                if resolve_relative_unit_key(u.unit_key, specifier) is .None {
+                    ext_imports.push(.ExtSideEffect { specifier: specifier.clone() })
+                }
+            },
+        }
+    }
+    UnitBindingInfo {
+        prefix: move prefix,
+        local_decl_id: move local_decl_id,
+        local_flat: move local_flat,
+        local_exports: move local_exports,
+        reexports: move reexports,
+        star_reexports: move star_reexports,
+        ns_imports: move ns_imports,
+        named_imports: move named_imports,
+        ext_bindings: move ext_bindings,
+        ext_ns_aliases: move ext_ns_aliases,
+    }
+}
+
+/// Phase 3 helper: resolve the bundle entry identifier in `entry_unit`.
+priv fn resolve_entry_target(infos: Vec<UnitBindingInfo>, entry_unit: u32, entry_ident: view str) -> ExportTarget {
+    let t1 = resolve_export_target(infos, entry_unit, entry_ident, 0u32)
+    match t1 {
+        .TargetUnresolved => (),
+        _ => return t1,
+    }
+    let ps_exp = export_name_for_ps(entry_ident)
+    let t2 = resolve_export_target(infos, entry_unit, ps_exp, 0u32)
+    match t2 {
+        .TargetUnresolved => (),
+        _ => return t2,
+    }
+    let einfo = infos[entry_unit.to_u64()]
+    if einfo.local_decl_id.get_view_str(entry_ident) is .Some(did) {
+        let fn_s = match einfo.local_flat.get_view_str(entry_ident) {
+            .Some(f) => f.to_owned(),
+            .None => entry_ident.to_owned(),
+        }
+        return .TargetDecl { decl_id: did, flat_name: move fn_s }
+    }
+    let js_loc = ident_to_js(entry_ident)
+    if einfo.local_decl_id.get_view_str(js_loc) is .Some(did2) {
+        let fn_s2 = match einfo.local_flat.get_view_str(js_loc) {
+            .Some(f) => f.to_owned(),
+            .None => move js_loc,
+        }
+        return .TargetDecl { decl_id: did2, flat_name: move fn_s2 }
+    }
+    .TargetUnresolved
+}
+
+/// Phase 4 helper: mark all transitively reachable declarations and external imports.
+priv fn compute_bundle_liveness(
+    all_decls: Vec<GlobalDecl>,
+    ext_imports: Vec<ExtImportDecl>,
+    entry_decl_opt: Option<u32>,
+    entry_ext_opt: Option<u32>,
+) -> (Vec<bool>, Vec<bool>) {
+    let total_all = all_decls.len()
+    let live_decls = Vec.filled(total_all, false)
+    let live_exts = [ext is .ExtSideEffect for ext in ext_imports]
+    let worklist: Vec<u32> = []
+    if entry_decl_opt is .Some(edid) {
+        live_decls[edid.to_u64()] = true
+        worklist.push(edid)
+    }
+    if entry_ext_opt is .Some(eidx) { live_exts[eidx.to_u64()] = true }
+    for s_idx in 0..total_all {
+        if !all_decls[s_idx].is_pure && !live_decls[s_idx] {
+            live_decls[s_idx] = true
+            worklist.push(s_idx.to_u32())
+        }
+    }
+    let w_head = 0u64
+    while w_head < worklist.len() {
+        let cur_id = worklist[w_head]
+        w_head += 1
+        for dep_id in all_decls[cur_id.to_u64()].deps {
+            if !live_decls[dep_id.to_u64()] {
+                live_decls[dep_id.to_u64()] = true
+                worklist.push(dep_id)
+            }
+        }
+        for ext_id in all_decls[cur_id.to_u64()].ext_deps {
+            live_exts[ext_id.to_u64()] = true
+        }
+    }
+    (move live_decls, move live_exts)
+}
+
+/// Phase 5 helper: emit live external imports, topologically ordered declarations, and entry footer.
+priv fn emit_bundle_result(
+    units: Vec<ParsedJsModule>,
+    topo_order: Vec<u32>,
+    all_decls: Vec<GlobalDecl>,
+    orig_decl_count: u64,
+    ext_imports: Vec<ExtImportDecl>,
+    live_decls: Vec<bool>,
+    live_exts: Vec<bool>,
+    entry_export_name: view str,
+    entry_flat_name: view str,
+    cfg: BundleConfig,
+) -> BundleResult {
+    let num_units = units.len()
+    let unit_decls: Vec<Vec<u32>> = Vec.with_capacity(num_units)
+    for _ in 0..num_units {
+        unit_decls.push([])
+    }
+    for g_i in 0..all_decls.len() {
+        if live_decls[g_i] {
+            unit_decls[all_decls[g_i].unit_idx.to_u64()].push(g_i.to_u32())
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    for xi in 0..ext_imports.len() {
+        if live_exts[xi] { emit_external_import_into(ext_imports[xi], cfg.minify_whitespace, mut out) }
+    }
+    let modules_kept = 0u32
+    let decls_kept = 0u32
+    for uid_u32 in topo_order {
+        let kept_list = unit_decls[uid_u32.to_u64()]
+        if !kept_list.is_empty() {
+            modules_kept += 1u32
+            for did_u32 in kept_list {
+                let did = did_u32.to_u64()
+                if !all_decls[did].is_synth { decls_kept += 1u32 }
+                emit_global_decl_into(units, all_decls[did], cfg, mut out)
+            }
+        }
+    }
+    if cfg.run_main {
+        out.push_str(entry_flat_name)
+        out.push_str("();")
+        if !cfg.minify_whitespace { out.push_byte(10u8) }
+    } else {
+        let exp_out = if is_valid_js_ident_syntax(entry_export_name) {
+            entry_export_name.to_owned()
+        } else {
+            export_name_for_ps(entry_export_name)
+        }
+        if cfg.minify_whitespace {
+            out.push_str("export{")
+            out.push_str(entry_flat_name)
+            if entry_flat_name != exp_out {
+                out.push_str(" as ")
+                out.push_str(exp_out)
+            }
+            out.push_str("};")
+        } else {
+            out.push_str("export { ")
+            out.push_str(entry_flat_name)
+            if entry_flat_name != exp_out {
+                out.push_str(" as ")
+                out.push_str(exp_out)
+            }
+            out.push_str(" };\n")
+        }
+    }
+    let output_bytes = out.len()
+    let stats = BundleStats {
+        modules_total: topo_order.len().to_u32(),
+        modules_kept,
+        decls_total: orig_decl_count.to_u32(),
+        decls_kept,
+        output_bytes,
+    }
+    BundleResult { js: move out, stats }
+}
+
+priv fn bundle_discovered_graph(move graph: DiscoveredGraph, cfg: BundleConfig) -> BundleResult fails { bpurs_base.InternalError } {
+    if cfg.entry_ident.is_empty() {
+        fail bpurs_base.InternalError.new("bpurs_js.bundle", "bundle config requires non-empty entry_ident")
+    }
+    let units = move graph.units
+    let unit_by_key = move graph.unit_by_key
+    let topo_order = move graph.topo_order
+    let entry_unit = graph.entry_unit
+    let num_units = units.len()
+    let used_flat_names: std.Set<str> = std.Set.new()
+    let all_decls: Vec<GlobalDecl> = []
+    let ext_imports: Vec<ExtImportDecl> = []
+    let infos: Vec<UnitBindingInfo> = Vec.with_capacity(num_units)
+    for ui in 0..num_units {
+        infos.push(build_unit_binding_info(ui, units[ui], unit_by_key, mut used_flat_names, mut all_decls, mut ext_imports))
+    }
+    let orig_decl_count = all_decls.len()
+    let ns_obj_decls: std.Map<u32, (u32, str)> = std.Map.new()
+    for d_idx in 0..orig_decl_count {
+        let u_i = all_decls[d_idx].unit_idx
+        let l_i = all_decls[d_idx].decl_idx
+        rewrite_and_analyze_decl(units, infos, d_idx.to_u32(), u_i, l_i, mut used_flat_names, mut ns_obj_decls, mut all_decls)
+    }
+    let (entry_decl_opt, entry_ext_opt, entry_flat_name) = match resolve_entry_target(infos, entry_unit, cfg.entry_ident) {
+        .TargetDecl { decl_id, flat_name } => (Option.Some(decl_id), Option<u32>.None, move flat_name),
+        .TargetExternal { ext_idx, flat_name } => (Option<u32>.None, Option.Some(ext_idx), move flat_name),
+        .TargetUnresolved => {
+            fail bpurs_base.InternalError.new("bpurs_js.bundle", "entry identifier `${cfg.entry_ident}` not found in module `${cfg.entry_module}`")
+        },
+    }
+    let (live_decls, live_exts) = compute_bundle_liveness(all_decls, ext_imports, entry_decl_opt, entry_ext_opt)
+    emit_bundle_result(units, topo_order, all_decls, orig_decl_count, ext_imports, live_decls, live_exts, cfg.entry_ident, entry_flat_name, cfg)
+}
+
+/// Bundle a PureScript ESM output directory (`output/<Mod>/{index.js, foreign.js}`)
+/// starting from `config.entry_module` and `config.entry_ident`.
+pub fn bundle_from_dir(config: BundleConfig) -> BundleResult needs { std.sys.Fs } fails { bpurs_base.InternalError } {
+    let graph = discover_graph_from_dir(config)?
+    bundle_discovered_graph(move graph, config)?
+}
+
+/// Bundle an in-memory set of PureScript ESM modules starting from `config.entry_module`
+/// and `config.entry_ident` (zero filesystem access).
+pub fn bundle_modules(modules: Vec<BundleInputModule>, config: BundleConfig) -> BundleResult fails { bpurs_base.InternalError } {
+    let graph = discover_graph_in_memory(modules, config)?
+    bundle_discovered_graph(move graph, config)?
+}

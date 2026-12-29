@@ -1,7 +1,7 @@
 # Phase 0B Core Architecture Spikes — Empirical Results
 
-Standalone Blood / `blood-ml` package: `spikes/core_spikes/`
-Toolchain: `blood 0.0.20 (#9858feae, store vintage #c0ae8ad1)`, `blood-ml` (`/Users/givigelashvili/Development/mlblood/blood-ml`), macOS ARM64.
+Standalone Blood package: `spikes/core_spikes/`
+Historical measurement toolchain: `blood 0.0.20 (#9858feae, store vintage #c0ae8ad1)` (originally authored in `blood-ml`, later migrated directly to stock Blood `0.0.26+`), macOS ARM64.
 
 ---
 
@@ -34,7 +34,7 @@ Every test in `spikes/core_spikes` (including looped multi-wave `PoolTasks` 71/2
 
 ## Spike 1: Packed 12B Struct vs. 16B/24B Enum Layout & Binary-Size Experiment
 
-Source: [`src/layout_spike.mbl`](src/layout_spike.mbl)
+Source: [`src/layout_spike.blood`](src/layout_spike.blood)
 
 ### 1A. 1,000,000-Node AST/IR Construction, Traversal & Peak RSS (`--release --opt 3`)
 
@@ -76,7 +76,7 @@ Dynamic library dependencies (`otool -L`): **only `/usr/lib/libSystem.B.dylib`**
 
 ## Spike 2: `Vec<Shared<Iface>>` + `(InterfaceIx, TypeId)` Cross-Worker Lookup
 
-Source: [`src/shared_iface_spike.mbl`](src/shared_iface_spike.mbl)
+Source: [`src/shared_iface_spike.blood`](src/shared_iface_spike.blood)
 
 ### Ownership & Memory Layout
 - `ForeignTypeRef { iface : InterfaceIx, ty : IfaceTypeId }`: **8 bytes** (`Copy`).
@@ -101,7 +101,7 @@ Source: [`src/shared_iface_spike.mbl`](src/shared_iface_spike.mbl)
 
 ## Spike 3: Transactional `SkolemId`/`BinderId` Unifier + Type Promotion + `SliceRange` Rollback
 
-Source: [`src/unifier_spike.mbl`](src/unifier_spike.mbl)
+Source: [`src/unifier_spike.blood`](src/unifier_spike.blood)
 
 ### Verified Invariants
 - **Disjoint `CheckCtx` arenas**: `types`, `metas`, `rows`, `constraints`, `evidence`, `diags`, `slices.{pool, scratch}`, `trail`, `symbols`.
@@ -126,7 +126,7 @@ Source: [`src/unifier_spike.mbl`](src/unifier_spike.mbl)
 
 ## Spike 4: `.psmi` Versioned Random-Access Sectioned Codec (`bind.Pack`)
 
-Source: [`src/psmi_spike.mbl`](src/psmi_spike.mbl)
+Source: [`src/psmi_spike.blood`](src/psmi_spike.blood)
 
 ### Binary Container Format
 - **Fixed Container Header (212 bytes, LE)**:
@@ -162,16 +162,15 @@ Source: [`src/psmi_spike.mbl`](src/psmi_spike.mbl)
 ```sh
 cd spikes/core_spikes
 
-# Translate, format check, lint, and test
-/Users/givigelashvili/Development/mlblood/blood-ml fmt --check src/*.mbl
-/Users/givigelashvili/Development/mlblood/blood-ml check
-/Users/givigelashvili/Development/mlblood/blood-ml lint
-/Users/givigelashvili/Development/mlblood/blood-ml test
+# Typecheck, lint, and test
+blood check
+blood lint
+blood test
 
 # Sanitizers (all 11 tests uncached)
-BLOOD_NO_VERDICT_CACHE=1 /Users/givigelashvili/Development/mlblood/blood-ml test --asan
-BLOOD_NO_VERDICT_CACHE=1 /Users/givigelashvili/Development/mlblood/blood-ml test --tsan
-BLOOD_NO_VERDICT_CACHE=1 /Users/givigelashvili/Development/mlblood/blood-ml test --ubsan
+BLOOD_NO_VERDICT_CACHE=1 blood test --asan
+BLOOD_NO_VERDICT_CACHE=1 blood test --tsan
+BLOOD_NO_VERDICT_CACHE=1 blood test --ubsan
 
 # Release benchmark & isolated Peak RSS
 blood build core_spikes.main --release --opt 3 -o /tmp/cs_main_o3

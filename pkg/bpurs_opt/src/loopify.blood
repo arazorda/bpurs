@@ -1,0 +1,986 @@
+namespace bpurs_opt
+
+priv const MAX_MUTUAL_TCO_ARITY: u16 = 16u16
+
+@derive(Copy, Eq)
+pub struct LoopifyStats {
+    pub self_tco_converted: u32 = 0u32
+    pub mutual_tco_converted: u32 = 0u32
+}
+
+priv const MAX_TAIL_DEPTH: u32 = 4096u32
+
+priv struct FnDecomp {
+    priv params: Vec<bpurs_core.CoreVarId>
+    priv body: bpurs_core.CoreExprId
+    priv is_uncurried: bool
+    priv latent: bpurs_core.LatentEffect
+    priv reg: bpurs_core.RegionId
+    priv span: bpurs_base.Span
+}
+
+priv fn decompose_fn_expr(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId) -> Option<FnDecomp> {
+    let node = arena.exprs[eid.raw.to_u64()]
+    if node.tag == bpurs_core.CE_UNCURRIED_LAM && node.aux >= 1u16 {
+        let start = node.a.to_u64()
+        let ps = arena.var_lists[start..(start + node.b.to_u64())].to_vec()
+        return .Some(FnDecomp {
+            params: move ps,
+            body: bpurs_core.CoreExprId { raw: node.c },
+            is_uncurried: true,
+            latent: node.effect.latent,
+            reg: node.region_id,
+            span: node.span,
+        })
+    }
+    if node.tag == bpurs_core.CE_LAM {
+        let (ps, body, latent) = collect_core_lam_spine(arena, eid)
+        if !ps.is_empty() {
+            return .Some(FnDecomp {
+                params: move ps,
+                body,
+                is_uncurried: false,
+                latent,
+                reg: node.region_id,
+                span: node.span,
+            })
+        }
+    }
+    .None
+}
+
+priv fn rebuild_fn_expr(mut arena: bpurs_core.CoreArena, decomp: FnDecomp, new_body: bpurs_core.CoreExprId) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    if decomp.is_uncurried {
+        return arena.expr_uncurried_lam(decomp.params.view_of(), new_body, decomp.params.len().to_u16(), decomp.latent, decomp.reg, decomp.span)?
+    }
+    let cur = new_body
+    let i = decomp.params.len()
+    while i > 0 {
+        i -= 1
+        let lat: bpurs_core.LatentEffect = if i + 1 == decomp.params.len() { decomp.latent } else { .PureValue }
+        cur = arena.expr_lam(decomp.params[i], cur, lat, decomp.reg, decomp.span)?
+    }
+    cur
+}
+
+@derive(Copy, Eq)
+priv struct TailTarget {
+    priv fn_var: bpurs_core.CoreVarId
+    priv arity: u16
+    priv tag: i32
+}
+
+/// Check whether `eid` (in tail position) is an exact-arity call to any `TailTarget`
+/// (supporting `CE_UNCURRIED_APP`, nested curried `CE_APP`, and ANF-split `Let` chains).
+priv fn match_tail_call(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, targets: Vec<TailTarget>, anf_env: Vec<VarExprMap>) -> Option<(TailTarget, Vec<bpurs_core.CoreExprId>)> {
+    let node = arena.exprs[eid.raw.to_u64()]
+    if node.tag == bpurs_core.CE_UNCURRIED_APP {
+        let fnode = arena.exprs[node.a.to_u64()]
+        if fnode.tag == bpurs_core.CE_VAR {
+            let fvid = bpurs_core.CoreVarId { raw: fnode.a }
+            for tgt in targets {
+                if tgt.fn_var == fvid && tgt.arity == node.aux {
+                    let start = node.b.to_u64()
+                    let args = arena.expr_lists[start..(start + node.c.to_u64())].to_vec()
+                    return .Some((tgt, move args))
+                }
+            }
+        }
+    } else if node.tag == bpurs_core.CE_APP {
+        let (head, args) = collect_tco_app_spine(arena, eid, anf_env)
+        let hnode = arena.exprs[head.raw.to_u64()]
+        if hnode.tag == bpurs_core.CE_VAR {
+            let fvid = bpurs_core.CoreVarId { raw: hnode.a }
+            for tgt in targets {
+                if tgt.fn_var == fvid && tgt.arity.to_u64() == args.len() {
+                    return .Some((tgt, move args))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_tco_app_spine(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, anf_env: Vec<VarExprMap>) -> (bpurs_core.CoreExprId, Vec<bpurs_core.CoreExprId>) {
+    let args: Vec<bpurs_core.CoreExprId> = []
+    let cur = eid
+    let steps: u32 = 0u32
+    while steps < 32u32 {
+        let node = arena.exprs[cur.raw.to_u64()]
+        if node.tag == bpurs_core.CE_APP {
+            args.push(bpurs_core.CoreExprId { raw: node.b })
+            cur = bpurs_core.CoreExprId { raw: node.a }
+        } else if node.tag == bpurs_core.CE_VAR {
+            if lookup_var_expr(anf_env, bpurs_core.CoreVarId { raw: node.a }) is .Some(next) {
+                cur = next
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+        steps += 1u32
+    }
+    args.reverse()
+    (cur, move args)
+}
+
+/// Scan ONLY tail positions of `eid` to count tail calls to `targets` (and optionally
+/// detect cross-member calls where `target.tag != self_tag`).
+priv fn scan_tail_calls(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, targets: Vec<TailTarget>, mut anf_env: Vec<VarExprMap>, self_tag: i32, mut total_hits: u32, mut cross_hits: u32, depth: u32) {
+    if depth > MAX_TAIL_DEPTH || eid == bpurs_core.INVALID_CORE_EXPR { return }
+    let node = arena.exprs[eid.raw.to_u64()]
+    if match_tail_call(arena, eid, targets, anf_env) is .Some((tgt, _)) {
+        total_hits += 1u32
+        if tgt.tag != self_tag { cross_hits += 1u32 }
+        return
+    }
+    match node.tag {
+        bpurs_core.CE_LET => {
+            let b = arena.binds[node.a.to_u64()]
+            let mark = anf_env.len()
+            if arena.exprs[b.expr.raw.to_u64()].tag == bpurs_core.CE_APP {
+                anf_env.push(VarExprMap { var_id: b.var_id, expr: b.expr })
+            }
+            scan_tail_calls(arena, bpurs_core.CoreExprId { raw: node.b }, targets, mut anf_env, self_tag, mut total_hits, mut cross_hits, depth + 1u32)
+            anf_env.truncate(mark)
+        },
+        bpurs_core.CE_LET_REC => {
+            scan_tail_calls(arena, bpurs_core.CoreExprId { raw: node.c }, targets, mut anf_env, self_tag, mut total_hits, mut cross_hits, depth + 1u32)
+        },
+        bpurs_core.CE_JOIN => {
+            let j = arena.joins[node.a.to_u64()]
+            scan_tail_calls(arena, bpurs_core.CoreExprId { raw: node.b }, targets, mut anf_env, self_tag, mut total_hits, mut cross_hits, depth + 1u32)
+            scan_tail_calls(arena, j.body, targets, mut anf_env, self_tag, mut total_hits, mut cross_hits, depth + 1u32)
+        },
+        bpurs_core.CE_CASE => {
+            let d = arena.case_descs[node.a.to_u64()]
+            let start = d.alts.start.to_u64()
+            for alt in arena.alts[start..(start + d.alts.len.to_u64())] {
+                scan_tail_calls(arena, alt.branch.body, targets, mut anf_env, self_tag, mut total_hits, mut cross_hits, depth + 1u32)
+            }
+            if d.default_branch != bpurs_core.INVALID_CORE_EXPR {
+                scan_tail_calls(arena, d.default_branch, targets, mut anf_env, self_tag, mut total_hits, mut cross_hits, depth + 1u32)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Check whether `eid` is a pure ANF partial application chain headed by one of `targets`
+/// with all arguments being atoms (so dropping it when its binder becomes dead is 100% sound!).
+priv fn is_pure_tail_target_partial_app(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, targets: Vec<TailTarget>, anf_env: Vec<VarExprMap>) -> bool {
+    let cur = eid
+    let saw_app = false
+    let steps: u32 = 0u32
+    while steps < 32u32 {
+        let node = arena.exprs[cur.raw.to_u64()]
+        if node.tag == bpurs_core.CE_APP {
+            if !arena.is_atom(bpurs_core.CoreExprId { raw: node.b }) { return false }
+            saw_app = true
+            cur = bpurs_core.CoreExprId { raw: node.a }
+        } else if node.tag == bpurs_core.CE_VAR {
+            let vid = bpurs_core.CoreVarId { raw: node.a }
+            for tgt in targets {
+                if tgt.fn_var == vid { return saw_app }
+            }
+            let .Some(next) = lookup_var_expr(anf_env, vid) else { return false }
+            cur = next
+        } else {
+            return false
+        }
+        steps += 1u32
+    }
+    false
+}
+
+/// The jump that replaces the tail call `eid`, or `eid` itself when an argument can't be converted.
+@inline(never)
+priv fn build_tail_jump(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, tgt: TailTarget, args: Vec<bpurs_core.CoreExprId>, loop_join: bpurs_core.CoreJoinId, with_tag: bool, slot_count: u16, outer_slot_vars: Vec<bpurs_core.CoreVarId>, reg: bpurs_core.RegionId) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let node = arena.exprs[eid.raw.to_u64()]
+    let sp = node.span
+    let jump_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(slot_count.to_u64() + 1)
+    if with_tag {
+        jump_args.push(arena.expr_int(tgt.tag, reg, sp)?)
+    }
+    if with_tag && tgt.tag > 0i32 && !outer_slot_vars.is_empty() {
+        for v in outer_slot_vars {
+            jump_args.push(arena.expr_var(v, sp)?)
+        }
+    }
+    jump_args.append_copy(args)
+    if with_tag {
+        while jump_args.len() < slot_count.to_u64() + 1 {
+            jump_args.push(arena.expr_unit(reg, sp)?)
+        }
+    }
+    let jinfo = arena.joins[loop_join.raw.to_u64()]
+    if jump_args.len() != jinfo.params.len.to_u64() { return eid }
+    let conversions: Vec<bpurs_core.CoreBind> = []
+    for ck in 0..jump_args.len() {
+        let jp = arena.var_lists[jinfo.params.start.to_u64() + ck]
+        let param = arena.vars[jp.raw.to_u64()]
+        let arg = jump_args[ck]
+        let an = arena.exprs[arg.raw.to_u64()]
+        if !bpurs_core.reprs_agree(an.repr, param.repr) {
+            let from_tagged = an.repr == .TaggedStr || an.repr == .TaggedInt
+            let to_tagged = param.repr == .TaggedStr || param.repr == .TaggedInt
+            if !(from_tagged && param.repr.is_canonical_value_compatible() || to_tagged && an.repr.is_canonical_value_compatible()) { return eid }
+        }
+        if !arena.is_atom(arg) || !bpurs_core.reprs_agree(an.repr, param.repr) {
+            let mat = if bpurs_core.reprs_agree(an.repr, param.repr) { arg } else { arena.expr_materialize(arg, an.repr, param.repr, .JoinEntry, reg, sp)? }
+            let tmp = arena.alloc_var(param.name, .VarLocal, bpurs_core.INVALID_CORE_TEXT, param.repr, reg, an.effect, 0u16, bpurs_core.CoreVarFlags.default(), sp)?
+            conversions.push(bpurs_core.CoreBind {
+                var_id: tmp,
+                expr: mat,
+                effect: an.effect,
+                repr: param.repr,
+                region_id: reg,
+                directive: .Default,
+                is_dict: false,
+                is_ctor: false,
+                is_exported: false,
+                is_lazy: false,
+                span: sp,
+            })
+            jump_args[ck] = arena.expr_var(tmp, sp)?
+        }
+    }
+    let jump = arena.expr_jump(loop_join, jump_args.view_of(), node.repr, reg, sp)?
+    let ci = conversions.len()
+    while ci > 0 {
+        ci -= 1
+        jump = arena.expr_let(conversions[ci], jump, sp)?
+    }
+    jump
+}
+
+/// Rewrite tail calls matching `targets` in tail positions of `eid` into `CE_JUMP(loop_join, ...)`.
+/// For self TCO (`with_tag == false`), jump args are `args`.
+/// For mutual TCO (`with_tag == true`), jump args are:
+/// - When `outer_slot_vars` is empty: `[LitInt(tgt.tag), args..., LitUnit...]`.
+/// - When `outer_slot_vars` is non-empty (capturing `where`-mutual TCO):
+/// - `tgt.tag == 0` (outer fn): `[LitInt(0), args..., LitUnit...]`
+/// - `tgt.tag > 0` (helper): `[LitInt(tgt.tag), outer_slot_vars..., args..., LitUnit...]`
+priv fn rewrite_tail_calls_to_jumps_ex(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, targets: Vec<TailTarget>, loop_join: bpurs_core.CoreJoinId, with_tag: bool, slot_count: u16, outer_slot_vars: Vec<bpurs_core.CoreVarId>, mut anf_env: Vec<VarExprMap>, reg: bpurs_core.RegionId, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    if depth > MAX_TAIL_DEPTH || eid == bpurs_core.INVALID_CORE_EXPR { return eid }
+    let node = arena.exprs[eid.raw.to_u64()]
+    let sp = node.span
+    if match_tail_call(arena, eid, targets, anf_env) is .Some((tgt, args)) {
+        return build_tail_jump(mut arena, eid, tgt, args, loop_join, with_tag, slot_count, outer_slot_vars, reg)?
+    }
+    match node.tag {
+        bpurs_core.CE_LET => {
+            let b = arena.binds[node.a.to_u64()]
+            let obody = bpurs_core.CoreExprId { raw: node.b }
+            let mark = anf_env.len()
+            let pushed_anf = false
+            let pure_partial = false
+            if arena.exprs[b.expr.raw.to_u64()].tag == bpurs_core.CE_APP {
+                pure_partial = is_pure_tail_target_partial_app(arena, b.expr, targets, anf_env)
+                anf_env.push(VarExprMap { var_id: b.var_id, expr: b.expr })
+                pushed_anf = true
+            }
+            let nbody = rewrite_tail_calls_to_jumps_ex(mut arena, obody, targets, loop_join, with_tag, slot_count, outer_slot_vars, mut anf_env, reg, depth + 1u32)?
+            anf_env.truncate(mark)
+            if nbody == obody { return eid }
+            if pushed_anf && pure_partial && !expr_references_var(arena, nbody, b.var_id) {
+                return nbody
+            }
+            arena.expr_let(b, nbody, sp)?
+        },
+        bpurs_core.CE_LET_REC => {
+            let obody = bpurs_core.CoreExprId { raw: node.c }
+            let nbody = rewrite_tail_calls_to_jumps_ex(mut arena, obody, targets, loop_join, with_tag, slot_count, outer_slot_vars, mut anf_env, reg, depth + 1u32)?
+            if nbody == obody { return eid }
+            let start = node.a.to_u64()
+            let bs = arena.binds[start..(start + node.b.to_u64())].to_vec()
+            arena.expr_let_rec(bs.view_of(), nbody, sp)?
+        },
+        bpurs_core.CE_JOIN => {
+            let jid = bpurs_core.CoreJoinId { raw: node.a }
+            let j = arena.joins[jid.raw.to_u64()]
+            let ocont = bpurs_core.CoreExprId { raw: node.b }
+            let ncont = rewrite_tail_calls_to_jumps_ex(mut arena, ocont, targets, loop_join, with_tag, slot_count, outer_slot_vars, mut anf_env, reg, depth + 1u32)?
+            let njb = rewrite_tail_calls_to_jumps_ex(mut arena, j.body, targets, loop_join, with_tag, slot_count, outer_slot_vars, mut anf_env, reg, depth + 1u32)?
+            arena.set_join_body(jid, njb)
+            if ncont == ocont { return eid }
+            arena.expr_join(jid, ncont, sp)?
+        },
+        bpurs_core.CE_CASE => {
+            let d = arena.case_descs[node.a.to_u64()]
+            let nalts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(d.alts.len.to_u64())
+            let ch = false
+            for i in 0..d.alts.len.to_u64() {
+                let alt = arena.alts[d.alts.start.to_u64() + i]
+                let nb = rewrite_tail_calls_to_jumps_ex(mut arena, alt.branch.body, targets, loop_join, with_tag, slot_count, outer_slot_vars, mut anf_env, reg, depth + 1u32)?
+                if nb != alt.branch.body { ch = true }
+                let bn = arena.exprs[nb.raw.to_u64()]
+                nalts.push(bpurs_core.CoreAlt {
+                    pat: alt.pat,
+                    branch: bpurs_core.CoreBranch { body: nb, repr: bn.repr, effect: bn.effect, span: alt.branch.span },
+                })
+            }
+            let ndef = if d.default_branch != bpurs_core.INVALID_CORE_EXPR {
+                let dd = rewrite_tail_calls_to_jumps_ex(mut arena, d.default_branch, targets, loop_join, with_tag, slot_count, outer_slot_vars, mut anf_env, reg, depth + 1u32)?
+                if dd != d.default_branch { ch = true }
+                dd
+            } else {
+                bpurs_core.INVALID_CORE_EXPR
+            }
+            if !ch { return eid }
+            arena.expr_case(d.scrutinee, nalts.view_of(), ndef, d.is_partial, node.repr, node.region_id, sp)?
+        },
+        _ => eid,
+    }
+}
+
+priv fn rewrite_tail_calls_to_jumps(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, targets: Vec<TailTarget>, loop_join: bpurs_core.CoreJoinId, with_tag: bool, max_arity: u16, mut anf_env: Vec<VarExprMap>, reg: bpurs_core.RegionId, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    rewrite_tail_calls_to_jumps_ex(mut arena, eid, targets, loop_join, with_tag, max_arity, [], mut anf_env, reg, depth)?
+}
+
+priv fn try_loopify_self_bind(mut arena: bpurs_core.CoreArena, b: bpurs_core.CoreBind, mut fuel: OptFuel, mut stats: LoopifyStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    let decomp = decompose_fn_expr(arena, b.expr) ?? return .None
+    let bnode = arena.exprs[decomp.body.raw.to_u64()]
+    if bnode.tag == bpurs_core.CE_JOIN && arena.joins[bnode.a.to_u64()].is_recursive {
+        return .None
+    }
+    let arity = decomp.params.len().to_u16()
+    let targets: Vec<TailTarget> = [TailTarget { fn_var: b.var_id, arity, tag: -1i32 }]
+    let anf_env: Vec<VarExprMap> = []
+    let total_hits: u32 = 0u32
+    let cross_hits: u32 = 0u32
+    scan_tail_calls(arena, decomp.body, targets, mut anf_env, -1i32, mut total_hits, mut cross_hits, 0u32)
+    if total_hits == 0u32 || !fuel.consume() { return .None }
+    let fn_params: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(decomp.params.len())
+    let init_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(decomp.params.len())
+    for pv in decomp.params {
+        let pinfo = arena.vars[pv.raw.to_u64()]
+        let fresh = arena.alloc_var(pinfo.name, pinfo.kind, bpurs_core.INVALID_CORE_TEXT, pinfo.repr, decomp.reg, pinfo.effect, pinfo.arity, bpurs_core.CoreVarFlags.default(), pinfo.span)?
+        arena.vars[pv.raw.to_u64()].kind = .VarJoinParam
+        arena.vars[pv.raw.to_u64()].region_id = decomp.reg
+        fn_params.push(fresh)
+        init_args.push(arena.expr_var(fresh, decomp.span)?)
+    }
+    let body_repr = arena.exprs[decomp.body.raw.to_u64()].repr
+    let jname = arena.intern_text("tco")?
+    let jid = arena.reserve_join(jname, decomp.params.view_of(), body_repr, decomp.reg, true, decomp.span)?
+    let rw_anf: Vec<VarExprMap> = []
+    let loop_body = rewrite_tail_calls_to_jumps(mut arena, decomp.body, targets, jid, false, arity, mut rw_anf, decomp.reg, 0u32)?
+    arena.set_join_body(jid, loop_body)
+    let init_jump = arena.expr_jump(jid, init_args.view_of(), body_repr, decomp.reg, decomp.span)?
+    let join_e = arena.expr_join(jid, init_jump, decomp.span)?
+    let looped = FnDecomp { params: move fn_params, body: join_e, ..decomp }
+    let new_fn = rebuild_fn_expr(mut arena, looped, join_e)?
+    stats.self_tco_converted += 1u32
+    .Some(new_fn)
+}
+
+priv struct MutMember {
+    priv bind_idx: u64
+    priv bind: bpurs_core.CoreBind
+    priv decomp: FnDecomp
+}
+
+priv fn try_loopify_mutual_group(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, grp: bpurs_core.CoreBindGroup, mut fuel: OptFuel, mut stats: LoopifyStats) -> Option<bpurs_core.CoreBindGroup> fails { bpurs_base.InternalError } {
+    let bs = grp.binds.start.to_u64()
+    let blen = grp.binds.len.to_u64()
+    if !grp.is_rec || blen < 2 { return .None }
+    let members: Vec<MutMember> = []
+    let targets: Vec<TailTarget> = []
+    let max_arity: u16 = 0u16
+    for bi in 0..blen {
+        let b = arena.binds[bs + bi]
+        if !b.is_lazy && !b.is_dict {
+            if decompose_fn_expr(arena, b.expr) is .Some(d) {
+                let ar = d.params.len().to_u16()
+                if ar >= 1u16 && ar <= MAX_MUTUAL_TCO_ARITY && arena.exprs[d.body.raw.to_u64()].repr == .Canonical {
+                    let tag = members.len().to_i32()
+                    if ar > max_arity { max_arity = ar }
+                    targets.push(TailTarget { fn_var: b.var_id, arity: ar, tag })
+                    members.push(MutMember { bind_idx: bi, bind: b, decomp: move d })
+                }
+            }
+        }
+    }
+    if members.len() < 2 { return .None }
+    let any_cross = for mi in 0..members.len() {
+        let anf: Vec<VarExprMap> = []
+        let th: u32 = 0u32
+        let ch: u32 = 0u32
+        scan_tail_calls(arena, members[mi].decomp.body, targets, mut anf, mi.to_i32(), mut th, mut ch, 0u32)
+        if ch > 0u32 { break true }
+    } else {
+        false
+    }
+    if !any_cross || !fuel.consume() { return .None }
+    let disp_reg = m.alloc_closed_region(bpurs_core.PUBLIC_REGION, .Canonical)?
+    let disp_arity: u16 = max_arity + 1u16
+    let first_span = members[0].bind.span
+    let first_name = arena.resolve_text(arena.vars[members[0].bind.var_id.raw.to_u64()].name).to_owned()
+    let disp_tid = arena.intern_text("${first_name}_mut_tco_${stats.mutual_tco_converted}")?
+    let disp_repr: bpurs_core.ReprKind = .UncurriedFn { arity: disp_arity }
+    let disp_vid = arena.alloc_var(disp_tid, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, disp_repr, disp_reg, bpurs_core.EffectSummary.pure(), disp_arity, bpurs_core.CoreVarFlags.default(), first_span)?
+    let dparams: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(disp_arity.to_u64())
+    let jparams: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(disp_arity.to_u64())
+    let init_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(disp_arity.to_u64())
+    for pi in 0u16..disp_arity {
+        let pname = if pi == 0u16 { r"$tag" } else { r"$ma" }
+        let dp = arena.alloc_param_var(pname, .Canonical, disp_reg, first_span)?
+        let jp = arena.alloc_join_param_var(pname, .Canonical, disp_reg, first_span)?
+        dparams.push(dp)
+        jparams.push(jp)
+        init_args.push(arena.expr_var(dp, first_span)?)
+    }
+    let jid = arena.reserve_join(arena.intern_text("mut_tco")?, jparams.view_of(), .Canonical, disp_reg, true, first_span)?
+    let alts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(members.len())
+    for k in 0..members.len() {
+        let mem = members[k]
+        let vm: Vec<VarRemap> = Vec.with_capacity(mem.decomp.params.len())
+        for p in 0..mem.decomp.params.len() {
+            vm.push(VarRemap { from: mem.decomp.params[p], to: jparams[p + 1] })
+        }
+        if !can_clone_expr(arena, mem.decomp.body) { return .None }
+        let cloned_b = clone_expr_alpha(mut arena, mem.decomp.body, vm, [])?
+        let rw_anf: Vec<VarExprMap> = []
+        let rewritten_b = rewrite_tail_calls_to_jumps(mut arena, cloned_b, targets, jid, true, max_arity, mut rw_anf, disp_reg, 0u32)?
+        let rbn = arena.exprs[rewritten_b.raw.to_u64()]
+        alts.push(bpurs_core.CoreAlt {
+            pat: .PatLitInt(k.to_i32()),
+            branch: bpurs_core.CoreBranch { body: rewritten_b, repr: .Canonical, effect: rbn.effect, span: mem.bind.span },
+        })
+    }
+    let fail_def = arena.expr_pattern_failure(arena.intern_text("Unreachable mutual TCO state")?, .Canonical, disp_reg, first_span)?
+    let case_e = arena.expr_case(arena.expr_var(jparams[0], first_span)?, alts.view_of(), fail_def, false, .Canonical, disp_reg, first_span)?
+    arena.set_join_body(jid, case_e)
+    let init_jump = arena.expr_jump(jid, init_args.view_of(), .Canonical, disp_reg, first_span)?
+    let join_e = arena.expr_join(jid, init_jump, first_span)?
+    let disp_lam = arena.expr_uncurried_lam(dparams.view_of(), join_e, disp_arity, .PureValue, disp_reg, first_span)?
+    let disp_bind = bpurs_core.CoreBind {
+        var_id: disp_vid,
+        expr: disp_lam,
+        effect: arena.exprs[disp_lam.raw.to_u64()].effect,
+        repr: disp_repr,
+        region_id: disp_reg,
+        directive: .Default,
+        is_dict: false,
+        is_ctor: false,
+        is_exported: false,
+        is_lazy: false,
+        span: first_span,
+    }
+    let new_binds: Vec<bpurs_core.CoreBind> = Vec.with_capacity(blen + 1)
+    new_binds.push(disp_bind)
+    for bi2 in 0..blen {
+        let orig_b = arena.binds[bs + bi2]
+        let matched_mem: Option<u64> = for mj in 0..members.len() {
+            if members[mj].bind_idx == bi2 { break .Some(mj) }
+        } else {
+            .None
+        }
+        match matched_mem {
+            .Some(midx) => {
+                let mem = members[midx]
+                let new_ps: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(mem.decomp.params.len())
+                let call_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(disp_arity.to_u64())
+                call_args.push(arena.expr_int(midx.to_i32(), mem.decomp.reg, orig_b.span)?)
+                for qv in mem.decomp.params {
+                    let np = clone_fresh_var(mut arena, qv)?
+                    new_ps.push(np)
+                    call_args.push(arena.expr_var(np, orig_b.span)?)
+                }
+                while call_args.len() < disp_arity.to_u64() {
+                    call_args.push(arena.expr_unit(mem.decomp.reg, orig_b.span)?)
+                }
+                let call_disp = arena.expr_uncurried_app(arena.expr_var(disp_vid, orig_b.span)?, call_args.view_of(), disp_arity, bpurs_core.EffectSummary.unknown(), .Canonical, mem.decomp.reg, false, orig_b.span)?
+                let new_decomp = FnDecomp { params: move new_ps, body: call_disp, ..mem.decomp }
+                let new_fn = rebuild_fn_expr(mut arena, new_decomp, call_disp)?
+                let nfn_node = arena.exprs[new_fn.raw.to_u64()]
+                new_binds.push(bpurs_core.CoreBind {
+                    expr: new_fn,
+                    effect: nfn_node.effect,
+                    repr: nfn_node.repr,
+                    region_id: nfn_node.region_id,
+                    ..orig_b
+                })
+            },
+            .None => new_binds.push(orig_b),
+        }
+    }
+    let br = arena.push_binds(new_binds.view_of())?
+    stats.mutual_tco_converted += 1u32
+    .Some(bpurs_core.CoreBindGroup { is_rec: true, binds: br })
+}
+
+priv struct WhereHelper {
+    priv bind: bpurs_core.CoreBind
+    priv decomp: FnDecomp
+}
+
+priv fn all_vars_canonical(arena: bpurs_core.CoreArena, vars: Vec<bpurs_core.CoreVarId>) -> bool {
+    for v in vars {
+        if arena.vars[v.raw.to_u64()].repr != .Canonical { return false }
+    }
+    true
+}
+
+/// Fuse an outer recursive function `f` with its nested `where`-bound helper functions
+/// (`CE_LET_REC` / `CE_LET` inside `f`'s body, such as `tco3` in `passing/TCOMutRec.purs`)
+/// into a single tag-dispatched recursive `CE_JOIN` directly inside `f`'s body!
+/// Supports both closed helpers AND helpers capturing `f`'s outer parameters.
+priv fn try_loopify_where_mutual(mut arena: bpurs_core.CoreArena, b: bpurs_core.CoreBind, mut fuel: OptFuel, mut stats: LoopifyStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if b.is_lazy || b.is_dict { return .None }
+    let decomp = decompose_fn_expr(arena, b.expr) ?? return .None
+    let outer_arity = decomp.params.len().to_u16()
+    if outer_arity == 0u16 || outer_arity > MAX_MUTUAL_TCO_ARITY { return .None }
+    if arena.exprs[decomp.body.raw.to_u64()].repr != .Canonical || !all_vars_canonical(arena, decomp.params) {
+        return .None
+    }
+    let bnode = arena.exprs[decomp.body.raw.to_u64()]
+    if bnode.tag == bpurs_core.CE_JOIN && arena.joins[bnode.a.to_u64()].is_recursive {
+        return .None
+    }
+    let helpers: Vec<WhereHelper> = []
+    let kept_lets: Vec<bpurs_core.CoreBind> = []
+    let cur_body = decomp.body
+    let peel_steps: u32 = 0u32
+    while peel_steps < 16u32 {
+        let cn = arena.exprs[cur_body.raw.to_u64()]
+        if cn.tag == bpurs_core.CE_LET_REC {
+            let bs = cn.a.to_u64()
+            let blen = cn.b.to_u64()
+            let all_fn = blen >= 1
+            let grp_helpers: Vec<WhereHelper> = Vec.with_capacity(blen)
+            for i in 0..blen {
+                let hb = arena.binds[bs + i]
+                if hb.is_lazy || hb.is_dict {
+                    all_fn = false
+                    break
+                }
+                if decompose_fn_expr(arena, hb.expr) is .Some(hd) {
+                    let har = hd.params.len().to_u16()
+                    if har >= 1u16 && har <= MAX_MUTUAL_TCO_ARITY && arena.exprs[hd.body.raw.to_u64()].repr == .Canonical && all_vars_canonical(arena, hd.params) {
+                        grp_helpers.push(WhereHelper { bind: hb, decomp: move hd })
+                    } else {
+                        all_fn = false
+                        break
+                    }
+                } else {
+                    all_fn = false
+                    break
+                }
+            }
+            if !all_fn { break }
+            for h in move grp_helpers {
+                helpers.push(move h)
+            }
+            cur_body = bpurs_core.CoreExprId { raw: cn.c }
+        } else if cn.tag == bpurs_core.CE_LET {
+            let lb = arena.binds[cn.a.to_u64()]
+            let ltag = arena.exprs[lb.expr.raw.to_u64()].tag
+            if ltag != bpurs_core.CE_LAM && ltag != bpurs_core.CE_UNCURRIED_LAM { break }
+            let added_helper = false
+            if !lb.is_lazy && !lb.is_dict {
+                if decompose_fn_expr(arena, lb.expr) is .Some(hd) {
+                    let har = hd.params.len().to_u16()
+                    if har >= 1u16 && har <= MAX_MUTUAL_TCO_ARITY && arena.exprs[hd.body.raw.to_u64()].repr == .Canonical && all_vars_canonical(arena, hd.params) && expr_references_var(arena, hd.body, b.var_id) {
+                        helpers.push(WhereHelper { bind: lb, decomp: move hd })
+                        added_helper = true
+                    }
+                }
+            }
+            if !added_helper {
+                kept_lets.push(lb)
+            }
+            cur_body = bpurs_core.CoreExprId { raw: cn.b }
+        } else {
+            break
+        }
+        peel_steps += 1u32
+    }
+    if helpers.is_empty() { return .None }
+    for kl in kept_lets {
+        for h in helpers {
+            if expr_references_var(arena, h.decomp.body, kl.var_id) { return .None }
+        }
+    }
+    let targets: Vec<TailTarget> = Vec.with_capacity(1 + helpers.len())
+    targets.push(TailTarget { fn_var: b.var_id, arity: outer_arity, tag: 0i32 })
+    let max_helper_arity: u16 = 0u16
+    for hi in 0..helpers.len() {
+        let har = helpers[hi].decomp.params.len().to_u16()
+        if har > max_helper_arity { max_helper_arity = har }
+        targets.push(TailTarget { fn_var: helpers[hi].bind.var_id, arity: har, tag: (hi + 1).to_i32() })
+    }
+    let anf_outer: Vec<VarExprMap> = []
+    let outer_total: u32 = 0u32
+    let outer_cross: u32 = 0u32
+    scan_tail_calls(arena, cur_body, targets, mut anf_outer, 0i32, mut outer_total, mut outer_cross, 0u32)
+    if outer_cross == 0u32 { return .None }
+    let helper_calls_outer = for hi in 0..helpers.len() {
+        let anf_h: Vec<VarExprMap> = []
+        let ht: u32 = 0u32
+        let hc: u32 = 0u32
+        scan_tail_calls(arena, helpers[hi].decomp.body, targets, mut anf_h, (hi + 1).to_i32(), mut ht, mut hc, 0u32)
+        if hc > 0u32 { break true }
+    } else {
+        false
+    }
+    if !helper_calls_outer { return .None }
+    let captures_outer = false
+    for h in helpers {
+        if captures_outer { break }
+        for pv in decomp.params {
+            if expr_references_var(arena, h.decomp.body, pv) {
+                captures_outer = true
+                break
+            }
+        }
+    }
+    let slot_count: u16 = if captures_outer {
+        outer_arity + max_helper_arity
+    } else if outer_arity >= max_helper_arity {
+        outer_arity
+    } else {
+        max_helper_arity
+    }
+    if slot_count > MAX_MUTUAL_TCO_ARITY || !fuel.consume() { return .None }
+    let jparams: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(slot_count.to_u64() + 1)
+    let tag_var = arena.alloc_join_param_var(r"$tag", .Canonical, decomp.reg, b.span)?
+    jparams.push(tag_var)
+    for _ in 0u16..slot_count {
+        jparams.push(arena.alloc_join_param_var(r"$ma", .Canonical, decomp.reg, b.span)?)
+    }
+    let outer_slot_vars: Vec<bpurs_core.CoreVarId> = if captures_outer {
+        jparams[1..(1 + decomp.params.len())].to_vec()
+    } else {
+        []
+    }
+    let jid = arena.reserve_join(arena.intern_text("mut_tco")?, jparams.view_of(), .Canonical, decomp.reg, true, b.span)?
+    let outer_with_lets = cur_body
+    let kl = kept_lets.len()
+    while kl > 0 {
+        kl -= 1
+        outer_with_lets = arena.expr_let(kept_lets[kl], outer_with_lets, kept_lets[kl].span)?
+    }
+    let vm0: Vec<VarRemap> = Vec.with_capacity(decomp.params.len())
+    for p0 in 0..decomp.params.len() {
+        vm0.push(VarRemap { from: decomp.params[p0], to: jparams[1 + p0] })
+    }
+    if !can_clone_expr(arena, outer_with_lets) { return .None }
+    let cloned_outer = clone_expr_alpha(mut arena, outer_with_lets, vm0, [])?
+    let rw_anf0: Vec<VarExprMap> = []
+    let rew_outer = rewrite_tail_calls_to_jumps_ex(mut arena, cloned_outer, targets, jid, true, slot_count, outer_slot_vars, mut rw_anf0, decomp.reg, 0u32)?
+    let branch_bodies: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(1 + helpers.len())
+    branch_bodies.push(rew_outer)
+    let h_slot_off: u64 = if captures_outer { outer_arity.to_u64() } else { 0 }
+    for h in helpers {
+        let vmh: Vec<VarRemap> = Vec.with_capacity(decomp.params.len() + h.decomp.params.len())
+        if captures_outer {
+            for op in 0..decomp.params.len() {
+                vmh.push(VarRemap { from: decomp.params[op], to: jparams[1 + op] })
+            }
+        }
+        for hp in 0..h.decomp.params.len() {
+            vmh.push(VarRemap { from: h.decomp.params[hp], to: jparams[1 + h_slot_off + hp] })
+        }
+        if !can_clone_expr(arena, h.decomp.body) { return .None }
+        let cloned_h = clone_expr_alpha(mut arena, h.decomp.body, vmh, [])?
+        let rw_anfh: Vec<VarExprMap> = []
+        let rew_h = rewrite_tail_calls_to_jumps_ex(mut arena, cloned_h, targets, jid, true, slot_count, outer_slot_vars, mut rw_anfh, decomp.reg, 0u32)?
+        branch_bodies.push(rew_h)
+    }
+    for bb in branch_bodies {
+        for h in helpers {
+            if expr_references_var(arena, bb, h.bind.var_id) {
+                return .None
+            }
+        }
+    }
+    let alts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(branch_bodies.len())
+    for ai in 0..branch_bodies.len() {
+        let bb = branch_bodies[ai]
+        let bbn = arena.exprs[bb.raw.to_u64()]
+        alts.push(bpurs_core.CoreAlt {
+            pat: .PatLitInt(ai.to_i32()),
+            branch: bpurs_core.CoreBranch { body: bb, repr: .Canonical, effect: bbn.effect, span: b.span },
+        })
+    }
+    let fail_def = arena.expr_pattern_failure(arena.intern_text("Unreachable mutual TCO state")?, .Canonical, decomp.reg, b.span)?
+    let case_e = arena.expr_case(arena.expr_var(tag_var, b.span)?, alts.view_of(), fail_def, false, .Canonical, decomp.reg, b.span)?
+    arena.set_join_body(jid, case_e)
+    let init_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(slot_count.to_u64() + 1)
+    init_args.push(arena.expr_int(0i32, decomp.reg, b.span)?)
+    for pv in decomp.params {
+        init_args.push(arena.expr_var(pv, b.span)?)
+    }
+    while init_args.len() < slot_count.to_u64() + 1 {
+        init_args.push(arena.expr_unit(decomp.reg, b.span)?)
+    }
+    let init_jump = arena.expr_jump(jid, init_args.view_of(), .Canonical, decomp.reg, b.span)?
+    let join_e = arena.expr_join(jid, init_jump, b.span)?
+    let new_fn = rebuild_fn_expr(mut arena, decomp, join_e)?
+    stats.mutual_tco_converted += 1u32
+    .Some(new_fn)
+}
+
+priv fn loopify_expr_slice(mut arena: bpurs_core.CoreArena, start: u64, len: u64, mut fuel: OptFuel, mut stats: LoopifyStats, depth: u32) -> (Vec<bpurs_core.CoreExprId>, bool) fails { bpurs_base.InternalError } {
+    let out: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(len)
+    let ch = false
+    for i in 0..len {
+        let oa = arena.expr_lists[start + i]
+        let na = loopify_inner_let_recs(mut arena, oa, mut fuel, mut stats, depth)?
+        if na != oa { ch = true }
+        out.push(na)
+    }
+    (move out, ch)
+}
+
+priv fn loopify_field_slice(mut arena: bpurs_core.CoreArena, start: u64, len: u64, mut fuel: OptFuel, mut stats: LoopifyStats, depth: u32) -> (Vec<bpurs_core.CoreFieldEntry>, bool) fails { bpurs_base.InternalError } {
+    let out: Vec<bpurs_core.CoreFieldEntry> = Vec.with_capacity(len)
+    let ch = false
+    for i in 0..len {
+        let fe = arena.field_lists[start + i]
+        let nv = loopify_inner_let_recs(mut arena, fe.value, mut fuel, mut stats, depth)?
+        if nv != fe.value { ch = true }
+        out.push(bpurs_core.CoreFieldEntry { value: nv, ..fe })
+    }
+    (move out, ch)
+}
+
+@inline(never)
+priv fn loopify_inner_let_rec_arm(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, node: bpurs_core.CoreExprNode, mut fuel: OptFuel, mut stats: LoopifyStats, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let bs = node.a.to_u64()
+    let blen = node.b.to_u64()
+    let new_binds: Vec<bpurs_core.CoreBind> = Vec.with_capacity(blen)
+    let ch = false
+    for i in 0..blen {
+        let b = arena.binds[bs + i]
+        let nrhs = match try_loopify_where_mutual(mut arena, b, mut fuel, mut stats)? {
+            .Some(fused) => loopify_inner_let_recs(mut arena, fused, mut fuel, mut stats, depth + 1u32)?,
+            .None => {
+                let nrhs0 = loopify_inner_let_recs(mut arena, b.expr, mut fuel, mut stats, depth + 1u32)?
+                let b_tmp = bpurs_core.CoreBind { expr: nrhs0, ..b }
+                try_loopify_self_bind(mut arena, b_tmp, mut fuel, mut stats)? ?? nrhs0
+            },
+        }
+        if nrhs != b.expr { ch = true }
+        let rn = arena.exprs[nrhs.raw.to_u64()]
+        new_binds.push(bpurs_core.CoreBind { expr: nrhs, effect: rn.effect, repr: rn.repr, region_id: rn.region_id, ..b })
+    }
+    let obody = bpurs_core.CoreExprId { raw: node.c }
+    let nbody = loopify_inner_let_recs(mut arena, obody, mut fuel, mut stats, depth + 1u32)?
+    if !ch && nbody == obody { return eid }
+    arena.expr_let_rec(new_binds.view_of(), nbody, node.span)?
+}
+
+@inline(never)
+priv fn loopify_inner_case_arm(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, node: bpurs_core.CoreExprNode, mut fuel: OptFuel, mut stats: LoopifyStats, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let d = arena.case_descs[node.a.to_u64()]
+    let nscrut = loopify_inner_let_recs(mut arena, d.scrutinee, mut fuel, mut stats, depth + 1u32)?
+    let nalts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(d.alts.len.to_u64())
+    let ch = nscrut != d.scrutinee
+    for i in 0..d.alts.len.to_u64() {
+        let alt = arena.alts[d.alts.start.to_u64() + i]
+        let nb = loopify_inner_let_recs(mut arena, alt.branch.body, mut fuel, mut stats, depth + 1u32)?
+        if nb != alt.branch.body { ch = true }
+        let bn = arena.exprs[nb.raw.to_u64()]
+        nalts.push(bpurs_core.CoreAlt {
+            pat: alt.pat,
+            branch: bpurs_core.CoreBranch { body: nb, repr: bn.repr, effect: bn.effect, span: alt.branch.span },
+        })
+    }
+    let ndef = if d.default_branch != bpurs_core.INVALID_CORE_EXPR {
+        let dd = loopify_inner_let_recs(mut arena, d.default_branch, mut fuel, mut stats, depth + 1u32)?
+        if dd != d.default_branch { ch = true }
+        dd
+    } else {
+        bpurs_core.INVALID_CORE_EXPR
+    }
+    if !ch { return eid }
+    arena.expr_case(nscrut, nalts.view_of(), ndef, d.is_partial, node.repr, node.region_id, node.span)?
+}
+
+priv fn loopify_inner_let_recs(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, mut fuel: OptFuel, mut stats: LoopifyStats, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    if depth > MAX_OPT_RECURSION || fuel.exhausted { return eid }
+    let node = arena.exprs[eid.raw.to_u64()]
+    let sp = node.span
+    match node.tag {
+        bpurs_core.CE_PRIM_OP => {
+            let desc = arena.prim_descs[node.a.to_u64()]
+            let (nargs, ch) = loopify_expr_slice(mut arena, desc.args.start.to_u64(), desc.args.len.to_u64(), mut fuel, mut stats, depth + 1u32)?
+            if !ch { return eid }
+            arena.expr_prim_op(desc.op, nargs.view_of(), node.effect, node.repr, node.region_id, sp)?
+        },
+        bpurs_core.CE_APP => {
+            let ofn = bpurs_core.CoreExprId { raw: node.a }
+            let oarg = bpurs_core.CoreExprId { raw: node.b }
+            let nfn = loopify_inner_let_recs(mut arena, ofn, mut fuel, mut stats, depth + 1u32)?
+            let narg = loopify_inner_let_recs(mut arena, oarg, mut fuel, mut stats, depth + 1u32)?
+            if nfn == ofn && narg == oarg { return eid }
+            let pure_a = (node.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8
+            arena.expr_app(nfn, narg, node.effect, node.repr, node.region_id, pure_a, sp)?
+        },
+        bpurs_core.CE_UNCURRIED_APP => {
+            let ofn = bpurs_core.CoreExprId { raw: node.a }
+            let nfn = loopify_inner_let_recs(mut arena, ofn, mut fuel, mut stats, depth + 1u32)?
+            let (nargs, ch) = loopify_expr_slice(mut arena, node.b.to_u64(), node.c.to_u64(), mut fuel, mut stats, depth + 1u32)?
+            if !ch && nfn == ofn { return eid }
+            let pure_a = (node.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8
+            arena.expr_uncurried_app(nfn, nargs.view_of(), node.aux, node.effect, node.repr, node.region_id, pure_a, sp)?
+        },
+        bpurs_core.CE_LAM => {
+            let ob = bpurs_core.CoreExprId { raw: node.b }
+            let nb = loopify_inner_let_recs(mut arena, ob, mut fuel, mut stats, depth + 1u32)?
+            if nb == ob { return eid }
+            arena.expr_lam(bpurs_core.CoreVarId { raw: node.a }, nb, node.effect.latent, node.region_id, sp)?
+        },
+        bpurs_core.CE_UNCURRIED_LAM => {
+            let ob = bpurs_core.CoreExprId { raw: node.c }
+            let nb = loopify_inner_let_recs(mut arena, ob, mut fuel, mut stats, depth + 1u32)?
+            if nb == ob { return eid }
+            let start = node.a.to_u64()
+            let ps = arena.var_lists[start..(start + node.b.to_u64())].to_vec()
+            arena.expr_uncurried_lam(ps.view_of(), nb, node.aux, node.effect.latent, node.region_id, sp)?
+        },
+        bpurs_core.CE_LET => {
+            let b = arena.binds[node.a.to_u64()]
+            let obody = bpurs_core.CoreExprId { raw: node.b }
+            let nrhs = loopify_inner_let_recs(mut arena, b.expr, mut fuel, mut stats, depth + 1u32)?
+            let nbody = loopify_inner_let_recs(mut arena, obody, mut fuel, mut stats, depth + 1u32)?
+            if nrhs == b.expr && nbody == obody { return eid }
+            let rn = arena.exprs[nrhs.raw.to_u64()]
+            arena.expr_let(bpurs_core.CoreBind { expr: nrhs, effect: rn.effect, repr: rn.repr, region_id: rn.region_id, ..b }, nbody, sp)?
+        },
+        bpurs_core.CE_LET_REC => loopify_inner_let_rec_arm(mut arena, eid, node, mut fuel, mut stats, depth)?,
+        bpurs_core.CE_JOIN => {
+            let jid = bpurs_core.CoreJoinId { raw: node.a }
+            let j = arena.joins[jid.raw.to_u64()]
+            let ocont = bpurs_core.CoreExprId { raw: node.b }
+            let ncont = loopify_inner_let_recs(mut arena, ocont, mut fuel, mut stats, depth + 1u32)?
+            let njb = loopify_inner_let_recs(mut arena, j.body, mut fuel, mut stats, depth + 1u32)?
+            arena.set_join_body(jid, njb)
+            if ncont == ocont { return eid }
+            arena.expr_join(jid, ncont, sp)?
+        },
+        bpurs_core.CE_CASE => loopify_inner_case_arm(mut arena, eid, node, mut fuel, mut stats, depth)?,
+        bpurs_core.CE_CTOR_APP => {
+            let desc = arena.ctor_descs[node.a.to_u64()]
+            let (nargs, ch) = loopify_expr_slice(mut arena, desc.args.start.to_u64(), desc.args.len.to_u64(), mut fuel, mut stats, depth + 1u32)?
+            if !ch { return eid }
+            let shape: bpurs_core.CoreCtorShape = if desc.is_newtype {
+                .CoreCtorNewtype
+            } else if desc.is_product {
+                .CoreCtorProduct
+            } else {
+                .CoreCtorSum
+            }
+            arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, nargs.view_of(), node.repr, node.region_id, sp)?
+        },
+        bpurs_core.CE_ARRAY_LIT => {
+            let (elems, ch) = loopify_expr_slice(mut arena, node.a.to_u64(), node.b.to_u64(), mut fuel, mut stats, depth + 1u32)?
+            if !ch { return eid }
+            arena.expr_array_lit(elems.view_of(), node.region_id, sp)?
+        },
+        bpurs_core.CE_RECORD_LIT => {
+            let (fields, ch) = loopify_field_slice(mut arena, node.a.to_u64(), node.b.to_u64(), mut fuel, mut stats, depth + 1u32)?
+            if !ch { return eid }
+            arena.expr_record_lit(fields.view_of(), node.repr, node.region_id, sp)?
+        },
+        bpurs_core.CE_RECORD_PROJ => {
+            let ot = bpurs_core.CoreExprId { raw: node.a }
+            let nt = loopify_inner_let_recs(mut arena, ot, mut fuel, mut stats, depth + 1u32)?
+            if nt == ot { return eid }
+            if (node.flags & bpurs_core.CEFLAG_PS_KEY) != 0u8 {
+                arena.expr_record_proj_ps(nt, bpurs_base.PsStrId { raw: node.b }, node.repr, node.region_id, sp)?
+            } else {
+                arena.expr_record_proj_utf8(nt, bpurs_core.CoreTextId { raw: node.b }, node.repr, node.region_id, sp)?
+            }
+        },
+        bpurs_core.CE_RECORD_UPDATE_CLOSED => {
+            let desc = arena.update_descs[node.a.to_u64()]
+            let nt = loopify_inner_let_recs(mut arena, desc.target, mut fuel, mut stats, depth + 1u32)?
+            let (updates, ch) = loopify_field_slice(mut arena, desc.updates.start.to_u64(), desc.updates.len.to_u64(), mut fuel, mut stats, depth + 1u32)?
+            if !ch && nt == desc.target { return eid }
+            let labels = copy_label_slice(arena, desc.copy_fields)
+            arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region_id, sp)?
+        },
+        bpurs_core.CE_RECORD_UPDATE_OPEN => {
+            let desc = arena.update_descs[node.a.to_u64()]
+            let nt = loopify_inner_let_recs(mut arena, desc.target, mut fuel, mut stats, depth + 1u32)?
+            let (updates, ch) = loopify_field_slice(mut arena, desc.updates.start.to_u64(), desc.updates.len.to_u64(), mut fuel, mut stats, depth + 1u32)?
+            if !ch && nt == desc.target { return eid }
+            arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region_id, sp)?
+        },
+        bpurs_core.CE_DICT_LIT => {
+            let desc = arena.dict_descs[node.a.to_u64()]
+            let (members, ch) = loopify_field_slice(mut arena, desc.members.start.to_u64(), desc.members.len.to_u64(), mut fuel, mut stats, depth + 1u32)?
+            if !ch { return eid }
+            let pstart = desc.dict_params.start.to_u64()
+            let params = arena.var_lists[pstart..(pstart + desc.dict_params.len.to_u64())].to_vec()
+            arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region_id, sp)?
+        },
+        bpurs_core.CE_DICT_PROJ => {
+            let od = bpurs_core.CoreExprId { raw: node.a }
+            let nd = loopify_inner_let_recs(mut arena, od, mut fuel, mut stats, depth + 1u32)?
+            if nd == od { return eid }
+            let is_super = (node.flags & bpurs_core.CEFLAG_SUPERCLASS_THUNK) != 0u8
+            arena.expr_dict_proj(nd, bpurs_core.CoreTextId { raw: node.b }, is_super, node.repr, node.region_id, sp)?
+        },
+        bpurs_core.CE_COERCE => {
+            let desc = arena.coerce_descs[node.a.to_u64()]
+            let ni = loopify_inner_let_recs(mut arena, desc.expr, mut fuel, mut stats, depth + 1u32)?
+            if ni == desc.expr { return eid }
+            arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region_id, sp)?
+        },
+        bpurs_core.CE_MATERIALIZE => {
+            let desc = arena.mat_descs[node.a.to_u64()]
+            let ni = loopify_inner_let_recs(mut arena, desc.expr, mut fuel, mut stats, depth + 1u32)?
+            if ni == desc.expr { return eid }
+            rebuild_materialize(mut arena, node, ni)?
+        },
+        bpurs_core.CE_LAZY_THUNK => {
+            let desc = arena.lazy_descs[node.a.to_u64()]
+            let ni = loopify_inner_let_recs(mut arena, desc.init_expr, mut fuel, mut stats, depth + 1u32)?
+            if ni == desc.init_expr { return eid }
+            arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region_id, sp)?
+        },
+        _ => eid,
+    }
+}
+
+pub fn run_loopify_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel) -> LoopifyStats fails { bpurs_base.InternalError } {
+    let stats = LoopifyStats {}
+    if fuel.exhausted { return stats }
+    for gi in 0..m.bind_groups.len() {
+        if fuel.exhausted { break }
+        let grp = m.bind_groups[gi]
+        if try_loopify_mutual_group(mut arena, mut m, grp, mut fuel, mut stats)? is .Some(new_grp) {
+            m.bind_groups[gi] = new_grp
+            continue
+        }
+        let bs = grp.binds.start.to_u64()
+        let blen = grp.binds.len.to_u64()
+        for bi in 0..blen {
+            if fuel.exhausted { break }
+            let b = arena.binds[bs + bi]
+            let nrhs = if grp.is_rec {
+                match try_loopify_where_mutual(mut arena, b, mut fuel, mut stats)? {
+                    .Some(fused) => loopify_inner_let_recs(mut arena, fused, mut fuel, mut stats, 0u32)?,
+                    .None => {
+                        let nrhs0 = loopify_inner_let_recs(mut arena, b.expr, mut fuel, mut stats, 0u32)?
+                        let b_cur = bpurs_core.CoreBind { expr: nrhs0, ..b }
+                        try_loopify_self_bind(mut arena, b_cur, mut fuel, mut stats)? ?? nrhs0
+                    },
+                }
+            } else {
+                loopify_inner_let_recs(mut arena, b.expr, mut fuel, mut stats, 0u32)?
+            }
+            let rn = arena.exprs[nrhs.raw.to_u64()]
+            arena.binds[bs + bi].expr = nrhs
+            arena.binds[bs + bi].effect = rn.effect
+            arena.binds[bs + bi].repr = rn.repr
+        }
+    }
+    stats
+}

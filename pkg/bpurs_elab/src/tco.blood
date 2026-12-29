@@ -1,0 +1,584 @@
+namespace bpurs_elab
+
+/// Bound on the recursive searches below. Deeper code is rejected before
+/// elaboration, so reaching it means "assume the worst".
+pub const MAX_SCAN_DEPTH: u32 = 6000u32
+
+/// TCO classification for a single binding within a binding group.
+@derive(Copy, Eq)
+pub enum TcoMode {
+    TcoNone
+    TcoSelf { arity: u32 }
+    TcoMutual { member_index: u32, arity: u32 }
+    TcoWhereMutual { arity: u32, helper_count: u32 }
+}
+
+/// TCO plan for a single top-level binding group.
+pub struct TcoGroupPlan {
+    pub is_mutual: bool
+    pub dispatcher_name: str
+    pub member_modes: Vec<TcoMode>
+    pub member_arities: Vec<u32>
+}
+
+/// Complete TCO plan for an `ElabModule`.
+pub struct TcoPlan {
+    pub groups: Vec<TcoGroupPlan>
+}
+
+pub fn TcoPlan.empty() -> TcoPlan {
+    TcoPlan { groups: Vec.new() }
+}
+
+pub fn TcoPlan.mode_of(plan: TcoPlan, group_idx: u64, bind_idx: u64) -> TcoMode {
+    if group_idx >= plan.groups.len() { return .TcoNone }
+    if bind_idx >= plan.groups[group_idx].member_modes.len() { return .TcoNone }
+    plan.groups[group_idx].member_modes[bind_idx]
+}
+
+/// Target descriptor for tail-call matching: `(name, expected_exact_arity)`.
+@derive(Copy, Eq)
+pub struct TcoTarget {
+    pub name: ElabTextId
+    pub arity: u32
+    pub target_index: u32
+}
+
+/// Check if `expr` is an exact-arity tail call to one of `targets` (respecting `shadowed`).
+/// Returns `.Some(target_index)` ONLY if:
+/// 1. `expr` is an `EE_APP` spine `head a0 a1 ... a_{K-1}`
+/// 2. `head` is a `Var` referencing `target.name` (local/top-level/same-module) and NOT shadowed
+/// 3. `K == target.arity` (EXACT arity match! Under- or over-application returns `.None`!)
+pub fn match_exact_tail_call(arena: ElabArena, expr: ElabExprId, targets: [TcoTarget], shadowed: Vec<ElabTextId>, current_mod: ElabTextId) -> Option<u32> {
+    let node = arena.exprs[expr.raw.to_u64()]
+    if node.tag != EE_APP { return .None }
+    let (head, args) = collect_app_spine(arena, expr)
+    let hnode = arena.exprs[head.raw.to_u64()]
+    if hnode.tag != EE_VAR { return .None }
+    let kind = elab_var_kind_from_u8(hnode.aux)
+    let is_same_scope = match kind {
+        .VarLocal | .VarTopLevel => true,
+        .VarImported => current_mod != INVALID_ELAB_TEXT && ElabTextId { raw: hnode.a } == current_mod,
+        _ => false,
+    }
+    if !is_same_scope { return .None }
+    let ident = ElabTextId { raw: hnode.b }
+    if shadowed.contains(ident) { return .None }
+    let k = args.len().to_u32()
+    for t in targets {
+        if t.name == ident {
+            return if k == t.arity { .Some(t.target_index) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Scan tail positions of `body` to collect all `target_index` values called with exact arity.
+priv fn find_tail_calls_in_body(arena: ElabArena, body: ElabExprId, targets: [TcoTarget], mut shadowed: Vec<ElabTextId>, current_mod: ElabTextId, mut hit_targets: Vec<u32>, depth: u32) {
+    if depth > MAX_SCAN_DEPTH { return }
+    if match_exact_tail_call(arena, body, targets, shadowed, current_mod) is .Some(tidx) {
+        if !hit_targets.contains(tidx) { hit_targets.push(tidx) }
+        return
+    }
+    let node = arena.exprs[body.raw.to_u64()]
+    match node.tag {
+        EE_LET => {
+            let mark = shadowed.len()
+            let gs = node.a.to_u64()
+            for gi in gs..(gs + node.b.to_u64()) {
+                let grp = arena.bind_groups[gi]
+                let bs = grp.binds.start.to_u64()
+                for bi in bs..(bs + grp.binds.len.to_u64()) {
+                    shadowed.push(arena.binds[bi].name)
+                }
+            }
+            find_tail_calls_in_body(arena, ElabExprId { raw: node.c }, targets, mut shadowed, current_mod, mut hit_targets, depth + 1u32)
+            shadowed.truncate(mark)
+        },
+        EE_CASE => {
+            let desc = arena.case_descs[node.a.to_u64()]
+            let as_ = desc.alts.start.to_u64()
+            for ai in as_..(as_ + desc.alts.len.to_u64()) {
+                let alt = arena.case_alts[ai]
+                let mark = shadowed.len()
+                let bs = alt.binders.start.to_u64()
+                for bi in bs..(bs + alt.binders.len.to_u64()) {
+                    collect_binder_names(arena, arena.binder_lists[bi], mut shadowed)
+                }
+                if alt.is_guarded {
+                    let gstart = alt.guards.start.to_u64()
+                    for gi in gstart..(gstart + alt.guards.len.to_u64()) {
+                        find_tail_calls_in_body(arena, arena.guarded_exprs[gi].body, targets, mut shadowed, current_mod, mut hit_targets, depth + 1u32)
+                    }
+                } else {
+                    find_tail_calls_in_body(arena, alt.body, targets, mut shadowed, current_mod, mut hit_targets, depth + 1u32)
+                }
+                shadowed.truncate(mark)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Check whether `expr` contains a free reference to any name in `forbidden` (respecting shadowing).
+priv fn expr_mentions_any_free(arena: ElabArena, expr: ElabExprId, forbidden: [ElabTextId], mut shadowed: Vec<ElabTextId>, depth: u32) -> bool {
+    if forbidden.len == 0 { return false }
+    if depth > MAX_SCAN_DEPTH { return true }
+    let node = arena.exprs[expr.raw.to_u64()]
+    match node.tag {
+        EE_VAR => {
+            if elab_var_kind_from_u8(node.aux) == .VarLocal {
+                let ident = ElabTextId { raw: node.b }
+                if !shadowed.contains(ident) {
+                    for f in forbidden {
+                        if f == ident { return true }
+                    }
+                }
+            }
+            false
+        },
+        EE_LIT_ARRAY => {
+            let s = node.a.to_u64()
+            for i in s..(s + node.b.to_u64()) {
+                if expr_mentions_any_free(arena, arena.expr_lists[i], forbidden, mut shadowed, depth + 1u32) { return true }
+            }
+            false
+        },
+        EE_LIT_OBJECT => {
+            let s = node.a.to_u64()
+            for i in s..(s + node.b.to_u64()) {
+                if expr_mentions_any_free(arena, arena.field_lists[i].value, forbidden, mut shadowed, depth + 1u32) { return true }
+            }
+            false
+        },
+        EE_ABS => {
+            let mark = shadowed.len()
+            shadowed.push(ElabTextId { raw: node.a })
+            let r = expr_mentions_any_free(arena, ElabExprId { raw: node.b }, forbidden, mut shadowed, depth + 1u32)
+            shadowed.truncate(mark)
+            r
+        },
+        EE_APP => {
+            expr_mentions_any_free(arena, ElabExprId { raw: node.a }, forbidden, mut shadowed, depth + 1u32) || expr_mentions_any_free(arena, ElabExprId { raw: node.b }, forbidden, mut shadowed, depth + 1u32)
+        },
+        EE_LET => {
+            let mark = shadowed.len()
+            let gs = node.a.to_u64()
+            for gi in gs..(gs + node.b.to_u64()) {
+                let grp = arena.bind_groups[gi]
+                let bs = grp.binds.start.to_u64()
+                let bend = bs + grp.binds.len.to_u64()
+                if grp.is_rec {
+                    for bi in bs..bend {
+                        shadowed.push(arena.binds[bi].name)
+                    }
+                    for bi in bs..bend {
+                        if expr_mentions_any_free(arena, arena.binds[bi].expr, forbidden, mut shadowed, depth + 1u32) {
+                            shadowed.truncate(mark)
+                            return true
+                        }
+                    }
+                } else {
+                    for bi in bs..bend {
+                        if expr_mentions_any_free(arena, arena.binds[bi].expr, forbidden, mut shadowed, depth + 1u32) {
+                            shadowed.truncate(mark)
+                            return true
+                        }
+                    }
+                    for bi in bs..bend {
+                        shadowed.push(arena.binds[bi].name)
+                    }
+                }
+            }
+            let r = expr_mentions_any_free(arena, ElabExprId { raw: node.c }, forbidden, mut shadowed, depth + 1u32)
+            shadowed.truncate(mark)
+            r
+        },
+        EE_CASE => {
+            let desc = arena.case_descs[node.a.to_u64()]
+            let ss = desc.scrutinees.start.to_u64()
+            for si in ss..(ss + desc.scrutinees.len.to_u64()) {
+                if expr_mentions_any_free(arena, arena.expr_lists[si], forbidden, mut shadowed, depth + 1u32) { return true }
+            }
+            let as_ = desc.alts.start.to_u64()
+            for ai in as_..(as_ + desc.alts.len.to_u64()) {
+                let alt = arena.case_alts[ai]
+                let mark = shadowed.len()
+                let bs = alt.binders.start.to_u64()
+                for bi in bs..(bs + alt.binders.len.to_u64()) {
+                    collect_binder_names(arena, arena.binder_lists[bi], mut shadowed)
+                }
+                if alt.is_guarded {
+                    let gstart = alt.guards.start.to_u64()
+                    for gi in gstart..(gstart + alt.guards.len.to_u64()) {
+                        let ge = arena.guarded_exprs[gi]
+                        if expr_mentions_any_free(arena, ge.guard, forbidden, mut shadowed, depth + 1u32) || expr_mentions_any_free(arena, ge.body, forbidden, mut shadowed, depth + 1u32) {
+                            shadowed.truncate(mark)
+                            return true
+                        }
+                    }
+                } else if expr_mentions_any_free(arena, alt.body, forbidden, mut shadowed, depth + 1u32) {
+                    shadowed.truncate(mark)
+                    return true
+                }
+                shadowed.truncate(mark)
+            }
+            false
+        },
+        EE_ACCESSOR | EE_DICT_PROJ => {
+            expr_mentions_any_free(arena, ElabExprId { raw: node.a }, forbidden, mut shadowed, depth + 1u32)
+        },
+        EE_OBJECT_UPDATE => {
+            let desc = arena.update_descs[node.a.to_u64()]
+            if expr_mentions_any_free(arena, desc.target, forbidden, mut shadowed, depth + 1u32) { return true }
+            let us = desc.updates.start.to_u64()
+            for ui in us..(us + desc.updates.len.to_u64()) {
+                if expr_mentions_any_free(arena, arena.field_lists[ui].value, forbidden, mut shadowed, depth + 1u32) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Plan for outer-function + `where`-block mutual TCO (including helpers capturing outer params).
+@derive(Copy, Eq)
+priv struct WhereMutualPlan {
+    priv outer_arity: u32
+    priv helper_count: u32
+    priv captures_outer: bool
+}
+
+/// Check whether any target in `targets` appears in a NON-tail position inside `body`
+/// (respecting shadowing and exact-arity tail calls).
+priv fn expr_mentions_non_tail(arena: ElabArena, expr: ElabExprId, needles: [ElabTextId], targets: [TcoTarget], mut shadowed: Vec<ElabTextId>, current_mod: ElabTextId, in_tail: bool, depth: u32) -> bool {
+    if needles.len == 0 { return false }
+    if depth > MAX_SCAN_DEPTH { return true }
+    if in_tail && (match_exact_tail_call(arena, expr, targets, shadowed, current_mod) is .Some(_)) {
+        let (_, args) = collect_app_spine(arena, expr)
+        for arg in args {
+            if expr_mentions_non_tail(arena, arg, needles, targets, mut shadowed, current_mod, false, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    let node = arena.exprs[expr.raw.to_u64()]
+    match node.tag {
+        EE_VAR => {
+            if elab_var_kind_from_u8(node.aux) == .VarLocal {
+                let ident = ElabTextId { raw: node.b }
+                if !shadowed.contains(ident) {
+                    for needle in needles {
+                        if needle == ident { return true }
+                    }
+                }
+            }
+            false
+        },
+        EE_LIT_ARRAY => {
+            let s = node.a.to_u64()
+            for i in s..(s + node.b.to_u64()) {
+                if expr_mentions_non_tail(arena, arena.expr_lists[i], needles, targets, mut shadowed, current_mod, false, depth + 1u32) { return true }
+            }
+            false
+        },
+        EE_LIT_OBJECT => {
+            let s = node.a.to_u64()
+            for i in s..(s + node.b.to_u64()) {
+                if expr_mentions_non_tail(arena, arena.field_lists[i].value, needles, targets, mut shadowed, current_mod, false, depth + 1u32) { return true }
+            }
+            false
+        },
+        EE_ABS => {
+            let mark = shadowed.len()
+            shadowed.push(ElabTextId { raw: node.a })
+            let r = expr_mentions_non_tail(arena, ElabExprId { raw: node.b }, needles, targets, mut shadowed, current_mod, false, depth + 1u32)
+            shadowed.truncate(mark)
+            r
+        },
+        EE_APP => {
+            expr_mentions_non_tail(arena, ElabExprId { raw: node.a }, needles, targets, mut shadowed, current_mod, false, depth + 1u32) || expr_mentions_non_tail(arena, ElabExprId { raw: node.b }, needles, targets, mut shadowed, current_mod, false, depth + 1u32)
+        },
+        EE_LET => {
+            let mark = shadowed.len()
+            let gs = node.a.to_u64()
+            for gi in gs..(gs + node.b.to_u64()) {
+                let grp = arena.bind_groups[gi]
+                let bs = grp.binds.start.to_u64()
+                let bend = bs + grp.binds.len.to_u64()
+                if grp.is_rec {
+                    for bi in bs..bend {
+                        shadowed.push(arena.binds[bi].name)
+                    }
+                    for bi in bs..bend {
+                        if expr_mentions_non_tail(arena, arena.binds[bi].expr, needles, targets, mut shadowed, current_mod, false, depth + 1u32) {
+                            shadowed.truncate(mark)
+                            return true
+                        }
+                    }
+                } else {
+                    for bi in bs..bend {
+                        if expr_mentions_non_tail(arena, arena.binds[bi].expr, needles, targets, mut shadowed, current_mod, false, depth + 1u32) {
+                            shadowed.truncate(mark)
+                            return true
+                        }
+                    }
+                    for bi in bs..bend {
+                        shadowed.push(arena.binds[bi].name)
+                    }
+                }
+            }
+            let r = expr_mentions_non_tail(arena, ElabExprId { raw: node.c }, needles, targets, mut shadowed, current_mod, in_tail, depth + 1u32)
+            shadowed.truncate(mark)
+            r
+        },
+        EE_CASE => {
+            let desc = arena.case_descs[node.a.to_u64()]
+            let ss = desc.scrutinees.start.to_u64()
+            for si in ss..(ss + desc.scrutinees.len.to_u64()) {
+                if expr_mentions_non_tail(arena, arena.expr_lists[si], needles, targets, mut shadowed, current_mod, false, depth + 1u32) { return true }
+            }
+            let as_ = desc.alts.start.to_u64()
+            for ai in as_..(as_ + desc.alts.len.to_u64()) {
+                let alt = arena.case_alts[ai]
+                let mark = shadowed.len()
+                let bs = alt.binders.start.to_u64()
+                for bi in bs..(bs + alt.binders.len.to_u64()) {
+                    collect_binder_names(arena, arena.binder_lists[bi], mut shadowed)
+                }
+                if alt.is_guarded {
+                    let gstart = alt.guards.start.to_u64()
+                    for gi in gstart..(gstart + alt.guards.len.to_u64()) {
+                        let ge = arena.guarded_exprs[gi]
+                        if expr_mentions_non_tail(arena, ge.guard, needles, targets, mut shadowed, current_mod, false, depth + 1u32) || expr_mentions_non_tail(arena, ge.body, needles, targets, mut shadowed, current_mod, in_tail, depth + 1u32) {
+                            shadowed.truncate(mark)
+                            return true
+                        }
+                    }
+                } else if expr_mentions_non_tail(arena, alt.body, needles, targets, mut shadowed, current_mod, in_tail, depth + 1u32) {
+                    shadowed.truncate(mark)
+                    return true
+                }
+                shadowed.truncate(mark)
+            }
+            false
+        },
+        EE_ACCESSOR | EE_DICT_PROJ => {
+            expr_mentions_non_tail(arena, ElabExprId { raw: node.a }, needles, targets, mut shadowed, current_mod, false, depth + 1u32)
+        },
+        EE_OBJECT_UPDATE => {
+            let desc = arena.update_descs[node.a.to_u64()]
+            if expr_mentions_non_tail(arena, desc.target, needles, targets, mut shadowed, current_mod, false, depth + 1u32) { return true }
+            let us = desc.updates.start.to_u64()
+            for ui in us..(us + desc.updates.len.to_u64()) {
+                if expr_mentions_non_tail(arena, arena.field_lists[ui].value, needles, targets, mut shadowed, current_mod, false, depth + 1u32) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Detect outer-function + `where`-block (`EE_LET`) exact-arity mutual TCO
+/// (matching stock PureScript `0.15.17` `TCO.hs` for `tco1`..`tco4` in `TCOMutRec.purs`
+/// while STRICTLY rejecting arity-mismatched mutual recursion like `ntco1`..`ntco4`!).
+priv fn detect_where_mutual_tco_plan(arena: ElabArena, b: ElabBind, current_mod: ElabTextId) -> Option<WhereMutualPlan> {
+    let (outer_params, outer_body) = collect_abs_params(arena, b.expr)
+    let outer_arity = outer_params.len().to_u32()
+    if outer_arity == 0u32 { return .None }
+    let bnode = arena.exprs[outer_body.raw.to_u64()]
+    if bnode.tag != EE_LET { return .None }
+    let gs = bnode.a.to_u64()
+    let helpers: Vec<ElabBind> = Vec.new()
+    let capturing_names: Vec<ElabTextId> = Vec.new()
+    for gi in gs..(gs + bnode.b.to_u64()) {
+        let lgrp = arena.bind_groups[gi]
+        let lbs = lgrp.binds.start.to_u64()
+        for bi in lbs..(lbs + lgrp.binds.len.to_u64()) {
+            let hb = arena.binds[bi]
+            let (hparams, _) = collect_abs_params(arena, hb.expr)
+            if hparams.is_empty() { return .None }
+            let empty_sh: Vec<ElabTextId> = Vec.new()
+            if expr_mentions_any_free(arena, hb.expr, outer_params.view_of(), mut empty_sh, 0u32) {
+                capturing_names.push(hb.name)
+            }
+            helpers.push(hb)
+        }
+    }
+    if helpers.is_empty() { return .None }
+    let targets: Vec<TcoTarget> = Vec.with_capacity(1 + helpers.len())
+    targets.push(TcoTarget { name: b.name, arity: outer_arity, target_index: 0u32 })
+    for hi in 0..helpers.len() {
+        let (hparams, _) = collect_abs_params(arena, helpers[hi].expr)
+        targets.push(TcoTarget { name: helpers[hi].name, arity: hparams.len().to_u32(), target_index: (hi + 1).to_u32() })
+    }
+    let outer_hits: Vec<u32> = Vec.new()
+    let sh_outer = outer_params.clone()
+    find_tail_calls_in_body(arena, ElabExprId { raw: bnode.c }, targets.view_of(), mut sh_outer, current_mod, mut outer_hits, 0u32)
+    let outer_calls_helper = false
+    for h in outer_hits {
+        if h > 0u32 { outer_calls_helper = true }
+    }
+    if !outer_calls_helper { return .None }
+    let helper_calls_outer = false
+    for helper in helpers {
+        let (hparams, hbody) = collect_abs_params(arena, helper.expr)
+        let h_hits: Vec<u32> = Vec.new()
+        find_tail_calls_in_body(arena, hbody, targets.view_of(), mut hparams, current_mod, mut h_hits, 0u32)
+        if h_hits.contains(0u32) { helper_calls_outer = true }
+    }
+    if !helper_calls_outer { return .None }
+    let captures_outer = !capturing_names.is_empty()
+    if captures_outer {
+        let sh_c0 = outer_params.clone()
+        if expr_mentions_non_tail(arena, ElabExprId { raw: bnode.c }, capturing_names.view_of(), targets.view_of(), mut sh_c0, current_mod, true, 0u32) {
+            return .None
+        }
+        for helper in helpers {
+            let (hparams, hbody) = collect_abs_params(arena, helper.expr)
+            if expr_mentions_non_tail(arena, hbody, capturing_names.view_of(), targets.view_of(), mut hparams, current_mod, true, 0u32) {
+                return .None
+            }
+        }
+    }
+    .Some(WhereMutualPlan { outer_arity, helper_count: helpers.len().to_u32(), captures_outer })
+}
+
+priv fn detect_where_mutual_tco(arena: ElabArena, b: ElabBind, current_mod: ElabTextId) -> Option<u32> {
+    detect_where_mutual_tco_plan(arena, b, current_mod).map { move p => p.helper_count }
+}
+
+/// Detect exact-arity self-TCO on a single binding (used for local `EE_LET` self-TCO).
+priv fn detect_self_tco_arity(arena: ElabArena, b: ElabBind, current_mod: ElabTextId) -> Option<u32> {
+    let (params, body) = collect_abs_params(arena, b.expr)
+    let arity = params.len().to_u32()
+    if arity == 0u32 { return .None }
+    let targets: Vec<TcoTarget> = [TcoTarget { name: b.name, arity, target_index: 0u32 }]
+    let hits: Vec<u32> = Vec.new()
+    find_tail_calls_in_body(arena, body, targets.view_of(), mut params, current_mod, mut hits, 0u32)
+    if hits.is_empty() { .None } else { .Some(arity) }
+}
+
+/// Detect multi-binding mutual TCO on a local `Rec` group (`grp.binds.len >= 2`).
+priv fn detect_local_group_mutual_tco(arena: ElabArena, grp: ElabBindGroup, current_mod: ElabTextId) -> bool {
+    let bs = grp.binds.start.to_u64()
+    let n = grp.binds.len.to_u64()
+    if !grp.is_rec || n < 2 { return false }
+    let targets: Vec<TcoTarget> = Vec.with_capacity(n)
+    for ti in 0..n {
+        let (params, _) = collect_abs_params(arena, arena.binds[bs + ti].expr)
+        if params.is_empty() { return false }
+        targets.push(TcoTarget { name: arena.binds[bs + ti].name, arity: params.len().to_u32(), target_index: ti.to_u32() })
+    }
+    for mi in 0..n {
+        let b = arena.binds[bs + mi]
+        let (params, body) = collect_abs_params(arena, b.expr)
+        let hits: Vec<u32> = Vec.new()
+        find_tail_calls_in_body(arena, body, targets.view_of(), mut params, current_mod, mut hits, 0u32)
+        for h in hits {
+            if h != mi.to_u32() { return true }
+        }
+    }
+    false
+}
+
+/// Analyze all top-level binding groups in `m` for baseline self-TCO and mutual-TCO.
+pub fn analyze_tco(arena: ElabArena, m: ElabModule, lazy_plan: LazyInitPlan) -> TcoPlan {
+    let plan = TcoPlan.empty()
+    let disp_counter = 0u32
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
+        let bs = grp.binds.start.to_u64()
+        let n = grp.binds.len.to_u64()
+        let modes = Vec.filled(n, TcoMode.TcoNone)
+        let arities: Vec<u32> = Vec.with_capacity(n)
+        for bi in 0..n {
+            let (params, _) = collect_abs_params(arena, arena.binds[bs + bi].expr)
+            arities.push(params.len().to_u32())
+        }
+        let group_has_lazy = gi < lazy_plan.top_groups.len() && lazy_plan.top_groups[gi].any_lazy
+        if !grp.is_rec || n == 0 || group_has_lazy {
+            plan.groups.push(TcoGroupPlan {
+                is_mutual: false,
+                dispatcher_name: "",
+                member_modes: move modes,
+                member_arities: move arities,
+            })
+        } else if n == 1 {
+            let b = arena.binds[bs]
+            let (params, body) = collect_abs_params(arena, b.expr)
+            let arity = params.len().to_u32()
+            let dname = ""
+            match detect_where_mutual_tco(arena, b, m.name) {
+                .Some(hcount) => {
+                    modes[0] = .TcoWhereMutual { arity, helper_count: hcount }
+                    dname = "$$tco_group_${disp_counter}"
+                    disp_counter += 1u32
+                },
+                .None => {
+                    if arity > 0u32 {
+                        let targets: Vec<TcoTarget> = [TcoTarget { name: b.name, arity, target_index: 0u32 }]
+                        let hits: Vec<u32> = Vec.new()
+                        find_tail_calls_in_body(arena, body, targets.view_of(), mut params, m.name, mut hits, 0u32)
+                        if !hits.is_empty() {
+                            modes[0] = .TcoSelf { arity }
+                        }
+                    }
+                },
+            }
+            plan.groups.push(TcoGroupPlan {
+                is_mutual: false,
+                dispatcher_name: move dname,
+                member_modes: move modes,
+                member_arities: move arities,
+            })
+        } else {
+            let all_fns = true
+            let targets: Vec<TcoTarget> = Vec.with_capacity(n)
+            for ti in 0..n {
+                if arities[ti] == 0u32 { all_fns = false }
+                targets.push(TcoTarget { name: arena.binds[bs + ti].name, arity: arities[ti], target_index: ti.to_u32() })
+            }
+            let has_cross_tail_call = false
+            let self_hits = Vec.filled(n, false)
+            if all_fns {
+                for mi in 0..n {
+                    let b = arena.binds[bs + mi]
+                    let (params, body) = collect_abs_params(arena, b.expr)
+                    let hits: Vec<u32> = Vec.new()
+                    find_tail_calls_in_body(arena, body, targets.view_of(), mut params, m.name, mut hits, 0u32)
+                    for h in hits {
+                        if h == mi.to_u32() { self_hits[mi] = true } else { has_cross_tail_call = true }
+                    }
+                }
+            }
+            if all_fns && has_cross_tail_call {
+                for mi in 0..n {
+                    modes[mi] = .TcoMutual { member_index: mi.to_u32(), arity: arities[mi] }
+                }
+                let dname = "$$tco_group_${disp_counter}"
+                disp_counter += 1u32
+                plan.groups.push(TcoGroupPlan {
+                    is_mutual: true,
+                    dispatcher_name: dname,
+                    member_modes: move modes,
+                    member_arities: move arities,
+                })
+            } else {
+                for mi in 0..n {
+                    if self_hits[mi] && arities[mi] > 0u32 {
+                        modes[mi] = .TcoSelf { arity: arities[mi] }
+                    }
+                }
+                plan.groups.push(TcoGroupPlan {
+                    is_mutual: false,
+                    dispatcher_name: "",
+                    member_modes: move modes,
+                    member_arities: move arities,
+                })
+            }
+        }
+    }
+    plan
+}

@@ -3,7 +3,7 @@
 #
 # Runs:
 #   1. (Optional `--setup`) `tests/oracles/setup.sh` to install pinned oracles & 360-module corpus
-#   2. `./scripts/check.sh` (blood-ml translation + stock Blood typecheck)
+#   2. `./scripts/check.sh` (stock Blood typecheck + lint)
 #   3. `BLOOD_NO_VERDICT_CACHE=1 blood test` (+ optional `--sanitizers`: ASan, UBSan, TSan)
 #   4. Temporary `--release` binary build in `/tmp` via `./scripts/build_release.sh`
 #   5. All 6 Node.js integration/oracle test suites:
@@ -20,7 +20,6 @@
 # Options:
 #   --setup            Run `tests/oracles/setup.sh` first to fetch pinned oracles & corpus
 #   --sanitizers       Also run `blood test` under --asan, --ubsan, and --tsan
-#   --skip-translate   Skip `./scripts/check.sh` translation step
 #   -h, --help         Show this help message
 set -euo pipefail
 
@@ -33,10 +32,9 @@ NODE_BIN="${NODE_BIN:-$(command -v node || true)}"
 
 RUN_SETUP=0
 RUN_SANITIZERS=0
-SKIP_TRANSLATE=0
 
 usage() {
-  sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -47,10 +45,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --sanitizers)
       RUN_SANITIZERS=1
-      shift
-      ;;
-    --skip-translate)
-      SKIP_TRANSLATE=1
       shift
       ;;
     -h|--help)
@@ -90,12 +84,8 @@ if [[ "$RUN_SETUP" -eq 1 ]]; then
   "${ROOT_DIR}/tests/oracles/setup.sh"
 fi
 
-if [[ "$SKIP_TRANSLATE" -eq 0 ]]; then
-  echo "==> [test_all] Step 1/9: ./scripts/check.sh"
-  "${ROOT_DIR}/scripts/check.sh"
-else
-  echo "==> [test_all] Step 1/9: Skipping ./scripts/check.sh (--skip-translate)"
-fi
+echo "==> [test_all] Step 1/9: ./scripts/check.sh"
+"${ROOT_DIR}/scripts/check.sh"
 
 echo "==> [test_all] Step 2/9: BLOOD_NO_VERDICT_CACHE=1 blood test"
 BLOOD_NO_VERDICT_CACHE=1 "$BLOOD" test
@@ -112,7 +102,7 @@ if [[ "$RUN_SANITIZERS" -eq 1 ]]; then
 fi
 
 echo "==> [test_all] Step 3/9: Building temporary --release binary (${BPURS_BIN})..."
-"${ROOT_DIR}/scripts/build_release.sh" --skip-translate --opt 3 -o "$BPURS_BIN"
+"${ROOT_DIR}/scripts/build_release.sh" --opt 3 -o "$BPURS_BIN"
 
 HAS_VENDOR_BES=0
 HAS_VENDOR_CORPUS=0

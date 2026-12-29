@@ -1,6 +1,6 @@
 # `bpurs`
 
-A clean-room, ultra-fast, low-memory, single-binary **PureScript `0.15.17`** compiler written in **blood-ml** targeting stock **Blood `0.0.22+`**.
+A clean-room, ultra-fast, low-memory, single-binary **PureScript `0.15.17`** compiler written directly in stock **Blood `0.0.26+`**.
 
 <p align="center">
   <img src="docs/assets/bpurs-benchmarks.png" alt="bpurs verified benchmark and compatibility scorecard" width="100%">
@@ -16,7 +16,7 @@ A clean-room, ultra-fast, low-memory, single-binary **PureScript `0.15.17`** com
 
 ## Verification at `eb19249`
 
-Apple M4 Pro (14 cores, 24 GiB RAM), macOS 27.0.1 arm64, Node v26.15.1 (V8) and Bun 1.4.5 (JSC). The stripped `--opt 3` build of `eb19249` is 6.40 MiB (6,708,752 B). Built with Blood `0.0.22` (`609f4152`) and blood-ml `0.0.11` (`08c74f5c`).
+Apple M4 Pro (14 cores, 24 GiB RAM), macOS 27.0.1 arm64, Node v26.15.1 (V8) and Bun 1.4.5 (JSC). The stripped `--opt 3` build of `eb19249` is 6.40 MiB (6,708,752 B). Historically built at `eb19249` with Blood `0.0.22` (`609f4152`) and `blood-ml` `0.0.11` (`08c74f5c`); the codebase has since migrated completely off `blood-ml` to direct stock **Blood `0.0.26+`**.
 
 The environment check passed before the external blood-ml checkout advanced to `4f6648b` with the same binary digest. The comparison uses stock `purs 0.15.17`, Spago `1.0.6` and `purs-backend-es 1.4.3` (`5e764325`).
 
@@ -169,8 +169,7 @@ The stock `purs 0.15.17` executable is 141.83 MiB (148,715,584 B). On macOS arm6
 
 ### Prerequisites
 
-- Stock **Blood `0.0.22+`** (`blood` on `PATH` or `BLOOD=/path/to/blood`)
-- **`blood-ml 0.0.11`** (`blood-ml` on `PATH` or `BLOOD_ML=/path/to/blood-ml`)
+- Stock **Blood `0.0.26+`** (`blood` on `PATH` or `BLOOD=/path/to/blood`)
 - Optional (for PGO & oracle/benchmark suites): `llvm-profdata` (or Xcode Command Line Tools `xcrun`), `node`, `bun`, `purs 0.15.17`, `spago 1.0.6`.
 
 ### Building from Source
@@ -186,7 +185,7 @@ The stock `purs 0.15.17` executable is 141.83 MiB (148,715,584 B). On macOS arm6
 ./scripts/build_pgo.sh --opt 3 -o ./bpurs-pgo
 ```
 
-`build_release.sh` options: `--opt 3|z` (default `3`), `--lto full|thin|none` (default `none`), `--strip` (default on) / `--no-strip`, `-o <path>` (default `./bpurs`), `--skip-translate`.
+`build_release.sh` options: `--opt 3|z` (default `3`), `--lto full|thin|none` (default `none`), `--strip` (default on) / `--no-strip`, `-o <path>` (default `./bpurs`).
 
 ### Drop-in Spago `1.0.6` Usage
 
@@ -243,7 +242,7 @@ bpurs compile --release --bundle --entry Main.main --bundle-out dist/app.mjs --r
 
 ## Workspace Architecture
 
-All compiler source code lives in `pkg/*/src/*.mbl` (translated to committed `generated/*.blood` via `blood-ml`; never hand-edit `generated/*.blood`):
+All compiler source code lives directly in `pkg/*/src/*.blood` (plain stock Blood `0.0.26+`, no translation step):
 
 | Package | Responsibility |
 |---|---|
@@ -266,7 +265,7 @@ All compiler source code lives in `pkg/*/src/*.mbl` (translated to committed `ge
 ### One-Command Full Verification
 
 ```bash
-# Run workspace translation/typecheck, 318 Blood unit tests, release build, and all 6 JS integration/oracle suites
+# Run workspace typecheck/lint, 318 Blood unit tests, release build, and all 6 JS integration/oracle suites
 ./scripts/test_all.sh
 
 # First-time setup (fetches pinned purs-backend-es 1.4.3 & 360-module corpus into gitignored tests/oracles/.vendor/)
@@ -278,7 +277,7 @@ All compiler source code lives in `pkg/*/src/*.mbl` (translated to committed `ge
 
 ### Individual & Extended Suites
 
-- **Translation & typecheck**: `./scripts/check.sh`
+- **Typecheck & lint**: `./scripts/check.sh`
 - **Blood unit & sanitizer suites**: `./scripts/test.sh` (or `BLOOD_NO_VERDICT_CACHE=1 blood test --asan|--ubsan|--tsan`)
 - **Differential oracle harness** (`graph`, `diagnostics`, `runtime` on Node & Bun, `purs-backend-es` CoreFn interop): `node tests/oracles/run_oracle.mjs --candidate ./bpurs --with-corpus-graph`
 - **Frontend & Canonical JS ABI parity**: `node tests/oracles/check_frontend.mjs --compiler ./bpurs --corpus`
@@ -302,4 +301,4 @@ All compiler source code lives in `pkg/*/src/*.mbl` (translated to committed `ge
   - [`tests/bench/RESULTS.md`](tests/bench/RESULTS.md) — 4-way compile-time, CPU, RSS & daemon benchmark report
   - [`tests/bench/BACKEND_ES_PARITY.md`](tests/bench/BACKEND_ES_PARITY.md) — 147-snapshot `purs-backend-es` parity & 361-module real-app V8/JSC benchmarks
 - **Architecture & Roadmap**: see [`PLAN.md`](PLAN.md) for the complete architecture, invariants, and phase exit gates.
-- **Contributor & Bug-Reporting Guidelines**: see [`AGENTS.md`](AGENTS.md) for `blood-ml` workflow rules and how to report Blood / `blood-ml` issues.
+- **Contributor & Bug-Reporting Guidelines**: see [`AGENTS.md`](AGENTS.md) for Blood `0.0.26+` workflow rules and how to report Blood compiler/stdlib issues.

@@ -1,0 +1,2876 @@
+namespace bpurs_syntax
+
+pub const DEFAULT_MAX_PARSE_DEPTH: u32 = 2000u32
+
+priv const MAX_RECURSIVE_FRAMES: u32 = 320u32
+priv const MAX_CHAIN_LINKS: u32 = 1000u32
+
+@derive(Copy, Eq)
+pub struct ParseConfig {
+    pub max_depth: u32
+}
+
+pub fn ParseConfig.default() -> ParseConfig {
+    ParseConfig { max_depth: DEFAULT_MAX_PARSE_DEPTH }
+}
+
+/// O(1) transactional parser checkpoint (cursor + diagnostics + all CST pools).
+@derive(Eq)
+pub struct ParserCheckpoint {
+    pub pos: u64
+    pub diag_errors: u64
+    pub diag_warnings: u64
+    pub cst_cp: CstCheckpoint
+}
+
+priv struct Parser {
+    priv tokens: Vec<Token>
+    priv quals: Vec<QualToken>
+    priv pos: u64
+    priv source_id: bpurs_base.SourceId
+    priv depth: u32
+    priv max_depth: u32
+    priv budget_exceeded: bool
+    priv minus_sym: bpurs_base.SymId
+    priv arena: CstArena
+}
+
+@inline
+priv fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        Token { kind: .TokEof, flags: TOK_FLAG_NONE, span: bpurs_base.Span.empty(), payload: 0u32 }
+    }
+}
+
+@inline
+priv fn Parser.peek_at(p: Parser, delta: u64) -> Token {
+    let idx = p.pos + delta
+    if idx < p.tokens.len() {
+        p.tokens[idx]
+    } else {
+        Token { kind: .TokEof, flags: TOK_FLAG_NONE, span: bpurs_base.Span.empty(), payload: 0u32 }
+    }
+}
+
+@inline
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.pos < p.tokens.len() { p.pos += 1 }
+    t
+}
+
+@inline
+priv fn Parser.is_kw(p: Parser, kw: bpurs_base.SymId) -> bool {
+    let t = p.peek()
+    t.kind == .TokLowerName && !t.is_qualified() && t.sym_id() == kw
+}
+
+@inline
+priv fn Parser.is_minus(p: Parser, tok: Token) -> bool {
+    tok.kind == .TokOperator && !tok.is_qualified() && tok.sym_id() == p.minus_sym
+}
+
+@inline
+priv fn is_reserved_expr_kw(sym: bpurs_base.SymId) -> bool {
+    sym == bpurs_base.KW_CASE || sym == bpurs_base.KW_CLASS || sym == bpurs_base.KW_DATA
+        || sym == bpurs_base.KW_DERIVE || sym == bpurs_base.KW_DO || sym == bpurs_base.KW_ELSE
+        || sym == bpurs_base.KW_FALSE || sym == bpurs_base.KW_FOREIGN || sym == bpurs_base.KW_IF
+        || sym == bpurs_base.KW_IMPORT || sym == bpurs_base.KW_IN || sym == bpurs_base.KW_INFIX
+        || sym == bpurs_base.KW_INFIXL || sym == bpurs_base.KW_INFIXR || sym == bpurs_base.KW_INSTANCE
+        || sym == bpurs_base.KW_LET || sym == bpurs_base.KW_MODULE || sym == bpurs_base.KW_NEWTYPE
+        || sym == bpurs_base.KW_OF || sym == bpurs_base.KW_THEN || sym == bpurs_base.KW_TRUE
+        || sym == bpurs_base.KW_TYPE || sym == bpurs_base.KW_WHERE || sym == bpurs_base.KW_ADO
+}
+
+priv fn Parser.err(p: Parser, span: bpurs_base.Span, msg: str, mut diags: bpurs_base.DiagBag) {
+    diags.push(bpurs_base.Diagnostic.error(.ErrorParsingModule, .Some(bpurs_base.FullSpan.new(p.source_id, span)), msg))
+}
+
+/// Explicit pre-recursion nesting-depth guard (PLAN.md §2.2 rule 3 & §4.6).
+priv fn Parser.enter_depth(mut p: Parser, span: bpurs_base.Span, mut diags: bpurs_base.DiagBag) -> bool {
+    if p.budget_exceeded { return false }
+    if p.depth >= MAX_RECURSIVE_FRAMES {
+        return p.depth_error(span, MAX_RECURSIVE_FRAMES, mut diags)
+    }
+    if p.depth >= p.max_depth {
+        return p.depth_error(span, p.max_depth, mut diags)
+    }
+    p.depth += 1u32
+    true
+}
+
+priv fn Parser.depth_error(mut p: Parser, span: bpurs_base.Span, limit: u32, mut diags: bpurs_base.DiagBag) -> bool {
+    if !p.budget_exceeded {
+        p.budget_exceeded = true
+        diags.push(bpurs_base.Diagnostic.error(.ParserBudgetExceeded, .Some(bpurs_base.FullSpan.new(p.source_id, span)), "Maximum parser nesting depth (${limit}) exceeded"))
+    }
+    false
+}
+
+/// Like `enter_depth`, for loops that nest to the left (`f a b c`, `a : b : c`):
+/// later passes still recurse once for each link.
+priv fn Parser.fits_chain(mut p: Parser, links: u32, span: bpurs_base.Span, mut diags: bpurs_base.DiagBag) -> bool {
+    if links <= MAX_CHAIN_LINKS { return true }
+    p.budget_exceeded = true
+    diags.push(bpurs_base.Diagnostic.error(.ParserBudgetExceeded, .Some(bpurs_base.FullSpan.new(p.source_id, span)), "More than ${MAX_CHAIN_LINKS} arguments or operators in one application or pattern"))
+    false
+}
+
+@inline
+priv fn Parser.leave_depth(mut p: Parser) {
+    if p.depth > 0u32 { p.depth -= 1u32 }
+}
+
+/// Skip only redundant pairs with consecutive closing tokens. Leave the
+/// innermost pair to the grammar (operator names, sections, etc.).
+priv fn Parser.paren_run(mut p: Parser, mut diags: bpurs_base.DiagBag) -> u64 {
+    let count = 1u64
+    while p.peek_at(count).kind == .TokLeftParen {
+        count += 1
+        if count > p.max_depth.to_u64() {
+            let _ = p.depth_error(p.peek_at(count - 1).span, p.max_depth, mut diags)
+            return 0
+        }
+    }
+    if count == 1 { return 1 }
+    let depth = count
+    let unmatched = count
+    let pairs = 0u64
+    let i = count
+    while depth > 0 {
+        let tok = p.peek_at(i)
+        if tok.kind == .TokEof { return 1 }
+        if tok.kind == .TokRightParen && depth == unmatched {
+            unmatched -= 1
+            pairs += 1
+        } else {
+            pairs = 0
+        }
+        if tok.kind == .TokLeftParen {
+            depth += 1
+            if depth > p.max_depth.to_u64() {
+                let _ = p.depth_error(tok.span, p.max_depth, mut diags)
+                return 0
+            }
+        } else if tok.kind == .TokRightParen {
+            depth -= 1
+        }
+        i += 1
+    }
+    pairs
+}
+
+/// Capture an O(1) transactional checkpoint covering cursor, diagnostics, and all CST pools.
+priv fn Parser.checkpoint(p: Parser, diags: bpurs_base.DiagBag) -> ParserCheckpoint fails { bpurs_base.InternalError } {
+    ParserCheckpoint {
+        pos: p.pos,
+        diag_errors: diags.errors.len(),
+        diag_warnings: diags.warnings.len(),
+        cst_cp: p.arena.checkpoint()?,
+    }
+}
+
+/// Roll back cursor, diagnostics (unless budget was exceeded), and every CST arena / `SliceScratch` pool to `cp`.
+priv fn Parser.rollback(mut p: Parser, cp: ParserCheckpoint, mut diags: bpurs_base.DiagBag) {
+    p.pos = cp.pos
+    if !p.budget_exceeded {
+        diags.errors.truncate(cp.diag_errors)
+        diags.warnings.truncate(cp.diag_warnings)
+    }
+    p.arena.rollback(cp.cst_cp)
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokenKind, mut diags: bpurs_base.DiagBag) -> Option<Token> {
+    let t = p.peek()
+    if t.kind == kind {
+        .Some(p.advance())
+    } else {
+        p.err(t.span, "Expected ${token_kind_desc(kind)}, found ${token_kind_desc(t.kind)}", mut diags)
+        .None
+    }
+}
+
+priv fn Parser.expect_kw(mut p: Parser, kw: bpurs_base.SymId, desc: str, mut diags: bpurs_base.DiagBag) -> Option<Token> {
+    if p.is_kw(kw) {
+        .Some(p.advance())
+    } else {
+        let t = p.peek()
+        p.err(t.span, "Expected '${desc}', found ${token_kind_desc(t.kind)}", mut diags)
+        .None
+    }
+}
+
+priv fn Parser.tok_to_cst_name(p: Parser, tok: Token) -> CstName {
+    if tok.is_qualified() {
+        let qt = p.quals[tok.payload.to_u64()]
+        CstName { qualifier: qt.qualifier, name: qt.name, span: tok.span }
+    } else {
+        CstName { qualifier: bpurs_base.INVALID_SYM_ID, name: tok.sym_id(), span: tok.span }
+    }
+}
+
+priv fn Parser.read_module_name(mut p: Parser, mut syms: bpurs_base.SymInterner, mut diags: bpurs_base.DiagBag) -> Option<(bpurs_base.SymId, bpurs_base.Span)> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if t.kind != .TokUpperName {
+        p.err(t.span, "Expected module name, found ${token_kind_desc(t.kind)}", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    if !t.is_qualified() {
+        let name_view = syms.resolve(t.sym_id()) ?? ""
+        if !is_valid_module_name_str(name_view) {
+            p.err(t.span, "Invalid module name (module names cannot contain '_' or \"'\")", mut diags)
+            return .None
+        }
+        return .Some((t.sym_id(), t.span))
+    }
+    let qt = p.quals[t.payload.to_u64()]
+    let q_str: view str = syms.resolve(qt.qualifier) ?? ""
+    let n_str: view str = syms.resolve(qt.name) ?? ""
+    if !is_valid_module_name_str(q_str) || !is_valid_module_name_str(n_str) {
+        p.err(t.span, "Invalid module name (module names cannot contain '_' or \"'\")", mut diags)
+        return .None
+    }
+    let full = "${q_str}.${n_str}"
+    let full_sym = syms.intern(full)?
+    .Some((full_sym, t.span))
+}
+
+/// Visit children in source order even on deep type spines. Use the same
+/// traversal for all three context-specific syntactic restrictions.
+@derive(Copy, Eq)
+priv enum TypeRestriction {
+    NoWildcard
+    NoForall
+    NoConstraint
+}
+
+priv fn Parser.forbidden_type(p: Parser, tid: CstTypeId, rule: TypeRestriction) -> Option<CstTypeId> {
+    let pending: Vec<CstTypeId> = []
+    let cur = tid
+    loop {
+        match p.arena.types[cur.raw.to_u64()].kind {
+            .TyWildcard | .TyHole(_) => {
+                if rule == .NoWildcard { return .Some(cur) }
+            },
+            .TyParens(inner) => {
+                cur = inner
+                continue
+            },
+            .TyApp { head: left, arg: right } | .TyArrow { dom: left, cod: right }
+            | .TyKinded { ty: left, kind: right } | .TyOp { lhs: left, rhs: right, .. } => {
+                pending.push(right)
+                cur = left
+                continue
+            },
+            .TyConstrained { constraint, body } => {
+                if rule == .NoConstraint { return .Some(cur) }
+                pending.push(body)
+                cur = constraint
+                continue
+            },
+            .TyForall { vars, body } => {
+                if rule == .NoForall { return .Some(cur) }
+                pending.push(body)
+                let ids = p.arena.ids.slice_view(vars)
+                let i = ids.len
+                while i > 0 {
+                    i -= 1
+                    if p.arena.type_vars[ids[i].to_u64()].kind is .Some(k) { pending.push(k) }
+                }
+            },
+            .TyRow { fields, tail } | .TyRecord { fields, tail } => {
+                if tail is .Some(t) { pending.push(t) }
+                let ids = p.arena.ids.slice_view(fields)
+                let i = ids.len
+                while i > 0 {
+                    i -= 1
+                    pending.push(p.arena.row_fields[ids[i].to_u64()].ty)
+                }
+            },
+            _ => (),
+        }
+        let .Some(id) = pending.try_pop() else { return .None }
+        cur = id
+    }
+}
+
+priv fn Parser.check_no_wildcards(p: Parser, tid: CstTypeId, mut diags: bpurs_base.DiagBag) {
+    if p.forbidden_type(tid, .NoWildcard) is .Some(id) {
+        let node = p.arena.types[id.raw.to_u64()]
+        let msg = if node.kind is .TyHole(_) {
+            "Type holes are not allowed in this position"
+        } else {
+            "Type wildcards are not allowed in this position"
+        }
+        p.err(node.span, msg, mut diags)
+    }
+}
+
+priv fn Parser.check_no_foralls(p: Parser, tid: CstTypeId, mut diags: bpurs_base.DiagBag) {
+    if p.forbidden_type(tid, .NoForall) is .Some(id) {
+        p.err(p.arena.types[id.raw.to_u64()].span, "Unexpected 'forall' in constraint", mut diags)
+    }
+}
+
+/// Left spines have no pending parser frames. Check the actual type tree
+/// bottom-up too, so combining applications and arrows cannot evade the limit.
+priv fn Parser.check_type_depth(mut p: Parser, mut diags: bpurs_base.DiagBag) {
+    if p.arena.types.len() <= p.max_depth.to_u64() { return }
+    let depths: Vec<u32> = Vec.with_capacity(p.arena.types.len())
+    for node in p.arena.types {
+        let depth = 0u32
+        match node.kind {
+            .TyParens(inner) => { depth = depths[inner.raw.to_u64()] },
+            .TyApp { head: left, arg: right } | .TyArrow { dom: left, cod: right }
+            | .TyKinded { ty: left, kind: right } | .TyOp { lhs: left, rhs: right, .. }
+            | .TyConstrained { constraint: left, body: right } => {
+                depth = 1u32 + std.num.max(depths[left.raw.to_u64()], depths[right.raw.to_u64()])
+            },
+            .TyForall { vars, body } => {
+                depth = depths[body.raw.to_u64()] + 1u32
+                for v in p.arena.ids.slice_view(vars) {
+                    if p.arena.type_vars[v.to_u64()].kind is .Some(k) {
+                        depth = std.num.max(depth, depths[k.raw.to_u64()] + 1u32)
+                    }
+                }
+            },
+            .TyRow { fields, tail } | .TyRecord { fields, tail } => {
+                if tail is .Some(t) { depth = depths[t.raw.to_u64()] + 1u32 }
+                for f in p.arena.ids.slice_view(fields) {
+                    let fty = p.arena.row_fields[f.to_u64()].ty
+                    depth = std.num.max(depth, depths[fty.raw.to_u64()] + 1u32)
+                }
+            },
+            _ => (),
+        }
+        if depth > p.max_depth {
+            let _ = p.depth_error(node.span, p.max_depth, mut diags)
+            return
+        }
+        depths.push(depth)
+    }
+}
+
+/// Validate a constraint AST (`CST/Parser.y:constraint` / `CST/Utils.hs:toConstraint`):
+/// Head must be a class constructor (`TyCon` applied via `TyApp`), arguments cannot contain `forall`,
+/// and when `allow_wildcards` is false (class superclasses & instance heads), cannot contain `_` or `?hole`.
+priv fn Parser.validate_constraint_type(p: Parser, tid: CstTypeId, allow_wildcards: bool, mut diags: bpurs_base.DiagBag) {
+    let cur = tid
+    while p.arena.types[cur.raw.to_u64()].kind is .TyParens(inner) {
+        cur = inner
+    }
+    loop {
+        let node = p.arena.types[cur.raw.to_u64()]
+        match node.kind {
+            .TyApp { head, arg } => {
+                if !allow_wildcards { p.check_no_wildcards(arg, mut diags) }
+                p.check_no_foralls(arg, mut diags)
+                cur = head
+            },
+            .TyCon(_) => break,
+            _ => {
+                p.err(node.span, "Unexpected type in constraint position", mut diags)
+                break
+            },
+        }
+    }
+}
+
+/// Parse a record/row label: any unqualified lower name/keyword, `forall`, or string literal.
+priv fn Parser.parse_label(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<(CstLabel, bpurs_base.Span)> {
+    let t = p.peek()
+    if t.kind == .TokLowerName && !t.is_qualified() || t.kind == .TokForall {
+        let _ = p.advance()
+        return .Some((.LabelIdent(t.sym_id()), t.span))
+    }
+    if t.kind == .TokString {
+        let _ = p.advance()
+        return .Some((.LabelString(t.ps_str_id()), t.span))
+    }
+    p.err(t.span, "Expected record/row label, found ${token_kind_desc(t.kind)}", mut diags)
+    .None
+}
+
+priv fn Parser.is_label_start(p: Parser) -> bool {
+    let t = p.peek()
+    t.kind == .TokLowerName && !t.is_qualified() || t.kind == .TokForall || t.kind == .TokString
+}
+
+priv fn Parser.parse_paren_op_unqual(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<(bpurs_base.SymId, bpurs_base.Span)> {
+    let .Some(lp) = p.expect(.TokLeftParen, mut diags) else { return .None }
+    let op = p.peek()
+    if !is_usable_op_kind(op.kind) || op.is_qualified() {
+        p.err(op.span, "Expected operator inside parentheses", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    let .Some(rp) = p.expect(.TokRightParen, mut diags) else { return .None }
+    .Some((op.sym_id(), bpurs_base.Span.merge(lp.span, rp.span)))
+}
+
+priv fn Parser.parse_data_members(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<(CstDataMembers, bpurs_base.Span)> fails { bpurs_base.InternalError } {
+    let lp = p.advance()
+    if p.peek().kind == .TokDotDot {
+        let _ = p.advance()
+        let .Some(rp) = p.expect(.TokRightParen, mut diags) else { return .None }
+        return .Some((.MembersAll, bpurs_base.Span.merge(lp.span, rp.span)))
+    }
+    let mark = p.arena.ids.mark()?
+    if p.peek().kind != .TokRightParen {
+        loop {
+            let ct = p.peek()
+            if ct.kind != .TokUpperName || ct.is_qualified() {
+                p.arena.ids.abort(mark)
+                p.err(ct.span, "Expected constructor name in member list", mut diags)
+                return .None
+            }
+            let _ = p.advance()
+            p.arena.ids.push(ct.sym_id().raw)
+            if p.peek().kind == .TokComma {
+                let _ = p.advance()
+            } else { break }
+        }
+    }
+    let .Some(rp) = p.expect(.TokRightParen, mut diags) else {
+        p.arena.ids.abort(mark)
+        return .None
+    }
+    let range = p.arena.ids.commit(mark)?
+    .Some((.MembersExplicit(range), bpurs_base.Span.merge(lp.span, rp.span)))
+}
+
+priv fn Parser.parse_export(mut p: Parser, mut syms: bpurs_base.SymInterner, mut diags: bpurs_base.DiagBag) -> Option<CstExportId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    let exp: CstExport = if p.is_kw(bpurs_base.KW_MODULE) {
+        let kw = p.advance()
+        let .Some((mname, mspan)) = p.read_module_name(mut syms, mut diags)? else { return .None }
+        CstExport { kind: .CstExportModule(mname), span: bpurs_base.Span.merge(kw.span, mspan) }
+    } else if p.is_kw(bpurs_base.KW_CLASS) {
+        let kw = p.advance()
+        let nt = p.peek()
+        if nt.kind != .TokUpperName || nt.is_qualified() {
+            p.err(nt.span, "Expected class name after 'class' in export list", mut diags)
+            return .None
+        }
+        let _ = p.advance()
+        CstExport { kind: .CstExportClass(nt.sym_id()), span: bpurs_base.Span.merge(kw.span, nt.span) }
+    } else if p.is_kw(bpurs_base.KW_TYPE) {
+        let kw = p.advance()
+        let .Some((op, opspan)) = p.parse_paren_op_unqual(mut diags) else { return .None }
+        CstExport { kind: .CstExportTypeOp(op), span: bpurs_base.Span.merge(kw.span, opspan) }
+    } else if t.kind == .TokLeftParen {
+        let .Some((op, opspan)) = p.parse_paren_op_unqual(mut diags) else { return .None }
+        CstExport { kind: .CstExportOp(op), span: opspan }
+    } else if t.kind == .TokUpperName && !t.is_qualified() {
+        let _ = p.advance()
+        let end_span = t.span
+        let members: CstDataMembers = if p.peek().kind == .TokLeftParen {
+            let .Some((m, mspan)) = p.parse_data_members(mut diags)? else { return .None }
+            end_span = mspan
+            m
+        } else { .MembersNone }
+        CstExport { kind: .CstExportType { name: t.sym_id(), members }, span: bpurs_base.Span.merge(t.span, end_span) }
+    } else if t.kind == .TokLowerName && !t.is_qualified() {
+        let _ = p.advance()
+        CstExport { kind: .CstExportValue(t.sym_id()), span: t.span }
+    } else {
+        p.err(t.span, "Unexpected token ${token_kind_desc(t.kind)} in export list", mut diags)
+        return .None
+    }
+    let id = bpurs_base.checked_u32(p.arena.exports.len(), "parse_export")?
+    p.arena.exports.push(exp)
+    .Some(CstExportId { raw: id })
+}
+
+priv fn Parser.parse_import_item(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstImportItemId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    let item: CstImportItem = if p.is_kw(bpurs_base.KW_CLASS) {
+        let kw = p.advance()
+        let nt = p.peek()
+        if nt.kind != .TokUpperName || nt.is_qualified() {
+            p.err(nt.span, "Expected class name after 'class' in import list", mut diags)
+            return .None
+        }
+        let _ = p.advance()
+        CstImportItem { kind: .CstImportClass(nt.sym_id()), span: bpurs_base.Span.merge(kw.span, nt.span) }
+    } else if p.is_kw(bpurs_base.KW_TYPE) {
+        let kw = p.advance()
+        let .Some((op, opspan)) = p.parse_paren_op_unqual(mut diags) else { return .None }
+        CstImportItem { kind: .CstImportTypeOp(op), span: bpurs_base.Span.merge(kw.span, opspan) }
+    } else if t.kind == .TokLeftParen {
+        let .Some((op, opspan)) = p.parse_paren_op_unqual(mut diags) else { return .None }
+        CstImportItem { kind: .CstImportOp(op), span: opspan }
+    } else if t.kind == .TokUpperName && !t.is_qualified() {
+        let _ = p.advance()
+        let end_span = t.span
+        let members: CstDataMembers = if p.peek().kind == .TokLeftParen {
+            let .Some((m, mspan)) = p.parse_data_members(mut diags)? else { return .None }
+            end_span = mspan
+            m
+        } else { .MembersNone }
+        CstImportItem { kind: .CstImportType { name: t.sym_id(), members }, span: bpurs_base.Span.merge(t.span, end_span) }
+    } else if t.kind == .TokLowerName && !t.is_qualified() {
+        let _ = p.advance()
+        CstImportItem { kind: .CstImportValue(t.sym_id()), span: t.span }
+    } else {
+        p.err(t.span, "Unexpected token ${token_kind_desc(t.kind)} in import list", mut diags)
+        return .None
+    }
+    let id = bpurs_base.checked_u32(p.arena.import_items.len(), "parse_import_item")?
+    p.arena.import_items.push(item)
+    .Some(CstImportItemId { raw: id })
+}
+
+priv fn Parser.parse_import(mut p: Parser, mut syms: bpurs_base.SymInterner, mut diags: bpurs_base.DiagBag) -> Option<CstImportId> fails { bpurs_base.InternalError } {
+    let imp_tok = p.advance()
+    let .Some((mod_sym, mod_span)) = p.read_module_name(mut syms, mut diags)? else { return .None }
+    let end_span = mod_span
+    let is_hiding = false
+    let has_list = false
+    let items = bpurs_base.SliceRange.empty()
+    if p.is_kw(bpurs_base.KW_HIDING) {
+        is_hiding = true
+        let _ = p.advance()
+        if p.peek().kind != .TokLeftParen {
+            p.err(p.peek().span, "Expected '(' after 'hiding'", mut diags)
+            return .None
+        }
+    }
+    if p.peek().kind == .TokLeftParen {
+        has_list = true
+        let _ = p.advance()
+        let mark = p.arena.ids.mark()?
+        if p.peek().kind != .TokRightParen {
+            loop {
+                let .Some(iid) = p.parse_import_item(mut diags)? else {
+                    p.arena.ids.abort(mark)
+                    return .None
+                }
+                p.arena.ids.push(iid.raw)
+                if p.peek().kind == .TokComma {
+                    let _ = p.advance()
+                } else { break }
+            }
+        }
+        let .Some(rp) = p.expect(.TokRightParen, mut diags) else {
+            p.arena.ids.abort(mark)
+            return .None
+        }
+        items = p.arena.ids.commit(mark)?
+        end_span = rp.span
+    }
+    let alias: Option<bpurs_base.SymId> = .None
+    if p.is_kw(bpurs_base.KW_AS) {
+        let _ = p.advance()
+        let .Some((asym, aspan)) = p.read_module_name(mut syms, mut diags)? else { return .None }
+        alias = .Some(asym)
+        end_span = aspan
+    }
+    let id = bpurs_base.checked_u32(p.arena.imports.len(), "parse_import")?
+    p.arena.imports.push(CstImport {
+        module_name: mod_sym,
+        module_span: mod_span,
+        is_hiding,
+        has_list,
+        items,
+        alias,
+        span: bpurs_base.Span.merge(imp_tok.span, end_span),
+    })
+    .Some(CstImportId { raw: id })
+}
+
+/// Parse a type variable binder: `a`, `@a`, `(a :: K)`, or `(@a :: K)`.
+priv fn Parser.parse_type_var_binder(mut p: Parser, allow_visible: bool, mut diags: bpurs_base.DiagBag) -> Option<CstTypeVarId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if t.kind == .TokLeftParen {
+        let lp = p.advance()
+        let vis = false
+        if allow_visible && p.peek().kind == .TokAt {
+            vis = true
+            let _ = p.advance()
+        }
+        let nt = p.peek()
+        if nt.kind != .TokLowerName || nt.is_qualified() {
+            p.err(nt.span, "Expected type variable name in kinded binder", mut diags)
+            return .None
+        }
+        let _ = p.advance()
+        if p.expect(.TokDoubleColon, mut diags) is .None { return .None }
+        let .Some(kind_ty) = p.parse_type(mut diags)? else { return .None }
+        let .Some(rp) = p.expect(.TokRightParen, mut diags) else { return .None }
+        p.check_no_wildcards(kind_ty, mut diags)
+        let id = bpurs_base.checked_u32(p.arena.type_vars.len(), "parse_type_var_binder kinded")?
+        p.arena.type_vars.push(CstTypeVar { name: nt.sym_id(), visible: vis, kind: .Some(kind_ty), span: bpurs_base.Span.merge(lp.span, rp.span) })
+        return .Some(CstTypeVarId { raw: id })
+    }
+    if allow_visible && t.kind == .TokAt {
+        let at_tok = p.advance()
+        let nt = p.peek()
+        if nt.kind != .TokLowerName || nt.is_qualified() {
+            p.err(nt.span, "Expected type variable name after '@'", mut diags)
+            return .None
+        }
+        let _ = p.advance()
+        let id = bpurs_base.checked_u32(p.arena.type_vars.len(), "parse_type_var_binder vis")?
+        p.arena.type_vars.push(CstTypeVar { name: nt.sym_id(), visible: true, kind: .None, span: bpurs_base.Span.merge(at_tok.span, nt.span) })
+        return .Some(CstTypeVarId { raw: id })
+    }
+    if t.kind == .TokLowerName && !t.is_qualified() && !is_reserved_expr_kw(t.sym_id()) {
+        let _ = p.advance()
+        let id = bpurs_base.checked_u32(p.arena.type_vars.len(), "parse_type_var_binder plain")?
+        p.arena.type_vars.push(CstTypeVar { name: t.sym_id(), visible: false, kind: .None, span: t.span })
+        return .Some(CstTypeVarId { raw: id })
+    }
+    .None
+}
+
+/// Parse row body `label :: Type, ... (| tail)?` after opening `(` or `{`.
+priv fn Parser.parse_row_body(mut p: Parser, close_kind: TokenKind, mut diags: bpurs_base.DiagBag) -> Option<(bpurs_base.SliceRange, Option<CstTypeId>, bpurs_base.Span)> fails { bpurs_base.InternalError } {
+    let mark = p.arena.ids.mark()?
+    let tail: Option<CstTypeId> = .None
+    if p.peek().kind != close_kind {
+        if p.peek().kind == .TokPipe {
+            let _ = p.advance()
+            let .Some(tt) = p.parse_type(mut diags)? else {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            tail = .Some(tt)
+        } else {
+            loop {
+                let .Some((lbl, lspan)) = p.parse_label(mut diags) else {
+                    p.arena.ids.abort(mark)
+                    return .None
+                }
+                if p.expect(.TokDoubleColon, mut diags) is .None {
+                    p.arena.ids.abort(mark)
+                    return .None
+                }
+                let .Some(fty) = p.parse_type(mut diags)? else {
+                    p.arena.ids.abort(mark)
+                    return .None
+                }
+                let fspan = bpurs_base.Span.merge(lspan, p.arena.types[fty.raw.to_u64()].span)
+                let fid = bpurs_base.checked_u32(p.arena.row_fields.len(), "parse_row_body field")?
+                p.arena.row_fields.push(CstRowField { label: lbl, ty: fty, span: fspan })
+                p.arena.ids.push(fid)
+                if p.peek().kind == .TokComma {
+                    let _ = p.advance()
+                } else if p.peek().kind == .TokPipe {
+                    let _ = p.advance()
+                    let .Some(tt) = p.parse_type(mut diags)? else {
+                        p.arena.ids.abort(mark)
+                        return .None
+                    }
+                    tail = .Some(tt)
+                    break
+                } else { break }
+            }
+        }
+    }
+    let .Some(close_tok) = p.expect(close_kind, mut diags) else {
+        p.arena.ids.abort(mark)
+        return .None
+    }
+    let fields = p.arena.ids.commit(mark)?
+    .Some((fields, tail, close_tok.span))
+}
+
+/// Parse a type atom (variables, constructors, wildcards, holes, literals, records, rows, parens).
+priv fn Parser.parse_type_atom(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstTypeId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if !p.enter_depth(t.span, mut diags) { return .None }
+    defer p.leave_depth()
+    if t.kind == .TokUnderscore {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_type(CstType { kind: .TyWildcard, span: t.span })?)
+    }
+    if t.kind == .TokHole {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_type(CstType { kind: .TyHole(t.sym_id()), span: t.span })?)
+    }
+    if t.kind == .TokString {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_type(CstType { kind: .TyString(t.ps_str_id()), span: t.span })?)
+    }
+    if t.kind == .TokInt {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_type(CstType { kind: .TyInt { neg: false, int_idx: t.payload }, span: t.span })?)
+    }
+    if p.is_minus(t) && p.peek_at(1).kind == .TokInt {
+        let minus_tok = p.advance()
+        let int_tok = p.advance()
+        return .Some(p.arena.alloc_type(CstType { kind: .TyInt { neg: true, int_idx: int_tok.payload }, span: bpurs_base.Span.merge(minus_tok.span, int_tok.span) })?)
+    }
+    if t.kind == .TokUpperName {
+        let _ = p.advance()
+        let nm = p.tok_to_cst_name(t)
+        return .Some(p.arena.alloc_type(CstType { kind: .TyCon(nm), span: t.span })?)
+    }
+    if t.kind == .TokSymbolName {
+        let _ = p.advance()
+        let nm = p.tok_to_cst_name(t)
+        return .Some(p.arena.alloc_type(CstType { kind: .TyOpName(nm), span: t.span })?)
+    }
+    if t.kind == .TokLowerName && !t.is_qualified() && !is_reserved_expr_kw(t.sym_id()) {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_type(CstType { kind: .TyVar(t.sym_id()), span: t.span })?)
+    }
+    if t.kind == .TokLeftBrace {
+        let lb = p.advance()
+        let .Some((fields, tail, rb_span)) = p.parse_row_body(.TokRightBrace, mut diags)? else { return .None }
+        return .Some(p.arena.alloc_type(CstType { kind: .TyRecord { fields, tail }, span: bpurs_base.Span.merge(lb.span, rb_span) })?)
+    }
+    if t.kind == .TokLeftParen {
+        let lp = p.advance()
+        if p.peek().kind == .TokRightParen {
+            let rp = p.advance()
+            return .Some(p.arena.alloc_type(CstType { kind: .TyRow { fields: bpurs_base.SliceRange.empty(), tail: .None }, span: bpurs_base.Span.merge(lp.span, rp.span) })?)
+        }
+        let p0 = p.peek()
+        let p1 = p.peek_at(1)
+        if p0.kind == .TokRightArrow && p1.kind == .TokRightParen {
+            let _ = p.advance()
+            let rp = p.advance()
+            let nm = CstName { qualifier: bpurs_base.BUILTIN_PRIM, name: bpurs_base.BUILTIN_FUNCTION, span: bpurs_base.Span.merge(lp.span, rp.span) }
+            return .Some(p.arena.alloc_type(CstType { kind: .TyCon(nm), span: nm.span })?)
+        }
+        if is_usable_op_kind(p0.kind) && !p0.is_qualified() && p1.kind == .TokRightParen {
+            let _ = p.advance()
+            let rp = p.advance()
+            let nm = CstName { qualifier: bpurs_base.INVALID_SYM_ID, name: p0.sym_id(), span: bpurs_base.Span.merge(lp.span, rp.span) }
+            return .Some(p.arena.alloc_type(CstType { kind: .TyOpName(nm), span: nm.span })?)
+        }
+        if p0.kind == .TokPipe {
+            let .Some((fields, tail, rp_span)) = p.parse_row_body(.TokRightParen, mut diags)? else { return .None }
+            return .Some(p.arena.alloc_type(CstType { kind: .TyRow { fields, tail }, span: bpurs_base.Span.merge(lp.span, rp_span) })?)
+        }
+        if p.is_label_start() && p1.kind == .TokDoubleColon {
+            let cp = p.checkpoint(diags)?
+            if p.parse_row_body(.TokRightParen, mut diags)? is .Some((fields, tail, rp_span)) {
+                return .Some(p.arena.alloc_type(CstType { kind: .TyRow { fields, tail }, span: bpurs_base.Span.merge(lp.span, rp_span) })?)
+            }
+            p.rollback(cp, mut diags)
+        }
+        let .Some(inner) = p.parse_type_until(.None, 1u64, mut diags)? else { return .None }
+        let .Some(rp) = p.expect(.TokRightParen, mut diags) else { return .None }
+        return .Some(p.arena.alloc_type(CstType { kind: .TyParens(inner), span: bpurs_base.Span.merge(lp.span, rp.span) })?)
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum TypeFrame {
+    Group { opening: bpurs_base.Span, head: Option<CstTypeId>, mark: u64 }
+    InfixType { lhs: CstTypeId, op: CstName }
+    Arrow(CstTypeId)
+    Constraint { lhs: CstTypeId, start: bpurs_base.Span }
+    Annotation(CstTypeId)
+    Quantified { start: bpurs_base.Span, vars: bpurs_base.SliceRange }
+}
+
+priv fn Parser.apply_type(mut p: Parser, prefix: Option<CstTypeId>, arg: CstTypeId) -> CstTypeId fails { bpurs_base.InternalError } {
+    match prefix {
+        .None => arg,
+        .Some(head) => {
+            let span = bpurs_base.Span.merge(p.arena.types[head.raw.to_u64()].span, p.arena.types[arg.raw.to_u64()].span)
+            p.arena.alloc_type(CstType { kind: .TyApp { head, arg }, span })?
+        },
+    }
+}
+
+/// Rows and parenthesized operator names are self-contained atoms.
+priv fn Parser.type_group(p: Parser) -> bool {
+    let t = p.peek_at(1)
+    let next = p.peek_at(2).kind
+    if t.kind == .TokRightParen || t.kind == .TokPipe { return false }
+    if next == .TokRightParen && (t.kind == .TokRightArrow || is_usable_op_kind(t.kind)) { return false }
+    if next == .TokDoubleColon && (t.kind == .TokLowerName || t.kind == .TokForall || t.kind == .TokString) { return false }
+    true
+}
+
+priv fn Parser.parse_type(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstTypeId> fails { bpurs_base.InternalError } {
+    p.parse_type_until(.None, 0u64, mut diags)?
+}
+
+/// Outside groups a superclass/instance head stops before its constraint arrow.
+priv fn Parser.parse_type_until(mut p: Parser, stop: Option<TokenKind>, outer_groups: u64, mut diags: bpurs_base.DiagBag) -> Option<CstTypeId> fails { bpurs_base.InternalError } {
+    if !p.enter_depth(p.peek().span, mut diags) { return .None }
+    defer p.leave_depth()
+    let frames: Vec<TypeFrame> = []
+    let tuple: Vec<CstTypeId> = []
+    let current: Option<CstTypeId> = .None
+    let groups = 0u64
+    loop {
+        let t = p.peek()
+        if groups + outer_groups > p.max_depth.to_u64() || frames.len() - groups > p.max_depth.to_u64() {
+            let _ = p.depth_error(t.span, p.max_depth, mut diags)
+            return .None
+        }
+        let full = groups > 0 || (stop is .None)
+        if t.kind == .TokForall && (current is .None) && full {
+            if !frames.is_empty() && (frames[frames.len() - 1] is .InfixType) { return .None }
+            let _ = p.advance()
+            let mark = p.arena.ids.mark()?
+            while p.parse_type_var_binder(true, mut diags)? is .Some(vid) {
+                p.arena.ids.push(vid.raw)
+            }
+            if p.expect(.TokDot, mut diags) is .None {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            let vars = p.arena.ids.commit(mark)?
+            if vars.len == 0u32 {
+                p.err(t.span, "Expected at least one type variable after 'forall'", mut diags)
+                return .None
+            }
+            frames.push(.Quantified { start: t.span, vars })
+            continue
+        }
+        if t.kind == .TokLeftParen && p.type_group() {
+            let _ = p.advance()
+            frames.push(.Group { opening: t.span, head: current, mark: tuple.len() })
+            groups += 1
+            current = .None
+            continue
+        }
+        if (current is .None) || !p.is_minus(t) {
+            let before = p.pos
+            match p.parse_type_atom(mut diags)? {
+                .Some(arg) => {
+                    current = .Some(p.apply_type(current, arg)?)
+                    continue
+                },
+                .None => {
+                    if p.pos != before || p.budget_exceeded { return .None }
+                },
+            }
+        }
+        let .Some(lhs) = current else { return .None }
+        if !frames.is_empty() && (frames[frames.len() - 1] is .InfixType { lhs: left, op }) {
+            let span = bpurs_base.Span.merge(p.arena.types[left.raw.to_u64()].span, p.arena.types[lhs.raw.to_u64()].span)
+            lhs = p.arena.alloc_type(CstType { kind: .TyOp { lhs: left, op, rhs: lhs }, span })?
+            frames.truncate(frames.len() - 1)
+        }
+        if is_usable_op_kind(t.kind) && (full || stop != .Some(t.kind)) {
+            let _ = p.advance()
+            frames.push(.InfixType { lhs, op: p.tok_to_cst_name(t) })
+            current = .None
+            continue
+        }
+        if full && (t.kind == .TokRightArrow || t.kind == .TokRightFatArrow || t.kind == .TokDoubleColon) {
+            let _ = p.advance()
+            if t.kind == .TokRightArrow {
+                frames.push(.Arrow(lhs))
+            } else if t.kind == .TokDoubleColon {
+                frames.push(.Annotation(lhs))
+            } else {
+                p.validate_constraint_type(lhs, true, mut diags)
+                frames.push(.Constraint { lhs, start: p.arena.types[lhs.raw.to_u64()].span })
+            }
+            current = .None
+            continue
+        }
+        loop {
+            let .Some(frame) = frames.try_pop() else { return .Some(lhs) }
+            let end_span = p.arena.types[lhs.raw.to_u64()].span
+            match frame {
+                .Group { opening, head, mark } => {
+                    if t.kind == .TokComma && (head is .None) {
+                        tuple.push(lhs)
+                        let _ = p.advance()
+                        frames.push(frame)
+                        current = .None
+                        break
+                    }
+                    let .Some(close) = p.expect(.TokRightParen, mut diags) else { return .None }
+                    groups -= 1
+                    if tuple.len() > mark {
+                        if p.expect(.TokRightFatArrow, mut diags) is .None { return .None }
+                        tuple.push(lhs)
+                        for i in mark..tuple.len() {
+                            p.validate_constraint_type(tuple[i], true, mut diags)
+                            frames.push(.Constraint { lhs: tuple[i], start: opening })
+                        }
+                        tuple.truncate(mark)
+                        current = .None
+                    } else {
+                        let span = bpurs_base.Span.merge(opening, close.span)
+                        let arg = p.arena.alloc_type(CstType { kind: .TyParens(lhs), span })?
+                        current = .Some(p.apply_type(head, arg)?)
+                    }
+                    break
+                },
+                .Arrow(dom) => {
+                    let span = bpurs_base.Span.merge(p.arena.types[dom.raw.to_u64()].span, end_span)
+                    lhs = p.arena.alloc_type(CstType { kind: .TyArrow { dom, cod: lhs }, span })?
+                },
+                .Annotation(ty) => {
+                    let span = bpurs_base.Span.merge(p.arena.types[ty.raw.to_u64()].span, end_span)
+                    lhs = p.arena.alloc_type(CstType { kind: .TyKinded { ty, kind: lhs }, span })?
+                },
+                .Constraint { lhs: constraint, start } => {
+                    let span = bpurs_base.Span.merge(start, end_span)
+                    lhs = p.arena.alloc_type(CstType { kind: .TyConstrained { constraint, body: lhs }, span })?
+                },
+                .Quantified { start, vars } => {
+                    let span = bpurs_base.Span.merge(start, end_span)
+                    lhs = p.arena.alloc_type(CstType { kind: .TyForall { vars, body: lhs }, span })?
+                },
+                .InfixType => return .None,
+            }
+        }
+    }
+}
+
+priv fn Parser.parse_binder_atom(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstBinderId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if !p.enter_depth(t.span, mut diags) { return .None }
+    defer p.leave_depth()
+    if t.kind == .TokUnderscore {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindWildcard, span: t.span })?)
+    }
+    if t.kind == .TokString {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindString(t.ps_str_id()), span: t.span })?)
+    }
+    if t.kind == .TokChar {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindChar(t.payload), span: t.span })?)
+    }
+    if t.kind == .TokInt {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindInt { neg: false, int_idx: t.payload }, span: t.span })?)
+    }
+    if t.kind == .TokNumber {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindNumber { neg: false, float_idx: t.payload }, span: t.span })?)
+    }
+    if p.is_kw(bpurs_base.KW_TRUE) {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindBool(true), span: t.span })?)
+    }
+    if p.is_kw(bpurs_base.KW_FALSE) {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindBool(false), span: t.span })?)
+    }
+    if t.kind == .TokLowerName && !t.is_qualified() && !is_reserved_expr_kw(t.sym_id()) {
+        let _ = p.advance()
+        if p.peek().kind == .TokAt {
+            let _ = p.advance()
+            let .Some(inner) = p.parse_binder_atom(mut diags)? else {
+                p.err(p.peek().span, "Expected pattern after '@' in as-pattern", mut diags)
+                return .None
+            }
+            let span = bpurs_base.Span.merge(t.span, p.arena.binders[inner.raw.to_u64()].span)
+            return .Some(p.arena.alloc_binder(CstBinder { kind: .BindNamed { name: t.sym_id(), binder: inner }, span })?)
+        }
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindVar(t.sym_id()), span: t.span })?)
+    }
+    if t.kind == .TokUpperName {
+        let _ = p.advance()
+        let nm = p.tok_to_cst_name(t)
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindCon { name: nm, args: bpurs_base.SliceRange.empty() }, span: t.span })?)
+    }
+    if t.kind == .TokLeftSquare {
+        let ls = p.advance()
+        let mark = p.arena.ids.mark()?
+        if p.peek().kind != .TokRightSquare {
+            loop {
+                let .Some(b) = p.parse_binder(mut diags)? else {
+                    p.arena.ids.abort(mark)
+                    return .None
+                }
+                p.arena.ids.push(b.raw)
+                if p.peek().kind == .TokComma {
+                    let _ = p.advance()
+                } else { break }
+            }
+        }
+        let .Some(rs) = p.expect(.TokRightSquare, mut diags) else {
+            p.arena.ids.abort(mark)
+            return .None
+        }
+        let elems = p.arena.ids.commit(mark)?
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindArray(elems), span: bpurs_base.Span.merge(ls.span, rs.span) })?)
+    }
+    if t.kind == .TokLeftBrace {
+        let lb = p.advance()
+        let mark = p.arena.ids.mark()?
+        if p.peek().kind != .TokRightBrace {
+            loop {
+                let .Some((lbl, lspan)) = p.parse_label(mut diags) else {
+                    p.arena.ids.abort(mark)
+                    return .None
+                }
+                if p.peek().kind == .TokColon {
+                    let _ = p.advance()
+                    let .Some(pb) = p.parse_binder(mut diags)? else {
+                        p.arena.ids.abort(mark)
+                        return .None
+                    }
+                    let ispan = bpurs_base.Span.merge(lspan, p.arena.binders[pb.raw.to_u64()].span)
+                    let rid = bpurs_base.checked_u32(p.arena.rec_items.len(), "parse_binder rec field")?
+                    p.arena.rec_items.push(CstRecItem { kind: .RecField { label: lbl, value_id: pb.raw }, span: ispan })
+                    p.arena.ids.push(rid)
+                } else {
+                    match lbl {
+                        .LabelIdent(sym) => {
+                            let rid = bpurs_base.checked_u32(p.arena.rec_items.len(), "parse_binder rec pun")?
+                            p.arena.rec_items.push(CstRecItem { kind: .RecPun(sym), span: lspan })
+                            p.arena.ids.push(rid)
+                        },
+                        .LabelString(_) => {
+                            p.arena.ids.abort(mark)
+                            p.err(lspan, "String record label requires ': pattern' in record pattern", mut diags)
+                            return .None
+                        },
+                    }
+                }
+                if p.peek().kind == .TokComma {
+                    let _ = p.advance()
+                } else { break }
+            }
+        }
+        let .Some(rb) = p.expect(.TokRightBrace, mut diags) else {
+            p.arena.ids.abort(mark)
+            return .None
+        }
+        let items = p.arena.ids.commit(mark)?
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindRecord(items), span: bpurs_base.Span.merge(lb.span, rb.span) })?)
+    }
+    if t.kind == .TokLeftParen {
+        let count = p.paren_run(mut diags)
+        if count == 0 { return .None }
+        let start = p.pos
+        p.pos += count
+        let .Some(inner) = p.parse_binder(mut diags)? else { return .None }
+        let remaining = count
+        while remaining > 0 {
+            remaining -= 1
+            let .Some(close) = p.expect(.TokRightParen, mut diags) else { return .None }
+            let span = bpurs_base.Span.merge(p.tokens[start + remaining].span, close.span)
+            inner = p.arena.alloc_binder(CstBinder { kind: .BindParens(inner), span })?
+        }
+        return .Some(inner)
+    }
+    .None
+}
+
+priv fn Parser.parse_binder_app(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstBinderId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if p.is_minus(t) {
+        let next = p.peek_at(1)
+        if next.kind == .TokInt {
+            let m = p.advance()
+            let it = p.advance()
+            return .Some(p.arena.alloc_binder(CstBinder { kind: .BindInt { neg: true, int_idx: it.payload }, span: bpurs_base.Span.merge(m.span, it.span) })?)
+        }
+        if next.kind == .TokNumber {
+            let m = p.advance()
+            let ft = p.advance()
+            return .Some(p.arena.alloc_binder(CstBinder { kind: .BindNumber { neg: true, float_idx: ft.payload }, span: bpurs_base.Span.merge(m.span, ft.span) })?)
+        }
+    }
+    if t.kind == .TokUpperName {
+        let _ = p.advance()
+        let nm = p.tok_to_cst_name(t)
+        let mark = p.arena.ids.mark()?
+        let end_span = t.span
+        loop {
+            let cp = p.checkpoint(diags)?
+            match p.parse_binder_atom(mut diags)? {
+                .Some(arg) => {
+                    end_span = p.arena.binders[arg.raw.to_u64()].span
+                    p.arena.ids.push(arg.raw)
+                },
+                .None => {
+                    p.rollback(cp, mut diags)
+                    break
+                },
+            }
+        }
+        let args = p.arena.ids.commit(mark)?
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindCon { name: nm, args }, span: bpurs_base.Span.merge(t.span, end_span) })?)
+    }
+    p.parse_binder_atom(mut diags)?
+}
+
+priv fn Parser.parse_binder_op(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstBinderId> fails { bpurs_base.InternalError } {
+    let .Some(lhs) = p.parse_binder_app(mut diags)? else { return .None }
+    let links = 0u32
+    while is_usable_op_kind(p.peek().kind) {
+        let op_tok = p.advance()
+        let op_name = p.tok_to_cst_name(op_tok)
+        let .Some(rhs) = p.parse_binder_app(mut diags)? else {
+            p.err(p.peek().span, "Expected pattern after operator", mut diags)
+            return .None
+        }
+        let span = bpurs_base.Span.merge(p.arena.binders[lhs.raw.to_u64()].span, p.arena.binders[rhs.raw.to_u64()].span)
+        links += 1
+        if !p.fits_chain(links, span, mut diags) { return .None }
+        lhs = p.arena.alloc_binder(CstBinder { kind: .BindOp { lhs, op: op_name, rhs }, span })?
+    }
+    .Some(lhs)
+}
+
+priv fn Parser.parse_binder(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstBinderId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if !p.enter_depth(t.span, mut diags) { return .None }
+    defer p.leave_depth()
+    let .Some(b) = p.parse_binder_op(mut diags)? else { return .None }
+    if p.peek().kind == .TokDoubleColon {
+        let _ = p.advance()
+        let .Some(ty) = p.parse_type(mut diags)? else { return .None }
+        let span = bpurs_base.Span.merge(p.arena.binders[b.raw.to_u64()].span, p.arena.types[ty.raw.to_u64()].span)
+        return .Some(p.arena.alloc_binder(CstBinder { kind: .BindTyped { binder: b, ty }, span })?)
+    }
+    .Some(b)
+}
+
+/// Parse record update block `{ a = e, b { c = e2 } }` (requires >= 1 update item).
+priv fn Parser.parse_rec_update_block(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<(bpurs_base.SliceRange, bpurs_base.Span)> fails { bpurs_base.InternalError } {
+    let lb = p.peek()
+    if lb.kind != .TokLeftBrace { return .None }
+    if !p.enter_depth(lb.span, mut diags) { return .None }
+    defer p.leave_depth()
+    let _ = p.advance()
+    if p.peek().kind == .TokRightBrace { return .None }
+    let mark = p.arena.ids.mark()?
+    loop {
+        let .Some((lbl, lspan)) = p.parse_label(mut diags) else {
+            p.arena.ids.abort(mark)
+            return .None
+        }
+        if p.peek().kind == .TokEquals {
+            let _ = p.advance()
+            let .Some(rhs) = p.parse_expr(mut diags)? else {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            let uspan = bpurs_base.Span.merge(lspan, p.arena.exprs[rhs.raw.to_u64()].span)
+            let uid = bpurs_base.checked_u32(p.arena.rec_updates.len(), "parse_rec_update leaf")?
+            p.arena.rec_updates.push(CstRecUpdate { kind: .RecUpdateLeaf { label: lbl, expr: rhs }, span: uspan })
+            p.arena.ids.push(uid)
+        } else if p.peek().kind == .TokLeftBrace {
+            let .Some((nested, nspan)) = p.parse_rec_update_block(mut diags)? else {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            let uspan = bpurs_base.Span.merge(lspan, nspan)
+            let uid = bpurs_base.checked_u32(p.arena.rec_updates.len(), "parse_rec_update nested")?
+            p.arena.rec_updates.push(CstRecUpdate { kind: .RecUpdateNested { label: lbl, updates: nested }, span: uspan })
+            p.arena.ids.push(uid)
+        } else {
+            p.arena.ids.abort(mark)
+            return .None
+        }
+        if p.peek().kind == .TokComma {
+            let _ = p.advance()
+        } else { break }
+    }
+    let .Some(rb) = p.expect(.TokRightBrace, mut diags) else {
+        p.arena.ids.abort(mark)
+        return .None
+    }
+    let updates = p.arena.ids.commit(mark)?
+    .Some((updates, bpurs_base.Span.merge(lb.span, rb.span)))
+}
+
+/// Parse a single guard (`p <- e` via transactional lookahead, falling back to boolean `e`).
+priv fn Parser.parse_guard(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstGuardId> fails { bpurs_base.InternalError } {
+    let cp = p.checkpoint(diags)?
+    if p.parse_binder(mut diags)? is .Some(b) {
+        if p.peek().kind == .TokLeftArrow {
+            let _ = p.advance()
+            let .Some(e) = p.parse_expr(mut diags)? else { return .None }
+            let span = bpurs_base.Span.merge(p.arena.binders[b.raw.to_u64()].span, p.arena.exprs[e.raw.to_u64()].span)
+            let gid = bpurs_base.checked_u32(p.arena.guards.len(), "parse_guard pat")?
+            p.arena.guards.push(CstGuard { kind: .GuardPattern { binder: b, expr: e }, span })
+            return .Some(CstGuardId { raw: gid })
+        }
+    }
+    p.rollback(cp, mut diags)
+    let .Some(e) = p.parse_expr(mut diags)? else { return .None }
+    let span = p.arena.exprs[e.raw.to_u64()].span
+    let gid = bpurs_base.checked_u32(p.arena.guards.len(), "parse_guard expr")?
+    p.arena.guards.push(CstGuard { kind: .GuardExpr(e), span })
+    .Some(CstGuardId { raw: gid })
+}
+
+/// Wrap `rhs` with an optional `where ...` clause as `ExprLet` (matching PureScript `0.15.17`
+/// per-branch `Where` on `case` branches and guarded branches).
+priv fn Parser.parse_rhs_with_where(mut p: Parser, rhs: CstExprId, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    if !p.is_kw(bpurs_base.KW_WHERE) { return .Some(rhs) }
+    let where_tok = p.advance()
+    let .Some(binds) = p.parse_let_block(mut diags)? else { return .None }
+    let end_span = if binds.len > 0u32 {
+        let last_bid = p.arena.ids.slice_view(binds)[(binds.len - 1u32).to_u64()]
+        p.arena.let_binds[last_bid.to_u64()].span
+    } else { where_tok.span }
+    let span = bpurs_base.Span.merge(p.arena.exprs[rhs.raw.to_u64()].span, end_span)
+    .Some(p.arena.alloc_expr(CstExpr { kind: .ExprLet { binds, body: rhs }, span })?)
+}
+
+/// Parse `= expr` / `-> expr [where ...]` OR one or more guarded branches `| g1, g2 (=|->) expr [where ...]`.
+priv fn Parser.parse_guarded(mut p: Parser, sep_kind: TokenKind, mut diags: bpurs_base.DiagBag) -> Option<CstGuarded> fails { bpurs_base.InternalError } {
+    if p.peek().kind == sep_kind {
+        let _ = p.advance()
+        let .Some(rhs) = p.parse_expr(mut diags)? else { return .None }
+        if sep_kind == .TokRightArrow {
+            let .Some(wrapped) = p.parse_rhs_with_where(rhs, mut diags)? else { return .None }
+            return .Some(.Unguarded(wrapped))
+        }
+        return .Some(.Unguarded(rhs))
+    }
+    if p.peek().kind == .TokPipe {
+        let mark = p.arena.ids.mark()?
+        while p.peek().kind == .TokPipe {
+            let pipe_tok = p.advance()
+            let gmark = p.arena.ids.mark()?
+            loop {
+                let .Some(gid) = p.parse_guard(mut diags)? else {
+                    p.arena.ids.abort(gmark)
+                    p.arena.ids.abort(mark)
+                    return .None
+                }
+                p.arena.ids.push(gid.raw)
+                if p.peek().kind == .TokComma {
+                    let _ = p.advance()
+                } else { break }
+            }
+            let guards = p.arena.ids.commit(gmark)?
+            if p.expect(sep_kind, mut diags) is .None {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            let .Some(raw_rhs) = p.parse_expr(mut diags)? else {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            let .Some(rhs) = p.parse_rhs_with_where(raw_rhs, mut diags)? else {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            let bspan = bpurs_base.Span.merge(pipe_tok.span, p.arena.exprs[rhs.raw.to_u64()].span)
+            let bid = bpurs_base.checked_u32(p.arena.guarded_branches.len(), "parse_guarded branch")?
+            p.arena.guarded_branches.push(CstGuardedBranch { guards, rhs, span: bspan })
+            p.arena.ids.push(bid)
+        }
+        let branches = p.arena.ids.commit(mark)?
+        return .Some(.Guarded(branches))
+    }
+    p.err(p.peek().span, "Expected ${token_kind_desc(sep_kind)} or '|'", mut diags)
+    .None
+}
+
+/// Parse a single `let`/`where` binding (`x :: T`, `f p1 p2 = e`, or `pat = e`).
+priv fn Parser.parse_let_binding(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstLetBindId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if t.kind == .TokLowerName && !t.is_qualified() && !is_reserved_expr_kw(t.sym_id()) && p.peek_at(1).kind == .TokDoubleColon {
+        let name_tok = p.advance()
+        let _ = p.advance()
+        let .Some(ty) = p.parse_type(mut diags)? else { return .None }
+        let span = bpurs_base.Span.merge(name_tok.span, p.arena.types[ty.raw.to_u64()].span)
+        let id = bpurs_base.checked_u32(p.arena.let_binds.len(), "parse_let_binding sig")?
+        p.arena.let_binds.push(CstLetBind { kind: .LetSig { name: name_tok.sym_id(), ty }, span })
+        return .Some(CstLetBindId { raw: id })
+    }
+    if t.kind == .TokLowerName && !t.is_qualified() && !is_reserved_expr_kw(t.sym_id()) {
+        let cp = p.checkpoint(diags)?
+        let name_tok = p.advance()
+        let bmark = p.arena.ids.mark()?
+        let ok_val = true
+        while p.peek().kind != .TokEquals && p.peek().kind != .TokPipe {
+            match p.parse_binder_atom(mut diags)? {
+                .Some(b) => p.arena.ids.push(b.raw),
+                .None => {
+                    ok_val = false
+                    break
+                },
+            }
+        }
+        if ok_val && (p.peek().kind == .TokEquals || p.peek().kind == .TokPipe) {
+            let binders = p.arena.ids.commit(bmark)?
+            let .Some(guarded) = p.parse_guarded(.TokEquals, mut diags)? else { return .None }
+            let where_binds = p.parse_optional_where(mut diags)?
+            let end_span = p.binding_end_span(guarded, where_binds, name_tok.span)
+            let id = bpurs_base.checked_u32(p.arena.let_binds.len(), "parse_let_binding val")?
+            p.arena.let_binds.push(CstLetBind {
+                kind: .LetValue { name: name_tok.sym_id(), binders, guarded, where_binds },
+                span: bpurs_base.Span.merge(name_tok.span, end_span),
+            })
+            return .Some(CstLetBindId { raw: id })
+        }
+        p.arena.ids.abort(bmark)
+        p.rollback(cp, mut diags)
+    }
+    let .Some(pat) = p.parse_binder(mut diags)? else {
+        p.err(p.peek().span, "Expected binding in let/where block", mut diags)
+        return .None
+    }
+    let .Some(guarded) = p.parse_guarded(.TokEquals, mut diags)? else { return .None }
+    let where_binds = p.parse_optional_where(mut diags)?
+    let pspan = p.arena.binders[pat.raw.to_u64()].span
+    let end_span = p.binding_end_span(guarded, where_binds, pspan)
+    let id = bpurs_base.checked_u32(p.arena.let_binds.len(), "parse_let_binding pat")?
+    p.arena.let_binds.push(CstLetBind {
+        kind: .LetPattern { binder: pat, guarded, where_binds },
+        span: bpurs_base.Span.merge(pspan, end_span),
+    })
+    .Some(CstLetBindId { raw: id })
+}
+
+/// The end of a binding: its last `where` binding, else its right-hand side.
+priv fn Parser.binding_end_span(p: Parser, guarded: CstGuarded, where_binds: bpurs_base.SliceRange, fallback: bpurs_base.Span) -> bpurs_base.Span {
+    if where_binds.len == 0u32 {
+        p.guarded_end_span(guarded, fallback)
+    } else {
+        let last = p.arena.ids.slice_view(where_binds)[(where_binds.len - 1u32).to_u64()]
+        p.arena.let_binds[last.to_u64()].span
+    }
+}
+
+priv fn Parser.guarded_end_span(p: Parser, guarded: CstGuarded, fallback: bpurs_base.Span) -> bpurs_base.Span {
+    match guarded {
+        .Unguarded(eid) => p.arena.exprs[eid.raw.to_u64()].span,
+        .Guarded(range) => {
+            if range.len == 0u32 {
+                fallback
+            } else {
+                let last_id = p.arena.ids.slice_view(range)[(range.len - 1u32).to_u64()]
+                p.arena.guarded_branches[last_id.to_u64()].span
+            }
+        },
+    }
+}
+
+priv fn Parser.parse_let_block(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<bpurs_base.SliceRange> fails { bpurs_base.InternalError } {
+    let .Some(start_tok) = p.expect(.TokLayoutStart, mut diags) else { return .None }
+    let mark = p.arena.ids.mark()?
+    while p.peek().kind != .TokLayoutEnd && p.peek().kind != .TokEof {
+        while p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        }
+        if p.peek().kind == .TokLayoutEnd || p.peek().kind == .TokEof { break }
+        let .Some(bid) = p.parse_let_binding(mut diags)? else {
+            p.arena.ids.abort(mark)
+            return .None
+        }
+        p.arena.ids.push(bid.raw)
+        if p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        }
+    }
+    if p.peek().kind == .TokLayoutEnd {
+        let _ = p.advance()
+    }
+    let binds = p.arena.ids.commit(mark)?
+    if binds.len == 0u32 {
+        p.err(start_tok.span, "Empty 'let'/'where' block", mut diags)
+        return .None
+    }
+    .Some(binds)
+}
+
+priv fn Parser.parse_optional_where(mut p: Parser, mut diags: bpurs_base.DiagBag) -> bpurs_base.SliceRange fails { bpurs_base.InternalError } {
+    if !p.is_kw(bpurs_base.KW_WHERE) { return bpurs_base.SliceRange.empty() }
+    let _ = p.advance()
+    p.parse_let_block(mut diags)? ?? bpurs_base.SliceRange.empty()
+}
+
+/// Parse `do` / `M.do` / `ado` / `M.ado` statement block with transactional binder-vs-expr lookahead.
+priv fn Parser.parse_do_stmts(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<bpurs_base.SliceRange> fails { bpurs_base.InternalError } {
+    if p.expect(.TokLayoutStart, mut diags) is .None { return .None }
+    let mark = p.arena.ids.mark()?
+    while p.peek().kind != .TokLayoutEnd && p.peek().kind != .TokEof {
+        while p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        }
+        if p.peek().kind == .TokLayoutEnd || p.peek().kind == .TokEof { break }
+        if p.is_kw(bpurs_base.KW_LET) {
+            let let_tok = p.advance()
+            let .Some(binds) = p.parse_let_block(mut diags)? else {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            let sid = bpurs_base.checked_u32(p.arena.do_stmts.len(), "parse_do_stmts let")?
+            p.arena.do_stmts.push(CstDoStmt { kind: .DoLet(binds), span: let_tok.span })
+            p.arena.ids.push(sid)
+        } else {
+            let cp = p.checkpoint(diags)?
+            let matched_bind = false
+            if p.parse_binder(mut diags)? is .Some(b) {
+                if p.peek().kind == .TokLeftArrow {
+                    let _ = p.advance()
+                    let .Some(rhs) = p.parse_expr(mut diags)? else {
+                        p.arena.ids.abort(mark)
+                        return .None
+                    }
+                    let span = bpurs_base.Span.merge(p.arena.binders[b.raw.to_u64()].span, p.arena.exprs[rhs.raw.to_u64()].span)
+                    let sid = bpurs_base.checked_u32(p.arena.do_stmts.len(), "parse_do_stmts bind")?
+                    p.arena.do_stmts.push(CstDoStmt { kind: .DoBind { binder: b, expr: rhs }, span })
+                    p.arena.ids.push(sid)
+                    matched_bind = true
+                }
+            }
+            if !matched_bind {
+                p.rollback(cp, mut diags)
+                let .Some(e) = p.parse_expr(mut diags)? else {
+                    p.arena.ids.abort(mark)
+                    return .None
+                }
+                let span = p.arena.exprs[e.raw.to_u64()].span
+                let sid = bpurs_base.checked_u32(p.arena.do_stmts.len(), "parse_do_stmts discard")?
+                p.arena.do_stmts.push(CstDoStmt { kind: .DoDiscard(e), span })
+                p.arena.ids.push(sid)
+            }
+        }
+        if p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        }
+    }
+    if p.peek().kind == .TokLayoutEnd {
+        let _ = p.advance()
+    }
+    .Some(p.arena.ids.commit(mark)?)
+}
+
+priv fn Parser.parse_if_expr(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let branches: Vec<(bpurs_base.Span, CstExprId, CstExprId)> = []
+    while p.is_kw(bpurs_base.KW_IF) {
+        let if_tok = p.advance()
+        let .Some(cond) = p.parse_expr(mut diags)? else { return .None }
+        if p.expect_kw(bpurs_base.KW_THEN, "then", mut diags) is .None { return .None }
+        let .Some(then_e) = p.parse_expr(mut diags)? else { return .None }
+        if p.expect_kw(bpurs_base.KW_ELSE, "else", mut diags) is .None { return .None }
+        branches.push((if_tok.span, cond, then_e))
+    }
+    let .Some(else_e) = p.parse_expr(mut diags)? else { return .None }
+    while branches.try_pop() is .Some((start, cond, then_e)) {
+        let span = bpurs_base.Span.merge(start, p.arena.exprs[else_e.raw.to_u64()].span)
+        else_e = p.arena.alloc_expr(CstExpr { kind: .ExprIf { cond, then_e, else_e }, span })?
+    }
+    .Some(else_e)
+}
+
+priv fn Parser.parse_case_expr(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let case_tok = p.advance()
+    let smark = p.arena.ids.mark()?
+    loop {
+        let .Some(sc) = p.parse_expr(mut diags)? else {
+            p.arena.ids.abort(smark)
+            return .None
+        }
+        p.arena.ids.push(sc.raw)
+        if p.peek().kind == .TokComma {
+            let _ = p.advance()
+        } else { break }
+    }
+    let scrutinees = p.arena.ids.commit(smark)?
+    if p.expect_kw(bpurs_base.KW_OF, "of", mut diags) is .None { return .None }
+    if p.expect(.TokLayoutStart, mut diags) is .None { return .None }
+    let bmark = p.arena.ids.mark()?
+    let end_span = case_tok.span
+    let branch_count: u32 = 0u32
+    let consumed_end = false
+    while p.peek().kind != .TokLayoutEnd && p.peek().kind != .TokEof {
+        while p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        }
+        if p.peek().kind == .TokLayoutEnd || p.peek().kind == .TokEof { break }
+        let pmark = p.arena.ids.mark()?
+        let first_b_span = p.peek().span
+        loop {
+            let .Some(b) = p.parse_binder(mut diags)? else {
+                p.arena.ids.abort(pmark)
+                p.arena.ids.abort(bmark)
+                p.err(p.peek().span, "Expected pattern in case branch", mut diags)
+                return .None
+            }
+            p.arena.ids.push(b.raw)
+            if p.peek().kind == .TokComma {
+                let _ = p.advance()
+            } else { break }
+        }
+        let binders = p.arena.ids.commit(pmark)?
+        let guarded: CstGuarded = if branch_count == 0u32 && p.peek().kind == .TokRightArrow && p.peek_at(1).kind == .TokLayoutEnd {
+            let _ = p.advance()
+            let _ = p.advance()
+            consumed_end = true
+            let .Some(raw_rhs) = p.parse_expr(mut diags)? else {
+                p.arena.ids.abort(bmark)
+                return .None
+            }
+            let .Some(rhs) = p.parse_rhs_with_where(raw_rhs, mut diags)? else {
+                p.arena.ids.abort(bmark)
+                return .None
+            }
+            let rhs_span = p.arena.exprs[rhs.raw.to_u64()].span
+            diags.push(bpurs_base.Diagnostic.warning(.Custom("WarningParsingModule"), .Some(bpurs_base.FullSpan.new(p.source_id, rhs_span)), "Deprecated offside syntax in 'case ... of' expression"))
+            .Unguarded(rhs)
+        } else if branch_count == 0u32 && p.peek().kind == .TokLayoutEnd && p.peek_at(1).kind == .TokPipe {
+            let _ = p.advance()
+            consumed_end = true
+            let .Some(g) = p.parse_guarded(.TokRightArrow, mut diags)? else {
+                p.arena.ids.abort(bmark)
+                return .None
+            }
+            let g_span = p.guarded_end_span(g, first_b_span)
+            diags.push(bpurs_base.Diagnostic.warning(.Custom("WarningParsingModule"), .Some(bpurs_base.FullSpan.new(p.source_id, g_span)), "Deprecated offside syntax in 'case ... of' expression"))
+            g
+        } else {
+            let .Some(g) = p.parse_guarded(.TokRightArrow, mut diags)? else {
+                p.arena.ids.abort(bmark)
+                return .None
+            }
+            g
+        }
+        let br_end = p.guarded_end_span(guarded, first_b_span)
+        let br_span = bpurs_base.Span.merge(first_b_span, br_end)
+        if binders.len != scrutinees.len {
+            diags.push(bpurs_base.Diagnostic.error(.Custom("CaseBinderLengthDiffers"), .Some(bpurs_base.FullSpan.new(p.source_id, br_span)), "  Case branch has ${binders.len} binders, expected ${scrutinees.len}.\n"))
+        }
+        end_span = br_end
+        let cbid = bpurs_base.checked_u32(p.arena.case_branches.len(), "parse_expr case branch")?
+        p.arena.case_branches.push(CstCaseBranch { binders, guarded, span: br_span })
+        p.arena.ids.push(cbid)
+        branch_count += 1u32
+        if consumed_end { break }
+        if p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        }
+    }
+    if !consumed_end && p.peek().kind == .TokLayoutEnd {
+        let _ = p.advance()
+    }
+    let branches = p.arena.ids.commit(bmark)?
+    if branches.len == 0u32 {
+        p.err(case_tok.span, "Empty 'case ... of' expression", mut diags)
+        return .None
+    }
+    .Some(p.arena.alloc_expr(CstExpr { kind: .ExprCase { scrutinees, branches }, span: bpurs_base.Span.merge(case_tok.span, end_span) })?)
+}
+
+priv fn Parser.parse_record_expr(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let lb = p.advance()
+    let mark = p.arena.ids.mark()?
+    if p.peek().kind != .TokRightBrace {
+        loop {
+            let .Some((lbl, lspan)) = p.parse_label(mut diags) else {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            if p.peek().kind == .TokColon {
+                let _ = p.advance()
+                let .Some(ve) = p.parse_expr(mut diags)? else {
+                    p.arena.ids.abort(mark)
+                    return .None
+                }
+                let ispan = bpurs_base.Span.merge(lspan, p.arena.exprs[ve.raw.to_u64()].span)
+                let rid = bpurs_base.checked_u32(p.arena.rec_items.len(), "parse_expr rec field")?
+                p.arena.rec_items.push(CstRecItem { kind: .RecField { label: lbl, value_id: ve.raw }, span: ispan })
+                p.arena.ids.push(rid)
+            } else {
+                match lbl {
+                    .LabelIdent(sym) => {
+                        let rid = bpurs_base.checked_u32(p.arena.rec_items.len(), "parse_expr rec pun")?
+                        p.arena.rec_items.push(CstRecItem { kind: .RecPun(sym), span: lspan })
+                        p.arena.ids.push(rid)
+                    },
+                    .LabelString(_) => {
+                        p.arena.ids.abort(mark)
+                        p.err(lspan, "String record label requires ': expr' in record literal", mut diags)
+                        return .None
+                    },
+                }
+            }
+            if p.peek().kind == .TokComma {
+                let _ = p.advance()
+            } else { break }
+        }
+    }
+    let .Some(rb) = p.expect(.TokRightBrace, mut diags) else {
+        p.arena.ids.abort(mark)
+        return .None
+    }
+    let items = p.arena.ids.commit(mark)?
+    .Some(p.arena.alloc_expr(CstExpr { kind: .ExprRecord(items), span: bpurs_base.Span.merge(lb.span, rb.span) })?)
+}
+
+priv fn Parser.parse_array_expr(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let ls = p.advance()
+    let mark = p.arena.ids.mark()?
+    if p.peek().kind != .TokRightSquare {
+        loop {
+            let .Some(e) = p.parse_expr(mut diags)? else {
+                p.arena.ids.abort(mark)
+                return .None
+            }
+            p.arena.ids.push(e.raw)
+            if p.peek().kind == .TokComma {
+                let _ = p.advance()
+            } else { break }
+        }
+    }
+    let .Some(rs) = p.expect(.TokRightSquare, mut diags) else {
+        p.arena.ids.abort(mark)
+        return .None
+    }
+    let elems = p.arena.ids.commit(mark)?
+    .Some(p.arena.alloc_expr(CstExpr { kind: .ExprArray(elems), span: bpurs_base.Span.merge(ls.span, rs.span) })?)
+}
+
+priv fn Parser.parse_lambda_expr(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let bs = p.advance()
+    let mark = p.arena.ids.mark()?
+    while p.peek().kind != .TokRightArrow && p.peek().kind != .TokEof {
+        let .Some(b) = p.parse_binder_atom(mut diags)? else {
+            p.arena.ids.abort(mark)
+            p.err(p.peek().span, "Expected binder in lambda expression", mut diags)
+            return .None
+        }
+        p.arena.ids.push(b.raw)
+    }
+    if p.expect(.TokRightArrow, mut diags) is .None {
+        p.arena.ids.abort(mark)
+        return .None
+    }
+    let binders = p.arena.ids.commit(mark)?
+    if binders.len == 0u32 {
+        p.err(bs.span, "Lambda expression requires at least one binder", mut diags)
+        return .None
+    }
+    let .Some(body) = p.parse_expr(mut diags)? else { return .None }
+    let span = bpurs_base.Span.merge(bs.span, p.arena.exprs[body.raw.to_u64()].span)
+    .Some(p.arena.alloc_expr(CstExpr { kind: .ExprLambda { binders, body }, span })?)
+}
+
+/// Parse an expression atom.
+priv fn Parser.parse_expr_atom(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if !p.enter_depth(t.span, mut diags) { return .None }
+    defer p.leave_depth()
+    if t.kind == .TokUnderscore {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprSection, span: t.span })?)
+    }
+    if t.kind == .TokHole {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprHole(t.sym_id()), span: t.span })?)
+    }
+    if t.kind == .TokInt {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprInt { neg: false, int_idx: t.payload }, span: t.span })?)
+    }
+    if t.kind == .TokNumber {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprNumber { neg: false, float_idx: t.payload }, span: t.span })?)
+    }
+    if t.kind == .TokString {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprString(t.ps_str_id()), span: t.span })?)
+    }
+    if t.kind == .TokChar {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprChar(t.payload), span: t.span })?)
+    }
+    if t.kind == .TokSymbolName {
+        let _ = p.advance()
+        let nm = p.tok_to_cst_name(t)
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprOpName(nm), span: t.span })?)
+    }
+    if t.kind == .TokUpperName {
+        let _ = p.advance()
+        let nm = p.tok_to_cst_name(t)
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprCon(nm), span: t.span })?)
+    }
+    if p.is_kw(bpurs_base.KW_TRUE) {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprBool(true), span: t.span })?)
+    }
+    if p.is_kw(bpurs_base.KW_FALSE) {
+        let _ = p.advance()
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprBool(false), span: t.span })?)
+    }
+    if t.kind == .TokQualDo || p.is_kw(bpurs_base.KW_DO) {
+        let dtok = p.advance()
+        let qual = if dtok.is_qualified() { p.quals[dtok.payload.to_u64()].qualifier } else { bpurs_base.INVALID_SYM_ID }
+        let .Some(stmts) = p.parse_do_stmts(mut diags)? else { return .None }
+        if stmts.len == 0u32 {
+            p.err(dtok.span, "Empty 'do' block", mut diags)
+            return .None
+        }
+        let last_sid = p.arena.ids.slice_view(stmts)[(stmts.len - 1u32).to_u64()]
+        let end_span = p.arena.do_stmts[last_sid.to_u64()].span
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprDo { qual, stmts }, span: bpurs_base.Span.merge(dtok.span, end_span) })?)
+    }
+    if t.kind == .TokQualAdo || p.is_kw(bpurs_base.KW_ADO) {
+        let atok = p.advance()
+        let qual = if atok.is_qualified() { p.quals[atok.payload.to_u64()].qualifier } else { bpurs_base.INVALID_SYM_ID }
+        let .Some(stmts) = p.parse_do_stmts(mut diags)? else { return .None }
+        if p.expect_kw(bpurs_base.KW_IN, "in", mut diags) is .None { return .None }
+        let .Some(res) = p.parse_expr(mut diags)? else { return .None }
+        let span = bpurs_base.Span.merge(atok.span, p.arena.exprs[res.raw.to_u64()].span)
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprAdo { qual, stmts, result: res }, span })?)
+    }
+    if t.kind == .TokBackslash {
+        return p.parse_lambda_expr(mut diags)?
+    }
+    if p.is_kw(bpurs_base.KW_IF) {
+        return p.parse_if_expr(mut diags)?
+    }
+    if p.is_kw(bpurs_base.KW_LET) {
+        let let_tok = p.advance()
+        let .Some(binds) = p.parse_let_block(mut diags)? else { return .None }
+        if p.expect_kw(bpurs_base.KW_IN, "in", mut diags) is .None { return .None }
+        let .Some(body) = p.parse_expr(mut diags)? else { return .None }
+        let span = bpurs_base.Span.merge(let_tok.span, p.arena.exprs[body.raw.to_u64()].span)
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprLet { binds, body }, span })?)
+    }
+    if p.is_kw(bpurs_base.KW_CASE) {
+        return p.parse_case_expr(mut diags)?
+    }
+    if t.kind == .TokLowerName && (t.is_qualified() || !is_reserved_expr_kw(t.sym_id())) {
+        let _ = p.advance()
+        let nm = p.tok_to_cst_name(t)
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprVar(nm), span: t.span })?)
+    }
+    if t.kind == .TokLeftSquare {
+        return p.parse_array_expr(mut diags)?
+    }
+    if t.kind == .TokLeftBrace {
+        return p.parse_record_expr(mut diags)?
+    }
+    if t.kind == .TokLeftParen {
+        let count = p.paren_run(mut diags)
+        if count == 0 { return .None }
+        let start = p.pos
+        p.pos += count
+        let lp = p.tokens[p.pos - 1]
+        let p0 = p.peek()
+        let p1 = p.peek_at(1)
+        let inner = if is_usable_op_kind(p0.kind) && !p0.is_qualified() && p1.kind == .TokRightParen {
+            let _ = p.advance()
+            let rp = p.advance()
+            let nm = CstName { qualifier: bpurs_base.INVALID_SYM_ID, name: p0.sym_id(), span: bpurs_base.Span.merge(lp.span, rp.span) }
+            p.arena.alloc_expr(CstExpr { kind: .ExprOpName(nm), span: nm.span })?
+        } else {
+            let .Some(e) = p.parse_expr(mut diags)? else { return .None }
+            let .Some(rp) = p.expect(.TokRightParen, mut diags) else { return .None }
+            p.arena.alloc_expr(CstExpr { kind: .ExprParens(e), span: bpurs_base.Span.merge(lp.span, rp.span) })?
+        }
+        let remaining = count - 1
+        while remaining > 0 {
+            remaining -= 1
+            let .Some(close) = p.expect(.TokRightParen, mut diags) else { return .None }
+            let span = bpurs_base.Span.merge(p.tokens[start + remaining].span, close.span)
+            inner = p.arena.alloc_expr(CstExpr { kind: .ExprParens(inner), span })?
+        }
+        return .Some(inner)
+    }
+    .None
+}
+
+/// Parse postfix record access (`e.a.b`, `_.foo.bar`) and transactional nested record updates (`e { a { b = 1 } }`).
+priv fn Parser.parse_expr_postfix(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let .Some(base) = p.parse_expr_atom(mut diags)? else { return .None }
+    loop {
+        if p.peek().kind == .TokDot {
+            let lmark = p.arena.ids.mark()?
+            let end_span = p.arena.exprs[base.raw.to_u64()].span
+            while p.peek().kind == .TokDot {
+                let _ = p.advance()
+                let .Some((lbl, lspan)) = p.parse_label(mut diags) else {
+                    p.arena.ids.abort(lmark)
+                    return .None
+                }
+                end_span = lspan
+                let lid = bpurs_base.checked_u32(p.arena.labels.len(), "parse_expr_postfix label")?
+                p.arena.labels.push(lbl)
+                p.arena.ids.push(lid)
+            }
+            let labels = p.arena.ids.commit(lmark)?
+            let span = bpurs_base.Span.merge(p.arena.exprs[base.raw.to_u64()].span, end_span)
+            base = p.arena.alloc_expr(CstExpr { kind: .ExprRecordAccess { expr: base, labels }, span })?
+            continue
+        }
+        if p.peek().kind == .TokLeftBrace {
+            let cp = p.checkpoint(diags)?
+            if p.parse_rec_update_block(mut diags)? is .Some((updates, uspan)) {
+                let span = bpurs_base.Span.merge(p.arena.exprs[base.raw.to_u64()].span, uspan)
+                base = p.arena.alloc_expr(CstExpr { kind: .ExprRecordUpdate { expr: base, updates }, span })?
+                continue
+            }
+            p.rollback(cp, mut diags)
+            break
+        }
+        break
+    }
+    .Some(base)
+}
+
+/// Parse function application and Visible Type Applications (`f @Int @_ a b`).
+priv fn Parser.parse_expr_app(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let .Some(head) = p.parse_expr_postfix(mut diags)? else { return .None }
+    let links = 0u32
+    loop {
+        if p.peek().kind == .TokAt {
+            let _ = p.advance()
+            let .Some(ty) = p.parse_type_atom(mut diags)? else {
+                p.err(p.peek().span, "Expected type atom after '@' in visible type application", mut diags)
+                return .None
+            }
+            let span = bpurs_base.Span.merge(p.arena.exprs[head.raw.to_u64()].span, p.arena.types[ty.raw.to_u64()].span)
+            links += 1
+            if !p.fits_chain(links, span, mut diags) { return .None }
+            head = p.arena.alloc_expr(CstExpr { kind: .ExprVisibleTypeApp { fn_expr: head, ty }, span })?
+            continue
+        }
+        let cp = p.checkpoint(diags)?
+        match p.parse_expr_postfix(mut diags)? {
+            .Some(arg) => {
+                let span = bpurs_base.Span.merge(p.arena.exprs[head.raw.to_u64()].span, p.arena.exprs[arg.raw.to_u64()].span)
+                links += 1
+                if !p.fits_chain(links, span, mut diags) { return .None }
+                head = p.arena.alloc_expr(CstExpr { kind: .ExprApp { fn_expr: head, arg }, span })?
+            },
+            .None => {
+                p.rollback(cp, mut diags)
+                if p.budget_exceeded { return .None }
+                break
+            },
+        }
+    }
+    .Some(head)
+}
+
+/// Parse unary negation (`-2147483648`, `-1.5`, `-x`) or application.
+priv fn Parser.parse_expr_prefix(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if p.is_minus(t) {
+        let minus_tok = p.advance()
+        let next = p.peek()
+        if next.kind == .TokInt {
+            let it = p.advance()
+            return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprInt { neg: true, int_idx: it.payload }, span: bpurs_base.Span.merge(minus_tok.span, it.span) })?)
+        }
+        if next.kind == .TokNumber {
+            let ft = p.advance()
+            return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprNumber { neg: true, float_idx: ft.payload }, span: bpurs_base.Span.merge(minus_tok.span, ft.span) })?)
+        }
+        let .Some(inner) = p.parse_expr_prefix(mut diags)? else {
+            p.err(p.peek().span, "Expected expression after unary '-'", mut diags)
+            return .None
+        }
+        let span = bpurs_base.Span.merge(minus_tok.span, p.arena.exprs[inner.raw.to_u64()].span)
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprNegate(inner), span })?)
+    }
+    p.parse_expr_app(mut diags)?
+}
+
+/// Parse infix operators (`+`, `:`, `M.+`) and backtick infix calls (``a `f` b``).
+priv fn Parser.parse_expr_op(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let .Some(lhs) = p.parse_expr_prefix(mut diags)? else { return .None }
+    loop {
+        let t = p.peek()
+        if is_usable_op_kind(t.kind) {
+            let op_tok = p.advance()
+            let op_name = p.tok_to_cst_name(op_tok)
+            let .Some(rhs) = p.parse_expr_prefix(mut diags)? else {
+                p.err(p.peek().span, "Expected expression after operator", mut diags)
+                return .None
+            }
+            let span = bpurs_base.Span.merge(p.arena.exprs[lhs.raw.to_u64()].span, p.arena.exprs[rhs.raw.to_u64()].span)
+            lhs = p.arena.alloc_expr(CstExpr { kind: .ExprOp { lhs, op: op_name, rhs }, span })?
+        } else if t.kind == .TokTick {
+            let _ = p.advance()
+            let .Some(op_expr) = p.parse_expr_prefix(mut diags)? else { return .None }
+            if p.expect(.TokTick, mut diags) is .None { return .None }
+            let .Some(rhs) = p.parse_expr_prefix(mut diags)? else {
+                p.err(p.peek().span, "Expected expression after backtick infix operator", mut diags)
+                return .None
+            }
+            let span = bpurs_base.Span.merge(p.arena.exprs[lhs.raw.to_u64()].span, p.arena.exprs[rhs.raw.to_u64()].span)
+            lhs = p.arena.alloc_expr(CstExpr { kind: .ExprInfix { lhs, op_expr, rhs }, span })?
+        } else { break }
+    }
+    .Some(lhs)
+}
+
+/// Parse full PureScript `0.15.17` expression including optional `:: Type` annotation.
+priv fn Parser.parse_expr(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstExprId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if !p.enter_depth(t.span, mut diags) { return .None }
+    defer p.leave_depth()
+    let errs_before = diags.errors.len()
+    let .Some(base) = p.parse_expr_op(mut diags)? else {
+        if diags.errors.len() == errs_before && !p.budget_exceeded {
+            p.err(t.span, "Expected expression, found ${token_kind_desc(t.kind)}", mut diags)
+        }
+        return .None
+    }
+    if p.peek().kind == .TokDoubleColon {
+        let _ = p.advance()
+        let .Some(ty) = p.parse_type(mut diags)? else { return .None }
+        let span = bpurs_base.Span.merge(p.arena.exprs[base.raw.to_u64()].span, p.arena.types[ty.raw.to_u64()].span)
+        return .Some(p.arena.alloc_expr(CstExpr { kind: .ExprTyped { expr: base, ty }, span })?)
+    }
+    .Some(base)
+}
+
+/// Parse optional attached `derive (Eq, Ord)` clause(s) on `data` / `newtype`.
+/// Cleanly rejects attached `derive newtype (...)` with an explicit diagnostic!
+priv fn Parser.parse_attached_deriving(mut p: Parser, mut diags: bpurs_base.DiagBag) -> (bpurs_base.SliceRange, Option<bpurs_base.Span>) fails { bpurs_base.InternalError } {
+    if !p.is_kw(bpurs_base.KW_DERIVE) { return (bpurs_base.SliceRange.empty(), .None) }
+    let mark = p.arena.ids.mark()?
+    let last_span: Option<bpurs_base.Span> = .None
+    while p.is_kw(bpurs_base.KW_DERIVE) {
+        let _drv_tok = p.advance()
+        if p.is_kw(bpurs_base.KW_NEWTYPE) {
+            let nt_tok = p.advance()
+            p.err(nt_tok.span, "Attached 'derive newtype' is not supported in PureScript 0.15.17; use standalone 'derive newtype instance'", mut diags)
+            if p.peek().kind == .TokLeftParen {
+                let _ = p.advance()
+                let pdepth: u32 = 1u32
+                while pdepth > 0u32 && p.peek().kind != .TokEof {
+                    let pt = p.advance()
+                    if pt.kind == .TokLeftParen { pdepth += 1u32 } else if pt.kind == .TokRightParen { pdepth -= 1u32 }
+                }
+                last_span = .Some(nt_tok.span)
+            }
+            continue
+        }
+        if p.expect(.TokLeftParen, mut diags) is .None {
+            p.arena.ids.abort(mark)
+            return (bpurs_base.SliceRange.empty(), last_span)
+        }
+        if p.peek().kind != .TokRightParen {
+            loop {
+                let .Some(cls_ty) = p.parse_type(mut diags)? else {
+                    p.arena.ids.abort(mark)
+                    return (bpurs_base.SliceRange.empty(), last_span)
+                }
+                p.arena.ids.push(cls_ty.raw)
+                if p.peek().kind == .TokComma {
+                    let _ = p.advance()
+                } else { break }
+            }
+        }
+        let .Some(rp) = p.expect(.TokRightParen, mut diags) else {
+            p.arena.ids.abort(mark)
+            return (bpurs_base.SliceRange.empty(), last_span)
+        }
+        last_span = .Some(rp.span)
+    }
+    let range = p.arena.ids.commit(mark)?
+    (range, last_span)
+}
+
+/// Parse `data T :: K` OR `data T a b = A | B Int derive (Eq, Ord)` OR `data Void`.
+priv fn Parser.parse_decl_data(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstDeclId> fails { bpurs_base.InternalError } {
+    let kw = p.advance()
+    let nt = p.peek()
+    if nt.kind != .TokUpperName || nt.is_qualified() {
+        p.err(nt.span, "Expected type name after 'data'", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    if p.peek().kind == .TokDoubleColon {
+        let _ = p.advance()
+        let .Some(kind_ty) = p.parse_type(mut diags)? else { return .None }
+        p.check_no_wildcards(kind_ty, mut diags)
+        let span = bpurs_base.Span.merge(kw.span, p.arena.types[kind_ty.raw.to_u64()].span)
+        return .Some(p.arena.alloc_decl(CstDecl { kind: .DeclKindSig { kind_for: 0u8, name: nt.sym_id(), kind_ty }, span })?)
+    }
+    let vmark = p.arena.ids.mark()?
+    let end_span = nt.span
+    while p.parse_type_var_binder(false, mut diags)? is .Some(vid) {
+        end_span = p.arena.type_vars[vid.raw.to_u64()].span
+        p.arena.ids.push(vid.raw)
+    }
+    let vars = p.arena.ids.commit(vmark)?
+    let ctors = bpurs_base.SliceRange.empty()
+    if p.peek().kind == .TokEquals {
+        let _ = p.advance()
+        let cmark = p.arena.ids.mark()?
+        loop {
+            let ct = p.peek()
+            if ct.kind != .TokUpperName || ct.is_qualified() {
+                p.arena.ids.abort(cmark)
+                p.err(ct.span, "Expected data constructor name", mut diags)
+                return .None
+            }
+            let _ = p.advance()
+            let fmark = p.arena.ids.mark()?
+            let c_end = ct.span
+            loop {
+                let cp = p.checkpoint(diags)?
+                if p.is_kw(bpurs_base.KW_DERIVE) { break }
+                match p.parse_type_atom(mut diags)? {
+                    .Some(fty) => {
+                        p.check_no_wildcards(fty, mut diags)
+                        c_end = p.arena.types[fty.raw.to_u64()].span
+                        p.arena.ids.push(fty.raw)
+                    },
+                    .None => {
+                        p.rollback(cp, mut diags)
+                        break
+                    },
+                }
+            }
+            let fields = p.arena.ids.commit(fmark)?
+            let cid = bpurs_base.checked_u32(p.arena.data_ctors.len(), "parse_decl_data ctor")?
+            p.arena.data_ctors.push(CstDataCtor { name: ct.sym_id(), fields, span: bpurs_base.Span.merge(ct.span, c_end) })
+            p.arena.ids.push(cid)
+            end_span = c_end
+            if p.peek().kind == .TokPipe {
+                let _ = p.advance()
+            } else { break }
+        }
+        ctors = p.arena.ids.commit(cmark)?
+    }
+    let (derivings, dspan) = p.parse_attached_deriving(mut diags)?
+    if dspan is .Some(ds) { end_span = ds }
+    .Some(p.arena.alloc_decl(CstDecl { kind: .DeclData { name: nt.sym_id(), vars, ctors, derivings }, span: bpurs_base.Span.merge(kw.span, end_span) })?)
+}
+
+/// Parse `newtype N :: K` OR `newtype N a = N T derive (Eq)`.
+priv fn Parser.parse_decl_newtype(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstDeclId> fails { bpurs_base.InternalError } {
+    let kw = p.advance()
+    let nt = p.peek()
+    if nt.kind != .TokUpperName || nt.is_qualified() {
+        p.err(nt.span, "Expected type name after 'newtype'", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    if p.peek().kind == .TokDoubleColon {
+        let _ = p.advance()
+        let .Some(kind_ty) = p.parse_type(mut diags)? else { return .None }
+        p.check_no_wildcards(kind_ty, mut diags)
+        let span = bpurs_base.Span.merge(kw.span, p.arena.types[kind_ty.raw.to_u64()].span)
+        return .Some(p.arena.alloc_decl(CstDecl { kind: .DeclKindSig { kind_for: 1u8, name: nt.sym_id(), kind_ty }, span })?)
+    }
+    let vmark = p.arena.ids.mark()?
+    while p.parse_type_var_binder(false, mut diags)? is .Some(vid) {
+        p.arena.ids.push(vid.raw)
+    }
+    let vars = p.arena.ids.commit(vmark)?
+    if p.expect(.TokEquals, mut diags) is .None { return .None }
+    let ct = p.peek()
+    if ct.kind != .TokUpperName || ct.is_qualified() {
+        p.err(ct.span, "Expected newtype constructor name", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    let .Some(ctor_ty) = p.parse_type_atom(mut diags)? else {
+        p.err(p.peek().span, "Expected single type argument in newtype constructor", mut diags)
+        return .None
+    }
+    p.check_no_wildcards(ctor_ty, mut diags)
+    let end_span = p.arena.types[ctor_ty.raw.to_u64()].span
+    let (derivings, dspan) = p.parse_attached_deriving(mut diags)?
+    if dspan is .Some(ds) { end_span = ds }
+    .Some(p.arena.alloc_decl(CstDecl { kind: .DeclNewtype { name: nt.sym_id(), vars, ctor_name: ct.sym_id(), ctor_ty, derivings }, span: bpurs_base.Span.merge(kw.span, end_span) })?)
+}
+
+/// Parse `type role T ...`, `type S :: K`, OR `type S a = T`.
+priv fn Parser.parse_decl_type(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstDeclId> fails { bpurs_base.InternalError } {
+    let kw = p.advance()
+    if p.is_kw(bpurs_base.KW_ROLE) {
+        let _ = p.advance()
+        let nt = p.peek()
+        if nt.kind != .TokUpperName || nt.is_qualified() {
+            p.err(nt.span, "Expected type name after 'type role'", mut diags)
+            return .None
+        }
+        let _ = p.advance()
+        let rmark = p.arena.ids.mark()?
+        let end_span = nt.span
+        loop {
+            if p.is_kw(bpurs_base.KW_NOMINAL) {
+                end_span = p.advance().span
+                p.arena.ids.push(0u32)
+            } else if p.is_kw(bpurs_base.KW_REPRESENTATIONAL) {
+                end_span = p.advance().span
+                p.arena.ids.push(1u32)
+            } else if p.is_kw(bpurs_base.KW_PHANTOM) {
+                end_span = p.advance().span
+                p.arena.ids.push(2u32)
+            } else { break }
+        }
+        let roles = p.arena.ids.commit(rmark)?
+        return .Some(p.arena.alloc_decl(CstDecl { kind: .DeclTypeRole { name: nt.sym_id(), roles }, span: bpurs_base.Span.merge(kw.span, end_span) })?)
+    }
+    let nt = p.peek()
+    if nt.kind != .TokUpperName || nt.is_qualified() {
+        p.err(nt.span, "Expected type name after 'type'", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    if p.peek().kind == .TokDoubleColon {
+        let _ = p.advance()
+        let .Some(kind_ty) = p.parse_type(mut diags)? else { return .None }
+        p.check_no_wildcards(kind_ty, mut diags)
+        let span = bpurs_base.Span.merge(kw.span, p.arena.types[kind_ty.raw.to_u64()].span)
+        return .Some(p.arena.alloc_decl(CstDecl { kind: .DeclKindSig { kind_for: 2u8, name: nt.sym_id(), kind_ty }, span })?)
+    }
+    let vmark = p.arena.ids.mark()?
+    while p.parse_type_var_binder(false, mut diags)? is .Some(vid) {
+        p.arena.ids.push(vid.raw)
+    }
+    let vars = p.arena.ids.commit(vmark)?
+    if p.expect(.TokEquals, mut diags) is .None { return .None }
+    let .Some(ty) = p.parse_type(mut diags)? else { return .None }
+    p.check_no_wildcards(ty, mut diags)
+    let span = bpurs_base.Span.merge(kw.span, p.arena.types[ty.raw.to_u64()].span)
+    .Some(p.arena.alloc_decl(CstDecl { kind: .DeclTypeSyn { name: nt.sym_id(), vars, ty }, span })?)
+}
+
+/// Parse a comma-separated constraint list `(C1, C2)` or single constraint `C` followed by `arrow_kind` (`<=` or `=>`).
+/// Transactional: rolls back cleanly if `arrow_kind` does not follow!
+priv fn Parser.try_parse_constraints(mut p: Parser, arrow_kind: TokenKind, mut diags: bpurs_base.DiagBag) -> Option<bpurs_base.SliceRange> fails { bpurs_base.InternalError } {
+    let cp = p.checkpoint(diags)?
+    let mark = p.arena.ids.mark()?
+    let ok = true
+    if p.peek().kind == .TokLeftParen {
+        let _ = p.advance()
+        if p.peek().kind != .TokRightParen {
+            loop {
+                match p.parse_type(mut diags)? {
+                    .Some(c) => p.arena.ids.push(c.raw),
+                    .None => {
+                        ok = false
+                        break
+                    },
+                }
+                if p.peek().kind == .TokComma {
+                    let _ = p.advance()
+                } else { break }
+            }
+        }
+        if ok && p.peek().kind == .TokRightParen {
+            let _ = p.advance()
+        } else {
+            ok = false
+        }
+    } else {
+        match p.parse_type_until(.Some(arrow_kind), 0u64, mut diags)? {
+            .Some(c) => p.arena.ids.push(c.raw),
+            .None => { ok = false },
+        }
+    }
+    if ok && p.peek().kind == arrow_kind {
+        let _ = p.advance()
+        let range = p.arena.ids.commit(mark)?
+        for raw_cid in p.arena.ids.slice_view(range) {
+            p.validate_constraint_type(CstTypeId { raw: raw_cid }, false, mut diags)
+        }
+        return .Some(range)
+    }
+    p.arena.ids.abort(mark)
+    p.rollback(cp, mut diags)
+    .None
+}
+
+/// Parse `class C :: K` OR `class (S1, S2) <= C a b | a -> b where ...`.
+priv fn Parser.parse_decl_class(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstDeclId> fails { bpurs_base.InternalError } {
+    let kw = p.advance()
+    if p.peek().kind == .TokUpperName && !p.peek().is_qualified() && p.peek_at(1).kind == .TokDoubleColon {
+        let nt = p.advance()
+        let _ = p.advance()
+        let .Some(kind_ty) = p.parse_type(mut diags)? else { return .None }
+        p.check_no_wildcards(kind_ty, mut diags)
+        let span = bpurs_base.Span.merge(kw.span, p.arena.types[kind_ty.raw.to_u64()].span)
+        return .Some(p.arena.alloc_decl(CstDecl { kind: .DeclKindSig { kind_for: 3u8, name: nt.sym_id(), kind_ty }, span })?)
+    }
+    let supers = p.try_parse_constraints(.TokLeftFatArrow, mut diags)? ?? bpurs_base.SliceRange.empty()
+    let nt = p.peek()
+    if nt.kind != .TokUpperName || nt.is_qualified() {
+        p.err(nt.span, "Expected class name in class declaration", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    let end_span = nt.span
+    let vmark = p.arena.ids.mark()?
+    while p.parse_type_var_binder(false, mut diags)? is .Some(vid) {
+        end_span = p.arena.type_vars[vid.raw.to_u64()].span
+        p.arena.ids.push(vid.raw)
+    }
+    let vars = p.arena.ids.commit(vmark)?
+    let fundeps = bpurs_base.SliceRange.empty()
+    if p.peek().kind == .TokPipe {
+        let _ = p.advance()
+        let fdmark = p.arena.ids.mark()?
+        loop {
+            let fd_start = p.peek().span
+            let lmark = p.arena.ids.mark()?
+            while p.peek().kind == .TokLowerName && !p.peek().is_qualified() && !is_reserved_expr_kw(p.peek().sym_id()) {
+                let vt = p.advance()
+                p.arena.ids.push(vt.sym_id().raw)
+            }
+            let lhs = p.arena.ids.commit(lmark)?
+            if p.expect(.TokRightArrow, mut diags) is .None {
+                p.arena.ids.abort(fdmark)
+                return .None
+            }
+            let rmark = p.arena.ids.mark()?
+            let fd_end = fd_start
+            while p.peek().kind == .TokLowerName && !p.peek().is_qualified() && !is_reserved_expr_kw(p.peek().sym_id()) {
+                let vt = p.advance()
+                fd_end = vt.span
+                p.arena.ids.push(vt.sym_id().raw)
+            }
+            let rhs = p.arena.ids.commit(rmark)?
+            let fid = bpurs_base.checked_u32(p.arena.fundeps.len(), "parse_decl_class fundep")?
+            p.arena.fundeps.push(CstFundep { lhs, rhs, span: bpurs_base.Span.merge(fd_start, fd_end) })
+            p.arena.ids.push(fid)
+            end_span = fd_end
+            if p.peek().kind == .TokComma {
+                let _ = p.advance()
+            } else { break }
+        }
+        fundeps = p.arena.ids.commit(fdmark)?
+    }
+    let members = bpurs_base.SliceRange.empty()
+    if p.is_kw(bpurs_base.KW_WHERE) {
+        let where_tok = p.advance()
+        if p.expect(.TokLayoutStart, mut diags) is .None { return .None }
+        let mmark = p.arena.ids.mark()?
+        while p.peek().kind != .TokLayoutEnd && p.peek().kind != .TokEof {
+            while p.peek().kind == .TokLayoutSep {
+                let _ = p.advance()
+            }
+            if p.peek().kind == .TokLayoutEnd || p.peek().kind == .TokEof { break }
+            let mt = p.peek()
+            if mt.kind != .TokLowerName || mt.is_qualified() {
+                p.arena.ids.abort(mmark)
+                p.err(mt.span, "Expected class member name", mut diags)
+                return .None
+            }
+            let _ = p.advance()
+            if p.expect(.TokDoubleColon, mut diags) is .None {
+                p.arena.ids.abort(mmark)
+                return .None
+            }
+            let .Some(mty) = p.parse_type(mut diags)? else {
+                p.arena.ids.abort(mmark)
+                return .None
+            }
+            p.check_no_wildcards(mty, mut diags)
+            let mspan = bpurs_base.Span.merge(mt.span, p.arena.types[mty.raw.to_u64()].span)
+            end_span = mspan
+            let mid = bpurs_base.checked_u32(p.arena.class_members.len(), "parse_decl_class member")?
+            p.arena.class_members.push(CstClassMember { name: mt.sym_id(), ty: mty, span: mspan })
+            p.arena.ids.push(mid)
+            if p.peek().kind == .TokLayoutSep {
+                let _ = p.advance()
+            }
+        }
+        if p.peek().kind == .TokLayoutEnd {
+            let _ = p.advance()
+        }
+        members = p.arena.ids.commit(mmark)?
+        if members.len == 0u32 {
+            p.err(where_tok.span, "Empty 'where' block in class declaration", mut diags)
+            return .None
+        }
+    }
+    .Some(p.arena.alloc_decl(CstDecl { kind: .DeclClass { supers, name: nt.sym_id(), vars, fundeps, members }, span: bpurs_base.Span.merge(kw.span, end_span) })?)
+}
+
+/// Parse `instance`, `else instance`, `derive instance`, `derive newtype instance`.
+priv fn Parser.parse_decl_instance(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstDeclId> fails { bpurs_base.InternalError } {
+    let start_span = p.peek().span
+    let is_else = false
+    let is_derive = false
+    let is_newtype = false
+    if p.is_kw(bpurs_base.KW_ELSE) {
+        is_else = true
+        let _ = p.advance()
+        if p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        }
+        start_span = p.peek().span
+    }
+    if p.is_kw(bpurs_base.KW_DERIVE) {
+        is_derive = true
+        let _ = p.advance()
+        if p.is_kw(bpurs_base.KW_NEWTYPE) {
+            is_newtype = true
+            let _ = p.advance()
+        }
+    }
+    if p.expect_kw(bpurs_base.KW_INSTANCE, "instance", mut diags) is .None { return .None }
+    let inst_name: Option<bpurs_base.SymId> = .None
+    let pt = p.peek()
+    if pt.kind == .TokLowerName && !pt.is_qualified() && p.peek_at(1).kind == .TokDoubleColon {
+        inst_name = .Some(pt.sym_id())
+        let _ = p.advance()
+        let _ = p.advance()
+    }
+    let constraints = p.try_parse_constraints(.TokRightFatArrow, mut diags)? ?? bpurs_base.SliceRange.empty()
+    let ct = p.peek()
+    if ct.kind != .TokUpperName {
+        p.err(ct.span, "Expected class name in instance head", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    let class_name = p.tok_to_cst_name(ct)
+    let end_span = ct.span
+    let tmark = p.arena.ids.mark()?
+    loop {
+        if p.is_kw(bpurs_base.KW_WHERE) || p.peek().kind == .TokLayoutSep || p.peek().kind == .TokLayoutEnd || p.peek().kind == .TokEof {
+            break
+        }
+        let cp = p.checkpoint(diags)?
+        match p.parse_type_atom(mut diags)? {
+            .Some(ty) => {
+                end_span = p.arena.types[ty.raw.to_u64()].span
+                p.arena.ids.push(ty.raw)
+            },
+            .None => {
+                p.rollback(cp, mut diags)
+                if p.budget_exceeded { return .None }
+                break
+            },
+        }
+    }
+    let types = p.arena.ids.commit(tmark)?
+    let binds = bpurs_base.SliceRange.empty()
+    if !is_derive && p.is_kw(bpurs_base.KW_WHERE) {
+        let where_tok = p.advance()
+        if p.expect(.TokLayoutStart, mut diags) is .None { return .None }
+        let bmark = p.arena.ids.mark()?
+        while p.peek().kind != .TokLayoutEnd && p.peek().kind != .TokEof {
+            while p.peek().kind == .TokLayoutSep {
+                let _ = p.advance()
+            }
+            if p.peek().kind == .TokLayoutEnd || p.peek().kind == .TokEof { break }
+            let mt = p.peek()
+            if mt.kind != .TokLowerName || mt.is_qualified() {
+                p.arena.ids.abort(bmark)
+                p.err(mt.span, "Expected instance member name", mut diags)
+                return .None
+            }
+            let _ = p.advance()
+            if p.peek().kind == .TokDoubleColon {
+                let _ = p.advance()
+                let .Some(mty) = p.parse_type(mut diags)? else {
+                    p.arena.ids.abort(bmark)
+                    return .None
+                }
+                let bspan = bpurs_base.Span.merge(mt.span, p.arena.types[mty.raw.to_u64()].span)
+                end_span = bspan
+                let iid = bpurs_base.checked_u32(p.arena.inst_binds.len(), "parse_decl_instance sig")?
+                p.arena.inst_binds.push(CstInstBind { kind: .InstSig { name: mt.sym_id(), ty: mty }, span: bspan })
+                p.arena.ids.push(iid)
+            } else {
+                let pmark = p.arena.ids.mark()?
+                while p.peek().kind != .TokEquals && p.peek().kind != .TokPipe && p.peek().kind != .TokEof {
+                    let .Some(b) = p.parse_binder_atom(mut diags)? else {
+                        p.arena.ids.abort(pmark)
+                        p.arena.ids.abort(bmark)
+                        p.err(p.peek().span, "Expected binder or '=' in instance member", mut diags)
+                        return .None
+                    }
+                    p.arena.ids.push(b.raw)
+                }
+                let binders = p.arena.ids.commit(pmark)?
+                let .Some(guarded) = p.parse_guarded(.TokEquals, mut diags)? else {
+                    p.arena.ids.abort(bmark)
+                    return .None
+                }
+                let where_binds = p.parse_optional_where(mut diags)?
+                let bend = p.binding_end_span(guarded, where_binds, mt.span)
+                end_span = bend
+                let iid = bpurs_base.checked_u32(p.arena.inst_binds.len(), "parse_decl_instance val")?
+                p.arena.inst_binds.push(CstInstBind {
+                    kind: .InstValue { name: mt.sym_id(), binders, guarded, where_binds },
+                    span: bpurs_base.Span.merge(mt.span, bend),
+                })
+                p.arena.ids.push(iid)
+            }
+            if p.peek().kind == .TokLayoutSep {
+                let _ = p.advance()
+            }
+        }
+        if p.peek().kind == .TokLayoutEnd {
+            let _ = p.advance()
+        }
+        binds = p.arena.ids.commit(bmark)?
+        if binds.len == 0u32 {
+            p.err(where_tok.span, "Empty 'where' block in instance declaration", mut diags)
+            return .None
+        }
+    }
+    .Some(p.arena.alloc_decl(CstDecl {
+        kind: .DeclInstance { is_else, is_derive, is_newtype, inst_name, constraints, class_name, types, binds },
+        span: bpurs_base.Span.merge(start_span, end_span),
+    })?)
+}
+
+/// Parse `foreign import data Name :: Kind` OR `foreign import name :: Type`.
+priv fn Parser.parse_decl_foreign(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstDeclId> fails { bpurs_base.InternalError } {
+    let kw = p.advance()
+    if p.expect_kw(bpurs_base.KW_IMPORT, "import", mut diags) is .None { return .None }
+    if p.is_kw(bpurs_base.KW_DATA) {
+        let _ = p.advance()
+        let nt = p.peek()
+        if nt.kind != .TokUpperName || nt.is_qualified() {
+            p.err(nt.span, "Expected type name after 'foreign import data'", mut diags)
+            return .None
+        }
+        let _ = p.advance()
+        if p.expect(.TokDoubleColon, mut diags) is .None { return .None }
+        let .Some(kind_ty) = p.parse_type(mut diags)? else { return .None }
+        return .Some(p.arena.alloc_decl(CstDecl { kind: .DeclForeignData { name: nt.sym_id(), kind_ty }, span: bpurs_base.Span.merge(kw.span, p.arena.types[kind_ty.raw.to_u64()].span) })?)
+    }
+    let vt = p.peek()
+    if vt.kind != .TokLowerName || vt.is_qualified() {
+        p.err(vt.span, "Expected value name after 'foreign import'", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    if p.expect(.TokDoubleColon, mut diags) is .None { return .None }
+    let .Some(ty) = p.parse_type(mut diags)? else { return .None }
+    let decl_span = bpurs_base.Span.merge(kw.span, p.arena.types[ty.raw.to_u64()].span)
+    if p.forbidden_type(ty, .NoConstraint) is .Some(_) {
+        p.err(decl_span, "Constraints are not allowed in foreign import declarations", mut diags)
+    }
+    .Some(p.arena.alloc_decl(CstDecl { kind: .DeclForeignValue { name: vt.sym_id(), ty }, span: decl_span })?)
+}
+
+/// Parse `infix|infixl|infixr <prec> [type] <target> as <op>`.
+priv fn Parser.parse_decl_fixity(mut p: Parser, assoc: FixityAssoc, ints: [bpurs_base.BigInt], mut diags: bpurs_base.DiagBag) -> Option<CstDeclId> fails { bpurs_base.InternalError } {
+    let kw = p.advance()
+    let pt = p.peek()
+    if pt.kind != .TokInt {
+        p.err(pt.span, "Expected precedence integer after fixity keyword", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    let prec: u32 = match ints[pt.payload.to_u64()].to_i64_checked() {
+        .Some(v) if v >= 0i64 && v <= 4294967295i64 => v.to_u32(),
+        _ => {
+            p.err(pt.span, "Operator precedence out of range", mut diags)
+            0u32
+        },
+    }
+    let is_type = false
+    if p.is_kw(bpurs_base.KW_TYPE) {
+        is_type = true
+        let _ = p.advance()
+    }
+    let target_tok = p.peek()
+    if target_tok.kind != .TokLowerName && target_tok.kind != .TokUpperName {
+        p.err(target_tok.span, "Expected target identifier or type name in fixity declaration", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    let target = p.tok_to_cst_name(target_tok)
+    if p.expect_kw(bpurs_base.KW_AS, "as", mut diags) is .None { return .None }
+    let op_tok = p.peek()
+    if !is_usable_op_kind(op_tok.kind) || op_tok.is_qualified() {
+        p.err(op_tok.span, "Expected operator symbol after 'as' in fixity declaration", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    .Some(p.arena.alloc_decl(CstDecl {
+        kind: .DeclFixity { assoc, precedence: prec, is_type, target, op: op_tok.sym_id() },
+        span: bpurs_base.Span.merge(kw.span, op_tok.span),
+    })?)
+}
+
+/// Parse top-level value type signature `foo :: T` or value equation `foo p1 p2 = e where ...`.
+priv fn Parser.parse_decl_value(mut p: Parser, mut diags: bpurs_base.DiagBag) -> Option<CstDeclId> fails { bpurs_base.InternalError } {
+    let nt = p.peek()
+    if nt.kind != .TokLowerName || nt.is_qualified() {
+        p.err(nt.span, "Unexpected token ${token_kind_desc(nt.kind)} at start of declaration", mut diags)
+        return .None
+    }
+    let _ = p.advance()
+    if p.peek().kind == .TokDoubleColon {
+        let _ = p.advance()
+        let .Some(ty) = p.parse_type(mut diags)? else { return .None }
+        return .Some(p.arena.alloc_decl(CstDecl { kind: .DeclValueSig { name: nt.sym_id(), ty }, span: bpurs_base.Span.merge(nt.span, p.arena.types[ty.raw.to_u64()].span) })?)
+    }
+    let bmark = p.arena.ids.mark()?
+    while p.peek().kind != .TokEquals && p.peek().kind != .TokPipe && p.peek().kind != .TokEof {
+        let .Some(b) = p.parse_binder_atom(mut diags)? else {
+            p.arena.ids.abort(bmark)
+            p.err(p.peek().span, "Expected pattern binder, '=', or '|' in value declaration", mut diags)
+            return .None
+        }
+        p.arena.ids.push(b.raw)
+    }
+    let binders = p.arena.ids.commit(bmark)?
+    let .Some(guarded) = p.parse_guarded(.TokEquals, mut diags)? else { return .None }
+    let where_binds = p.parse_optional_where(mut diags)?
+    let end_span = p.binding_end_span(guarded, where_binds, nt.span)
+    .Some(p.arena.alloc_decl(CstDecl {
+        kind: .DeclValue { name: nt.sym_id(), binders, guarded, where_binds },
+        span: bpurs_base.Span.merge(nt.span, end_span),
+    })?)
+}
+
+priv fn Parser.parse_decl(mut p: Parser, ints: [bpurs_base.BigInt], mut diags: bpurs_base.DiagBag) -> Option<CstDeclId> fails { bpurs_base.InternalError } {
+    let t = p.peek()
+    if !p.enter_depth(t.span, mut diags) { return .None }
+    defer p.leave_depth()
+    if p.is_kw(bpurs_base.KW_DATA) { return p.parse_decl_data(mut diags)? }
+    if p.is_kw(bpurs_base.KW_NEWTYPE) { return p.parse_decl_newtype(mut diags)? }
+    if p.is_kw(bpurs_base.KW_TYPE) { return p.parse_decl_type(mut diags)? }
+    if p.is_kw(bpurs_base.KW_CLASS) { return p.parse_decl_class(mut diags)? }
+    if p.is_kw(bpurs_base.KW_INSTANCE) || p.is_kw(bpurs_base.KW_DERIVE) || p.is_kw(bpurs_base.KW_ELSE) {
+        return p.parse_decl_instance(mut diags)?
+    }
+    if p.is_kw(bpurs_base.KW_FOREIGN) { return p.parse_decl_foreign(mut diags)? }
+    if p.is_kw(bpurs_base.KW_INFIX) { return p.parse_decl_fixity(.InfixNone, ints, mut diags)? }
+    if p.is_kw(bpurs_base.KW_INFIXL) { return p.parse_decl_fixity(.InfixLeft, ints, mut diags)? }
+    if p.is_kw(bpurs_base.KW_INFIXR) { return p.parse_decl_fixity(.InfixRight, ints, mut diags)? }
+    p.parse_decl_value(mut diags)?
+}
+
+/// Skip tokens up to the next top-level `TokLayoutSep`, `TokLayoutEnd`, or `TokEof` for error recovery.
+priv fn Parser.sync_top_decl(mut p: Parser) {
+    let depth: u32 = 0u32
+    while p.peek().kind != .TokEof {
+        match p.peek().kind {
+            .TokLayoutStart => {
+                depth += 1u32
+                let _ = p.advance()
+            },
+            .TokLayoutEnd => {
+                if depth == 0u32 { break }
+                depth -= 1u32
+                let _ = p.advance()
+            },
+            .TokLayoutSep if depth == 0u32 => break,
+            _ => { let _ = p.advance() },
+        }
+    }
+}
+
+/// Count direct `ExprSection` (`_`) operands inside a parenthesized operator/infix chain
+/// (without descending into nested `ExprParens`, calls, records, etc.).
+priv fn count_op_chain_sections(cst: CstArena, eid: CstExprId) -> u32 {
+    let work: Vec<CstExprId> = [eid]
+    let count = 0u32
+    while work.try_pop() is .Some(current) {
+        match cst.exprs[current.raw.to_u64()].kind {
+            .ExprSection => { count += 1u32 },
+            .ExprOp { lhs, rhs, .. } | .ExprInfix { lhs, rhs, .. } => {
+                work.push(lhs)
+                work.push(rhs)
+            },
+            _ => (),
+        }
+    }
+    count
+}
+
+priv fn validate_rec_update_sections(cst: CstArena, updates: bpurs_base.SliceRange, source_id: bpurs_base.SourceId, mut diags: bpurs_base.DiagBag) {
+    for uid in cst.ids.slice_view(updates) {
+        match cst.rec_updates[uid.to_u64()].kind {
+            .RecUpdateLeaf { expr, .. } => validate_expr_sections(cst, expr, true, false, source_id, mut diags),
+            .RecUpdateNested { updates: nested, .. } => validate_rec_update_sections(cst, nested, source_id, mut diags),
+        }
+    }
+}
+
+priv fn validate_guarded_sections(cst: CstArena, g: CstGuarded, source_id: bpurs_base.SourceId, mut diags: bpurs_base.DiagBag) {
+    match g {
+        .Unguarded(eid) => validate_expr_sections(cst, eid, false, false, source_id, mut diags),
+        .Guarded(branches) => {
+            for bid in cst.ids.slice_view(branches) {
+                let br = cst.guarded_branches[bid.to_u64()]
+                for gid in cst.ids.slice_view(br.guards) {
+                    match cst.guards[gid.to_u64()].kind {
+                        .GuardExpr(e) => validate_expr_sections(cst, e, false, false, source_id, mut diags),
+                        .GuardPattern { expr, .. } => validate_expr_sections(cst, expr, false, false, source_id, mut diags),
+                    }
+                }
+                validate_expr_sections(cst, br.rhs, false, false, source_id, mut diags)
+            }
+        },
+    }
+}
+
+priv fn validate_let_bind_sections(cst: CstArena, binds: bpurs_base.SliceRange, source_id: bpurs_base.SourceId, mut diags: bpurs_base.DiagBag) {
+    for id in cst.ids.slice_view(binds) {
+        match cst.let_binds[id.to_u64()].kind {
+            .LetSig => (),
+            .LetValue { guarded, where_binds, .. } | .LetPattern { guarded, where_binds, .. } => {
+                validate_guarded_sections(cst, guarded, source_id, mut diags)
+                validate_let_bind_sections(cst, where_binds, source_id, mut diags)
+            },
+        }
+    }
+}
+
+priv fn validate_do_stmt_sections(cst: CstArena, stmts: bpurs_base.SliceRange, source_id: bpurs_base.SourceId, mut diags: bpurs_base.DiagBag) {
+    for id in cst.ids.slice_view(stmts) {
+        match cst.do_stmts[id.to_u64()].kind {
+            .DoBind { expr, .. } | .DoDiscard(expr) => validate_expr_sections(cst, expr, false, false, source_id, mut diags),
+            .DoLet(binds) => validate_let_bind_sections(cst, binds, source_id, mut diags),
+        }
+    }
+}
+
+/// Validate PureScript `0.15.17` anonymous argument (`_`) placement:
+/// `_` is only allowed directly in record literal values, record update base/leaf values,
+/// record accessor base (`_.a.b`), `case` scrutinees, `if` direct children, or as a single
+/// operand inside a parenthesized binary operator/infix section (`(_ + 1)`, `(1 + _)`).
+priv fn validate_expr_sections(cst: CstArena, eid: CstExprId, allow_direct: bool, in_paren_op: bool, source_id: bpurs_base.SourceId, mut diags: bpurs_base.DiagBag) {
+    let node = cst.exprs[eid.raw.to_u64()]
+    match node.kind {
+        .ExprSection => {
+            if !allow_direct && !in_paren_op {
+                diags.push(bpurs_base.Diagnostic.error(.Custom("IncorrectAnonymousArgument"), .Some(bpurs_base.FullSpan.new(source_id, node.span)), "  Unexpected anonymous argument '_'.\n"))
+            }
+        },
+        .ExprParens(first) => {
+            let inner = first
+            let paren_span = node.span
+            while cst.exprs[inner.raw.to_u64()].kind is .ExprParens(next) {
+                paren_span = cst.exprs[inner.raw.to_u64()].span
+                inner = next
+            }
+            if cst.exprs[inner.raw.to_u64()].kind is .ExprOp | .ExprInfix {
+                if count_op_chain_sections(cst, inner) > 1u32 {
+                    diags.push(bpurs_base.Diagnostic.error(.Custom("IncorrectAnonymousArgument"), .Some(bpurs_base.FullSpan.new(source_id, paren_span)), "  Unexpected anonymous argument '_'.\n"))
+                } else {
+                    validate_expr_sections(cst, inner, false, true, source_id, mut diags)
+                }
+            } else {
+                validate_expr_sections(cst, inner, false, false, source_id, mut diags)
+            }
+        },
+        .ExprOp | .ExprInfix => {
+            let work: Vec<(CstExprId, bool)> = [(eid, in_paren_op)]
+            while work.try_pop() is .Some((current, allow_section)) {
+                match cst.exprs[current.raw.to_u64()].kind {
+                    .ExprOp { lhs, rhs, .. } => {
+                        work.push((rhs, allow_section))
+                        work.push((lhs, allow_section))
+                    },
+                    .ExprInfix { lhs, op_expr, rhs } => {
+                        work.push((rhs, allow_section))
+                        work.push((op_expr, false))
+                        work.push((lhs, allow_section))
+                    },
+                    _ => validate_expr_sections(cst, current, false, allow_section, source_id, mut diags),
+                }
+            }
+        },
+        .ExprRecord(items) => {
+            for id in cst.ids.slice_view(items) {
+                if cst.rec_items[id.to_u64()].kind is .RecField { value_id, .. } {
+                    validate_expr_sections(cst, CstExprId { raw: value_id }, true, false, source_id, mut diags)
+                }
+            }
+        },
+        .ExprRecordAccess { expr, .. } => validate_expr_sections(cst, expr, true, false, source_id, mut diags),
+        .ExprRecordUpdate { expr, updates } => {
+            validate_expr_sections(cst, expr, true, false, source_id, mut diags)
+            validate_rec_update_sections(cst, updates, source_id, mut diags)
+        },
+        .ExprCase { scrutinees, branches } => {
+            for raw_sid in cst.ids.slice_view(scrutinees) {
+                validate_expr_sections(cst, CstExprId { raw: raw_sid }, true, false, source_id, mut diags)
+            }
+            for bid in cst.ids.slice_view(branches) {
+                validate_guarded_sections(cst, cst.case_branches[bid.to_u64()].guarded, source_id, mut diags)
+            }
+        },
+        .ExprIf => {
+            let current = eid
+            while cst.exprs[current.raw.to_u64()].kind is .ExprIf { cond, then_e, else_e } {
+                validate_expr_sections(cst, cond, true, false, source_id, mut diags)
+                validate_expr_sections(cst, then_e, true, false, source_id, mut diags)
+                current = else_e
+            }
+            validate_expr_sections(cst, current, true, false, source_id, mut diags)
+        },
+        .ExprArray(elems) => {
+            for raw_eid in cst.ids.slice_view(elems) {
+                validate_expr_sections(cst, CstExprId { raw: raw_eid }, false, false, source_id, mut diags)
+            }
+        },
+        .ExprNegate(inner) => validate_expr_sections(cst, inner, false, false, source_id, mut diags),
+        .ExprApp { fn_expr, arg } => {
+            validate_expr_sections(cst, fn_expr, false, false, source_id, mut diags)
+            validate_expr_sections(cst, arg, false, false, source_id, mut diags)
+        },
+        .ExprVisibleTypeApp { fn_expr, .. } => validate_expr_sections(cst, fn_expr, false, false, source_id, mut diags),
+        .ExprTyped { expr, .. } => validate_expr_sections(cst, expr, false, false, source_id, mut diags),
+        .ExprLambda { body, .. } => validate_expr_sections(cst, body, false, false, source_id, mut diags),
+        .ExprLet { binds, body } => {
+            validate_let_bind_sections(cst, binds, source_id, mut diags)
+            validate_expr_sections(cst, body, false, false, source_id, mut diags)
+        },
+        .ExprDo { stmts, .. } => validate_do_stmt_sections(cst, stmts, source_id, mut diags),
+        .ExprAdo { stmts, result, .. } => {
+            validate_do_stmt_sections(cst, stmts, source_id, mut diags)
+            validate_expr_sections(cst, result, false, false, source_id, mut diags)
+        },
+        _ => (),
+    }
+}
+
+priv fn validate_module_sections(cst: CstArena, decls: bpurs_base.SliceRange, source_id: bpurs_base.SourceId, mut diags: bpurs_base.DiagBag) {
+    for did in cst.ids.slice_view(decls) {
+        match cst.decls[did.to_u64()].kind {
+            .DeclValue { guarded, where_binds, .. } => {
+                validate_guarded_sections(cst, guarded, source_id, mut diags)
+                validate_let_bind_sections(cst, where_binds, source_id, mut diags)
+            },
+            .DeclInstance { binds, .. } => {
+                for bid in cst.ids.slice_view(binds) {
+                    if cst.inst_binds[bid.to_u64()].kind is .InstValue { guarded, where_binds, .. } {
+                        validate_guarded_sections(cst, guarded, source_id, mut diags)
+                        validate_let_bind_sections(cst, where_binds, source_id, mut diags)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Lex, run exact `0.15.17` layout insertion, and parse a full PureScript module into a `CstModule`.
+/// Returns `(Option<CstModule>, Vec<Trivia>)` for callers that need the comments as well.
+pub fn parse_cst_with_config(src: view str, source_id: bpurs_base.SourceId, config: ParseConfig, mut syms: bpurs_base.SymInterner, mut strs: bpurs_base.PsStrInterner, mut diags: bpurs_base.DiagBag) -> (Option<CstModule>, Vec<Trivia>) fails { bpurs_base.InternalError } {
+    let li = bpurs_base.LineIndex.build(src)?
+    parse_cst_with_line_index(src, source_id, config, move li, mut syms, mut strs, mut diags)?
+}
+
+/// Like `parse_cst_with_config`, but reuses an already-built `LineIndex` to avoid rescanning `src`.
+pub fn parse_cst_with_line_index(src: view str, source_id: bpurs_base.SourceId, config: ParseConfig, move prebuilt_line_index: bpurs_base.LineIndex, mut syms: bpurs_base.SymInterner, mut strs: bpurs_base.PsStrInterner, mut diags: bpurs_base.DiagBag) -> (Option<CstModule>, Vec<Trivia>) fails { bpurs_base.InternalError } {
+    let minus_sym = syms.intern("-")?
+    let raw = lex_source_with_line_index(src, source_id, move prebuilt_line_index, mut syms, mut strs, mut diags)?
+    let stream = insert_layout(src, move raw)
+    let trivia = move stream.trivia
+    let ints = move stream.ints
+    let floats = move stream.floats
+    let line_index = move stream.line_index
+    let p = Parser {
+        tokens: move stream.tokens,
+        quals: move stream.quals,
+        pos: 0,
+        source_id,
+        depth: 0u32,
+        max_depth: config.max_depth,
+        budget_exceeded: false,
+        minus_sym,
+        arena: CstArena.with_source_bytes(src.len()),
+    }
+    let .Some(mod_kw) = p.expect_kw(bpurs_base.KW_MODULE, "module", mut diags) else { return (.None, move trivia) }
+    let .Some((mod_name, mod_span)) = p.read_module_name(mut syms, mut diags)? else { return (.None, move trivia) }
+    let has_exports = false
+    let exports = bpurs_base.SliceRange.empty()
+    if p.peek().kind == .TokLeftParen {
+        has_exports = true
+        let _ = p.advance()
+        let emark = p.arena.ids.mark()?
+        if p.peek().kind != .TokRightParen {
+            loop {
+                let .Some(eid) = p.parse_export(mut syms, mut diags)? else {
+                    p.arena.ids.abort(emark)
+                    return (.None, move trivia)
+                }
+                p.arena.ids.push(eid.raw)
+                if p.peek().kind == .TokComma {
+                    let _ = p.advance()
+                } else { break }
+            }
+        }
+        if p.expect(.TokRightParen, mut diags) is .None {
+            p.arena.ids.abort(emark)
+            return (.None, move trivia)
+        }
+        exports = p.arena.ids.commit(emark)?
+    }
+    let .Some(where_tok) = p.expect_kw(bpurs_base.KW_WHERE, "where", mut diags) else { return (.None, move trivia) }
+    let header_span = bpurs_base.Span.merge(mod_kw.span, where_tok.span)
+    if p.peek().kind == .TokLayoutStart {
+        let _ = p.advance()
+    }
+    let imark = p.arena.ids.mark()?
+    loop {
+        while p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        }
+        if !p.is_kw(bpurs_base.KW_IMPORT) { break }
+        match p.parse_import(mut syms, mut diags)? {
+            .Some(iid) => p.arena.ids.push(iid.raw),
+            .None => p.sync_top_decl(),
+        }
+    }
+    let imports = p.arena.ids.commit(imark)?
+    let dmark = p.arena.ids.mark()?
+    while p.peek().kind != .TokLayoutEnd && p.peek().kind != .TokEof && !p.budget_exceeded {
+        while p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        }
+        if p.peek().kind == .TokLayoutEnd || p.peek().kind == .TokEof { break }
+        let decl_errs_before = diags.errors.len()
+        let prev_was_instance = false
+        match p.parse_decl(ints.view_of(), mut diags)? {
+            .Some(did) => {
+                p.arena.ids.push(did.raw)
+                if p.arena.decls[did.raw.to_u64()].kind is .DeclInstance {
+                    prev_was_instance = true
+                }
+            },
+            .None => {
+                if p.budget_exceeded { break }
+                if diags.errors.len() == decl_errs_before {
+                    p.err(p.peek().span, "Failed to parse declaration near ${token_kind_desc(p.peek().kind)}", mut diags)
+                }
+                p.sync_top_decl()
+            },
+        }
+        if p.peek().kind == .TokLayoutSep {
+            let _ = p.advance()
+        } else if !(prev_was_instance && p.is_kw(bpurs_base.KW_ELSE)) && p.peek().kind != .TokLayoutEnd && p.peek().kind != .TokEof && !p.budget_exceeded {
+            p.err(p.peek().span, "Unexpected trailing token ${token_kind_desc(p.peek().kind)} in declaration", mut diags)
+            p.sync_top_decl()
+        }
+    }
+    let decls = p.arena.ids.commit(dmark)?
+    if p.peek().kind == .TokLayoutEnd {
+        let _ = p.advance()
+    }
+    if !p.budget_exceeded && p.peek().kind != .TokEof {
+        p.err(p.peek().span, "Unexpected token ${token_kind_desc(p.peek().kind)} after module body", mut diags)
+    }
+    if !diags.has_errors() { p.check_type_depth(mut diags) }
+    if !diags.has_errors() {
+        validate_module_sections(p.arena, decls, source_id, mut diags)
+    }
+    let cst_mod = CstModule {
+        source_id,
+        name: mod_name,
+        name_span: mod_span,
+        header_span,
+        has_exports,
+        exports,
+        imports,
+        decls,
+        arena: move p.arena,
+        ints: move ints,
+        floats: move floats,
+        line_index: move line_index,
+    }
+    (.Some(move cst_mod), move trivia)
+}
+
+pub fn parse_cst(src: view str, source_id: bpurs_base.SourceId, mut syms: bpurs_base.SymInterner, mut strs: bpurs_base.PsStrInterner, mut diags: bpurs_base.DiagBag) -> (Option<CstModule>, Vec<Trivia>) fails { bpurs_base.InternalError } {
+    parse_cst_with_config(src, source_id, ParseConfig.default(), mut syms, mut strs, mut diags)?
+}

@@ -1,0 +1,1372 @@
+namespace bpurs_core
+
+priv const MAX_VERIFY_DEPTH: u32 = 16384u32
+
+@derive(Eq)
+pub enum VerifyErrorKind {
+    OutOfBoundsExpr { expr_id: u32 }
+    OutOfBoundsVar { var_id: u32 }
+    OutOfBoundsJoin { join_id: u32 }
+    OutOfBoundsText { text_id: u32 }
+    OutOfBoundsDesc { pool: str, index: u32, pool_len: u64 }
+    InvalidSliceRange { pool: str, start: u32, len: u32, pool_len: u64 }
+    EmptyRequiredSlice { context: str }
+    UnboundVar { var_id: CoreVarId }
+    DuplicateBinder { var_id: CoreVarId }
+    UnboundJoin { join_id: CoreJoinId }
+    NonTailJump { join_id: CoreJoinId }
+    JoinArityMismatch { join_id: CoreJoinId, expected: u32, actual: u32 }
+    UnmaterializedBoundaryRepr { var_id: CoreVarId, repr: ReprKind, boundary: RegionBoundaryKind }
+    ReprMismatch { context: str, expected: ReprKind, actual: ReprKind }
+    InvalidCoerceLayout { source_repr: ReprKind, target_repr: ReprKind, nested_depth: u8 }
+    InvalidMaterialize { from_repr: ReprKind, to_repr: ReprKind, boundary: RegionBoundaryKind }
+    StrictInitCycle { var_id: CoreVarId }
+    LazyForceMismatch { var_id: CoreVarId }
+    PrimOpArityMismatch { op: bpurs_base.PrimOp, expected: u8, actual: u32 }
+    UncurriedArityMismatch { expected: u16, actual: u32 }
+    NonAtomicAnfOperand { context: str, expr_id: CoreExprId }
+    VerificationDepthExceeded { expr_id: CoreExprId }
+}
+
+@derive(Eq)
+pub struct VerifyError {
+    pub kind: VerifyErrorKind
+    pub message: str
+    pub span: bpurs_base.Span
+}
+
+@derive(Eq)
+pub struct VerifyResult {
+    pub ok: bool
+    pub errors: Vec<VerifyError>
+}
+
+pub fn VerifyResult.has_error_kind(res: VerifyResult, pred: VerifyErrorKind -> bool) -> bool {
+    for err in res.errors {
+        if pred(err.kind) { return true }
+    }
+    false
+}
+
+/// Exact saturated arity for every PureScript `0.15.17` `PrimOp`.
+pub fn prim_op_expected_arity(op: bpurs_base.PrimOp) -> u8 {
+    match op {
+        .IntNeg | .IntComplement | .NumNeg | .BoolNot => 1u8,
+        _ => 2u8,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ActiveJoin {
+    priv id: CoreJoinId
+    priv tail_ok: bool
+}
+
+priv struct VerifyState {
+    priv abi_mode: CoreAbiMode
+    priv strict_anf: bool
+    priv in_scope: Vec<bool>
+    priv bound_ever: Vec<bool>
+    priv lazy_vars: Vec<bool>
+    priv active_joins: Vec<ActiveJoin>
+    priv errors: Vec<VerifyError>
+}
+
+priv fn VerifyState.new(arena: CoreArena, abi_mode: CoreAbiMode, strict_anf: bool) -> VerifyState {
+    let nvars = arena.vars.len()
+    let in_scope: Vec<bool> = Vec.with_capacity(nvars)
+    let lazy_vars: Vec<bool> = Vec.with_capacity(nvars)
+    for v in arena.vars {
+        in_scope.push(v.kind.is_external_symbol())
+        lazy_vars.push(v.is_lazy)
+    }
+    VerifyState {
+        abi_mode,
+        strict_anf,
+        in_scope: move in_scope,
+        bound_ever: Vec.filled(nvars, false),
+        lazy_vars: move lazy_vars,
+        active_joins: Vec.with_capacity(16),
+        errors: [],
+    }
+}
+
+priv fn VerifyState.push_err(mut st: VerifyState, move kind: VerifyErrorKind, message: str, span: bpurs_base.Span = NO_CORE_SPAN) {
+    st.errors.push(VerifyError { kind: move kind, message: message.clone(), span })
+}
+
+priv fn VerifyState.check_region_bounds(mut st: VerifyState, m: CoreModule, reg: RegionId, span: bpurs_base.Span) {
+    if reg != PUBLIC_REGION && reg.raw.to_u64() >= m.regions.len() {
+        st.push_err(.OutOfBoundsDesc { pool: "regions", index: reg.raw, pool_len: m.regions.len() }, "RegionId(${reg.raw}) out of bounds", span)
+    }
+}
+
+priv fn VerifyState.check_text(mut st: VerifyState, arena: CoreArena, tid: CoreTextId, allow_invalid: bool, span: bpurs_base.Span) -> bool {
+    if tid == INVALID_CORE_TEXT {
+        if allow_invalid { return true }
+        st.push_err(.OutOfBoundsText { text_id: tid.raw }, "invalid CoreTextId", span)
+        return false
+    }
+    if tid.raw.to_u64() >= arena.text_count() {
+        st.push_err(.OutOfBoundsText { text_id: tid.raw }, "CoreTextId ${tid.raw} out of bounds (len ${arena.text_count()})", span)
+        return false
+    }
+    true
+}
+
+priv fn VerifyState.check_var_bounds(mut st: VerifyState, arena: CoreArena, vid: CoreVarId, span: bpurs_base.Span) -> bool {
+    if vid == INVALID_CORE_VAR || vid.raw.to_u64() >= arena.vars.len() {
+        st.push_err(.OutOfBoundsVar { var_id: vid.raw }, "CoreVarId ${vid.raw} out of bounds (len ${arena.vars.len()})", span)
+        return false
+    }
+    true
+}
+
+priv fn VerifyState.check_expr_bounds(mut st: VerifyState, arena: CoreArena, eid: CoreExprId, span: bpurs_base.Span) -> bool {
+    if eid == INVALID_CORE_EXPR || eid.raw.to_u64() >= arena.exprs.len() {
+        st.push_err(.OutOfBoundsExpr { expr_id: eid.raw }, "CoreExprId ${eid.raw} out of bounds (len ${arena.exprs.len()})", span)
+        return false
+    }
+    true
+}
+
+priv fn VerifyState.check_join_bounds(mut st: VerifyState, arena: CoreArena, jid: CoreJoinId, span: bpurs_base.Span) -> bool {
+    if jid == INVALID_CORE_JOIN || jid.raw.to_u64() >= arena.joins.len() {
+        st.push_err(.OutOfBoundsJoin { join_id: jid.raw }, "CoreJoinId ${jid.raw} out of bounds (len ${arena.joins.len()})", span)
+        return false
+    }
+    true
+}
+
+priv fn VerifyState.check_slice(mut st: VerifyState, pool: str, r: bpurs_base.SliceRange, pool_len: u64, span: bpurs_base.Span) -> bool {
+    let end = r.start.to_u64() + r.len.to_u64()
+    if end > pool_len {
+        st.push_err(.InvalidSliceRange { pool: pool.clone(), start: r.start, len: r.len, pool_len }, "SliceRange [${r.start}..+${r.len}] out of bounds for ${pool} (len ${pool_len})", span)
+        return false
+    }
+    true
+}
+
+priv fn VerifyState.check_desc_bounds(mut st: VerifyState, pool: str, idx: u32, pool_len: u64, span: bpurs_base.Span) -> bool {
+    if idx.to_u64() >= pool_len {
+        st.push_err(.OutOfBoundsDesc { pool: pool.clone(), index: idx, pool_len }, "descriptor index ${idx} out of bounds for ${pool} (len ${pool_len})", span)
+        return false
+    }
+    true
+}
+
+/// Bind a fresh unique `CoreVarId` in lexical scope (enforcing SSA uniqueness).
+/// Returns previous `in_scope` value so caller can restore it when exiting scope.
+priv fn VerifyState.bind_var(mut st: VerifyState, arena: CoreArena, vid: CoreVarId, span: bpurs_base.Span) -> (bool, bool) {
+    if !st.check_var_bounds(arena, vid, span) { return (false, false) }
+    let idx = vid.raw.to_u64()
+    if st.bound_ever[idx] {
+        st.push_err(.DuplicateBinder { var_id: vid }, "duplicate binder CoreVarId(${vid.raw})", span)
+    }
+    st.bound_ever[idx] = true
+    let prev = st.in_scope[idx]
+    st.in_scope[idx] = true
+    (true, prev)
+}
+
+priv fn VerifyState.restore_var(mut st: VerifyState, vid: CoreVarId, prev: bool) {
+    let idx = vid.raw.to_u64()
+    if idx < st.in_scope.len() {
+        st.in_scope[idx] = prev
+    }
+}
+
+/// Snapshot `active_joins` tail flags and mark all currently active joins non-tail.
+priv fn VerifyState.enter_non_tail(mut st: VerifyState) -> Vec<bool> {
+    let saved: Vec<bool> = Vec.with_capacity(st.active_joins.len())
+    for i in 0..st.active_joins.len() {
+        saved.push(st.active_joins[i].tail_ok)
+        st.active_joins[i].tail_ok = false
+    }
+    saved
+}
+
+priv fn VerifyState.restore_tail(mut st: VerifyState, saved: Vec<bool>) {
+    let n = std.num.min(saved.len(), st.active_joins.len())
+    for i in 0..n {
+        st.active_joins[i].tail_ok = saved[i]
+    }
+}
+
+priv fn VerifyState.check_anf_operand(mut st: VerifyState, arena: CoreArena, context: str, eid: CoreExprId, span: bpurs_base.Span) {
+    if st.strict_anf && !arena.is_atom(eid) {
+        st.push_err(.NonAtomicAnfOperand { context: context.clone(), expr_id: eid }, "ANF operand in ${context} must be atomic (Lit or Var)", span)
+    }
+}
+
+/// Collect immediate (non-guarded) variable dependencies of `root` onto `group_vars`.
+/// Does NOT descend into `CE_LAM`, `CE_UNCURRIED_LAM`, `CE_LAZY_THUNK`, or
+/// parameterized `CE_DICT_LIT` (those defer evaluation until called/forced).
+priv fn collect_immediate_deps(arena: CoreArena, root: CoreExprId, group_vars: [CoreVarId], mut deps: Vec<u64>) {
+    let work: Vec<CoreExprId> = Vec.with_capacity(16)
+    work.push(root)
+    let steps: u32 = 0u32
+    while !work.is_empty() {
+        steps += 1u32
+        if steps > 8192u32 { break }
+        let eid = work.try_pop() ?? break
+        let idx = eid.raw.to_u64()
+        if idx >= arena.exprs.len() { continue }
+        let node = arena.exprs[idx]
+        match node.tag {
+            CE_VAR => {
+                let v = CoreVarId { raw: node.a }
+                for gi in 0..group_vars.len {
+                    if group_vars[gi] == v {
+                        deps.push(gi)
+                        break
+                    }
+                }
+            },
+            CE_PRIM_OP => {
+                if node.a.to_u64() < arena.prim_descs.len() {
+                    push_safe_expr_slice(arena, arena.prim_descs[node.a.to_u64()].args, mut work)
+                }
+            },
+            CE_APP => {
+                work.push(CoreExprId { raw: node.a })
+                work.push(CoreExprId { raw: node.b })
+            },
+            CE_UNCURRIED_APP => {
+                work.push(CoreExprId { raw: node.a })
+                push_safe_expr_slice(arena, bpurs_base.SliceRange { start: node.b, len: node.c }, mut work)
+            },
+            CE_LAM | CE_UNCURRIED_LAM | CE_LAZY_THUNK => (),
+            CE_LET => {
+                if node.a.to_u64() < arena.binds.len() {
+                    work.push(arena.binds[node.a.to_u64()].expr)
+                }
+                work.push(CoreExprId { raw: node.b })
+            },
+            CE_LET_REC => {
+                let bs = node.a.to_u64()
+                let end = bs + node.b.to_u64()
+                if end <= arena.binds.len() {
+                    for i in bs..end {
+                        work.push(arena.binds[i].expr)
+                    }
+                }
+                work.push(CoreExprId { raw: node.c })
+            },
+            CE_JOIN => {
+                if node.a.to_u64() < arena.joins.len() {
+                    let j = arena.joins[node.a.to_u64()]
+                    if j.body != INVALID_CORE_EXPR { work.push(j.body) }
+                }
+                work.push(CoreExprId { raw: node.b })
+            },
+            CE_JUMP => push_safe_expr_slice(arena, bpurs_base.SliceRange { start: node.b, len: node.c }, mut work),
+            CE_CASE => {
+                if node.a.to_u64() < arena.case_descs.len() {
+                    let d = arena.case_descs[node.a.to_u64()]
+                    work.push(d.scrutinee)
+                    let as_ = d.alts.start.to_u64()
+                    let end = as_ + d.alts.len.to_u64()
+                    if end <= arena.alts.len() {
+                        for i in as_..end {
+                            work.push(arena.alts[i].branch.body)
+                        }
+                    }
+                    if d.default_branch != INVALID_CORE_EXPR { work.push(d.default_branch) }
+                }
+            },
+            CE_CTOR_APP => {
+                if node.a.to_u64() < arena.ctor_descs.len() {
+                    push_safe_expr_slice(arena, arena.ctor_descs[node.a.to_u64()].args, mut work)
+                }
+            },
+            CE_ARRAY_LIT => push_safe_expr_slice(arena, bpurs_base.SliceRange { start: node.a, len: node.b }, mut work),
+            CE_RECORD_LIT => {
+                let fs = node.a.to_u64()
+                let end = fs + node.b.to_u64()
+                if end <= arena.field_lists.len() {
+                    for i in fs..end {
+                        work.push(arena.field_lists[i].value)
+                    }
+                }
+            },
+            CE_RECORD_PROJ | CE_DICT_PROJ => work.push(CoreExprId { raw: node.a }),
+            CE_RECORD_UPDATE_CLOSED | CE_RECORD_UPDATE_OPEN => {
+                if node.a.to_u64() < arena.update_descs.len() {
+                    let d = arena.update_descs[node.a.to_u64()]
+                    work.push(d.target)
+                    let us = d.updates.start.to_u64()
+                    let end = us + d.updates.len.to_u64()
+                    if end <= arena.field_lists.len() {
+                        for i in us..end {
+                            work.push(arena.field_lists[i].value)
+                        }
+                    }
+                }
+            },
+            CE_DICT_LIT => {
+                if node.a.to_u64() < arena.dict_descs.len() {
+                    let d = arena.dict_descs[node.a.to_u64()]
+                    if d.dict_params.is_empty() {
+                        let ms = d.members.start.to_u64()
+                        let end = ms + d.members.len.to_u64()
+                        if end <= arena.field_lists.len() {
+                            for i in ms..end {
+                                work.push(arena.field_lists[i].value)
+                            }
+                        }
+                    }
+                }
+            },
+            CE_COERCE => {
+                if node.a.to_u64() < arena.coerce_descs.len() {
+                    work.push(arena.coerce_descs[node.a.to_u64()].expr)
+                }
+            },
+            CE_MATERIALIZE => {
+                if node.a.to_u64() < arena.mat_descs.len() {
+                    work.push(arena.mat_descs[node.a.to_u64()].expr)
+                }
+            },
+            CE_LAZY_FORCE => {
+                if node.a.to_u64() < arena.lazy_descs.len() {
+                    let v = arena.lazy_descs[node.a.to_u64()].var_id
+                    for gi in 0..group_vars.len {
+                        if group_vars[gi] == v {
+                            deps.push(gi)
+                            break
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn push_safe_expr_slice(arena: CoreArena, r: bpurs_base.SliceRange, mut work: Vec<CoreExprId>) {
+    let s = r.start.to_u64()
+    let end = s + r.len.to_u64()
+    if end <= arena.expr_lists.len() {
+        for i in s..end {
+            work.push(arena.expr_lists[i])
+        }
+    }
+}
+
+/// Detect any strict unguarded cycle in a recursive binding group `binds_range`.
+priv fn check_rec_group_strict_cycles(arena: CoreArena, binds_range: bpurs_base.SliceRange, mut st: VerifyState) {
+    let bs = binds_range.start.to_u64()
+    let n = binds_range.len.to_u64()
+    if n == 0 || bs + n > arena.binds.len() { return }
+    let group_vars: Vec<CoreVarId> = Vec.with_capacity(n)
+    for i in bs..(bs + n) {
+        group_vars.push(arena.binds[i].var_id)
+    }
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for k in bs..(bs + n) {
+        let deps: Vec<u64> = []
+        collect_immediate_deps(arena, arena.binds[k].expr, group_vars.view_of(), mut deps)
+        adj.push(move deps)
+    }
+    let color = Vec.filled(n, 0u8)
+    let reported = Vec.filled(n, false)
+    for start_node in 0..n {
+        if color[start_node] == 0u8 {
+            let stack_node: Vec<u64> = Vec.with_capacity(n)
+            let stack_edge: Vec<u64> = Vec.with_capacity(n)
+            stack_node.push(start_node)
+            stack_edge.push(0)
+            color[start_node] = 1u8
+            while !stack_node.is_empty() {
+                let top_idx = stack_node.len() - 1
+                let u = stack_node[top_idx]
+                let ei = stack_edge[top_idx]
+                if ei < adj[u].len() {
+                    stack_edge[top_idx] = ei + 1
+                    let v = adj[u][ei]
+                    if color[v] == 1u8 {
+                        if !reported[v] {
+                            reported[v] = true
+                            let b = arena.binds[bs + v]
+                            st.push_err(.StrictInitCycle { var_id: b.var_id }, "strict unguarded recursive initialization cycle involving CoreVarId(${b.var_id.raw})", b.span)
+                        }
+                    } else if color[v] == 0u8 {
+                        color[v] = 1u8
+                        stack_node.push(v)
+                        stack_edge.push(0)
+                    }
+                } else {
+                    color[u] = 2u8
+                    let _ = stack_node.try_pop()
+                    let _ = stack_edge.try_pop()
+                }
+            }
+        }
+    }
+}
+
+priv fn is_diverging_terminal(arena: CoreArena, eid: CoreExprId) -> bool {
+    let idx = eid.raw.to_u64()
+    if idx >= arena.exprs.len() { return false }
+    let tag = arena.exprs[idx].tag
+    tag == CE_JUMP || tag == CE_FAIL
+}
+
+priv enum VerifySpineFrame {
+    VsLet { eid: CoreExprId, var_id: CoreVarId, ok: bool, prev: bool }
+    VsLam { param: CoreVarId, ok: bool, prev: bool, saved_joins: Vec<ActiveJoin> }
+    VsTail { saved_tail: Vec<bool> }
+    VsJoin { params: Vec<(CoreVarId, bool)>, is_recursive: bool }
+}
+
+priv fn is_verify_spine_tag(arena: CoreArena, eid: CoreExprId) -> bool {
+    let idx = eid.raw.to_u64()
+    if idx >= arena.exprs.len() { return false }
+    let tag = arena.exprs[idx].tag
+    tag == CE_LET || tag == CE_LAM || tag == CE_APP || tag == CE_UNCURRIED_APP || tag == CE_CASE || tag == CE_JOIN
+}
+
+priv fn verify_expr(arena: CoreArena, m: CoreModule, root_eid: CoreExprId, depth: u32, mut st: VerifyState) {
+    if depth > MAX_VERIFY_DEPTH {
+        st.push_err(.VerificationDepthExceeded { expr_id: root_eid }, "verification depth limit exceeded at CoreExprId(${root_eid.raw})", NO_CORE_SPAN)
+        return
+    }
+    let cur = root_eid
+    let frames: Vec<VerifySpineFrame> = []
+    let should_check_cur = true
+    loop {
+        if !st.check_expr_bounds(arena, cur, NO_CORE_SPAN) {
+            should_check_cur = false
+            break
+        }
+        let node = arena.exprs[cur.raw.to_u64()]
+        let sp = node.span
+        if node.tag == CE_LET {
+            st.check_region_bounds(m, node.region_id, sp)
+            if !st.check_desc_bounds("binds", node.a, arena.binds.len(), sp) {
+                should_check_cur = false
+                break
+            }
+            let b = arena.binds[node.a.to_u64()]
+            let saved = st.enter_non_tail()
+            verify_expr(arena, m, b.expr, depth + 1u32, mut st)
+            st.restore_tail(saved)
+            if b.expr.raw.to_u64() < arena.exprs.len() {
+                let rhs_node = arena.exprs[b.expr.raw.to_u64()]
+                if !reprs_agree(b.repr, rhs_node.repr) {
+                    st.push_err(.ReprMismatch { context: "Let.rhs", expected: b.repr, actual: rhs_node.repr }, "Let binding repr disagrees with RHS repr", b.span)
+                }
+                if (b.is_lazy || rhs_node.tag == CE_LAZY_THUNK) && b.var_id.raw.to_u64() < st.lazy_vars.len() {
+                    st.lazy_vars[b.var_id.raw.to_u64()] = true
+                }
+            }
+            let (ok_b, prev_b) = st.bind_var(arena, b.var_id, b.span)
+            frames.push(.VsLet { eid: cur, var_id: b.var_id, ok: ok_b, prev: prev_b })
+            cur = CoreExprId { raw: node.b }
+            continue
+        }
+        if node.tag == CE_LAM {
+            st.check_region_bounds(m, node.region_id, sp)
+            let param = CoreVarId { raw: node.a }
+            let body = CoreExprId { raw: node.b }
+            if !reprs_agree(.Canonical, node.repr) {
+                st.push_err(.ReprMismatch { context: "Lam", expected: .Canonical, actual: node.repr }, "curried Lam must have Canonical repr", sp)
+            }
+            let saved_joins = std.mem.take(mut st.active_joins)
+            let (ok_p, prev_p) = st.bind_var(arena, param, sp)
+            frames.push(.VsLam { param, ok: ok_p, prev: prev_p, saved_joins: move saved_joins })
+            cur = body
+            continue
+        }
+        if node.tag == CE_APP {
+            st.check_region_bounds(m, node.region_id, sp)
+            let fn_e = CoreExprId { raw: node.a }
+            let arg_e = CoreExprId { raw: node.b }
+            let saved = st.enter_non_tail()
+            st.check_anf_operand(arena, "App.fn", fn_e, sp)
+            st.check_anf_operand(arena, "App.arg", arg_e, sp)
+            if fn_e.raw.to_u64() < arena.exprs.len() {
+                if arena.exprs[fn_e.raw.to_u64()].repr is .UncurriedFn { arity } && arity != 1u16 {
+                    st.push_err(.ReprMismatch { context: "App.fn", expected: .Canonical, actual: .UncurriedFn { arity } }, "curried App applied to unmaterialized UncurriedFn(arity=${arity})", sp)
+                }
+            }
+            frames.push(.VsTail { saved_tail: move saved })
+            if is_verify_spine_tag(arena, fn_e) && !is_verify_spine_tag(arena, arg_e) {
+                verify_expr(arena, m, arg_e, depth + 1u32, mut st)
+                cur = fn_e
+            } else {
+                verify_expr(arena, m, fn_e, depth + 1u32, mut st)
+                cur = arg_e
+            }
+            continue
+        }
+        if node.tag == CE_UNCURRIED_APP {
+            st.check_region_bounds(m, node.region_id, sp)
+            let fn_e = CoreExprId { raw: node.a }
+            let args_r = bpurs_base.SliceRange { start: node.b, len: node.c }
+            if node.aux.to_u32() != args_r.len {
+                st.push_err(.UncurriedArityMismatch { expected: node.aux, actual: args_r.len }, "UncurriedApp arity ${node.aux} != arg count ${args_r.len}", sp)
+            }
+            if st.check_slice("expr_lists", args_r, arena.expr_lists.len(), sp) {
+                if fn_e.raw.to_u64() < arena.exprs.len() {
+                    if arena.exprs[fn_e.raw.to_u64()].repr is .UncurriedFn { arity } && arity != node.aux {
+                        st.push_err(.UncurriedArityMismatch { expected: arity, actual: args_r.len }, "UncurriedApp calls UncurriedFn(arity=${arity}) with ${args_r.len} args", sp)
+                    }
+                }
+                let saved = st.enter_non_tail()
+                verify_expr(arena, m, fn_e, depth + 1u32, mut st)
+                st.check_anf_operand(arena, "UncurriedApp.fn", fn_e, sp)
+                let s = args_r.start.to_u64()
+                let len = args_r.len.to_u64()
+                if len > 0 {
+                    for i in 0..(len - 1) {
+                        let ae = arena.expr_lists[s + i]
+                        verify_expr(arena, m, ae, depth + 1u32, mut st)
+                        st.check_anf_operand(arena, "UncurriedApp.arg", ae, sp)
+                    }
+                    let last_ae = arena.expr_lists[s + len - 1]
+                    st.check_anf_operand(arena, "UncurriedApp.arg", last_ae, sp)
+                    frames.push(.VsTail { saved_tail: move saved })
+                    cur = last_ae
+                    continue
+                }
+                st.restore_tail(saved)
+            }
+            should_check_cur = false
+            break
+        }
+        if node.tag == CE_CASE {
+            st.check_region_bounds(m, node.region_id, sp)
+            let rest = verify_case_head(arena, m, node, depth, mut st)
+            if rest == INVALID_CORE_EXPR {
+                should_check_cur = false
+                break
+            }
+            cur = rest
+            continue
+        }
+        if node.tag == CE_JOIN {
+            st.check_region_bounds(m, node.region_id, sp)
+            if verify_join_head(arena, m, node, depth, mut st) is .Some(params) {
+                let jinfo = arena.joins[node.a.to_u64()]
+                frames.push(.VsJoin { params: move params, is_recursive: jinfo.is_recursive })
+                cur = jinfo.body
+            } else {
+                should_check_cur = false
+                break
+            }
+            continue
+        }
+        break
+    }
+    if should_check_cur {
+        verify_expr_non_spine(arena, m, cur, depth, mut st)
+    }
+    while !frames.is_empty() {
+        let frame = frames.try_pop() ?? break
+        match move frame {
+            .VsLet { eid: leid, var_id: lvid, ok: ok_b, prev: prev_b } => {
+                if ok_b { st.restore_var(lvid, prev_b) }
+                let ln = arena.exprs[leid.raw.to_u64()]
+                let body = CoreExprId { raw: ln.b }
+                if body.raw.to_u64() < arena.exprs.len() && !is_diverging_terminal(arena, body) {
+                    let bnode = arena.exprs[body.raw.to_u64()]
+                    if !reprs_agree(ln.repr, bnode.repr) {
+                        st.push_err(.ReprMismatch { context: "Let.body", expected: ln.repr, actual: bnode.repr }, "Let result repr disagrees with body repr", ln.span)
+                    }
+                }
+            },
+            .VsLam { param, ok: ok_p, prev: prev_p, saved_joins } => {
+                if ok_p { st.restore_var(param, prev_p) }
+                st.active_joins = move saved_joins
+            },
+            .VsTail { saved_tail } => st.restore_tail(saved_tail),
+            .VsJoin { params, is_recursive } => {
+                let k = params.len()
+                while k > 0 {
+                    k -= 1
+                    st.restore_var(params[k].0, params[k].1)
+                }
+                if is_recursive {
+                    let _ = st.active_joins.try_pop()
+                }
+            },
+        }
+    }
+}
+
+/// Everything of a `Case` but its default branch, which is returned.
+@inline(never)
+priv fn verify_case_head(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, mut st: VerifyState) -> CoreExprId {
+    let sp = node.span
+    if !st.check_desc_bounds("case_descs", node.a, arena.case_descs.len(), sp) { return INVALID_CORE_EXPR }
+    let desc = arena.case_descs[node.a.to_u64()]
+    let saved = st.enter_non_tail()
+    verify_expr(arena, m, desc.scrutinee, depth + 1u32, mut st)
+    st.check_anf_operand(arena, "Case.scrutinee", desc.scrutinee, sp)
+    st.restore_tail(saved)
+    if desc.alts.is_empty() && desc.default_branch == INVALID_CORE_EXPR {
+        st.push_err(.EmptyRequiredSlice { context: "Case.alts" }, "Case has no alternatives and no default branch", sp)
+    }
+    if st.check_slice("alts", desc.alts, arena.alts.len(), sp) {
+        let scrut_repr: ReprKind = if desc.scrutinee.raw.to_u64() < arena.exprs.len() {
+            arena.exprs[desc.scrutinee.raw.to_u64()].repr
+        } else {
+            .Canonical
+        }
+        let as_ = desc.alts.start.to_u64()
+        for ai in as_..(as_ + desc.alts.len.to_u64()) {
+            let alt = arena.alts[ai]
+            let prevs: Vec<(CoreVarId, bool)> = []
+            match alt.pat {
+                .PatCtor { arity, is_newtype, fields, .. } => {
+                    if scrut_repr == .EnumSmi && (arity != 0u32 || fields.len != 0u32 || is_newtype) {
+                        st.push_err(.ReprMismatch { context: "Case.EnumSmi", expected: .EnumSmi, actual: .Canonical }, "EnumSmi case alternative must match a nullary non-newtype constructor", alt.branch.span)
+                    }
+                    if scrut_repr == .NullableUnboxed && (arity > 1u32 || fields.len > 1u32 || is_newtype) {
+                        st.push_err(.ReprMismatch { context: "Case.NullableUnboxed", expected: .NullableUnboxed, actual: .Canonical }, "NullableUnboxed case alternative must match a 0- or 1-field non-newtype constructor", alt.branch.span)
+                    }
+                    if st.check_slice("var_lists", fields, arena.var_lists.len(), alt.branch.span) {
+                        let fs = fields.start.to_u64()
+                        for fi in fs..(fs + fields.len.to_u64()) {
+                            let fv = arena.var_lists[fi]
+                            let (ok, prev) = st.bind_var(arena, fv, alt.branch.span)
+                            if ok { prevs.push((fv, prev)) }
+                        }
+                    }
+                },
+                .PatLitNum(fidx) => {
+                    let _ = st.check_desc_bounds("f64s", fidx, arena.f64s.len(), alt.branch.span)
+                },
+                .PatArray { elems, .. } => {
+                    if st.check_slice("var_lists", elems, arena.var_lists.len(), alt.branch.span) {
+                        let es = elems.start.to_u64()
+                        for ei in es..(es + elems.len.to_u64()) {
+                            let ev = arena.var_lists[ei]
+                            let (ok, prev) = st.bind_var(arena, ev, alt.branch.span)
+                            if ok { prevs.push((ev, prev)) }
+                        }
+                    }
+                },
+                .PatRecord { fields } => {
+                    if st.check_slice("record_pat_fields", fields, arena.record_pat_fields.len(), alt.branch.span) {
+                        let fs = fields.start.to_u64()
+                        for fi in fs..(fs + fields.len.to_u64()) {
+                            let fv = arena.record_pat_fields[fi].var_id
+                            let (ok, prev) = st.bind_var(arena, fv, alt.branch.span)
+                            if ok { prevs.push((fv, prev)) }
+                        }
+                    }
+                },
+                _ => (),
+            }
+            verify_expr(arena, m, alt.branch.body, depth + 1u32, mut st)
+            if alt.branch.body.raw.to_u64() < arena.exprs.len() && !is_diverging_terminal(arena, alt.branch.body) {
+                let bnode = arena.exprs[alt.branch.body.raw.to_u64()]
+                if !reprs_agree(node.repr, bnode.repr) {
+                    st.push_err(.ReprMismatch { context: "Case.alt", expected: node.repr, actual: bnode.repr }, "Case branch repr disagrees with Case result repr", alt.branch.span)
+                }
+            }
+            let pk = prevs.len()
+            while pk > 0 {
+                pk -= 1
+                st.restore_var(prevs[pk].0, prevs[pk].1)
+            }
+        }
+    }
+    if desc.default_branch != INVALID_CORE_EXPR && desc.default_branch.raw.to_u64() < arena.exprs.len() && !is_diverging_terminal(arena, desc.default_branch) {
+        let dnode = arena.exprs[desc.default_branch.raw.to_u64()]
+        if !reprs_agree(node.repr, dnode.repr) {
+            st.push_err(.ReprMismatch { context: "Case.default", expected: node.repr, actual: dnode.repr }, "Case default branch repr disagrees with Case result repr", sp)
+        }
+    }
+    desc.default_branch
+}
+
+/// Everything of a `Join` but its body: checks the continuation and binds the
+/// parameters (returned, for `VsJoin` to restore).
+@inline(never)
+priv fn verify_join_head(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, mut st: VerifyState) -> Option<Vec<(CoreVarId, bool)>> {
+    let sp = node.span
+    let jid = CoreJoinId { raw: node.a }
+    let cont = CoreExprId { raw: node.b }
+    if !st.check_join_bounds(arena, jid, sp) { return .None }
+    let jinfo = arena.joins[jid.raw.to_u64()]
+    if !st.check_slice("var_lists", jinfo.params, arena.var_lists.len(), jinfo.span) { return .None }
+    st.active_joins.push(ActiveJoin { id: jid, tail_ok: true })
+    verify_expr(arena, m, cont, depth + 1u32, mut st)
+    let _ = st.active_joins.try_pop()
+    if jinfo.is_recursive {
+        st.active_joins.push(ActiveJoin { id: jid, tail_ok: true })
+    }
+    let prevs: Vec<(CoreVarId, bool)> = Vec.with_capacity(jinfo.params.len.to_u64())
+    let ps = jinfo.params.start.to_u64()
+    for pi in ps..(ps + jinfo.params.len.to_u64()) {
+        let pv = arena.var_lists[pi]
+        let (ok, prev) = st.bind_var(arena, pv, jinfo.span)
+        if ok { prevs.push((pv, prev)) }
+    }
+    if !reprs_agree(jinfo.result_repr, node.repr) {
+        st.push_err(.ReprMismatch { context: "Join", expected: jinfo.result_repr, actual: node.repr }, "Join node repr disagrees with CoreJoinInfo.result_repr", sp)
+    }
+    if jinfo.body.raw.to_u64() < arena.exprs.len() && !is_diverging_terminal(arena, jinfo.body) {
+        let jbnode = arena.exprs[jinfo.body.raw.to_u64()]
+        if !reprs_agree(jinfo.result_repr, jbnode.repr) {
+            st.push_err(.ReprMismatch { context: "Join.body", expected: jinfo.result_repr, actual: jbnode.repr }, "Join body repr disagrees with CoreJoinInfo.result_repr", jinfo.span)
+        }
+    }
+    if cont.raw.to_u64() < arena.exprs.len() && !is_diverging_terminal(arena, cont) {
+        let cnode = arena.exprs[cont.raw.to_u64()]
+        if !reprs_agree(jinfo.result_repr, cnode.repr) {
+            st.push_err(.ReprMismatch { context: "Join.cont", expected: jinfo.result_repr, actual: cnode.repr }, "Join continuation repr disagrees with CoreJoinInfo.result_repr", sp)
+        }
+    }
+    .Some(move prevs)
+}
+
+priv fn verify_expr_non_spine(arena: CoreArena, m: CoreModule, eid: CoreExprId, depth: u32, mut st: VerifyState) {
+    let node = arena.exprs[eid.raw.to_u64()]
+    let sp = node.span
+    st.check_region_bounds(m, node.region_id, sp)
+    match node.tag {
+        CE_LIT_INT | CE_LIT_CHAR | CE_LIT_STR | CE_LIT_BOOL | CE_LIT_UNIT => (),
+        CE_LIT_NUM => {
+            let _ = st.check_desc_bounds("f64s", node.a, arena.f64s.len(), sp)
+        },
+        CE_VAR => {
+            let vid = CoreVarId { raw: node.a }
+            if st.check_var_bounds(arena, vid, sp) {
+                if !st.in_scope[vid.raw.to_u64()] {
+                    st.push_err(.UnboundVar { var_id: vid }, "unbound variable CoreVarId(${vid.raw})", sp)
+                } else {
+                    let vinfo = arena.vars[vid.raw.to_u64()]
+                    if !reprs_agree(vinfo.repr, node.repr) {
+                        st.push_err(.ReprMismatch { context: "Var", expected: vinfo.repr, actual: node.repr }, "variable CoreVarId(${vid.raw}) repr disagrees with Var node", sp)
+                    }
+                }
+            }
+        },
+        CE_PRIM_OP => verify_prim_op(arena, m, node, depth, sp, mut st),
+        CE_UNCURRIED_LAM => verify_uncurried_lam(arena, m, node, depth, sp, mut st),
+        CE_LET_REC => verify_let_rec(arena, m, node, depth, sp, mut st),
+        CE_JUMP => verify_jump(arena, m, node, depth, sp, mut st),
+        CE_CTOR_APP => verify_ctor_app(arena, m, node, depth, sp, mut st),
+        CE_ARRAY_LIT => {
+            let er = bpurs_base.SliceRange { start: node.a, len: node.b }
+            if st.check_slice("expr_lists", er, arena.expr_lists.len(), sp) {
+                let saved = st.enter_non_tail()
+                let s = er.start.to_u64()
+                for i in s..(s + er.len.to_u64()) {
+                    let ae = arena.expr_lists[i]
+                    verify_expr(arena, m, ae, depth + 1u32, mut st)
+                    st.check_anf_operand(arena, "ArrayLit.elem", ae, sp)
+                }
+                st.restore_tail(saved)
+            }
+        },
+        CE_RECORD_LIT => {
+            let fr = bpurs_base.SliceRange { start: node.a, len: node.b }
+            if st.check_slice("field_lists", fr, arena.field_lists.len(), sp) {
+                let saved = st.enter_non_tail()
+                let s = fr.start.to_u64()
+                for i in s..(s + fr.len.to_u64()) {
+                    let fe = arena.field_lists[i]
+                    verify_expr(arena, m, fe.value, depth + 1u32, mut st)
+                    st.check_anf_operand(arena, "RecordLit.field", fe.value, sp)
+                }
+                st.restore_tail(saved)
+            }
+        },
+        CE_RECORD_PROJ => {
+            let tgt = CoreExprId { raw: node.a }
+            let saved = st.enter_non_tail()
+            verify_expr(arena, m, tgt, depth + 1u32, mut st)
+            st.check_anf_operand(arena, "RecordProj.target", tgt, sp)
+            st.restore_tail(saved)
+            if (node.flags & CEFLAG_PS_KEY) == 0u8 {
+                let _ = st.check_text(arena, CoreTextId { raw: node.b }, false, sp)
+            }
+        },
+        CE_RECORD_UPDATE_CLOSED | CE_RECORD_UPDATE_OPEN => verify_record_update(arena, m, node.a, depth, sp, mut st),
+        CE_DICT_LIT => verify_dict_lit(arena, m, node, depth, sp, mut st),
+        CE_DICT_PROJ => {
+            let d_e = CoreExprId { raw: node.a }
+            let _ = st.check_text(arena, CoreTextId { raw: node.b }, false, sp)
+            let saved = st.enter_non_tail()
+            verify_expr(arena, m, d_e, depth + 1u32, mut st)
+            st.check_anf_operand(arena, "DictProj.dict", d_e, sp)
+            st.restore_tail(saved)
+        },
+        CE_COERCE => verify_coerce(arena, m, node, depth, sp, mut st),
+        CE_MATERIALIZE => verify_materialize(arena, m, node, depth, sp, mut st),
+        CE_LAZY_THUNK => {
+            if st.check_desc_bounds("lazy_descs", node.a, arena.lazy_descs.len(), sp) {
+                let desc = arena.lazy_descs[node.a.to_u64()]
+                let _ = st.check_var_bounds(arena, desc.var_id, sp)
+                let _ = st.check_text(arena, desc.orig_name, false, sp)
+                if desc.var_id.raw.to_u64() < st.lazy_vars.len() {
+                    st.lazy_vars[desc.var_id.raw.to_u64()] = true
+                }
+                let saved_joins = std.mem.take(mut st.active_joins)
+                verify_expr(arena, m, desc.init_expr, depth + 1u32, mut st)
+                st.active_joins = move saved_joins
+            }
+        },
+        CE_LAZY_FORCE => {
+            if st.check_desc_bounds("lazy_descs", node.a, arena.lazy_descs.len(), sp) {
+                let desc = arena.lazy_descs[node.a.to_u64()]
+                let _ = st.check_text(arena, desc.orig_name, false, sp)
+                if st.check_var_bounds(arena, desc.var_id, sp) {
+                    if !st.in_scope[desc.var_id.raw.to_u64()] {
+                        st.push_err(.UnboundVar { var_id: desc.var_id }, "LazyForce targets unbound CoreVarId(${desc.var_id.raw})", sp)
+                    }
+                    if !st.lazy_vars[desc.var_id.raw.to_u64()] {
+                        st.push_err(.LazyForceMismatch { var_id: desc.var_id }, "LazyForce targets non-lazy CoreVarId(${desc.var_id.raw})", sp)
+                    }
+                }
+            }
+        },
+        CE_FAIL => {
+            let _ = st.check_text(arena, CoreTextId { raw: node.a }, false, sp)
+        },
+        _ => {
+            st.push_err(.OutOfBoundsDesc { pool: "expr_tag", index: node.tag.to_u32(), pool_len: 30 }, "unknown CoreExprNode tag ${node.tag}", sp)
+        },
+    }
+}
+
+@inline(never)
+priv fn verify_prim_op(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, sp: bpurs_base.Span, mut st: VerifyState) {
+    if !st.check_desc_bounds("prim_descs", node.a, arena.prim_descs.len(), sp) { return }
+    let desc = arena.prim_descs[node.a.to_u64()]
+    if (node.flags & CEFLAG_NO_INT32_OR_ZERO) != 0u8 {
+        let allowed_elide = match desc.op {
+            .IntAdd | .IntSub | .IntNeg => true,
+            _ => false,
+        }
+        if !allowed_elide {
+            st.push_err(.ReprMismatch { context: "PrimOp.no_int32_or_zero", expected: .Canonical, actual: node.repr }, "CEFLAG_NO_INT32_OR_ZERO is illegal on this PrimOp", sp)
+        }
+    }
+    if st.check_slice("expr_lists", desc.args, arena.expr_lists.len(), sp) {
+        let expected = prim_op_expected_arity(desc.op)
+        if desc.args.len != expected.to_u32() {
+            st.push_err(.PrimOpArityMismatch { op: desc.op, expected, actual: desc.args.len }, "PrimOp arity mismatch: expected ${expected}, got ${desc.args.len}", sp)
+        }
+        let saved = st.enter_non_tail()
+        let s = desc.args.start.to_u64()
+        for i in s..(s + desc.args.len.to_u64()) {
+            let arg_e = arena.expr_lists[i]
+            verify_expr(arena, m, arg_e, depth + 1u32, mut st)
+            st.check_anf_operand(arena, "PrimOp", arg_e, sp)
+        }
+        st.restore_tail(saved)
+    }
+}
+
+@inline(never)
+priv fn verify_uncurried_lam(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, sp: bpurs_base.Span, mut st: VerifyState) {
+    let pr = bpurs_base.SliceRange { start: node.a, len: node.b }
+    let body = CoreExprId { raw: node.c }
+    if node.aux.to_u32() != pr.len {
+        st.push_err(.UncurriedArityMismatch { expected: node.aux, actual: pr.len }, "UncurriedLam arity ${node.aux} != param count ${pr.len}", sp)
+    }
+    if (node.repr != .UncurriedFn { arity: node.aux }) {
+        st.push_err(.ReprMismatch { context: "UncurriedLam", expected: .UncurriedFn { arity: node.aux }, actual: node.repr }, "UncurriedLam repr must be UncurriedFn(arity=${node.aux})", sp)
+    }
+    if st.check_slice("var_lists", pr, arena.var_lists.len(), sp) {
+        let saved_joins = std.mem.take(mut st.active_joins)
+        let prevs: Vec<(CoreVarId, bool)> = Vec.with_capacity(pr.len.to_u64())
+        let s = pr.start.to_u64()
+        for i in s..(s + pr.len.to_u64()) {
+            let pv = arena.var_lists[i]
+            let (ok, prev) = st.bind_var(arena, pv, sp)
+            if ok { prevs.push((pv, prev)) }
+        }
+        verify_expr(arena, m, body, depth + 1u32, mut st)
+        let k = prevs.len()
+        while k > 0 {
+            k -= 1
+            st.restore_var(prevs[k].0, prevs[k].1)
+        }
+        st.active_joins = move saved_joins
+    }
+}
+
+@inline(never)
+priv fn verify_let_rec(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, sp: bpurs_base.Span, mut st: VerifyState) {
+    let br = bpurs_base.SliceRange { start: node.a, len: node.b }
+    let body = CoreExprId { raw: node.c }
+    if br.is_empty() {
+        st.push_err(.EmptyRequiredSlice { context: "LetRec.binds" }, "LetRec must have at least one binding", sp)
+    }
+    if !st.check_slice("binds", br, arena.binds.len(), sp) { return }
+    let bs = br.start.to_u64()
+    let blen = br.len.to_u64()
+    let prevs: Vec<(CoreVarId, bool)> = Vec.with_capacity(blen)
+    for i in bs..(bs + blen) {
+        let b = arena.binds[i]
+        let (ok, prev) = st.bind_var(arena, b.var_id, b.span)
+        if ok { prevs.push((b.var_id, prev)) }
+        if b.var_id.raw.to_u64() < st.lazy_vars.len() {
+            if b.is_lazy || (b.expr.raw.to_u64() < arena.exprs.len() && arena.exprs[b.expr.raw.to_u64()].tag == CE_LAZY_THUNK) {
+                st.lazy_vars[b.var_id.raw.to_u64()] = true
+            }
+        }
+    }
+    check_rec_group_strict_cycles(arena, br, mut st)
+    let saved = st.enter_non_tail()
+    for j in bs..(bs + blen) {
+        let b = arena.binds[j]
+        verify_expr(arena, m, b.expr, depth + 1u32, mut st)
+        if b.expr.raw.to_u64() < arena.exprs.len() {
+            let rnode = arena.exprs[b.expr.raw.to_u64()]
+            if !reprs_agree(b.repr, rnode.repr) {
+                st.push_err(.ReprMismatch { context: "LetRec.rhs", expected: b.repr, actual: rnode.repr }, "LetRec binding repr disagrees with RHS repr", b.span)
+            }
+        }
+    }
+    st.restore_tail(saved)
+    verify_expr(arena, m, body, depth + 1u32, mut st)
+    let k = prevs.len()
+    while k > 0 {
+        k -= 1
+        st.restore_var(prevs[k].0, prevs[k].1)
+    }
+}
+
+@inline(never)
+priv fn verify_jump(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, sp: bpurs_base.Span, mut st: VerifyState) {
+    let jid = CoreJoinId { raw: node.a }
+    let args_r = bpurs_base.SliceRange { start: node.b, len: node.c }
+    if !st.check_join_bounds(arena, jid, sp) || !st.check_slice("expr_lists", args_r, arena.expr_lists.len(), sp) { return }
+    let found = false
+    let is_tail = false
+    for aj in st.active_joins {
+        if aj.id == jid {
+            found = true
+            is_tail = aj.tail_ok
+            break
+        }
+    }
+    if !found {
+        st.push_err(.UnboundJoin { join_id: jid }, "Jump targets out-of-scope CoreJoinId(${jid.raw})", sp)
+    } else if !is_tail {
+        st.push_err(.NonTailJump { join_id: jid }, "Jump to CoreJoinId(${jid.raw}) is NOT in tail position", sp)
+    }
+    let jinfo = arena.joins[jid.raw.to_u64()]
+    if args_r.len != jinfo.params.len {
+        st.push_err(.JoinArityMismatch { join_id: jid, expected: jinfo.params.len, actual: args_r.len }, "Jump to CoreJoinId(${jid.raw}) arity mismatch: expected ${jinfo.params.len}, got ${args_r.len}", sp)
+    }
+    let saved = st.enter_non_tail()
+    let as_ = args_r.start.to_u64()
+    let alen = args_r.len.to_u64()
+    let ps = jinfo.params.start.to_u64()
+    let plen = jinfo.params.len.to_u64()
+    for ai in 0..alen {
+        let ae = arena.expr_lists[as_ + ai]
+        verify_expr(arena, m, ae, depth + 1u32, mut st)
+        st.check_anf_operand(arena, "Jump.arg", ae, sp)
+        if ai < plen && ps + ai < arena.var_lists.len() && ae.raw.to_u64() < arena.exprs.len() {
+            let pvar = arena.var_lists[ps + ai]
+            if pvar.raw.to_u64() < arena.vars.len() {
+                let prepr = arena.vars[pvar.raw.to_u64()].repr
+                let arepr = arena.exprs[ae.raw.to_u64()].repr
+                if !reprs_agree(prepr, arepr) {
+                    st.push_err(.ReprMismatch { context: "Jump.arg", expected: prepr, actual: arepr }, "Jump arg ${ai} repr disagrees with join param repr", sp)
+                }
+            }
+        }
+    }
+    st.restore_tail(saved)
+}
+
+@inline(never)
+priv fn verify_ctor_app(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, sp: bpurs_base.Span, mut st: VerifyState) {
+    if !st.check_desc_bounds("ctor_descs", node.a, arena.ctor_descs.len(), sp) { return }
+    let desc = arena.ctor_descs[node.a.to_u64()]
+    let _ = st.check_text(arena, desc.ctor_name, false, sp)
+    if node.repr == .EnumSmi && (desc.arity != 0u32 || desc.args.len != 0u32 || desc.is_newtype) {
+        st.push_err(.ReprMismatch { context: "CtorApp.EnumSmi", expected: .EnumSmi, actual: .Canonical }, "EnumSmi CtorApp must be a nullary non-newtype constructor", sp)
+    }
+    if node.repr == .NullableUnboxed && (desc.arity > 1u32 || desc.args.len > 1u32 || desc.is_newtype) {
+        st.push_err(.ReprMismatch { context: "CtorApp.NullableUnboxed", expected: .NullableUnboxed, actual: .Canonical }, "NullableUnboxed CtorApp must have arity <= 1 and not be a newtype", sp)
+    }
+    if st.check_slice("expr_lists", desc.args, arena.expr_lists.len(), sp) {
+        let saved = st.enter_non_tail()
+        let s = desc.args.start.to_u64()
+        for i in s..(s + desc.args.len.to_u64()) {
+            let ae = arena.expr_lists[i]
+            verify_expr(arena, m, ae, depth + 1u32, mut st)
+            st.check_anf_operand(arena, "CtorApp.arg", ae, sp)
+        }
+        st.restore_tail(saved)
+    }
+}
+
+@inline(never)
+priv fn verify_dict_lit(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, sp: bpurs_base.Span, mut st: VerifyState) {
+    if !st.check_desc_bounds("dict_descs", node.a, arena.dict_descs.len(), sp) { return }
+    let desc = arena.dict_descs[node.a.to_u64()]
+    if !st.check_slice("var_lists", desc.dict_params, arena.var_lists.len(), sp) || !st.check_slice("field_lists", desc.members, arena.field_lists.len(), sp) {
+        return
+    }
+    let saved_joins = std.mem.take(mut st.active_joins)
+    let prevs: Vec<(CoreVarId, bool)> = Vec.with_capacity(desc.dict_params.len.to_u64())
+    let ps = desc.dict_params.start.to_u64()
+    for pi in ps..(ps + desc.dict_params.len.to_u64()) {
+        let pv = arena.var_lists[pi]
+        let (ok, prev) = st.bind_var(arena, pv, sp)
+        if ok { prevs.push((pv, prev)) }
+    }
+    let ms = desc.members.start.to_u64()
+    for mi in ms..(ms + desc.members.len.to_u64()) {
+        let fe = arena.field_lists[mi]
+        verify_expr(arena, m, fe.value, depth + 1u32, mut st)
+        if fe.value.raw.to_u64() < arena.exprs.len() {
+            let mrepr = arena.exprs[fe.value.raw.to_u64()].repr
+            if !repr_allowed_at_boundary(mrepr, .DictMember, st.abi_mode) {
+                st.push_err(.ReprMismatch { context: "DictLit.member", expected: .Canonical, actual: mrepr }, "dictionary member uses unmaterialized specialized representation", sp)
+            }
+        }
+    }
+    let pk = prevs.len()
+    while pk > 0 {
+        pk -= 1
+        st.restore_var(prevs[pk].0, prevs[pk].1)
+    }
+    st.active_joins = move saved_joins
+}
+
+@inline(never)
+priv fn verify_coerce(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, sp: bpurs_base.Span, mut st: VerifyState) {
+    if !st.check_desc_bounds("coerce_descs", node.a, arena.coerce_descs.len(), sp) { return }
+    let desc = arena.coerce_descs[node.a.to_u64()]
+    let saved = st.enter_non_tail()
+    verify_expr(arena, m, desc.expr, depth + 1u32, mut st)
+    st.restore_tail(saved)
+    if desc.expr.raw.to_u64() < arena.exprs.len() {
+        let inner_repr = arena.exprs[desc.expr.raw.to_u64()].repr
+        if !reprs_agree(desc.source_repr, inner_repr) {
+            st.push_err(.ReprMismatch { context: "Coerce.source", expected: desc.source_repr, actual: inner_repr }, "Coerce source_repr disagrees with inner expression repr", sp)
+        }
+    }
+    if !reprs_coercible_compatible(desc.source_repr, desc.target_repr) {
+        st.push_err(.InvalidCoerceLayout { source_repr: desc.source_repr, target_repr: desc.target_repr, nested_depth: desc.nested_depth }, "Coerce violates physical layout agreement (nested_depth=${desc.nested_depth})", sp)
+    }
+    if !reprs_agree(desc.target_repr, node.repr) {
+        st.push_err(.ReprMismatch { context: "Coerce.target", expected: desc.target_repr, actual: node.repr }, "Coerce target_repr disagrees with node repr", sp)
+    }
+}
+
+@inline(never)
+priv fn verify_materialize(arena: CoreArena, m: CoreModule, node: CoreExprNode, depth: u32, sp: bpurs_base.Span, mut st: VerifyState) {
+    if !st.check_desc_bounds("mat_descs", node.a, arena.mat_descs.len(), sp) { return }
+    let desc = arena.mat_descs[node.a.to_u64()]
+    if (node.flags & CEFLAG_MAT_TYPED) != 0u8 {
+        let _ = st.check_text(arena, CoreTextId { raw: node.b }, false, sp)
+        let _ = st.check_text(arena, CoreTextId { raw: node.c }, true, sp)
+    }
+    let saved = st.enter_non_tail()
+    verify_expr(arena, m, desc.expr, depth + 1u32, mut st)
+    st.restore_tail(saved)
+    if desc.expr.raw.to_u64() < arena.exprs.len() {
+        let inner_repr = arena.exprs[desc.expr.raw.to_u64()].repr
+        if !reprs_agree(desc.from_repr, inner_repr) {
+            st.push_err(.ReprMismatch { context: "Materialize.from", expected: desc.from_repr, actual: inner_repr }, "Materialize from_repr disagrees with inner expression repr", sp)
+        }
+    }
+    if !reprs_agree(desc.to_repr, node.repr) || !repr_allowed_at_boundary(desc.to_repr, desc.boundary, st.abi_mode) {
+        st.push_err(.InvalidMaterialize { from_repr: desc.from_repr, to_repr: desc.to_repr, boundary: desc.boundary }, "Materialize target repr is illegal for boundary", sp)
+    }
+}
+
+@inline(never)
+priv fn verify_record_update(arena: CoreArena, m: CoreModule, desc_idx: u32, depth: u32, sp: bpurs_base.Span, mut st: VerifyState) {
+    if !st.check_desc_bounds("update_descs", desc_idx, arena.update_descs.len(), sp) { return }
+    let desc = arena.update_descs[desc_idx.to_u64()]
+    let _ = st.check_slice("label_lists", desc.copy_fields, arena.label_lists.len(), sp)
+    if st.check_slice("field_lists", desc.updates, arena.field_lists.len(), sp) {
+        let saved = st.enter_non_tail()
+        verify_expr(arena, m, desc.target, depth + 1u32, mut st)
+        st.check_anf_operand(arena, "RecordUpdate.target", desc.target, sp)
+        let us = desc.updates.start.to_u64()
+        for i in us..(us + desc.updates.len.to_u64()) {
+            let fe = arena.field_lists[i]
+            verify_expr(arena, m, fe.value, depth + 1u32, mut st)
+            st.check_anf_operand(arena, "RecordUpdate.field", fe.value, sp)
+        }
+        st.restore_tail(saved)
+    }
+}
+
+/// Verify all structural, scoping, join-point, representation, and initialization
+/// invariants of `m` in `arena`. Never panics; returns `VerifyResult`.
+pub fn verify_core_module(arena: CoreArena, m: CoreModule) -> VerifyResult {
+    verify_core_module_with_options(arena, m, false)
+}
+
+/// Verify all structural invariants PLUS strict ANF atomicity on call/primop/jump/case operands.
+pub fn verify_core_module_strict_anf(arena: CoreArena, m: CoreModule) -> VerifyResult {
+    verify_core_module_with_options(arena, m, true)
+}
+
+priv fn verify_core_module_with_options(arena: CoreArena, m: CoreModule, strict_anf: bool) -> VerifyResult {
+    let st = VerifyState.new(arena, m.abi_mode, strict_anf)
+    let _ = st.check_text(arena, m.name, false, NO_CORE_SPAN)
+    for c in m.coercions {
+        if !check_coercible_layout_agreement(c) {
+            st.push_err(.InvalidCoerceLayout { source_repr: c.source_repr, target_repr: c.target_repr, nested_depth: c.nested_depth }, "module CoercibleConstraint #${c.id} violates layout agreement (nested_depth=${c.nested_depth})", c.span)
+        }
+    }
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
+        if grp.binds.is_empty() {
+            st.push_err(.EmptyRequiredSlice { context: "CoreModule.bind_group" }, "top-level CoreBindGroup ${gi} is empty", NO_CORE_SPAN)
+        }
+        if st.check_slice("binds", grp.binds, arena.binds.len(), NO_CORE_SPAN) {
+            let bs = grp.binds.start.to_u64()
+            for bi in bs..(bs + grp.binds.len.to_u64()) {
+                let b = arena.binds[bi]
+                let _ = st.bind_var(arena, b.var_id, b.span)
+                if b.var_id.raw.to_u64() < st.lazy_vars.len() {
+                    if b.is_lazy || (b.expr.raw.to_u64() < arena.exprs.len() && arena.exprs[b.expr.raw.to_u64()].tag == CE_LAZY_THUNK) {
+                        st.lazy_vars[b.var_id.raw.to_u64()] = true
+                    }
+                }
+            }
+        }
+    }
+    for grp in m.bind_groups {
+        let bs = grp.binds.start.to_u64()
+        let end = bs + grp.binds.len.to_u64()
+        if end <= arena.binds.len() {
+            if grp.is_rec {
+                check_rec_group_strict_cycles(arena, grp.binds, mut st)
+            }
+            for bi in bs..end {
+                let b = arena.binds[bi]
+                st.active_joins.clear()
+                verify_expr(arena, m, b.expr, 0u32, mut st)
+                if b.expr.raw.to_u64() < arena.exprs.len() {
+                    let rnode = arena.exprs[b.expr.raw.to_u64()]
+                    if !reprs_agree(b.repr, rnode.repr) {
+                        st.push_err(.ReprMismatch { context: "TopBind", expected: b.repr, actual: rnode.repr }, "top-level binding CoreVarId(${b.var_id.raw}) repr disagrees with RHS repr", b.span)
+                    }
+                }
+                if b.is_exported && !repr_allowed_at_boundary(b.repr, .PublicExport, m.abi_mode) {
+                    st.push_err(.UnmaterializedBoundaryRepr { var_id: b.var_id, repr: b.repr, boundary: .PublicExport }, "exported binding CoreVarId(${b.var_id.raw}) escapes with unmaterialized specialized repr", b.span)
+                }
+            }
+        }
+    }
+    for ex in m.exports {
+        let _ = st.check_text(arena, ex.name, false, NO_CORE_SPAN)
+        if ex.var_id != INVALID_CORE_VAR && !ex.is_foreign && st.check_var_bounds(arena, ex.var_id, NO_CORE_SPAN) {
+            let vinfo = arena.vars[ex.var_id.raw.to_u64()]
+            if !repr_allowed_at_boundary(vinfo.repr, .PublicExport, m.abi_mode) {
+                st.push_err(.UnmaterializedBoundaryRepr { var_id: ex.var_id, repr: vinfo.repr, boundary: .PublicExport }, "module export CoreVarId(${ex.var_id.raw}) has illegal public boundary repr", vinfo.span)
+            }
+        }
+    }
+    for we in m.worker_exports {
+        let _ = st.check_text(arena, we.orig_name, false, NO_CORE_SPAN)
+        let _ = st.check_text(arena, we.worker_name, false, NO_CORE_SPAN)
+        if st.check_var_bounds(arena, we.var_id, NO_CORE_SPAN) {
+            if !st.in_scope[we.var_id.raw.to_u64()] {
+                st.push_err(.UnboundVar { var_id: we.var_id }, "worker export CoreVarId(${we.var_id.raw}) is not bound in module", NO_CORE_SPAN)
+            }
+            let vinfo = arena.vars[we.var_id.raw.to_u64()]
+            if (we.arity < 2u16 || vinfo.repr != .UncurriedFn { arity: we.arity }) {
+                st.push_err(.ReprMismatch { context: "WorkerExport", expected: .UncurriedFn { arity: we.arity }, actual: vinfo.repr }, "worker export CoreVarId(${we.var_id.raw}) must have UncurriedFn(arity=${we.arity}) repr", vinfo.span)
+            }
+        }
+    }
+    let ok = st.errors.is_empty()
+    VerifyResult { ok, errors: move st.errors }
+}
+
+@derive(Copy)
+priv enum ScopeStep {
+    Visit(CoreExprId)
+    Enter(CoreVarId)
+    Exit(CoreVarId)
+    Arm(u64)
+}
+
+priv fn push_scoped_body(arena: CoreArena, mut work: Vec<ScopeStep>, params: bpurs_base.SliceRange, body: CoreExprId) {
+    let start = params.start.to_u64()
+    let end = start + params.len.to_u64()
+    for i in start..end {
+        work.push(.Exit(arena.var_lists[i]))
+    }
+    work.push(.Visit(body))
+    for i in start..end {
+        work.push(.Enter(arena.var_lists[i]))
+    }
+}
+
+@inline
+priv fn scan_operand(arena: CoreArena, eid: CoreExprId, active: Vec<bool>, mut uses: Vec<u32>, mut work: Vec<ScopeStep>) {
+    if eid.raw.to_u64() < arena.exprs.len() {
+        let n = arena.exprs[eid.raw.to_u64()]
+        if n.tag < CE_VAR { return }
+        if n.tag == CE_VAR && n.a.to_u64() < active.len() && active[n.a.to_u64()] {
+            uses[n.a.to_u64()] += 1u32
+            return
+        }
+    }
+    work.push(.Visit(eid))
+}
+
+priv fn scan_core_scope(arena: CoreArena, m: CoreModule, mut uses: Vec<u32>) -> Result<(), str> {
+    let active: Vec<bool> = Vec.with_capacity(arena.vars.len())
+    for v in arena.vars {
+        active.push(!v.kind.is_lexical_binder())
+        uses.push(0u32)
+    }
+    let work: Vec<ScopeStep> = Vec.with_capacity(64)
+    for group in m.bind_groups {
+        let start = group.binds.start.to_u64()
+        let end = start + group.binds.len.to_u64()
+        if end > arena.binds.len() { return .Err("Invalid Core binding group") }
+        for i in start..end {
+            work.push(.Visit(arena.binds[i].expr))
+        }
+    }
+    while !work.is_empty() {
+        let step = work.try_pop() ?? break
+        match step {
+            .Enter(v) => {
+                if v.raw.to_u64() >= active.len() { return .Err("Invalid Core binder") }
+                active[v.raw.to_u64()] = true
+            },
+            .Exit(v) => { active[v.raw.to_u64()] = false },
+            .Arm(index) => {
+                let alt = arena.alts[index]
+                match alt.pat {
+                    .PatCtor { fields, .. } => push_scoped_body(arena, mut work, fields, alt.branch.body),
+                    .PatArray { elems, .. } => push_scoped_body(arena, mut work, elems, alt.branch.body),
+                    .PatRecord { fields } => {
+                        let start = fields.start.to_u64()
+                        let end = start + fields.len.to_u64()
+                        for i in start..end {
+                            work.push(.Exit(arena.record_pat_fields[i].var_id))
+                        }
+                        work.push(.Visit(alt.branch.body))
+                        for i in start..end {
+                            work.push(.Enter(arena.record_pat_fields[i].var_id))
+                        }
+                    },
+                    _ => work.push(.Visit(alt.branch.body)),
+                }
+            },
+            .Visit(eid) => {
+                if eid.raw.to_u64() >= arena.exprs.len() { return .Err("Invalid Core expression") }
+                let n = arena.exprs[eid.raw.to_u64()]
+                let a = n.a.to_u64()
+                let args = bpurs_base.SliceRange.empty()
+                let fields = bpurs_base.SliceRange.empty()
+                match n.tag {
+                    CE_VAR | CE_LAZY_FORCE => {
+                        let v = if n.tag == CE_VAR { CoreVarId { raw: n.a } } else { arena.lazy_descs[a].var_id }
+                        let idx = v.raw.to_u64()
+                        if idx >= active.len() || !active[idx] { return .Err("Out-of-scope CoreVarId(${v.raw}) at CoreExprId(${eid.raw})") }
+                        uses[idx] += 1u32
+                    },
+                    CE_PRIM_OP => { args = arena.prim_descs[a].args },
+                    CE_APP => {
+                        work.push(.Visit(CoreExprId { raw: n.a }))
+                        work.push(.Visit(CoreExprId { raw: n.b }))
+                    },
+                    CE_UNCURRIED_APP | CE_JUMP => {
+                        if n.tag == CE_UNCURRIED_APP { work.push(.Visit(CoreExprId { raw: n.a })) }
+                        args = bpurs_base.SliceRange { start: n.b, len: n.c }
+                    },
+                    CE_LAM => {
+                        work.push(.Exit(CoreVarId { raw: n.a }))
+                        work.push(.Visit(CoreExprId { raw: n.b }))
+                        work.push(.Enter(CoreVarId { raw: n.a }))
+                    },
+                    CE_UNCURRIED_LAM => push_scoped_body(arena, mut work, bpurs_base.SliceRange { start: n.a, len: n.b }, CoreExprId { raw: n.c }),
+                    CE_LET => {
+                        let b = arena.binds[a]
+                        work.push(.Exit(b.var_id))
+                        work.push(.Visit(CoreExprId { raw: n.b }))
+                        work.push(.Enter(b.var_id))
+                        work.push(.Visit(b.expr))
+                    },
+                    CE_LET_REC => {
+                        let end = a + n.b.to_u64()
+                        for i in a..end {
+                            work.push(.Exit(arena.binds[i].var_id))
+                        }
+                        work.push(.Visit(CoreExprId { raw: n.c }))
+                        for i in a..end {
+                            work.push(.Visit(arena.binds[i].expr))
+                        }
+                        for i in a..end {
+                            work.push(.Enter(arena.binds[i].var_id))
+                        }
+                    },
+                    CE_JOIN => {
+                        let j = arena.joins[a]
+                        push_scoped_body(arena, mut work, j.params, j.body)
+                        work.push(.Visit(CoreExprId { raw: n.b }))
+                    },
+                    CE_CASE => {
+                        let d = arena.case_descs[a]
+                        work.push(.Visit(d.scrutinee))
+                        if d.default_branch != INVALID_CORE_EXPR { work.push(.Visit(d.default_branch)) }
+                        let start = d.alts.start.to_u64()
+                        for i in start..(start + d.alts.len.to_u64()) {
+                            work.push(.Arm(i))
+                        }
+                    },
+                    CE_CTOR_APP => { args = arena.ctor_descs[a].args },
+                    CE_ARRAY_LIT => { args = bpurs_base.SliceRange { start: n.a, len: n.b } },
+                    CE_RECORD_LIT => { fields = bpurs_base.SliceRange { start: n.a, len: n.b } },
+                    CE_RECORD_PROJ | CE_DICT_PROJ => work.push(.Visit(CoreExprId { raw: n.a })),
+                    CE_RECORD_UPDATE_CLOSED | CE_RECORD_UPDATE_OPEN => {
+                        let d = arena.update_descs[a]
+                        work.push(.Visit(d.target))
+                        fields = d.updates
+                    },
+                    CE_DICT_LIT => {
+                        let d = arena.dict_descs[a]
+                        let start = d.dict_params.start.to_u64()
+                        let end = start + d.dict_params.len.to_u64()
+                        for i in start..end {
+                            work.push(.Exit(arena.var_lists[i]))
+                        }
+                        for i in d.members.start.to_u64()..(d.members.start.to_u64() + d.members.len.to_u64()) {
+                            work.push(.Visit(arena.field_lists[i].value))
+                        }
+                        for i in start..end {
+                            work.push(.Enter(arena.var_lists[i]))
+                        }
+                    },
+                    CE_COERCE => work.push(.Visit(arena.coerce_descs[a].expr)),
+                    CE_MATERIALIZE => work.push(.Visit(arena.mat_descs[a].expr)),
+                    CE_LAZY_THUNK => work.push(.Visit(arena.lazy_descs[a].init_expr)),
+                    _ => (),
+                }
+                for i in args.start.to_u64()..(args.start.to_u64() + args.len.to_u64()) {
+                    scan_operand(arena, arena.expr_lists[i], active, mut uses, mut work)
+                }
+                for i in fields.start.to_u64()..(fields.start.to_u64() + fields.len.to_u64()) {
+                    scan_operand(arena, arena.field_lists[i].value, active, mut uses, mut work)
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Linear lexical check for structurally valid Core. Unlike verify_core_module
+/// this assumes valid descriptor indices and slices and skips type/ABI checks.
+pub fn verify_core_scope(arena: CoreArena, m: CoreModule) -> Result<(), str> {
+    let uses: Vec<u32> = Vec.with_capacity(arena.vars.len())
+    scan_core_scope(arena, m, mut uses)
+}

@@ -1,12 +1,11 @@
 # Phase 0B Concurrency & Resource-Safety Spike — Results
 
-Standalone Blood / `blood-ml` package (`spikes/scheduler_stress`) validating the Coordinator-owned DAG + Credit-Bounded Deadlock-Free Worker Scheduler, Stage B Admission Protocol, cross-worker `Vec<Shared<Iface>>` ownership, pre-recursion crash safety, `@budget(max_heap_allocs: 0)` inside worker threads, and all 8 mandatory deadlock/cancellation stress tests (`PLAN.md` §2.2 rule 3, §4.1, §4.2, §4.3, §4.6, §7 Phase 0B).
+Standalone Blood package (`spikes/scheduler_stress`, migrated from `blood-ml` to direct Blood `0.0.26+`) validating the Coordinator-owned DAG + Credit-Bounded Deadlock-Free Worker Scheduler, Stage B Admission Protocol, cross-worker `Vec<Shared<Iface>>` ownership, pre-recursion crash safety, `@budget(max_heap_allocs: 0)` inside worker threads, and all 8 mandatory deadlock/cancellation stress tests (`PLAN.md` §2.2 rule 3, §4.1, §4.2, §4.3, §4.6, §7 Phase 0B).
 
-## Toolchain
+## Historical Measurement Toolchain
 
-- `blood`: `0.0.20 (#9858feae, store vintage #c0ae8ad1)`
-- `blood-ml`: `0.0.9` (`/Users/givigelashvili/Development/mlblood/blood-ml`)
-- Verification checks: `blood-ml check`, `blood-ml lint`, `blood-ml fmt --check` — **0 errors, 0 warnings, 0 advice, 0 formatting diffs**.
+- `blood`: `0.0.20 (#9858feae, store vintage #c0ae8ad1)` (originally translated from `blood-ml 0.0.9`; now maintained directly as plain Blood `0.0.26+`)
+- Verification checks: `blood check`, `blood lint`, `blood test` — **0 errors, 0 warnings**.
 
 ## Architecture & Verified Invariants
 
@@ -18,7 +17,7 @@ Standalone Blood / `blood-ml` package (`spikes/scheduler_stress`) validating the
 | **Real owned `Vec<Shared<Iface>>` + deterministic reclamation** (§4.3) | `Iface` owns heap-backed `Vec<TypeEntry>` (12-byte packed structs) + `Vec<u8>`. Wrapped in linear `Shared<Iface>` (`make_shared_iface`), transferred via linear `Job`/`JobResult` over `Channel<Job>` / `Channel<JobResult>`, released on every exit path via `Shared.release_with` tracking exact `live_ifaces` atomic refcount (`1 -> 0`) and `live_elabs` for `ElaboratedIr`. | Statically checked by Blood's linear type checker + dynamically asserted `final_live_ifaces == 0`, `final_live_elabs == 0`, `final_reserved_bytes == 0`, `final_in_flight == 0` on every run, plus ASan. |
 | **Explicit cancellation shutdown & partial-success commit** (§4.2 rule 4, §4.5) | Sets atomic `cancelled`, calls `Channel.close(work)`, drains queued `work` via `work.try_recv()` and remaining `in_flight` `results` via `results.recv()`, records all completed modules in `committed_modules`, and joins every `fork` handle (`Task.join_ok`). | Verified in Tests 3, 4, 5, and 8. |
 | **Resource exhaustion & crash-safety** (§2.2 rule 3, §4.6) | Pre-recursion depth guard `guarded_recurse` checks `depth >= max_depth` **before** recursing and fails with typed `WorkerError { kind = .RecursionDepthExceeded }` (plus `worklist_walk` heap worklist loop). Routed cleanly through `JobResult` without SIGBUS/traps, releasing all reservations & handles. | Verified in Tests 5b and 8. |
-| **`@budget(max_heap_allocs: 0)` inside worker threads** (§2.2 rule 5, §4.3) | `verify_zero_alloc_dep_scan` (`@budget(max_heap_allocs: 0)` in `src/generated/types.blood`) scans `[Shared<Iface>]` via `lookup_foreign_type` (`ForeignTypeRef { iface_ix, type_id }`) using `Shared.with` copying 12-byte `Copy` `TypeEntry` descriptors — executed inside worker threads on every dispatched job. | Verified across all 8 stress tests under normal, release, ASan, TSan, and UBSan (`budget_scans_completed == total_jobs`). |
+| **`@budget(max_heap_allocs: 0)` inside worker threads** (§2.2 rule 5, §4.3) | `verify_zero_alloc_dep_scan` (`@budget(max_heap_allocs: 0)` in `src/types.blood`) scans `[Shared<Iface>]` via `lookup_foreign_type` (`ForeignTypeRef { iface_ix, type_id }`) using `Shared.with` copying 12-byte `Copy` `TypeEntry` descriptors — executed inside worker threads on every dispatched job. | Verified across all 8 stress tests under normal, release, ASan, TSan, and UBSan (`budget_scans_completed == total_jobs`). |
 
 ## Mandatory 8-Test Stress Matrix (Single-Process Looped Suite)
 

@@ -1,0 +1,1469 @@
+namespace bpurs_driver
+
+priv const COMPILE_NO_SLOT: u64 = 18446744073709551615
+
+/// Pre-resolved diagnostic transferred out of a compile worker (allows dropping source/AST).
+pub struct CompileResolvedDiag {
+    pub severity: bpurs_base.Severity
+    pub code: bpurs_base.DiagCode
+    pub message: str
+    pub filename: Option<str>
+    pub module_name: Option<str>
+    pub primary: Option<bpurs_base.ResolvedSpan>
+    pub all_spans: Vec<bpurs_base.ResolvedSpan>
+}
+
+/// Per-module input specification fed into `run_compile_dag_scheduler`.
+pub struct CompileModuleNode {
+    pub mod_idx: u64
+    pub module_name: str
+    pub rel_path: str
+    pub abs_path: str
+    pub src_text: str
+    pub line_index: bpurs_base.LineIndex
+    pub foreign_js: Option<str>
+    pub direct_deps: Vec<u64>
+    pub direct_names: Vec<str>
+    pub trans_deps: Vec<u64>
+    pub topo_rank: u32
+    pub source_fp: bpurs_cache.Digest32
+    pub foreign_fp: bpurs_cache.Digest32
+    pub has_foreign: bool
+    pub prev_entry: Option<bpurs_cache.ManifestModuleEntry>
+    pub disk_status: bpurs_cache.DiskVerifyResult
+    pub force_recheck: bool
+}
+
+/// Shared compile configuration for all workers.
+pub struct CompileSchedConfig {
+    pub output_dir: str
+    pub map_root: str
+    pub map_base: str
+    pub source_base: str
+    pub codegen: CodegenTargets
+    pub cache_codegen: bpurs_cache.CodegenTargets
+    pub profile: bpurs_cache.BuildProfile
+    pub abi_mode: bpurs_cache.AbiMode
+    pub fast_and_loose: bool
+    pub tier2: bool
+    pub verify_ir: bool
+    pub artifacts_fp: bpurs_cache.Digest32
+    pub no_prefix: bool
+    pub comments: bool
+    pub workers: u64
+    pub max_active_bytes: u64
+}
+
+/// The way from a module's output directory back to the working directory, as stock counts it:
+/// one step per component of `output_dir`, and one for the module's own directory.
+pub fn source_map_root(output_dir: str) -> str {
+    let steps: u64 = if output_dir.starts_with("/") { 1 } else { 0 }
+    for part in output_dir.split("/") {
+        if !part.is_empty() && part != "." { steps += 1 }
+    }
+    "../".repeat(1 + std.num.max(steps, 1))
+}
+
+/// `path` relative to `dir`, or as it is when `dir` is empty or somewhere else. A file right in
+/// `dir` keeps its whole path, as `discover_source_files` explains.
+pub fn path_within(path: str, dir: str) -> str {
+    if dir.is_empty() { return path.clone() }
+    let inner = path.strip_prefix("${dir}/") ?? path.clone()
+    if inner.contains("/") { inner } else { path.clone() }
+}
+
+/// The path of `source` for the source map of any module, an absolute path as it is.
+priv fn source_map_path(cfg: CompileSchedConfig, source: str) -> str {
+    let path = if cfg.map_base.is_empty() { source.clone() } else { source.strip_prefix("${cfg.map_base}/") ?? source.clone() }
+    if path.starts_with("/") { path } else { "${cfg.map_root}${path}" }
+}
+
+/// Final output of `run_compile_dag_scheduler`.
+pub struct CompileDagOutput {
+    pub compiled_order: Vec<u64>
+    pub skipped_count: u64
+    pub succeeded_entries: Vec<bpurs_cache.ManifestModuleEntry>
+    pub unfinished_modules: Vec<str> = Vec.new()
+    pub errors: Vec<CompileResolvedDiag>
+    pub warnings: Vec<CompileResolvedDiag>
+    pub has_errors: bool
+}
+
+/// Persistent warm in-memory interface cache (`Shared<ModuleInterface>` + `Shared<ModuleExports>` +
+/// `OptFactsSection`) kept alive across `bpurs daemon` builds for zero-`.psmi`-decode warm edits!
+pub linear struct WarmIfaceCache {
+    pub ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>
+    pub exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>
+    pub mod_slot: Map<str, u64>
+    pub mod_sem: Map<str, bpurs_cache.Digest32>
+    pub opt_facts: Map<str, bpurs_cache.OptFactsSection>
+}
+
+pub fn WarmIfaceCache.new() -> WarmIfaceCache {
+    WarmIfaceCache {
+        ifaces: Vec.new_linear(),
+        exports: Vec.new_linear(),
+        mod_slot: Map.new(),
+        mod_sem: Map.new(),
+        opt_facts: Map.new(),
+    }
+}
+
+pub fn WarmIfaceCache.release(move cache: WarmIfaceCache) {
+    let WarmIfaceCache { ifaces, exports, .. } = move cache
+    bpurs_typecheck.release_module_ifaces(move ifaces)
+    bpurs_resolve.release_module_exports(move exports)
+}
+
+pub fn WarmIfaceCache.count(cache: WarmIfaceCache) -> u64 {
+    cache.mod_slot.len()
+}
+
+priv fn warm_cache_key(output_dir: view str, mod_name: view str) -> str {
+    "${output_dir}\n${mod_name}"
+}
+
+pub fn WarmIfaceCache.put(mut cache: WarmIfaceCache, output_dir: view str, mod_name: view str, sem_fp: bpurs_cache.Digest32, move iface: std.sync.Shared<bpurs_typecheck.ModuleInterface>, move exp: std.sync.Shared<bpurs_resolve.ModuleExports>) {
+    let key = warm_cache_key(output_dir, mod_name)
+    let unchanged = match cache.mod_sem.get_view_str(key) {
+        .Some(old_fp) => old_fp == sem_fp && cache.mod_slot.contains_str(key),
+        .None => false,
+    }
+    if unchanged {
+        std.sync.Shared.release(move iface)
+        std.sync.Shared.release(move exp)
+        return
+    }
+    let slot = Vec.len_linear(cache.ifaces)
+    Vec.push_linear(mut cache.ifaces, move iface)
+    Vec.push_linear(mut cache.exports, move exp)
+    cache.mod_slot.insert(key.clone(), slot)
+    cache.mod_sem.insert(move key, sem_fp)
+}
+
+pub fn WarmIfaceCache.put_opt_facts(mut cache: WarmIfaceCache, output_dir: view str, mod_name: view str, move sec: bpurs_cache.OptFactsSection) {
+    let key = warm_cache_key(output_dir, mod_name)
+    cache.opt_facts.insert(move key, move sec)
+}
+
+/// Compact stale `Shared<ModuleInterface>` / `Shared<ModuleExports>` slots when superseded entries accumulate.
+pub fn WarmIfaceCache.compact_if_needed(move cache: WarmIfaceCache) -> WarmIfaceCache {
+    let total = Vec.len_linear(cache.ifaces)
+    let live = cache.mod_slot.len()
+    if total <= live * 2 + 64 { return cache }
+    let WarmIfaceCache { ifaces, exports, mod_slot, mod_sem, opt_facts } = move cache
+    defer bpurs_typecheck.release_module_ifaces(move ifaces)
+    defer bpurs_resolve.release_module_exports(move exports)
+    let new_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>> = Vec.new_linear()
+    let new_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>> = Vec.new_linear()
+    let new_slot: Map<str, u64> = Map.new()
+    let view_old = Vec.view_linear(ifaces)
+    let view_exp = Vec.view_linear(exports)
+    for k in mod_slot.keys_view() {
+        if mod_slot.get_view_str(k) is .Some(old_idx) && old_idx < view_old.len && old_idx < view_exp.len {
+            let ns = Vec.len_linear(new_ifaces)
+            Vec.push_linear(mut new_ifaces, std.sync.Shared.share(view_old[old_idx]))
+            Vec.push_linear(mut new_exports, std.sync.Shared.share(view_exp[old_idx]))
+            new_slot.insert(k.clone(), ns)
+        }
+    }
+    WarmIfaceCache {
+        ifaces: move new_ifaces,
+        exports: move new_exports,
+        mod_slot: move new_slot,
+        mod_sem: move mod_sem,
+        opt_facts: move opt_facts,
+    }
+}
+
+priv struct StageBElabBundle {
+    priv elab: bpurs_elab.ElaboratedResult
+    priv strs: bpurs_base.PsStrInterner
+    priv line_index: bpurs_base.LineIndex
+    priv src_text: str
+    priv src_rel: str
+    priv foreign_js: Option<str>
+    priv psmi: Option<bpurs_cache.PsmiModule>
+    priv module_dir: str
+    priv created_dir: bool
+    priv artifacts: Vec<bpurs_cache.ArtifactRecord>
+    priv byte_est: u64
+}
+
+priv linear struct CompileStageAJob {
+    priv mod_idx: u64
+    priv module_name: str
+    priv rel_path: str
+    priv shown_path: str
+    priv src_text: str
+    priv line_index: bpurs_base.LineIndex
+    priv foreign_js: Option<str>
+    priv source_fp: bpurs_cache.Digest32
+    priv foreign_fp: bpurs_cache.Digest32
+    priv artifacts_fp: bpurs_cache.Digest32
+    priv output_dir: str
+    priv codegen: CodegenTargets
+    priv profile: bpurs_cache.BuildProfile
+    priv abi_mode: bpurs_cache.AbiMode
+    priv needs_stage_b: bool
+    priv expect_new: bool
+    priv dep_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>
+    priv dep_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>
+    priv direct_dep_sem_fps: Vec<bpurs_cache.DepSemanticHash>
+}
+
+priv struct CompileStageBJob {
+    priv mod_idx: u64
+    priv module_name: str
+    priv map_source: str
+    priv codegen: CodegenTargets
+    priv profile: bpurs_cache.BuildProfile
+    priv abi_mode: bpurs_cache.AbiMode
+    priv fast_and_loose: bool
+    priv tier2: bool
+    priv verify_ir: bool
+    priv no_prefix: bool
+    priv comments: bool
+    priv expect_new: bool
+    priv dep_opt_facts: Vec<(str, bpurs_cache.OptFactsSection)>
+    priv bundle: std.Box<StageBElabBundle>
+}
+
+// Single-arg struct/linear-struct wrappers preserve Blood 0.0.26 workaround against linear enum struct-variant match move clones.
+priv linear struct StageAJobWrap {
+    priv job: CompileStageAJob
+    priv reserved_bytes: u64
+}
+
+priv struct StageBJobWrap {
+    priv job: CompileStageBJob
+    priv reserved_bytes: u64
+}
+
+priv linear enum CompileJob {
+    JobStageA(StageAJobWrap)
+    JobStageB(StageBJobWrap)
+}
+
+priv linear struct StageAOkPayload {
+    priv iface: std.sync.Shared<bpurs_typecheck.ModuleInterface>
+    priv exports: std.sync.Shared<bpurs_resolve.ModuleExports>
+    priv fingerprints: bpurs_cache.Fingerprints6
+    priv artifacts: Vec<bpurs_cache.ArtifactRecord>
+    priv stage_b: Option<std.Box<StageBElabBundle>>
+    priv warnings: Vec<CompileResolvedDiag>
+}
+
+priv struct StageBOkPayload {
+    priv artifacts: Vec<bpurs_cache.ArtifactRecord>
+    priv final_fps: Option<bpurs_cache.Fingerprints6>
+    priv opt_facts: Option<bpurs_cache.OptFactsSection>
+    priv warnings: Vec<CompileResolvedDiag>
+}
+
+priv struct StageFailedPayload {
+    priv errors: Vec<CompileResolvedDiag>
+    priv warnings: Vec<CompileResolvedDiag>
+}
+
+priv linear enum CompileJobOutcome {
+    StageAOk(StageAOkPayload)
+    StageBOk(StageBOkPayload)
+    StageFailed(StageFailedPayload)
+    StageCancelled
+}
+
+priv linear struct CompileJobResult {
+    priv mod_idx: u64
+    priv is_stage_b: bool
+    priv reserved_bytes: u64
+    priv outcome: CompileJobOutcome
+}
+
+priv fn resolve_diag_item(d: bpurs_base.Diagnostic, src: view str, line_idx: bpurs_base.LineIndex, shown_path: view str) -> CompileResolvedDiag {
+    let primary: Option<bpurs_base.ResolvedSpan> = match d.span {
+        .Some(fs) => {
+            let (sp, ep) = line_idx.span_positions(src, fs.span)
+            .Some(bpurs_base.ResolvedSpan { filename: shown_path.to_owned(), start_pos: sp, end_pos: ep })
+        },
+        .None => .None,
+    }
+    let spans: Vec<bpurs_base.ResolvedSpan> = Vec.with_capacity(d.all_spans.len())
+    for aspan in d.all_spans {
+        let (sp, ep) = line_idx.span_positions(src, aspan.span)
+        spans.push(bpurs_base.ResolvedSpan { filename: shown_path.to_owned(), start_pos: sp, end_pos: ep })
+    }
+    let fname: Option<str> = match d.filename {
+        .Some(f) => .Some(f.clone()),
+        .None => .Some(shown_path.to_owned()),
+    }
+    CompileResolvedDiag {
+        severity: d.severity,
+        code: d.code.clone(),
+        message: d.message.clone(),
+        filename: move fname,
+        module_name: d.module_name.clone(),
+        primary,
+        all_spans: move spans,
+    }
+}
+
+priv fn resolve_bag_diags(bag: bpurs_base.DiagBag, src: view str, line_idx: bpurs_base.LineIndex, shown_path: view str) -> (Vec<CompileResolvedDiag>, Vec<CompileResolvedDiag>) {
+    let errs = [resolve_diag_item(d, src, line_idx, shown_path) for d in bag.errors]
+    let warns = [resolve_diag_item(d, src, line_idx, shown_path) for d in bag.warnings]
+    (move errs, move warns)
+}
+
+/// Queue one artifact of the current stage and record its hash for the manifest.
+priv fn stage_artifact(mut files: Vec<ArtifactFile>, mut artifacts: Vec<bpurs_cache.ArtifactRecord>, module_name: view str, kind: bpurs_cache.ArtifactKind, move data: std.bytes.Bytes) {
+    let filename = kind.default_filename()
+    let rel_path = "${module_name}/${filename}"
+    artifacts.push(bpurs_cache.ArtifactRecord.from_bytes(kind, rel_path, data.view_of()))
+    files.push(ArtifactFile { filename: move filename, data: .Generated(move data) })
+}
+
+priv fn dispose_compile_job(move job: CompileJob) {
+    match move job {
+        .JobStageA(wrap) => {
+            let StageAJobWrap { job: inner, .. } = move wrap
+            let CompileStageAJob { dep_exports, dep_ifaces, .. } = move inner
+            bpurs_typecheck.release_module_ifaces(move dep_ifaces)
+            bpurs_resolve.release_module_exports(move dep_exports)
+        },
+        .JobStageB(_) => (),
+    }
+}
+
+priv fn dispose_compile_result(move res: CompileJobResult) {
+    let CompileJobResult { outcome, .. } = move res
+    match move outcome {
+        .StageAOk(payload) => {
+            let StageAOkPayload { iface, exports, .. } = move payload
+            std.sync.Shared.release(move iface)
+            std.sync.Shared.release(move exports)
+        },
+        .StageBOk(_) | .StageFailed(_) | .StageCancelled => (),
+    }
+}
+
+priv fn make_stage_failed(diags: bpurs_base.DiagBag, src_text: view str, line_index: bpurs_base.LineIndex, shown_path: view str) -> CompileJobOutcome {
+    let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
+    .StageFailed(StageFailedPayload { errors: move errs, warnings: move warns })
+}
+
+/// The queue closes only after every worker is done, so the send can't be refused.
+priv fn queue_artifacts(writes: std.sync.Channel<ArtifactBatch>, move batch: ArtifactBatch) {
+    let _ = writes.send(move batch)
+}
+
+priv fn parse_and_resolve_stage_a(module_name: view str, shown_path: view str, src_text: view str, line_index: bpurs_base.LineIndex, keep_cst: bool, move dep_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, mut syms: bpurs_base.SymInterner, mut strs: bpurs_base.PsStrInterner, mut diags: bpurs_base.DiagBag) -> Option<(bpurs_resolve.ResolvedModule, Option<bpurs_syntax.CstModule>, Option<Vec<bpurs_syntax.Trivia>>)> {
+    defer bpurs_resolve.release_module_exports(move dep_exports)
+    let sid = bpurs_base.SourceId { raw: 0u32 }
+    let file_diags = bpurs_base.DiagBag.new(16u32, 64u32)
+    let (cst_opt, trivia) = match try bpurs_syntax.parse_cst_with_line_index(src_text, sid, bpurs_syntax.ParseConfig.default(), line_index.clone(), mut syms, mut strs, mut file_diags) {
+        .Ok(pair) => move pair,
+        .Err(ie) => {
+            diags.push_internal(ie)
+            return .None
+        },
+    }
+    if file_diags.has_errors() {
+        diags.push(file_diags.errors[0].clone())
+        return .None
+    }
+    for w in file_diags.warnings {
+        diags.push(w.clone())
+    }
+    let .Some(cst_mod) = move cst_opt else {
+        diags.push(bpurs_base.Diagnostic.error(.ErrorParsingModule, .None, "  parse_module returned None without diagnostics.\n", .Some(module_name.to_owned()), .Some(shown_path.to_owned())))
+        return .None
+    }
+    let (pm_res, saved_cst): (Result<bpurs_syntax.ParsedModule, bpurs_base.InternalError>, Option<bpurs_syntax.CstModule>) = if keep_cst {
+        let r = try bpurs_syntax.lower_cst_to_ast_ref(cst_mod)
+        (move r, .Some(move cst_mod))
+    } else {
+        let r = try bpurs_syntax.lower_cst_to_ast(move cst_mod)
+        (move r, .None)
+    }
+    let saved_trivia: Option<Vec<bpurs_syntax.Trivia>> = if keep_cst { .Some(move trivia) } else { .None }
+    let pm = match move pm_res {
+        .Ok(p) => move p,
+        .Err(ie) => {
+            diags.push_internal(ie)
+            return .None
+        },
+    }
+    let rm = match try bpurs_resolve.resolve_module_shared(pm, src_text, .Some(shown_path.to_owned()), Vec.view_linear(dep_exports), mut syms, mut diags) {
+        .Ok(r) => move r,
+        .Err(ie) => {
+            diags.push_internal(ie)
+            return .None
+        },
+    }
+    if diags.has_errors() { return .None }
+    .Some((move rm, move saved_cst, move saved_trivia))
+}
+
+priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel<ArtifactBatch>) -> CompileJobOutcome needs { std.sys.Fs } {
+    let CompileStageAJob { mod_idx, module_name, expect_new, rel_path, shown_path, src_text, line_index, foreign_js, source_fp, foreign_fp, artifacts_fp, output_dir, codegen, profile, abi_mode, needs_stage_b, dep_exports, dep_ifaces, direct_dep_sem_fps, .. } = move job
+    defer bpurs_typecheck.release_module_ifaces(move dep_ifaces)
+    let syms = bpurs_base.SymInterner.new()
+    let strs = bpurs_base.PsStrInterner.new()
+    let diags = bpurs_base.DiagBag.new(500u32, 500u32)
+    let target_js = codegen.js || codegen.sourcemaps
+    let keep_cst = codegen.docs || codegen.corefn
+    let .Some((rm, saved_cst, saved_trivia)) = parse_and_resolve_stage_a(module_name, shown_path, src_text, line_index, keep_cst, move dep_exports, mut syms, mut strs, mut diags) else {
+        return make_stage_failed(diags, src_text, line_index, shown_path)
+    }
+    let checked = bpurs_typecheck.check_resolved_module(rm, syms, strs, dep_ifaces, mut diags, canonical_module_id(rm.module_name), .Some(shown_path.clone()))
+    if !checked.ok || diags.has_errors() {
+        if !diags.has_errors() {
+            diags.push(bpurs_base.Diagnostic.error(.Custom("TypecheckInternalError"), .None, "  Typecheck failed without diagnostic for module ${rm.module_name}.\n", .Some(rm.module_name.clone()), .Some(shown_path.clone())))
+        }
+        checked.release()
+        return make_stage_failed(diags, src_text, line_index, shown_path)
+    }
+    let elab = match try bpurs_elab.elaborate_checked_module(rm, checked, syms, mut strs, dep_ifaces, shown_path, mut diags, true) {
+        .Ok(el) => move el,
+        .Err(ie) => {
+            diags.push_internal(ie)
+            checked.release()
+            return make_stage_failed(diags, src_text, line_index, shown_path)
+        },
+    }
+    if diags.has_errors() {
+        checked.release()
+        return make_stage_failed(diags, src_text, line_index, shown_path)
+    }
+    match foreign_js {
+        .Some(js_text) => {
+            let js_slice: view str = js_text[0..js_text.len()]
+            let _ = bpurs_resolve.validate_ffi(target_js, rm.module_name, rm.source_id, rm.module_span, .Some(shown_path.clone()), rm.foreign_values, .Some(js_slice), mut diags)
+        },
+        .None => {
+            let _ = bpurs_resolve.validate_ffi(target_js, rm.module_name, rm.source_id, rm.module_span, .Some(shown_path.clone()), rm.foreign_values, .None, mut diags)
+        },
+    }
+    if diags.has_errors() {
+        checked.release()
+        return make_stage_failed(diags, src_text, line_index, shown_path)
+    }
+    let raw_iface_sh = checked.into_iface()
+    let compacted = raw_iface_sh.with { raw => compact_module_interface(raw, rm.exports) }
+    std.sync.Shared.release(move raw_iface_sh)
+    let cfn_src: Option<bpurs_elab.CoreFnSource> = if codegen.corefn {
+        match saved_cst {
+            .Some(cst_ref) => match saved_trivia {
+                .Some(tr_ref) => .Some(bpurs_elab.corefn_source_from_cst(elab.arena, elab.module_, src_text, syms, cst_ref, tr_ref)),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let docs: Option<std.bytes.Bytes> = .None
+    if codegen.docs {
+        if (move saved_cst) is .Some(cst_owned) {
+            let tr_owned = (move saved_trivia) ?? Vec.new()
+            docs = .Some(bpurs_elab.emit_docs_json_with_cst(rm, compacted.iface.arena, dep_ifaces, syms, strs, src_text, shown_path, move cst_owned, move tr_owned))
+        }
+    } else {
+        saved_cst = .None
+        saved_trivia = .None
+    }
+    let (psmi, fps) = build_psmi_module(rm.exports, compacted, source_fp, foreign_fp, artifacts_fp, abi_mode, direct_dep_sem_fps)
+    let artifacts: Vec<bpurs_cache.ArtifactRecord> = Vec.with_capacity(6)
+    let files: Vec<ArtifactFile> = Vec.with_capacity(3)
+    let defer_psmi_to_stage_b = needs_stage_b && profile == .Release
+    if !defer_psmi_to_stage_b {
+        match try bpurs_cache.encode_psmi(mut psmi) {
+            .Ok(pbytes) => stage_artifact(mut files, mut artifacts, rm.module_name, .ModulePsmi, move pbytes),
+            .Err(_) => diags.push(bpurs_base.Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode .psmi interface for module ${rm.module_name}.\n", .Some(rm.module_name.clone()), .Some(shown_path.clone()))),
+        }
+    }
+    if codegen.corefn && !diags.has_errors() {
+        if (move cfn_src) is .Some(csrc) {
+            let cfn_bytes = bpurs_elab.emit_corefn_json_with_source_bytes(elab.arena, strs, elab.module_, mut csrc, .Some(rm.line_index), src_text)
+            stage_artifact(mut files, mut artifacts, rm.module_name, .CoreFnJson, move cfn_bytes)
+        }
+    }
+    if !diags.has_errors() {
+        if (move docs) is .Some(json) { stage_artifact(mut files, mut artifacts, rm.module_name, .DocsJson, move json) }
+    }
+    let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
+    if !errs.is_empty() {
+        return .StageFailed(StageFailedPayload { errors: move errs, warnings: move warns })
+    }
+    let module_dir = artifact_path(output_dir, rm.module_name)
+    let created_dir = (try std.sys.Fs.create_dir(module_dir)) is .Ok(_)
+    if !files.is_empty() {
+        queue_artifacts(writes, ArtifactBatch {
+            mod_idx,
+            module_dir: module_dir.clone(),
+            files: move files,
+            expect_new: expect_new || created_dir,
+            drop_foreign: false,
+        })
+    }
+    let shared_iface = std.sync.Shared.new(move compacted.iface)
+    let shared_exports = std.sync.Shared.new(move rm.exports)
+    let (stage_b_opt, completed): (Option<std.Box<StageBElabBundle>>, Vec<bpurs_cache.ArtifactRecord>) = if needs_stage_b {
+        let byte_est = src_text.len() * 4 + 4096
+        let psmi_for_b: Option<bpurs_cache.PsmiModule> = if defer_psmi_to_stage_b { .Some(move psmi) } else { .None }
+        (
+            .Some(std.Box.new(StageBElabBundle {
+                elab: move elab,
+                strs: move strs,
+                line_index: move rm.line_index,
+                src_text: move src_text,
+                src_rel: move rel_path,
+                foreign_js: move foreign_js,
+                psmi: move psmi_for_b,
+                byte_est,
+                module_dir: move module_dir,
+                created_dir,
+                artifacts: move artifacts,
+            })),
+            Vec.new(),
+        )
+    } else {
+        (.None, move artifacts)
+    }
+    .StageAOk(StageAOkPayload {
+        iface: move shared_iface,
+        exports: move shared_exports,
+        fingerprints: move fps,
+        artifacts: move completed,
+        stage_b: move stage_b_opt,
+        warnings: move warns,
+    })
+}
+
+priv fn execute_stage_b_job(move job: CompileStageBJob, writes: std.sync.Channel<ArtifactBatch>) -> CompileJobOutcome {
+    let CompileStageBJob { mod_idx, module_name, map_source, expect_new, codegen, profile, abi_mode, fast_and_loose, tier2, verify_ir, no_prefix, comments, dep_opt_facts, bundle: boxed_bundle, .. } = move job
+    let bundle = std.Box.take(mut boxed_bundle)
+    let diags = bpurs_base.DiagBag.new(64u32, 64u32)
+    let artifacts = move bundle.artifacts
+    let files: Vec<ArtifactFile> = Vec.with_capacity(4)
+    let final_fps_opt: Option<bpurs_cache.Fingerprints6> = .None
+    let opt_facts_opt: Option<bpurs_cache.OptFactsSection> = .None
+    let js_opts = bpurs_js.JsEmitOptions {
+        no_prefix,
+        emit_comments: comments,
+        sourcemap_url: if codegen.sourcemaps { .Some("index.js.map") } else { .None },
+    }
+    let use_baseline = profile != .Release
+    if profile == .Release {
+        let directives = bpurs_opt.parse_inline_directives_from_source(bundle.src_text)
+        let core_abi = cache_to_core_abi(abi_mode)
+        let core_fnl = driver_to_core_fast_and_loose(fast_and_loose)
+        let opt_cfg = bpurs_opt.OptConfig {
+            abi_mode: core_abi,
+            fast_and_loose: core_fnl,
+            verify_each_pass: verify_ir,
+            enable_tier2: tier2,
+        }
+        match try bpurs_core.lower_elab_to_core(bundle.elab.arena, bundle.elab.module_, core_abi, core_fnl) {
+            .Err(ie) => diags.push_internal(ie),
+            .Ok((core, cmod)) => {
+                let dep_facts = decode_dep_opt_facts(dep_opt_facts)
+                let opt_res_try = if tier2 {
+                    try bpurs_opt.optimize_tier2(mut core, mut cmod, opt_cfg, directives, dep_facts)
+                } else {
+                    try bpurs_opt.optimize_tier1(mut core, mut cmod, opt_cfg, directives, dep_facts)
+                }
+                match move opt_res_try {
+                    .Err(ie) => diags.push_internal(ie),
+                    .Ok(opt_res) => {
+                        if verify_ir && !opt_res.ok {
+                            for fail_item in opt_res.verify_failures {
+                                let details = std.bytes.Bytes.with_capacity(128)
+                                details.push_str("  Core IR verification failed after pass '${fail_item.pass_name}' in module ${module_name}:\n")
+                                let shown: u64 = 0
+                                for verr in fail_item.verify_result.errors {
+                                    if shown >= 8 { break }
+                                    details.push_str("    - ${verr.message}\n")
+                                    shown += 1
+                                }
+                                diags.push(bpurs_base.Diagnostic.error(.InternalCompilerError, .None, details.into_str_lossy(), .Some(module_name.clone()), .Some(bundle.src_rel.clone())))
+                            }
+                        } else if !verify_ir && !bpurs_core.verify_core_module(core, cmod).ok {
+                            if abi_mode == .Canonical {
+                                use_baseline = true
+                            } else {
+                                match try bpurs_core.lower_elab_to_core(bundle.elab.arena, bundle.elab.module_, core_abi, core_fnl) {
+                                    .Err(ie) => diags.push_internal(ie),
+                                    .Ok((fresh, original)) => {
+                                        if bpurs_core.verify_core_module(fresh, original).ok {
+                                            core = move fresh
+                                            cmod = move original
+                                        } else {
+                                            diags.push(bpurs_base.Diagnostic.error(.InternalCompilerError, .None, "  Invalid unoptimized Core in ${module_name}.\n"))
+                                        }
+                                    },
+                                }
+                            }
+                            diags.push(bpurs_base.Diagnostic.warning(.Custom("OptimizerFallback"), .None, "  Core IR verification failed for ${module_name}. Emitting unoptimized JavaScript.\n", .Some(module_name.clone()), .Some(bundle.src_rel.clone())))
+                        }
+                        if !use_baseline && !diags.has_errors() {
+                            if codegen.sourcemaps {
+                                match try bpurs_core.emit_core_to_js_with_sourcemap(core, cmod, bundle.strs, "index.js", map_source, bundle.line_index, bundle.src_text, js_opts) {
+                                    .Err(ie) => diags.push_internal(ie),
+                                    .Ok(emitted) => {
+                                        stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move emitted.js)
+                                        if (move emitted.sourcemap) is .Some(sm_bytes) {
+                                            stage_artifact(mut files, mut artifacts, module_name, .IndexJsMap, move sm_bytes)
+                                        }
+                                    },
+                                }
+                            } else {
+                                match try bpurs_core.emit_core_to_js(core, cmod, bundle.strs, js_opts) {
+                                    .Err(ie) => diags.push_internal(ie),
+                                    .Ok(js_bytes) => stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move js_bytes),
+                                }
+                            }
+                            if !diags.has_errors() {
+                                if (move bundle.psmi) is .Some(base_psmi) {
+                                    let (final_psmi, final_fps) = finalize_psmi_stage_b(move base_psmi, core, cmod, dep_opt_facts)
+                                    match try bpurs_cache.encode_psmi(mut final_psmi) {
+                                        .Ok(pbytes) => {
+                                            stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
+                                            final_fps_opt = .Some(move final_fps)
+                                            opt_facts_opt = .Some(move final_psmi.opt_facts)
+                                        },
+                                        .Err(_) => diags.push(bpurs_base.Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode Stage-B .psmi interface for module ${module_name}.\n", .Some(module_name.clone()), .Some(bundle.src_rel.clone()))),
+                                    }
+                                }
+                                bundle.psmi = .None
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if use_baseline {
+        if (move bundle.psmi) is .Some(base) {
+            match try bpurs_cache.encode_psmi(mut base) {
+                .Ok(pbytes) => {
+                    stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
+                    final_fps_opt = .Some(move base.fingerprints)
+                    opt_facts_opt = .Some(move base.opt_facts)
+                },
+                .Err(_) => diags.push(bpurs_base.Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode baseline interface for ${module_name}.\n")),
+            }
+        }
+        match try bpurs_elab.lower_module_to_js(bundle.elab.arena, bundle.strs, bundle.elab.module_, bundle.elab.lazy_plan, bundle.elab.tco_plan, .Some(bundle.line_index), bundle.src_text) {
+            .Err(ie) => diags.push_internal(ie),
+            .Ok((js_arena, js_mod)) => {
+                if codegen.sourcemaps {
+                    let emitted = bpurs_js.emit_module_with_sourcemap(js_arena, bundle.strs, js_mod, "index.js", map_source, bundle.line_index, bundle.src_text, js_opts)
+                    stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move emitted.js)
+                    if (move emitted.sourcemap) is .Some(sm_bytes) {
+                        stage_artifact(mut files, mut artifacts, module_name, .IndexJsMap, move sm_bytes)
+                    }
+                } else {
+                    let js_bytes = bpurs_js.emit_module_bytes(js_arena, bundle.strs, js_mod, js_opts)
+                    stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move js_bytes)
+                }
+            },
+        }
+    }
+    let has_foreign = bundle.foreign_js is .Some(_)
+    if (move bundle.foreign_js) is .Some(raw_fjs) {
+        artifacts.push(bpurs_cache.ArtifactRecord.from_bytes(.ForeignJs, "${module_name}/foreign.js", raw_fjs))
+        files.push(ArtifactFile { filename: "foreign.js", data: .ForeignSource(move raw_fjs) })
+    }
+    let (errs, warns) = resolve_bag_diags(diags, bundle.src_text, bundle.line_index, bundle.src_rel)
+    if !errs.is_empty() {
+        return .StageFailed(StageFailedPayload { errors: move errs, warnings: move warns })
+    }
+    queue_artifacts(writes, ArtifactBatch {
+        mod_idx,
+        module_dir: move bundle.module_dir,
+        files: move files,
+        expect_new: expect_new || bundle.created_dir,
+        drop_foreign: !has_foreign && !bundle.created_dir,
+    })
+    .StageBOk(StageBOkPayload {
+        artifacts: move artifacts,
+        final_fps: move final_fps_opt,
+        opt_facts: move opt_facts_opt,
+        warnings: move warns,
+    })
+}
+
+priv fn compile_worker_loop(work: std.sync.Channel<CompileJob>, results: std.sync.Channel<CompileJobResult>, writes: std.sync.Channel<ArtifactBatch>, cancelled: std.sync.Atomic<bool>) needs { std.sys.Fs } {
+    loop {
+        match try work.recv() {
+            .Err(std.sync.ChannelClosed { .. }) => break,
+            .Ok(job) => {
+                let res = if cancelled.load(.Acquire) {
+                    let (mid, is_b, rbytes) = match move job {
+                        .JobStageA(wrap) => {
+                            let StageAJobWrap { job: aj, reserved_bytes } = move wrap
+                            let CompileStageAJob { mod_idx, dep_exports, dep_ifaces, .. } = move aj
+                            bpurs_typecheck.release_module_ifaces(move dep_ifaces)
+                            bpurs_resolve.release_module_exports(move dep_exports)
+                            (mod_idx, false, reserved_bytes)
+                        },
+                        .JobStageB(wrap) => (wrap.job.mod_idx, true, wrap.reserved_bytes),
+                    }
+                    CompileJobResult { mod_idx: mid, is_stage_b: is_b, reserved_bytes: rbytes, outcome: .StageCancelled }
+                } else {
+                    match move job {
+                        .JobStageA(wrap) => {
+                            let StageAJobWrap { job: aj, reserved_bytes } = move wrap
+                            let mid = aj.mod_idx
+                            let out = execute_stage_a_job(move aj, writes)
+                            CompileJobResult { mod_idx: mid, is_stage_b: false, reserved_bytes, outcome: move out }
+                        },
+                        .JobStageB(wrap) => {
+                            let StageBJobWrap { job: bj, reserved_bytes } = move wrap
+                            let mid = bj.mod_idx
+                            let out = execute_stage_b_job(move bj, writes)
+                            CompileJobResult { mod_idx: mid, is_stage_b: true, reserved_bytes, outcome: move out }
+                        },
+                    }
+                }
+                match results.send(move res) {
+                    .Ok(_) => (),
+                    .Err(.Closed { item }) | .Err(.Full { item }) => dispose_compile_result(move item),
+                }
+            },
+        }
+    }
+}
+
+/// Position of the ready module with the most work left behind it. Ties go to the earliest
+/// module in topological order. Order only affects speed: outputs never depend on it.
+priv fn sched_max_priority_idx(ready: Vec<u64>, priority: Vec<u64>, nodes: Vec<CompileModuleNode>) -> u64 {
+    let best_idx: u64 = 0
+    for i in 1..ready.len() {
+        let a = ready[i]
+        let b = ready[best_idx]
+        if priority[a] > priority[b] || priority[a] == priority[b] && nodes[a].topo_rank < nodes[b].topo_rank {
+            best_idx = i
+        }
+    }
+    best_idx
+}
+
+/// Longest remaining path from each module's Stage A and Stage B to the end of the build,
+/// with source size as the cost estimate. A late start of a long chain is the main reason
+/// cores sit idle at the end, so ready jobs are taken in this order.
+priv fn critical_path_priorities(nodes: Vec<CompileModuleNode>, dependents: Vec<Vec<u64>>, needs_stage_b: bool, release: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = nodes.len()
+    let order = [i for i in 0..n]
+    let pri_a = Vec.filled(n, 0u64)
+    let pri_b = Vec.filled(n, 0u64)
+    order.sort_by { (a, b: u64) -> std.Ordering => nodes[b].topo_rank.cmp(nodes[a].topo_rank) }
+    for m in order {
+        let cost = nodes[m].src_text.len() + 1024
+        let after_a: u64 = 0
+        let after_b: u64 = 0
+        for kid in dependents[m] {
+            after_a = std.num.max(after_a, pri_a[kid])
+            if release { after_b = std.num.max(after_b, pri_b[kid]) }
+        }
+        if needs_stage_b {
+            pri_b[m] = after_b + cost / 2
+            after_a = std.num.max(after_a, pri_b[m])
+        }
+        pri_a[m] = after_a + cost
+    }
+    (pri_a, pri_b)
+}
+
+priv fn eval_node_invalidation(node: CompileModuleNode, cfg: CompileSchedConfig, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, finalized: bool) -> bpurs_cache.RebuildLevel {
+    if node.force_recheck { return .RecheckStageA }
+    let .Some(pe) = node.prev_entry else { return .RecheckStageA }
+    for dep in pe.dependencies {
+        let i = by_name.get_view_str(dep.module_name) ?? return .RecheckStageA
+        let .Some(fp) = final_fps[i] else { return .RecheckStageA }
+        if fp.semantic != dep.semantic { return .RecheckStageA }
+        if finalized && !dep.matches(fp) { return .ReoptStageB }
+    }
+    let dec = bpurs_cache.evaluate_module_invalidation(bpurs_cache.EvalInput {
+        cached_entry: node.prev_entry.clone(),
+        current_source_fp: node.source_fp,
+        current_foreign_fp: node.foreign_fp,
+        current_artifacts_fp: cfg.artifacts_fp,
+        current_profile: cfg.profile,
+        current_abi_mode: cfg.abi_mode,
+        current_fast_and_loose: cfg.fast_and_loose,
+        requested_targets: cfg.cache_codegen,
+        current_has_foreign: node.has_foreign,
+        dep_changes: bpurs_cache.DepFingerprintChange {},
+        recorded_opt_reads: Vec.new(),
+        current_opt_facts: Vec.new(),
+        disk_status: node.disk_status.clone(),
+    })
+    dec.level
+}
+
+priv fn str_vec_contains(xs: Vec<str>, needle: view str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn collect_stage_b_needed_mod_names(bundle: StageBElabBundle, direct_names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(bundle.elab.module_.imports.len() + direct_names.len())
+    for dn in direct_names {
+        if !str_vec_contains(out, dn) { out.push(dn.clone()) }
+    }
+    for imp in bundle.elab.module_.imports {
+        let mname = bundle.elab.arena.resolve_text(imp.module_name)
+        if !mname.is_empty() && !str_vec_contains(out, mname) {
+            out.push(mname.to_owned())
+        }
+    }
+    out
+}
+
+/// Capture direct inputs and modules reached indirectly by positive or negative
+/// optimization reads. The coordinator has finalized all ancestors at this point.
+priv fn capture_dependencies(node: CompileModuleNode, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, facts: Option<bpurs_cache.OptFactsSection>) -> Vec<bpurs_cache.DependencyFingerprint> {
+    let names = node.direct_names.clone()
+    if facts is .Some(sec) {
+        for read in sec.dep_reads {
+            if !str_vec_contains(names, read.dep_module) {
+                if by_name.get_view_str(read.dep_module) is .Some(i) && node.trans_deps.contains(i) {
+                    names.push(read.dep_module.clone())
+                }
+            }
+        }
+    }
+    let snapshots: Vec<bpurs_cache.DependencyFingerprint> = Vec.with_capacity(names.len())
+    for name in names {
+        let assert .Some(i) = by_name.get_view_str(name)
+        let assert .Some(fp) = final_fps[i]
+        snapshots.push(bpurs_cache.DependencyFingerprint.capture(name, fp))
+    }
+    snapshots
+}
+
+priv fn completed_entry(node: CompileModuleNode, cfg: CompileSchedConfig, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, facts: Option<bpurs_cache.OptFactsSection>, move fingerprints: bpurs_cache.Fingerprints6, move artifacts: Vec<bpurs_cache.ArtifactRecord>) -> bpurs_cache.ManifestModuleEntry {
+    bpurs_cache.ManifestModuleEntry {
+        module_name: node.module_name.clone(),
+        source_path: node.abs_path.clone(),
+        fingerprints: move fingerprints,
+        direct_deps: node.direct_names.clone(),
+        dependencies: capture_dependencies(node, by_name, final_fps, facts),
+        produced_targets: cfg.cache_codegen,
+        produced_profile: cfg.profile,
+        produced_abi_mode: cfg.abi_mode,
+        produced_fast_and_loose: cfg.fast_and_loose,
+        has_foreign: node.has_foreign,
+        artifacts: move artifacts,
+    }
+}
+
+priv fn gather_filtered_dep_opt_facts(candidate_deps: Vec<u64>, wanted_mods: Vec<str>, nodes: Vec<CompileModuleNode>, output_dir: str, mut mod_opt_facts: Vec<Option<bpurs_cache.OptFactsSection>>, warm_opt_facts: Map<str, bpurs_cache.OptFactsSection>, use_warm: bool) -> Vec<(str, bpurs_cache.OptFactsSection)> needs { std.sys.Fs } {
+    let out: Vec<(str, bpurs_cache.OptFactsSection)> = Vec.with_capacity(wanted_mods.len())
+    for dep in candidate_deps {
+        if !wanted_mods.is_empty() && !str_vec_contains(wanted_mods, nodes[dep].module_name) { continue }
+        if mod_opt_facts[dep] is .None {
+            let hit_warm = false
+            if use_warm {
+                let wk = warm_cache_key(output_dir, nodes[dep].module_name)
+                if warm_opt_facts.get_view_str(wk) is .Some(sec) {
+                    if nodes[dep].prev_entry is .Some(pe) && bpurs_cache.fingerprint_opt_facts(sec) == pe.fingerprints.opt_facts {
+                        mod_opt_facts[dep] = .Some(bpurs_cache.OptFactsSection {
+                            bindings: sec.bindings.clone(),
+                            dep_reads: sec.dep_reads.clone(),
+                        })
+                        hit_warm = true
+                    }
+                }
+            }
+            if !hit_warm {
+                if load_cached_opt_facts(output_dir, nodes[dep].module_name) is .Some(sec) {
+                    mod_opt_facts[dep] = .Some(move sec)
+                }
+            }
+        }
+        if mod_opt_facts[dep] is .Some(sec) {
+            out.push((nodes[dep].module_name.clone(), sec.clone()))
+        }
+    }
+    out
+}
+
+/// A failed Stage B may already have Stage A descendants in flight. Drop
+/// retained bundles now, but leave worker credits to the normal receive path.
+priv fn block_compile_branch(failed: u64, dependents: Vec<Vec<u64>>, mut blocked: Vec<bool>, mut held: Vec<Option<std.Box<StageBElabBundle>>>, mut reservations: Vec<u64>, mut reserved_bytes: u64, mut remaining: u64) {
+    let work: Vec<u64> = [failed]
+    while !work.is_empty() {
+        let assert .Some(m) = work.try_pop()
+        if blocked[m] { continue }
+        blocked[m] = true
+        remaining -= 1
+        reserved_bytes -= reservations[m]
+        reservations[m] = 0
+        held[m] = .None
+        for kid in dependents[m] {
+            if !blocked[kid] { work.push(kid) }
+        }
+    }
+}
+
+/// Load any skipped transitive dependencies of `node` from warm memory or `.psmi` on disk.
+/// Returns `false` if a cached `.psmi` is missing or corrupt (recording an error on `dep`).
+@inline(never)
+priv fn ensure_skipped_deps_loaded(node: CompileModuleNode, nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, is_skipped: Vec<bool>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut iface_slot: Vec<u64>, mut sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>, mut sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, mut mod_errors: Vec<Vec<CompileResolvedDiag>>, mut warm: WarmIfaceCache, use_warm: bool) -> bool needs { std.sys.Fs } {
+    for dep in node.trans_deps {
+        if !is_skipped[dep] || iface_slot[dep] != COMPILE_NO_SLOT { continue }
+        let hit_warm = false
+        if use_warm {
+            let wkey = warm_cache_key(cfg.output_dir, nodes[dep].module_name)
+            let expected_sem = match final_fps[dep] {
+                .Some(fp) => fp.semantic,
+                .None => bpurs_cache.Digest32.zero(),
+            }
+            if warm.mod_sem.get_view_str(wkey) == .Some(expected_sem) {
+                if warm.mod_slot.get_view_str(wkey) is .Some(wslot) {
+                    let wview = Vec.view_linear(warm.ifaces)
+                    let wexp_view = Vec.view_linear(warm.exports)
+                    if wslot < wview.len && wslot < wexp_view.len {
+                        let slot = Vec.len_linear(sem_ifaces)
+                        Vec.push_linear(mut sem_ifaces, std.sync.Shared.share(wview[wslot]))
+                        Vec.push_linear(mut sem_exports, std.sync.Shared.share(wexp_view[wslot]))
+                        iface_slot[dep] = slot
+                        hit_warm = true
+                    }
+                }
+            }
+        }
+        if !hit_warm {
+            let .Some(loaded) = load_cached_stage_a_iface(cfg.output_dir, nodes[dep].module_name) else {
+                mod_errors[dep].push(CompileResolvedDiag {
+                    severity: .Error,
+                    code: .Custom("CacheCorrupt"),
+                    message: "  Failed to decode cached .psmi interface for module ${nodes[dep].module_name}.\n",
+                    filename: .Some(path_within(nodes[dep].rel_path, cfg.source_base)),
+                    module_name: .Some(nodes[dep].module_name.clone()),
+                    primary: .None,
+                    all_spans: Vec.new(),
+                })
+                return false
+            }
+            let LoadedCachedStageA { exports, iface, .. } = move loaded
+            let sh_exp = std.sync.Shared.new(move exports)
+            if use_warm {
+                let exp_sem = match final_fps[dep] {
+                    .Some(fp) => fp.semantic,
+                    .None => bpurs_cache.Digest32.zero(),
+                }
+                warm.put(cfg.output_dir, nodes[dep].module_name, exp_sem, std.sync.Shared.share(iface), std.sync.Shared.share(sh_exp))
+            }
+            let slot = Vec.len_linear(sem_ifaces)
+            Vec.push_linear(mut sem_ifaces, move iface)
+            Vec.push_linear(mut sem_exports, move sh_exp)
+            iface_slot[dep] = slot
+        }
+    }
+    true
+}
+
+/// Build a `CompileStageAJob` for module `m`, sharing its direct exports and transitive interfaces.
+@inline(never)
+priv fn build_stage_a_job(m: u64, nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, needs_stage_b: bool, iface_slot: Vec<u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>, sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>) -> CompileStageAJob {
+    let node = nodes[m]
+    let dep_exports_vec: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>> = Vec.new_linear()
+    let direct_sem_fps: Vec<bpurs_cache.DepSemanticHash> = Vec.with_capacity(node.direct_deps.len())
+    let exp_view = Vec.view_linear(sem_exports)
+    for dep in node.direct_deps {
+        let sl = iface_slot[dep]
+        if sl != COMPILE_NO_SLOT {
+            Vec.push_linear(mut dep_exports_vec, std.sync.Shared.share(exp_view[sl]))
+        }
+        let dfp = match final_fps[dep] {
+            .Some(fp) => fp.semantic,
+            .None => bpurs_cache.Digest32.zero(),
+        }
+        direct_sem_fps.push(bpurs_cache.DepSemanticHash { module_name: nodes[dep].module_name.clone(), semantic_fp: dfp })
+    }
+    let dep_ifaces_vec: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>> = Vec.new_linear()
+    let sem_view = Vec.view_linear(sem_ifaces)
+    for dep in node.trans_deps {
+        let sl = iface_slot[dep]
+        if sl != COMPILE_NO_SLOT {
+            Vec.push_linear(mut dep_ifaces_vec, std.sync.Shared.share(sem_view[sl]))
+        }
+    }
+    CompileStageAJob {
+        mod_idx: m,
+        module_name: node.module_name.clone(),
+        rel_path: node.rel_path.clone(),
+        shown_path: path_within(node.rel_path, cfg.source_base),
+        src_text: node.src_text.clone(),
+        line_index: node.line_index.clone(),
+        foreign_js: node.foreign_js.clone(),
+        source_fp: node.source_fp,
+        foreign_fp: node.foreign_fp,
+        artifacts_fp: cfg.artifacts_fp,
+        output_dir: cfg.output_dir.clone(),
+        codegen: cfg.codegen,
+        profile: cfg.profile,
+        abi_mode: cfg.abi_mode,
+        needs_stage_b,
+        expect_new: node.prev_entry is .None,
+        dep_exports: move dep_exports_vec,
+        dep_ifaces: move dep_ifaces_vec,
+        direct_dep_sem_fps: move direct_sem_fps,
+    }
+}
+
+/// Evaluate queued ready modules for early-cutoff skip propagation.
+@inline(never)
+priv fn propagate_eval_queue(nodes: Vec<CompileModuleNode>, dependents: Vec<Vec<u64>>, cfg: CompileSchedConfig, by_name: Map<str, u64>, needs_stage_b: bool, initial_pass: bool, blocked: Vec<bool>, mut eval_queue: Vec<u64>, mut stage_a_rem: Vec<u32>, mut stage_b_rem: Vec<u32>, mut deferred_eval: Vec<bool>, mut is_skipped: Vec<bool>, mut final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut ready_a: Vec<u64>, mut skipped_count: u64, mut remaining_mods: u64) {
+    let qi: u64 = 0
+    while qi < eval_queue.len() {
+        let dm = eval_queue[qi]
+        qi += 1
+        if blocked[dm] { continue }
+        let finalized = initial_pass || stage_b_rem[dm] == 0u32
+        let lvl = eval_node_invalidation(nodes[dm], cfg, by_name, final_fps, finalized)
+        if !initial_pass && lvl == .Skip && stage_b_rem[dm] > 0u32 {
+            deferred_eval[dm] = true
+            continue
+        }
+        if lvl != .Skip {
+            ready_a.push(dm)
+            continue
+        }
+        is_skipped[dm] = true
+        skipped_count += 1
+        remaining_mods -= 1
+        if nodes[dm].prev_entry is .Some(pe) {
+            final_fps[dm] = .Some(pe.fingerprints.clone())
+        }
+        for kid in dependents[dm] {
+            if blocked[kid] { continue }
+            stage_a_rem[kid] -= 1u32
+            if needs_stage_b && stage_b_rem[kid] > 0u32 {
+                stage_b_rem[kid] -= 1u32
+            }
+            if stage_a_rem[kid] == 0u32 { eval_queue.push(kid) }
+        }
+    }
+    eval_queue.clear()
+}
+
+/// Drain any queued work and in-flight results during shutdown/abort.
+@inline(never)
+priv fn drain_compile_channels_on_exit(work: std.sync.Channel<CompileJob>, results: std.sync.Channel<CompileJobResult>, nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, by_name: Map<str, u64>, needs_stage_b: bool, mut in_flight: u64, mut reserved_bytes: u64, mut active_stage_b: u64, mut final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut mod_opt_facts: Vec<Option<bpurs_cache.OptFactsSection>>, mut mod_warnings: Vec<Vec<CompileResolvedDiag>>, mut mod_errors: Vec<Vec<CompileResolvedDiag>>, mut succeeded_entries: Vec<bpurs_cache.ManifestModuleEntry>) {
+    while in_flight > 0 {
+        loop {
+            match work.try_recv() {
+                .Ok(job) => {
+                    let (is_b, rbytes) = match move job {
+                        .JobStageA(wrap) => {
+                            let StageAJobWrap { job: inner, reserved_bytes: rb } = move wrap
+                            let CompileStageAJob { dep_exports, dep_ifaces, .. } = move inner
+                            bpurs_typecheck.release_module_ifaces(move dep_ifaces)
+                            bpurs_resolve.release_module_exports(move dep_exports)
+                            (false, rb)
+                        },
+                        .JobStageB(wrap) => (true, wrap.reserved_bytes),
+                    }
+                    reserved_bytes -= rbytes
+                    if is_b { active_stage_b -= 1 }
+                    in_flight -= 1
+                },
+                .Err(_) => break,
+            }
+        }
+        if in_flight == 0 { break }
+        match try results.recv() {
+            .Err(std.sync.ChannelClosed { .. }) => break,
+            .Ok(res) => {
+                in_flight -= 1
+                let CompileJobResult { mod_idx: m, is_stage_b, reserved_bytes: rbytes, outcome } = move res
+                reserved_bytes -= rbytes
+                if is_stage_b { active_stage_b -= 1 }
+                match move outcome {
+                    .StageAOk(payload) => {
+                        let StageAOkPayload { iface, exports, fingerprints, artifacts, warnings, .. } = move payload
+                        std.sync.Shared.release(move iface)
+                        std.sync.Shared.release(move exports)
+                        mod_warnings[m].append_move(move warnings)
+                        if !needs_stage_b {
+                            succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fingerprints, move artifacts))
+                        }
+                    },
+                    .StageBOk(payload) => {
+                        let StageBOkPayload { artifacts, final_fps: b_fps, opt_facts, warnings } = move payload
+                        mod_opt_facts[m] = move opt_facts
+                        mod_warnings[m].append_move(move warnings)
+                        if (move b_fps) is .Some(ff) { final_fps[m] = .Some(move ff) }
+                        let fps = match final_fps[m] {
+                            .Some(f) => f.clone(),
+                            .None => bpurs_cache.Fingerprints6.zero(),
+                        }
+                        succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fps, move artifacts))
+                    },
+                    .StageFailed(payload) => {
+                        let StageFailedPayload { errors, warnings } = move payload
+                        mod_warnings[m].append_move(move warnings)
+                        mod_errors[m].append_move(move errors)
+                    },
+                    .StageCancelled => (),
+                }
+            },
+        }
+    }
+}
+
+/// Execute the incremental parallel two-stage compilation DAG (PLAN.md §4.1, §4.2, §4.5).
+pub fn run_compile_dag_scheduler(nodes: Vec<CompileModuleNode>, config: CompileSchedConfig) -> CompileDagOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let empty_warm = WarmIfaceCache.new()
+    defer WarmIfaceCache.release(move empty_warm)
+    run_compile_dag_scheduler_with_warm(nodes, config, mut empty_warm, false)
+}
+
+/// Execute the incremental parallel two-stage compilation DAG backed by an optional persistent
+/// warm `WarmIfaceCache` (`Shared<ModuleInterface>`s kept resident across daemon requests).
+pub fn run_compile_dag_scheduler_with_warm(nodes: Vec<CompileModuleNode>, config: CompileSchedConfig, mut warm: WarmIfaceCache, use_warm: bool) -> CompileDagOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let cfg = config
+    let n = nodes.len()
+    if n == 0 {
+        return CompileDagOutput {
+            compiled_order: Vec.new(),
+            skipped_count: 0,
+            succeeded_entries: Vec.new(),
+            errors: Vec.new(),
+            warnings: Vec.new(),
+            has_errors: false,
+        }
+    }
+    let needs_stage_b = cfg.codegen.js || cfg.codegen.sourcemaps
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let stage_a_rem: Vec<u32> = Vec.with_capacity(n)
+    let stage_b_rem: Vec<u32> = Vec.with_capacity(n)
+    let by_name: Map<str, u64> = Map.new()
+    let blocked = Vec.filled(n, false)
+    let deferred_eval = Vec.filled(n, false)
+    let is_skipped = Vec.filled(n, false)
+    let waiting_b = Vec.filled(n, false)
+    let was_compiled = Vec.filled(n, false)
+    let iface_slot = Vec.filled(n, COMPILE_NO_SLOT)
+    let mod_opt_facts: Vec<Option<bpurs_cache.OptFactsSection>> = Vec.with_capacity(n)
+    let final_fps: Vec<Option<bpurs_cache.Fingerprints6>> = Vec.with_capacity(n)
+    let held_b_bundles: Vec<Option<std.Box<StageBElabBundle>>> = Vec.with_capacity(n)
+    let b_reserved = Vec.filled(n, 0u64)
+    let mod_errors: Vec<Vec<CompileResolvedDiag>> = Vec.with_capacity(n)
+    let mod_warnings: Vec<Vec<CompileResolvedDiag>> = Vec.with_capacity(n)
+    let eval_queue: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        dependents.push(Vec.new())
+        let dlen = nodes[i].direct_deps.len().to_u32()
+        stage_a_rem.push(dlen)
+        stage_b_rem.push(if needs_stage_b { dlen } else { 0u32 })
+        by_name.insert(nodes[i].module_name.clone(), i)
+        mod_opt_facts.push(.None)
+        final_fps.push(.None)
+        held_b_bundles.push(.None)
+        mod_errors.push(Vec.new())
+        mod_warnings.push(Vec.new())
+        if dlen == 0u32 { eval_queue.push(i) }
+    }
+    for ui in 0..n {
+        for dep in nodes[ui].direct_deps {
+            dependents[dep].push(ui)
+        }
+    }
+    let sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>> = Vec.new_linear()
+    defer bpurs_typecheck.release_module_ifaces(move sem_ifaces)
+    let sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>> = Vec.new_linear()
+    defer bpurs_resolve.release_module_exports(move sem_exports)
+    let (pri_a, pri_b) = critical_path_priorities(nodes, dependents, needs_stage_b, cfg.profile == .Release)
+    let ready_a: Vec<u64> = Vec.with_capacity(n)
+    let ready_b: Vec<u64> = Vec.with_capacity(n)
+    let succeeded_entries: Vec<bpurs_cache.ManifestModuleEntry> = Vec.with_capacity(n)
+    let remaining_mods = n
+    let skipped_count: u64 = 0
+    propagate_eval_queue(nodes, dependents, cfg, by_name, needs_stage_b, true, blocked, mut eval_queue, mut stage_a_rem, mut stage_b_rem, mut deferred_eval, mut is_skipped, mut final_fps, mut ready_a, mut skipped_count, mut remaining_mods)
+    if remaining_mods == 0 {
+        return CompileDagOutput {
+            compiled_order: Vec.new(),
+            skipped_count,
+            succeeded_entries: Vec.new(),
+            errors: Vec.new(),
+            warnings: Vec.new(),
+            has_errors: false,
+        }
+    }
+    let workers = effective_worker_count(cfg.workers, remaining_mods)
+    let cap = std.num.max(workers * 2, 4)
+    let work: std.sync.Channel<CompileJob> = std.sync.Channel.new(cap)
+    defer std.sync.Channel.close_drain(move work) { move job => dispose_compile_job(move job) }
+    let results: std.sync.Channel<CompileJobResult> = std.sync.Channel.new(cap)
+    defer std.sync.Channel.close_drain(move results) { move res => dispose_compile_result(move res) }
+    let writes: std.sync.Channel<ArtifactBatch> = std.sync.Channel.new(WRITE_QUEUE_CAP)
+    defer std.sync.Channel.release(move writes)
+    let write_failures: Vec<ArtifactWriteFailure> = Vec.new()
+    let cancelled = std.sync.Atomic.new(false)
+    let in_flight: u64 = 0
+    let reserved_bytes: u64 = 0
+    let active_stage_b: u64 = 0
+    let aborting = false
+    scope {
+        let worker_handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let writer_handles: Vec<std.tasks.Task<Vec<ArtifactWriteFailure>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..artifact_writer_count(workers) {
+            Vec.push_linear(mut writer_handles, fork { artifact_writer_loop(writes) })
+        }
+        for _ in 0..workers {
+            Vec.push_linear(mut worker_handles, fork { compile_worker_loop(work, results, writes, cancelled) })
+        }
+        while (remaining_mods > 0 || in_flight > 0) && !aborting {
+            while in_flight < cap && !aborting {
+                let dispatched = false
+                let best_ai = if ready_a.is_empty() { 0 } else { sched_max_priority_idx(ready_a, pri_a, nodes) }
+                let best_bi = if ready_b.is_empty() { 0 } else { sched_max_priority_idx(ready_b, pri_b, nodes) }
+                let a_first = !ready_a.is_empty() && !ready_b.is_empty() && pri_a[ready_a[best_ai]] > pri_b[ready_b[best_bi]] && reserved_bytes + nodes[ready_a[best_ai]].src_text.len() * 4 + 8192 <= cfg.max_active_bytes
+                if !ready_b.is_empty() && !a_first {
+                    let m = ready_b[best_bi]
+                    let b_res_cur = b_reserved[m]
+                    let b_bytes = b_res_cur + 4096
+                    let projected = reserved_bytes - b_res_cur + b_bytes
+                    if active_stage_b == 0 || projected <= cfg.max_active_bytes {
+                        let taken = Vec.replace(mut held_b_bundles, m, .None) ?? .None
+                        match move taken {
+                            .Some(bundle) => {
+                                reserved_bytes = projected
+                                b_reserved[m] = 0
+                                waiting_b[m] = false
+                                let dep_opt_facts: Vec<(str, bpurs_cache.OptFactsSection)> = if cfg.profile == .Release {
+                                    let needed_mods = collect_stage_b_needed_mod_names(std.Box.view(bundle), nodes[m].direct_names)
+                                    gather_filtered_dep_opt_facts(nodes[m].trans_deps, needed_mods, nodes, cfg.output_dir, mut mod_opt_facts, warm.opt_facts, use_warm)
+                                } else {
+                                    Vec.new()
+                                }
+                                let bjob = CompileStageBJob {
+                                    mod_idx: m,
+                                    module_name: nodes[m].module_name.clone(),
+                                    map_source: source_map_path(cfg, nodes[m].rel_path),
+                                    codegen: cfg.codegen,
+                                    profile: cfg.profile,
+                                    abi_mode: cfg.abi_mode,
+                                    fast_and_loose: cfg.fast_and_loose,
+                                    tier2: cfg.tier2,
+                                    verify_ir: cfg.verify_ir,
+                                    no_prefix: cfg.no_prefix,
+                                    comments: cfg.comments,
+                                    expect_new: nodes[m].prev_entry is .None,
+                                    dep_opt_facts: move dep_opt_facts,
+                                    bundle: move bundle,
+                                }
+                                match work.try_send(.JobStageB(StageBJobWrap { job: move bjob, reserved_bytes: b_bytes })) {
+                                    .Ok(_) => {
+                                        let _ = ready_b.swap_remove(best_bi) ?? 0
+                                        in_flight += 1
+                                        active_stage_b += 1
+                                        dispatched = true
+                                    },
+                                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                        match move item {
+                                            .JobStageB(back_wrap) => {
+                                                let _ = Vec.replace(mut held_b_bundles, m, .Some(move back_wrap.job.bundle)) ?? .None
+                                                reserved_bytes = reserved_bytes - b_bytes + b_res_cur
+                                                b_reserved[m] = b_res_cur
+                                                waiting_b[m] = true
+                                            },
+                                            .JobStageA(wrap) => dispose_compile_job(.JobStageA(move wrap)),
+                                        }
+                                        break
+                                    },
+                                }
+                            },
+                            .None => {
+                                let _ = ready_b.swap_remove(best_bi) ?? 0
+                            },
+                        }
+                    }
+                }
+                if !dispatched && !ready_a.is_empty() {
+                    let m = ready_a[best_ai]
+                    if blocked[m] {
+                        let _ = ready_a.swap_remove(best_ai) ?? 0
+                        continue
+                    }
+                    let a_bytes = nodes[m].src_text.len() * 4 + 8192
+                    let can_admit_a = reserved_bytes + a_bytes <= cfg.max_active_bytes || ready_b.is_empty() && active_stage_b == 0 && in_flight == 0
+                    if can_admit_a {
+                        if !ensure_skipped_deps_loaded(nodes[m], nodes, cfg, is_skipped, final_fps, mut iface_slot, mut sem_ifaces, mut sem_exports, mut mod_errors, mut warm, use_warm) {
+                            block_compile_branch(m, dependents, mut blocked, mut held_b_bundles, mut b_reserved, mut reserved_bytes, mut remaining_mods)
+                            continue
+                        }
+                        let ajob = build_stage_a_job(m, nodes, cfg, needs_stage_b, iface_slot, final_fps, sem_ifaces, sem_exports)
+                        reserved_bytes += a_bytes
+                        match work.try_send(.JobStageA(StageAJobWrap { job: move ajob, reserved_bytes: a_bytes })) {
+                            .Ok(_) => {
+                                let _ = ready_a.swap_remove(best_ai) ?? 0
+                                in_flight += 1
+                                was_compiled[m] = true
+                                dispatched = true
+                            },
+                            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                                reserved_bytes -= a_bytes
+                                dispose_compile_job(move item)
+                                break
+                            },
+                        }
+                    }
+                }
+                if !dispatched { break }
+            }
+            if in_flight == 0 {
+                if remaining_mods == 0 { break }
+                aborting = true
+                break
+            }
+            match try results.recv() {
+                .Err(std.sync.ChannelClosed { .. }) => { aborting = true },
+                .Ok(res) => {
+                    in_flight -= 1
+                    reserved_bytes -= res.reserved_bytes
+                    if res.is_stage_b { active_stage_b -= 1 }
+                    if blocked[res.mod_idx] {
+                        dispose_compile_result(move res)
+                        continue
+                    }
+                    let CompileJobResult { mod_idx: m, outcome, .. } = move res
+                    match move outcome {
+                        .StageAOk(payload) => {
+                            let StageAOkPayload { iface, exports, fingerprints, artifacts, stage_b, warnings } = move payload
+                            mod_warnings[m].append_move(move warnings)
+                            if use_warm {
+                                warm.put(cfg.output_dir, nodes[m].module_name, fingerprints.semantic, std.sync.Shared.share(iface), std.sync.Shared.share(exports))
+                            }
+                            let slot = Vec.len_linear(sem_ifaces)
+                            Vec.push_linear(mut sem_ifaces, move iface)
+                            Vec.push_linear(mut sem_exports, move exports)
+                            iface_slot[m] = slot
+                            final_fps[m] = .Some(fingerprints.clone())
+                            if needs_stage_b {
+                                match move stage_b {
+                                    .Some(bundle) => {
+                                        let est = std.Box.view(bundle).byte_est
+                                        let _ = Vec.replace(mut held_b_bundles, m, .Some(move bundle)) ?? .None
+                                        b_reserved[m] = est
+                                        reserved_bytes += est
+                                        waiting_b[m] = true
+                                        if stage_b_rem[m] == 0u32 { ready_b.push(m) }
+                                    },
+                                    .None => { remaining_mods -= 1 },
+                                }
+                            } else {
+                                remaining_mods -= 1
+                                succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fingerprints, move artifacts))
+                            }
+                            for kid in dependents[m] {
+                                if blocked[kid] { continue }
+                                stage_a_rem[kid] -= 1u32
+                                if stage_a_rem[kid] == 0u32 { eval_queue.push(kid) }
+                            }
+                        },
+                        .StageBOk(payload) => {
+                            let StageBOkPayload { artifacts, final_fps: b_fps, opt_facts: b_opt, warnings } = move payload
+                            mod_warnings[m].append_move(move warnings)
+                            remaining_mods -= 1
+                            if (move b_opt) is .Some(opt_sec) {
+                                if use_warm { warm.put_opt_facts(cfg.output_dir, nodes[m].module_name, opt_sec.clone()) }
+                                mod_opt_facts[m] = .Some(move opt_sec)
+                            }
+                            if (move b_fps) is .Some(ff) { final_fps[m] = .Some(move ff) }
+                            let fps = match final_fps[m] {
+                                .Some(f) => f.clone(),
+                                .None => bpurs_cache.Fingerprints6.zero(),
+                            }
+                            succeeded_entries.push(completed_entry(nodes[m], cfg, by_name, final_fps, mod_opt_facts[m], move fps, move artifacts))
+                            for kid in dependents[m] {
+                                if blocked[kid] { continue }
+                                if stage_b_rem[kid] > 0u32 {
+                                    stage_b_rem[kid] -= 1u32
+                                    if stage_b_rem[kid] == 0u32 {
+                                        if waiting_b[kid] {
+                                            ready_b.push(kid)
+                                        } else if deferred_eval[kid] {
+                                            deferred_eval[kid] = false
+                                            eval_queue.push(kid)
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        .StageFailed(payload) => {
+                            let StageFailedPayload { errors, warnings } = move payload
+                            mod_warnings[m].append_move(move warnings)
+                            mod_errors[m].append_move(move errors)
+                            block_compile_branch(m, dependents, mut blocked, mut held_b_bundles, mut b_reserved, mut reserved_bytes, mut remaining_mods)
+                        },
+                        .StageCancelled => { aborting = true },
+                    }
+                    propagate_eval_queue(nodes, dependents, cfg, by_name, needs_stage_b, false, blocked, mut eval_queue, mut stage_a_rem, mut stage_b_rem, mut deferred_eval, mut is_skipped, mut final_fps, mut ready_a, mut skipped_count, mut remaining_mods)
+                },
+            }
+        }
+        if aborting { cancelled.store(true, .Release) }
+        std.sync.Channel.close(work)
+        drain_compile_channels_on_exit(work, results, nodes, cfg, by_name, needs_stage_b, mut in_flight, mut reserved_bytes, mut active_stage_b, mut final_fps, mut mod_opt_facts, mut mod_warnings, mut mod_errors, mut succeeded_entries)
+        Vec.drain_with(move worker_handles) { move h => std.tasks.Task.join_ok(move h) }
+        std.sync.Channel.close(writes)
+        Vec.drain_with(move writer_handles) { move h => write_failures.append_move(std.tasks.Task.join_ok(move h)) }
+    }
+    let lost: Vec<u64> = Vec.new()
+    for wf in write_failures {
+        mod_errors[wf.mod_idx].push(CompileResolvedDiag {
+            severity: .Error,
+            code: .Custom("FileIOError"),
+            message: "  Failed to write '${wf.dest}': ${wf.reason}\n",
+            filename: .Some(wf.dest.clone()),
+            module_name: .Some(nodes[wf.mod_idx].module_name.clone()),
+            primary: .None,
+            all_spans: Vec.new(),
+        })
+        lost.push(wf.mod_idx)
+    }
+    while !lost.is_empty() {
+        let m = lost.try_pop() ?? 0
+        if blocked[m] { continue }
+        blocked[m] = true
+        for kid in dependents[m] {
+            if !blocked[kid] { lost.push(kid) }
+        }
+    }
+    if !write_failures.is_empty() {
+        succeeded_entries.retain { e => !blocked[by_name.get_view_str(e.module_name) ?? 0] }
+    }
+    let rank_order = [k for k in 0..n]
+    rank_order.sort_by { (a, b: u64) -> std.Ordering => nodes[a].topo_rank.cmp(nodes[b].topo_rank) }
+    let compiled_order: Vec<u64> = Vec.with_capacity(n)
+    let all_errors: Vec<CompileResolvedDiag> = Vec.new()
+    let all_warnings: Vec<CompileResolvedDiag> = Vec.new()
+    for m in rank_order {
+        if nodes[m].direct_deps.any({ dep => blocked[dep] }) { continue }
+        if was_compiled[m] { compiled_order.push(m) }
+        let ws = Vec.replace(mut mod_warnings, m, Vec.new()) ?? Vec.new()
+        all_warnings.append_move(move ws)
+        let es = Vec.replace(mut mod_errors, m, Vec.new()) ?? Vec.new()
+        all_errors.append_move(move es)
+    }
+    let unfinished_modules = [nodes[m].module_name.clone() for m in rank_order if blocked[m] || aborting && !is_skipped[m]]
+    let has_errors = aborting || !all_errors.is_empty() || !unfinished_modules.is_empty()
+    CompileDagOutput {
+        compiled_order: move compiled_order,
+        skipped_count,
+        succeeded_entries: move succeeded_entries,
+        unfinished_modules: move unfinished_modules,
+        errors: move all_errors,
+        warnings: move all_warnings,
+        has_errors,
+    }
+}
