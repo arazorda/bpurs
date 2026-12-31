@@ -1,0 +1,104 @@
+namespace bpurs_cache
+
+// Stable buckets keep unrelated entries in place after insertions or deletions.
+// A page consists of a packed entry count and that many canonical entries.
+priv const PAGE_COUNT: u64 = 64
+priv const INLINE_MODULES: u64 = 128
+
+priv fn manifest_bucket(name: str) -> u64 {
+    std.hash.crc32(name).to_u64() % PAGE_COUNT
+}
+
+pub fn manifest_page_path(dir: str, id: Digest32) -> str {
+    join_output_path(dir, "bpurs-page-${id.to_hex()}.bin")
+}
+
+priv fn write_manifest_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { CacheError } {
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail .IoFailed { path: path.clone(), detail: kind.message() },
+    }
+}
+
+priv fn write_page(dir: str, m: BuildManifest, indices: Vec<u64>) -> Digest32 needs { std.sys.Fs } fails { CacheError } {
+    if indices.is_empty() { return Digest32.zero() }
+    let buf = std.buf.new<u8>()
+    bind.Pack.pack(indices.len(), mut buf)
+    for i in indices { bind.Pack.pack(m.modules[i], mut buf) }
+    let data = std.buf.view_of(buf)
+    let id = Digest32.hash_bytes(data)
+    write_manifest_file(manifest_page_path(dir, id), data)?
+    id
+}
+
+// A clean rebuild or a damaged page may leave no usable in-memory
+// manifest. Read just the directory for reclamation, never for reuse.
+priv fn old_page_ids(dir: str, compiler_id: u32) -> Vec<Digest32> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_path(dir), 4096u64) ?? return []
+    let root = decode_manifest_for_compiler(bytes.view_of(), compiler_id) ?? return []
+    if !root.modules.is_empty() || root.pages.len() != PAGE_COUNT { return [] }
+    move root.pages
+}
+
+/// Publish the small root last. Interrupted publication leaves the existing
+/// immutable pages reachable. Readers never combine entries from two roots.
+priv fn write_manifest_pages(dir: str, mut m: BuildManifest, dirty: Vec<bool>) needs { std.sys.Fs } fails { CacheError } {
+    let old = move m.pages
+    m.pages = []
+    let root = BuildManifest.empty(m.compiler_id)
+    if m.modules.len() > INLINE_MODULES {
+        let reuse = old.len() == PAGE_COUNT
+        let indices: Vec<Vec<u64>> = Vec.filled(PAGE_COUNT, [])
+        for i in 0..m.modules.len() {
+            let part = manifest_bucket(m.modules[i].module_name)
+            if !reuse || dirty[part] { indices[part].push(i) }
+        }
+        for i in 0..PAGE_COUNT {
+            let id = if reuse && !dirty[i] { old[i] } else { write_page(dir, m, indices[i])? }
+            root.pages.push(id)
+        }
+    }
+    let bytes = if root.pages.is_empty() { encode_root(m)? } else { encode_root(root)? }
+    if old.is_empty() { old = old_page_ids(dir, m.compiler_id) }
+    write_manifest_file(manifest_path(dir), bytes.view_of())?
+    m.pages = move root.pages
+    for i in 0..old.len() {
+        if old[i] == Digest32.zero() || (i < m.pages.len() && old[i] == m.pages[i]) || m.pages.contains(old[i]) { continue }
+        std.sys.Fs.remove(manifest_page_path(dir, old[i])) ?? ()
+    }
+}
+
+/// For ordinary edits the module order is fixed. Re-canonicalize only
+/// replaced entries and serialize only the buckets containing them.
+pub fn save_manifest_edits(dir: str, mut m: BuildManifest, changed: Vec<u64>) needs { std.sys.Fs } fails { CacheError } {
+    let dirty = Vec.filled(PAGE_COUNT, false)
+    for i in changed {
+        m.modules[i].canonicalize()
+        dirty[manifest_bucket(m.modules[i].module_name)] = true
+    }
+    write_manifest_pages(dir, mut m, dirty)?
+}
+
+priv fn read_manifest_pages(dir: str, mut m: BuildManifest) needs { std.sys.Fs } fails { CacheError } {
+    if m.pages.len() != PAGE_COUNT || !m.modules.is_empty() { fail .ManifestCorrupt { reason: "invalid page directory" } }
+    for i in 0..PAGE_COUNT {
+        let id = m.pages[i]
+        if id == Digest32.zero() { continue }
+        let path = manifest_page_path(dir, id)
+        let buf = std.sys.Fs.read_regular_bounded_nofollow(path, std.u32.MAX.to_u64()) ?? fail .ManifestCorrupt { reason: "missing manifest page" }
+        let data = buf.view_of()
+        if Digest32.hash_bytes(data) != id { fail .ManifestCorrupt { reason: "manifest page checksum mismatch" } }
+        let r = bind.reader(data) ?? fail .Truncated
+        let n = bind.Pack.unpack<u64>(data, mut r) ?? fail .Truncated
+        if n == 0 || n > data.len { fail .Truncated }
+        for _ in 0..n {
+            let entry = bind.Pack.unpack<ManifestModuleEntry>(data, mut r) ?? fail .Truncated
+            if manifest_bucket(entry.module_name) != i { fail .ManifestCorrupt { reason: "misplaced manifest entry" } }
+            m.modules.push(move entry)
+        }
+        bind.finished(data, r) ?? fail .Truncated
+    }
+    m.modules.sort_by { (a, b: ManifestModuleEntry) -> std.Ordering => a.module_name.cmp(b.module_name) }
+    for i in 1..m.modules.len() {
+        if m.modules[i - 1].module_name == m.modules[i].module_name { fail .ManifestCorrupt { reason: "duplicate module in manifest" } }
+    }
+}

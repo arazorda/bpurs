@@ -1234,6 +1234,12 @@ instance limitInt :: Limit Int where
       const old = fs.readdirSync(cache);
       assertEq(old.length, 3, "one archive per package");
       compile("b", ["App"]);
+      const restored = runBpurs(root, "packages", [dep, side, base], ["-j", "1"]);
+      assertEq(restored.status, 0, restored.stderr);
+      assertEq(restored.compiledModules, [], "single-worker dependency-only restore");
+      for (const name of ["Base", "Side", "Dep"]) {
+        assertDirsByteEqual(path.join(root, "a", name), path.join(root, "packages", name), "restored " + name);
+      }
       writeFiles(root, { [side]: "module Side where\nz = 2\n" });
       compile("c", ["App", "Side"]);
       const added = fs.readdirSync(cache).filter(name => !old.includes(name));

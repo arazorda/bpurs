@@ -1,0 +1,105 @@
+namespace bpurs_driver
+
+/// One active output tree. Keep owned descriptors until the workspace changes.
+/// Editors may replace files atomically, so after a notification the path joins
+/// the explicit verification set for the rest of this watch's lifetime.
+priv linear struct OutputWatch {
+    priv root: str = ""
+    priv files: Vec<std.os.Fd>
+    priv dirty: Vec<u64> = []
+    priv count: u64 = 0
+    priv queue: i32 = -1i32
+    priv pending: str = ""
+}
+
+priv fn new_output_watch() -> OutputWatch {
+    OutputWatch { files: Vec.new_linear() }
+}
+
+priv fn clear_output_watch(mut watch: OutputWatch) needs { std.sys.Fs } {
+    while !Vec.is_empty_linear(watch.files) {
+        let fd = Vec.pop_linear(mut watch.files) ?? break
+        std.sys.Fs.close_quiet(move fd)
+    }
+    watch.queue = -1i32
+    watch.dirty.clear()
+    watch.root = ""
+}
+
+priv fn release_output_watch(move watch: OutputWatch) needs { std.sys.Fs } {
+    let OutputWatch { files, .. } = move watch
+    for fd in move files { std.sys.Fs.close_quiet(move fd) }
+}
+
+// EVFILT_VNODE with EV_CLEAR. For directories, membership changes are
+// covered by the individual files. Track moves, removal and revocation of
+// the directory itself. File events also include writes, links and metadata.
+priv fn watch_path(mut watch: OutputWatch, path: str, index: u64, directory: bool) -> bool needs { std.os.KqueueSys, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
+    let ev = std.os.Kevent64 {
+        ident: fd.borrow().raw_fd().to_u64(), filter: -4i16,
+        flags: std.os.EV_ADD | std.os.EV_CLEAR,
+        fflags: if directory { 0x61u32 } else { 0x7fu32 },
+        udata: index,
+    }
+    Vec.push_linear(mut watch.files, move fd)
+    let receipt = std.os.Kevent64.zero()
+    (try std.os.KqueueSys.kevent64_one(watch.queue, ev, 1i32, mut receipt, 0i32, 0u32, .None)) is .Ok(0i32)
+}
+
+/// Arm before rechecking stamps to cover changes between compilation and
+/// registration. Any uncertainty requires a complete validation next time.
+priv fn arm_outputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs { std.os.KqueueSys, std.sys.Fs, std.tasks.Tasks } {
+    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return false }
+    let count = ws.outputs.len()
+    watch.count = count
+    if count < 128 || count + ws.manifest.modules.len() > 8192 { return false }
+    // Leave room for the listener, open sources and concurrent writers.
+    let limit = provide { std.os.Libc } { std.os.nofile_soft_limit() }
+    if count + ws.manifest.modules.len() + 128 > limit { return false }
+    watch.queue = std.os.KqueueSys.kqueue() ?? return false
+    Vec.push_linear(mut watch.files, std.os.from_raw(watch.queue))
+    if !watch_path(mut watch, ws.output_dir, count, true) { return false }
+    for m in ws.manifest.modules {
+        if !watch_path(mut watch, join_out_path(ws.output_dir, m.module_name), count, true) { return false }
+    }
+    for i in 0..count {
+        if !watch_path(mut watch, ws.outputs[i].path, i, false) { return false }
+    }
+    daemon_outputs_untouched(ws.outputs)
+}
+
+priv fn install_output_watch(mut state: DaemonState) needs { std.os.KqueueSys, std.sys.Fs, std.tasks.Tasks } {
+    if state.watch.pending.is_empty() { return }
+    let key = std.mem.replace(mut state.watch.pending, "")
+    let ws = state.workspaces.get_view_str(key) ?? return
+    if !ws.warm_ready || state.watch.root == key { return }
+    clear_output_watch(mut state.watch)
+    if !arm_outputs(mut state.watch, ws) { clear_output_watch(mut state.watch) }
+    state.watch.root = key.clone()
+}
+
+priv fn watch_unchanged(watch: OutputWatch, root: str, outputs: Vec<PathStamp>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if watch.root != root || watch.queue < 0i32 { return daemon_outputs_untouched(outputs) }
+    for i in watch.dirty {
+        if !outputs[i].holds() { return false }
+    }
+    true
+}
+
+priv fn collect_output_events(mut watch: OutputWatch) -> bool needs { std.os.KqueueSys } {
+    if !(std.os.target() is .MacOs) || watch.queue < 0i32 { return true }
+    let events = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] }
+    let now = std.os.Timespec { sec: 0i64, nsec: 0i64 }
+    loop {
+        let count = std.os.KqueueSys.kevent64_64(watch.queue, .None, 0i32, mut events, 64i32, 0u32, .Some(now)) ?? return false
+        for i in 0..count.to_u64() {
+            let e = events.items[i]
+            if e.flags & std.os.EV_ERROR != 0u16 || e.udata >= watch.count { return false }
+            if !watch.dirty.contains(e.udata) { watch.dirty.push(e.udata) }
+            if watch.dirty.len() > 128 { return false }
+        }
+        if count < 64i32 { break }
+    }
+    true
+}

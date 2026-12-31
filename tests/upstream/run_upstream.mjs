@@ -428,7 +428,8 @@ async function ensureSupportCompiled(compilerInfo, supportFiles) {
 
 function resetWorkerOutput(workerOutDir, baseOutDir, supportEntries, collidedModules) {
   // Remove any non-support entries (e.g., Main, Test, A, B, __run_main.mjs) from previous test
-  for (const entry of fs.readdirSync(workerOutDir)) {
+  const present = new Set(fs.readdirSync(workerOutDir));
+  for (const entry of present) {
     if (!supportEntries.has(entry)) {
       fs.rmSync(path.join(workerOutDir, entry), { recursive: true, force: true });
     }
@@ -439,6 +440,13 @@ function resetWorkerOutput(workerOutDir, baseOutDir, supportEntries, collidedMod
     const dst = path.join(workerOutDir, modName);
     if (fs.existsSync(src)) {
       cloneDirFast(src, dst);
+    }
+  }
+  // A worker's previous build can reclaim pages that the pristine support
+  // manifest references. Other pages are immutable and can stay in place.
+  for (const entry of supportEntries) {
+    if (entry.startsWith("bpurs-page-") && !present.has(entry)) {
+      fs.copyFileSync(path.join(baseOutDir, entry), path.join(workerOutDir, entry));
     }
   }
   // Restore manifest / cache-db files from baseOutDir so cached support state is untouched

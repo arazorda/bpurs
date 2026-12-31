@@ -6,8 +6,12 @@ bpurs daemon — persistent PureScript 0.15.17 build daemon
 Usage:
   bpurs daemon start   [--port PORT] [--addr HOST:PORT] [--port-file FILE] [--allow-output-root DIR]
   bpurs daemon compile [--port PORT] [--addr HOST:PORT] [--port-file FILE] [--cwd DIR] [COMPILE_FLAGS...] [GLOBS...]
+  bpurs daemon client  [--port PORT] [--addr HOST:PORT] [--port-file FILE]
   bpurs daemon status  [--port PORT] [--addr HOST:PORT] [--port-file FILE]
   bpurs daemon stop    [--port PORT] [--addr HOST:PORT] [--port-file FILE]
+
+client reads one JSON array of compile arguments per line and writes one
+JSON result per line. Paths are relative to the client working directory.
 
 Use --allow-remote on both ends for non-loopback IPv4 addresses. Use only
 trusted networks or an encrypted tunnel. The protocol sends a bearer token.
@@ -59,6 +63,7 @@ priv struct DaemonWorkspace {
     priv output_dir: str
     priv manifest: bpurs_cache.BuildManifest
     priv manifest_stamp: Option<bpurs_cache.FileStatStamp> = .None
+    priv page_stamps: Vec<PathStamp> = []
     priv last_globs: Vec<str>
     priv last_globs_files: Vec<str>
     priv last_excludes: Vec<str>
@@ -77,6 +82,7 @@ priv struct DaemonWorkspace {
 /// Full daemon server state (linear because it owns `WarmIfaceCache` holding `Shared<ModuleInterface>`s).
 pub linear struct DaemonState {
     pub workspaces: Map<str, DaemonWorkspace>
+    priv watch: OutputWatch
     pub warm_ifaces: WarmIfaceCache
     pub requests_served: u64
     pub start_timer: std.time.Timer
@@ -90,6 +96,7 @@ pub fn DaemonState.new(port: u16) -> DaemonState needs { std.sys.Clock, std.sys.
     DaemonState {
         build: this_build(),
         workspaces: Map.new(),
+        watch: new_output_watch(),
         warm_ifaces: WarmIfaceCache.new(),
         requests_served: 0,
         start_timer: std.time.Timer.start(),
@@ -97,8 +104,9 @@ pub fn DaemonState.new(port: u16) -> DaemonState needs { std.sys.Clock, std.sys.
     }
 }
 
-pub fn DaemonState.release(move state: DaemonState) {
-    let DaemonState { warm_ifaces, .. } = move state
+pub fn DaemonState.release(move state: DaemonState) needs { std.sys.Fs } {
+    let DaemonState { warm_ifaces, watch, .. } = move state
+    release_output_watch(move watch)
     WarmIfaceCache.release(move warm_ifaces)
 }
 
@@ -392,7 +400,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         },
     }
     let manifest_matches_disk = match daemon_manifest_stat(flags.output_dir) {
-        .Some(st) => ws.manifest_stamp == .Some(st),
+        .Some(st) => ws.manifest_stamp == .Some(st) && ws.page_stamps.all({ stamp => stamp.holds() }),
         .None => false,
     }
     if has_ws && (!manifest_matches_disk || ws.output_dir != flags.output_dir) {
@@ -453,7 +461,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
             false
         }
     }
-    let trust_daemon_disk = has_ws && ws.warm_ready && manifest_matches_disk && daemon_outputs_untouched(ws.outputs)
+    let trust_daemon_disk = has_ws && ws.warm_ready && manifest_matches_disk && watch_unchanged(state.watch, out_key, ws.outputs)
     if trust_daemon_disk && flags_unchanged && !file_set_changed && total_files > 0 && current.all({ ok => ok }) {
         if bpurs_cache.has_stock_cache_db(flags.output_dir) ?? false {
             let _ = bpurs_cache.invalidate_stock_cache_db(flags.output_dir) ?? .NotPresent
@@ -501,6 +509,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         if !current[fi] { dirty_indices.push(fi) }
     }
     let reuse_plan = flags_unchanged && !file_set_changed && trust_daemon_disk && ws.plan is .Some(_)
+    if !reuse_plan && state.watch.root == out_key { clear_output_watch(mut state.watch) }
     let early_errors: Vec<CompileResolvedDiag> = Vec.new()
     if dirty_indices.len() == 1 {
         let fi = dirty_indices[0]
@@ -839,12 +848,14 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     let manifest_changed = restored || !entries_to_commit.is_empty() || !removed_modules.is_empty()
     let keep_plan = !dag_out.has_errors
     if reuse_plan && keep_plan && removed_modules.is_empty() {
+        let changed: Vec<u64> = []
         for entry in move entries_to_commit {
             let assert .Some(index) = prev_by_mod.get_view_str(entry.module_name)
+            changed.push(index)
             prev_manifest.modules[index] = move entry
         }
         ws.manifest = move prev_manifest
-        if manifest_changed && (try bpurs_cache.save_manifest_atomic(flags.output_dir, mut ws.manifest)) is .Err(_) {
+        if manifest_changed && (try bpurs_cache.save_manifest_edits(flags.output_dir, mut ws.manifest, changed)) is .Err(_) {
             keep_plan = false
         }
         if keep_plan {
@@ -870,6 +881,18 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     }
     ws.manifest_stamp = if keep_plan { daemon_manifest_stat(flags.output_dir) } else { .None }
     keep_plan = keep_plan && ws.manifest_stamp is .Some(_)
+    ws.page_stamps.clear()
+    if keep_plan {
+        for id in ws.manifest.pages {
+            if id == bpurs_cache.Digest32.zero() { continue }
+            let path = bpurs_cache.manifest_page_path(flags.output_dir, id)
+            let .Ok(st) = try std.sys.Fs.lstat(path) else {
+                keep_plan = false
+                break
+            }
+            ws.page_stamps.push(PathStamp.from_stat(path, st))
+        }
+    }
     ws.last_source_base = source_base.clone()
     ws.last_artifacts_fp = artifacts_fp
     ws.last_module_count = n
@@ -931,6 +954,8 @@ priv fn daemon_encode_status_json(state: DaemonState) -> std.bytes.Bytes needs {
     out.push_u64(state.warm_ifaces.source_slot.len())
     out.push_str(",\"cache_weight_bytes\":")
     out.push_u64(daemon_weight(state.workspaces))
+    out.push_str(",\"watched_outputs\":")
+    out.push_u64(if state.watch.queue >= 0i32 { state.watch.count } else { 0u64 })
     out.push_str("}\n")
     out
 }
@@ -1077,7 +1102,7 @@ priv fn daemon_remove_file(path: str) needs { std.sys.Fs } {
     std.sys.Fs.remove(path) ?? ()
 }
 
-priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.os.KqueueSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     if conn.show_help {
         std.sys.Stdio.write_out(DAEMON_USAGE)?
         return 0u8
@@ -1087,7 +1112,7 @@ priv fn run_daemon_start(conn: DaemonConnFlags) -> u8 needs { std.sys.Clock, std
     serve_daemon(conn, watcher)?
 }
 
-priv fn serve_daemon(conn: DaemonConnFlags, watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn serve_daemon(conn: DaemonConnFlags, watcher: std.sys.SignalWatcher) -> u8 needs { std.os.KqueueSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Process.ignore_sigpipe()
     let listen_port: u16 = if conn.has_port { conn.port } else if !conn.port_file.is_empty() { 0u16 } else { 4242u16 }
     let ip = match try validate_daemon_addr(conn) {
@@ -1133,14 +1158,17 @@ priv fn serve_daemon(conn: DaemonConnFlags, watcher: std.sys.SignalWatcher) -> u
         let next_req = queue.wait_request(!pollable)
         let .Some(request) = move next_req else { continue }
         let Request { fd, line } = move request
+        if !collect_output_events(mut state.watch) { clear_output_watch(mut state.watch) }
         let (stop_now, resp) = handle_daemon_request_line(mut state, line)
         net_write_response(fd, resp) ?? ()
         std.sys.Net.close_quiet(move fd)
         if stop_now { stopping = true }
-        let DaemonState { workspaces, warm_ifaces, requests_served, start_timer, bound_port, build: started_as, token: secret, extra_root: allowed } = move state
+        if !stopping { install_output_watch(mut state) }
+        let DaemonState { workspaces, watch, warm_ifaces, requests_served, start_timer, bound_port, build: started_as, token: secret, extra_root: allowed } = move state
         let compacted = WarmIfaceCache.compact_if_needed(move warm_ifaces)
         state = DaemonState {
             workspaces: move workspaces,
+            watch: move watch,
             warm_ifaces: move compacted,
             requests_served,
             start_timer,
@@ -1227,8 +1255,45 @@ priv fn run_daemon_stop(conn: DaemonConnFlags) -> u8 needs { std.sys.Fs, std.sys
     0u8
 }
 
-priv fn run_daemon_compile(conn: DaemonConnFlags, explicit_cwd: str, compile_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
-    let cwd = if !explicit_cwd.is_empty() { explicit_cwd } else { std.sys.Fs.resolve(".") ?? "" }
+/// Keep the compiler client resident. Each request takes its own turn on
+/// the server, so an idle editor never monopolizes the request queue.
+priv fn run_daemon_client(conn: DaemonConnFlags) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(16777216))
+    loop {
+        let next = try { reader.next_line_bytes()? } catch {
+            std.io.TooLong { .. } => {
+                let (_, msg) = daemon_request_error("request exceeds 16 MiB")
+                std.sys.Stdio.write_out(msg.view_of())?
+                return 1u8
+            },
+            _ => ?
+        }
+        let .Some(line) = move next else { return 0u8 }
+        let (ok, text) = client_line(conn, cwd, line)
+        if ok {
+            std.sys.Stdio.write_out(text)?
+            std.sys.Stdio.write_out("\n")?
+        } else {
+            let (_, msg) = daemon_request_error(text)
+            std.sys.Stdio.write_out(msg.view_of())?
+        }
+    }
+}
+
+priv fn client_line(conn: DaemonConnFlags, cwd: str, line: Vec<u8>) -> (bool, str) needs { std.sys.Fs, std.sys.Net } {
+    let text = std.text.from_utf8_slice(line.view_of()) ?? return (false, "invalid UTF-8")
+    let args = std.json.Value.parse(text) ?? return (false, "invalid JSON")
+    if !args.is_array() { return (false, "expected an array of compile arguments") }
+    let values: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        let elem = args.at_view(i) ?? return (false, "missing argument")
+        values.push(elem.as_str() ?? return (false, "compile arguments must be strings"))
+    }
+    daemon_compile_request(conn, cwd, values)
+}
+
+priv fn daemon_compile_request(conn: DaemonConnFlags, cwd: str, compile_args: Vec<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Net } {
     let req = std.bytes.Bytes.with_capacity(256 + compile_args.len() * 32)
     req.push_str("{\"cmd\":\"compile\",\"cwd\":")
     p7_push_json_str(cwd, mut req)
@@ -1238,7 +1303,12 @@ priv fn run_daemon_compile(conn: DaemonConnFlags, explicit_cwd: str, compile_arg
         p7_push_json_str(compile_args[i], mut req)
     }
     req.push_str("]}\n")
-    let (ok, resp_line) = daemon_roundtrip(conn, req.view_of())
+    daemon_roundtrip(conn, req.view_of())
+}
+
+priv fn run_daemon_compile(conn: DaemonConnFlags, explicit_cwd: str, compile_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let cwd = if !explicit_cwd.is_empty() { explicit_cwd } else { std.sys.Fs.resolve(".") ?? "" }
+    let (ok, resp_line) = daemon_compile_request(conn, cwd, compile_args)
     if !ok {
         std.sys.Stdio.eprintln("bpurs daemon compile: ${resp_line}")
         return 1u8
@@ -1264,14 +1334,15 @@ priv fn run_daemon_compile(conn: DaemonConnFlags, explicit_cwd: str, compile_arg
     }
 }
 
-/// Dispatch `bpurs daemon <start|compile|status|stop>`.
-pub fn run_daemon_cmd(move cmd: DaemonCliCommand) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Dispatch `bpurs daemon <start|compile|client|status|stop>`.
+pub fn run_daemon_cmd(move cmd: DaemonCliCommand) -> u8 needs { std.os.KqueueSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     match move cmd {
         .DaemonHelp => {
             std.sys.Stdio.write_out(DAEMON_USAGE)?
             0u8
         },
         .DaemonStart(conn) => provide { std.sys.Signals.Live } { run_daemon_start(conn)? },
+        .DaemonClient(conn) => run_daemon_client(conn)?,
         .DaemonStatus(conn) => run_daemon_status(conn)?,
         .DaemonStop(conn) => run_daemon_stop(conn)?,
         .DaemonCompile { conn, cwd, compile_args } => run_daemon_compile(conn, cwd, compile_args)?,

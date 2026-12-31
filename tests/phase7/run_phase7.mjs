@@ -16,6 +16,7 @@
  */
 
 import assert from "node:assert/strict";
+import { daemonClient } from "../daemon_client.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -412,6 +413,50 @@ try {
       assert.strictEqual(stJson.status, "running");
       assert.ok(stJson.requests_served >= 9);
       assert.ok(stJson.cached_ifaces >= 360);
+
+      // A resident client must preserve message boundaries and stay usable
+      // after invalid requests. Exercise the large workspace before switching.
+      const resident = daemonClient(compilerBin, dir, ["--port-file", portFile]);
+      try {
+        const request = () => resident.request(commonArgs.slice(4));
+        for (const invalid of ["{", { cmd: "stop" }, [null], ["--unknown-flag"]]) {
+          const r = await resident.request(invalid);
+          assert.strictEqual(r.ok, false);
+          assert.ok(r.error);
+        }
+        assert.strictEqual((await request()).compiled, 0);
+        const pages = () => new Map(fs.readdirSync(outDir).filter(f => /^bpurs-page-.*\.bin$/.test(f))
+          .map(f => [f, fs.statSync(path.join(outDir, f), { bigint: true }).ino]));
+        const before = pages();
+        assert.ok(before.size > 1);
+        mutateTarget(17);
+        assert.strictEqual((await request()).compiled, 1);
+        const after = pages();
+        assert.strictEqual(after.size, before.size);
+        assert.strictEqual([...before].filter(([f, inode]) => after.get(f) !== inode).length, 1);
+        const cli = runSync(compilerBin, ["compile", ...commonArgs.slice(4)], { cwd: dir });
+        assert.strictEqual(cli.status, 0, cli.stderr);
+        assert.doesNotMatch(cli.stderr, /\] Compiling /);
+        // Exercise files that have never appeared in the dirty set.
+        for (const [name, replace] of [["Prelude", false], ["Data.Maybe", true]]) {
+          const emit = path.join(outDir, name, "index.js");
+          const good = fs.readFileSync(emit);
+          const dest = replace ? emit + ".new" : emit;
+          fs.writeFileSync(dest, Buffer.alloc(good.length, 32));
+          if (replace) fs.renameSync(dest, emit);
+          assert.strictEqual((await request()).compiled, 1);
+          assert.deepStrictEqual(fs.readFileSync(emit), good);
+          assert.strictEqual((await request()).compiled, 0);
+        }
+        const page = path.join(outDir, [...after.keys()][0]);
+        fs.writeFileSync(page, "broken");
+        const repaired = await request();
+        assert.ok(repaired.ok && repaired.compiled > 0, repaired.stderr);
+        assert.ok(fs.statSync(page).size > 6);
+        assert.strictEqual((await request()).compiled, 0);
+      } finally {
+        await resident.close();
+      }
 
       // Check the warm graph across import, membership and external output changes.
       const extra = path.join(client, "src/Extra.purs");

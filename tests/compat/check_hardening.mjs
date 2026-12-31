@@ -90,7 +90,8 @@ result = { up: digits 1 5, down: digits 5 1, one: digits 7 7, failed: execStateT
   OrderedTree: `
 import Data.Array as Array
 import Data.Map as Map
-import Data.Tuple (Tuple(..))
+import Data.Tuple (Tuple(..), fst, snd)
+import Data.Foldable (foldl)
 newtype Desc = Desc Int
 derive newtype instance Eq Desc
 instance Ord Desc where
@@ -104,6 +105,18 @@ fromDesc :: Array (Tuple Desc Int) -> Map.Map Desc Int
 fromDesc xs = Map.fromFoldable xs
 extend :: Map.Map Int Int -> Array (Tuple Int Int) -> Map.Map Int Int
 extend start = Array.foldl (\\acc (Tuple k v) -> Map.insert k v acc) start
+ordered :: Map.Map Int Int -> Int
+ordered tree =
+  let pairs :: Array (Tuple Int Int)
+      pairs = Map.toUnfoldable tree
+  in foldl (\\acc t -> acc * 31 + fst t - snd t) 7 pairs
+withCallback :: (Int -> Tuple Int Int -> Int) -> Map.Map Int Int -> Int
+withCallback f tree = foldl f 7 (Map.toUnfoldable tree :: Array (Tuple Int Int))
+retained :: Map.Map Int Int -> Array (Tuple Int Int)
+retained tree =
+  let pairs :: Array (Tuple Int Int)
+      pairs = Map.toUnfoldable tree
+  in foldl (\\acc t -> Array.snoc acc t) [] pairs
 original = build 257
 edited = Map.delete "125" (Map.insert "17" 999 original)
 ints = Map.fromFoldable (map (\\i -> Tuple i (i * 2)) (Array.range 1 300))
@@ -769,7 +782,7 @@ function libraryGuards(tmp, deps) {
   const inputs = deps.map(glob => {
     const src = path.dirname(path.dirname(glob));
     const name = path.basename(path.dirname(src));
-    if (!/^(prelude|parsing|transformers)-\d/.test(name)) return glob;
+    if (!/^(prelude|parsing|transformers|unfoldable)-\d/.test(name)) return glob;
     const dest = path.join(tmp, "guard-inputs", name.split("-")[0]);
     fs.cpSync(src, dest, { recursive: true });
     return path.join(dest, "**/*.purs");
@@ -812,6 +825,26 @@ function libraryGuards(tmp, deps) {
   fs.writeFileSync(ord, originalOrd);
   build();
   checkOrdering(1);
+  const unfold = path.join(tmp, "guard-inputs/unfoldable/Data/Unfoldable.js");
+  const arrayImpl = fs.readFileSync(unfold, "utf8");
+  const reversed = arrayImpl.replace("return result;", "return result.reverse();");
+  assert.notEqual(reversed, arrayImpl);
+  function checkFold(expected) {
+    assert.equal(code("OrderingProbe").includes("$mapFold("), expected === 12);
+    for (const runtime of ["node", "bun"]) {
+      const script = 'import {ordered} from "./OrderingProbe/index.js"; console.log(ordered(2)(1))';
+      assert.equal(Number(run(out, runtime, ["--input-type=module", "-e", script]).stdout), expected);
+    }
+  }
+  checkFold(12);
+  fs.writeFileSync(unfold, reversed);
+  build();
+  checkFold(21);
+  build("--no-cache");
+  checkFold(21);
+  fs.writeFileSync(unfold, arrayImpl);
+  build();
+  checkFold(12);
   const originals = new Map();
   const change = (name, from, to) => {
     const file = path.join(tmp, "guard-inputs/transformers/Control/Monad", name, "Trans.purs");
@@ -840,7 +873,7 @@ function libraryGuards(tmp, deps) {
   assert.doesNotMatch(code("Parsing"), /more !== More\.create/);
   run(out, "node", ["--input-type=module", "-e",
     'import {eqArray, eqInt} from "./Data.Eq/index.js"; if (!eqArray(eqInt).eq([1])([2])) throw Error("ignored local Eq.js");']);
-  console.log("PASS modified transformer, Prelude, ordering and Parsing producers use ordinary lowering");
+  console.log("PASS modified transformer, Prelude, ordering, Unfoldable and Parsing producers use ordinary lowering");
 }
 
 function differential(tmp, deps) {
@@ -906,11 +939,11 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
           const put = insert(ordInt);
           let seed = 7;
           const trees = [];
-          for (let i = 0; i < 36; i++) {
+          for (let i = 0; i < 72; i++) {
             let ref = Leaf.value;
             const pairs = Array.from({length:i * 4}, (_, j) => {
               seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
-              const k = i % 3 === 0 ? seed % 11 : i % 3 === 1 ? j : seed;
+              const k = i % 4 === 0 ? seed % 11 : i % 4 === 1 ? j : i % 4 === 2 ? -j : seed;
               ref = put(k)(j)(ref);
               return new Tuple(k, j);
             });
@@ -919,7 +952,18 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
             const copy = JSON.stringify(tree);
             mod.extend(tree)([new Tuple(0, 42), new Tuple(-1, 0)]);
             if (JSON.stringify(tree) !== copy) throw Error("persistent input changed");
-            trees.push([tree.value0, tree.value1, tree.value2, mod.fromDesc(pairs).value2]);
+            const entries = [...new Map(pairs.map(p => [p.value0, p.value1]))].sort((a, b) => a[0] - b[0]);
+            const sum = entries.reduce((v, [k,x]) => (Math.imul(v,31) + k - x) | 0, 7);
+            if (mod.ordered(tree) !== sum) throw Error("wrong map fold order");
+            const seen = [];
+            mod.withCallback(acc => t => { seen.push([t.value0, t.value1]); return acc; })(tree);
+            if (JSON.stringify(entries) !== JSON.stringify(seen)) throw Error("callback order changed");
+            const retained = mod.retained(tree).map(p => {
+              if (!(p instanceof Tuple)) throw Error("lost tuple identity");
+              return [p.value0, p.value1];
+            });
+            if (JSON.stringify(entries) !== JSON.stringify(retained)) throw Error("map entries changed");
+            trees.push([tree.value0, tree.value1, tree.value2, mod.fromDesc(pairs).value2, sum]);
           }
           results[name] = [value, trees];
         }
@@ -1083,6 +1127,7 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.doesNotMatch(code("Data.Map.Internal"), /\$runtime_lazy\(/);
       assert.doesNotMatch(code("Data.Map.Internal"), /\$ord(?:Int|String)\$\d+ = \(dict,/);
       assert.match(code("OptimizerLoops"), /if \([^\n]* < 0\) \{ return new [\w$]+\.Left\("neg"\)/);
+      assert.match(code("OrderedTree"), /\$mapFold\([\w$]+\.Node,/);
       assert.match(code("OrderedTree"), /\$mapBuildInsert\([\w$]+\.Node,/);
       assert.doesNotMatch(code("OrderedTree"), /\.fromFoldable\$2\(Data_Ord\.ordString/);
       assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);

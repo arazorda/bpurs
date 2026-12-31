@@ -38,7 +38,7 @@ Pass the same source globs for the project and its dependencies to `graph` and `
 
 - The default target is `js`. Use `--codegen corefn,docs,js,sourcemaps` for the full Spago output. Source maps imply JavaScript and use UTF-16 columns. Only JavaScript targets need ESM foreign implementations.
 - Use `--source-globs-file FILE` for large input lists, `--jobs N` to limit workers, `--verbose-errors` for related locations and `--json-errors` for machine-readable diagnostics.
-- `compile --bundle` runs the bundler after compilation. `daemon start`, `daemon compile`, `daemon status` and `daemon stop` manage a persistent compiler. See `./bpurs --help` for the IDE, REPL, docs and graph tools.
+- `compile --bundle` runs the bundler after compilation. `daemon start`, `daemon compile`, `daemon client`, `daemon status` and `daemon stop` manage a persistent compiler. See `./bpurs --help` for the IDE, REPL, docs and graph tools.
 
 ## Incremental builds
 
@@ -46,11 +46,30 @@ Each build validates the output manifest, module interfaces and requested artifa
 
 The compiler publishes complete packages atomically, even if an independent application module fails. It prunes the oldest archives when their combined size exceeds 512 MiB. Each output owns its files. Missing or damaged archives cause the compiler to rebuild the affected packages and their consumers. Use `--no-cache` to rebuild from source and check incremental results.
 
-The daemon checks files on each request and keeps the dependency graph across ordinary edits. Workspaces can share immutable sources, interfaces and optimizer facts. The daemon evicts the least recently used workspaces above eight entries or 64 MiB of estimated cache weight. `daemon status` reports this estimate separately from the number of cached sources and workspaces. Active builds and allocator overhead also contribute to process memory.
+Builds of up to 128 modules store the manifest in `bpurs-manifest.bin`. Larger builds place a directory in that file and store the entries in content-addressed `bpurs-page-*.bin` files beside it. An edit to one module replaces its page and the directory. Keep those files together when copying an output tree.
+
+The daemon checks input files on each request and keeps the dependency graph across ordinary edits. On macOS it watches the active output tree with kqueue when there are at least 128 artifacts and enough file descriptors. It checks changed paths directly. Other platforms and outputs outside the watch limits use file stamps for every artifact. `daemon status` reports the number of watched files in `watched_outputs`.
+
+Workspaces can share immutable sources, interfaces and optimizer facts. The daemon evicts the least recently used workspaces above eight entries or 64 MiB of estimated cache weight. `daemon status` reports this estimate separately from the number of cached sources and workspaces. Active builds and allocator overhead also contribute to process memory.
+
+### Repeated builds
+
+Run `./bpurs daemon start --port 0 --port-file .bpurs-port` in one terminal. From another terminal in the project, send one JSON array of compile arguments per line.
+
+```sh
+printf '%s\n' '["-g","js","src/**/*.purs",".spago/p/*/src/**/*.purs"]' \
+              '["-g","js","src/**/*.purs",".spago/p/*/src/**/*.purs"]' |
+  ./bpurs daemon client --port-file .bpurs-port
+./bpurs daemon stop --port-file .bpurs-port
+```
+
+Build tools can keep the client process open across edits. Each reply is one JSON object. Check `ok` first. Compile replies include `compiled`, `skipped`, `stdout`, `stderr` and `exit_code`. Request errors include `error`. The client uses its starting directory, reconnects for each line and exits at EOF. A line over 16 MiB ends the session.
 
 ## Optimization and correctness
 
 All JavaScript builds run the Core optimizer. It specializes dictionaries, fuses effect and array operations, turns eligible recursion into loops and simplifies pattern matches. It can use integer enums, unboxed `Maybe` values and scalar fields inside regions where their layout cannot escape. Exports and foreign calls retain the canonical constructors, dictionaries and curried functions.
+
+For verified ordered collections, the optimizer builds fresh integer and string maps in place. It can fold a single-use `Map.toUnfoldable` array directly in key order when the callback is pure. Persistent updates retain the original map and escaping pairs retain their `Tuple` constructor.
 
 The compiler verifies the final Core module before emitting JavaScript or publishing optimization facts. `--verify-ir` additionally checks each pass and reports the first failure.
 

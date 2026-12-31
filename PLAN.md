@@ -76,6 +76,8 @@ Workers share immutable promoted interfaces. Each job owns handles for its depen
 
 The versioned `.psmi` container allows independent access to semantic, runtime and optimization data. The build manifest records dependency reads, output paths, lengths and checksums. Reject unknown schema and compiler versions. Rebuild invalid entries from source.
 
+Manifest schema 6 stores up to 128 modules inline. For larger builds, group sorted entries by the low six bits of the module name's CRC32. Hash the encoded pages, write changed pages atomically, publish the 64-digest root last and reclaim superseded pages. Verify hashes, bucket membership, complete decoding and unique names on load. Package archives always embed their complete manifest.
+
 | Fingerprint | Contents | Invalidation Scope |
 |---|---|---|
 | **1. Source** | Source bytes + frontend flags | Reparse & recheck module |
@@ -91,9 +93,13 @@ Commit successful modules even when another branch fails. Remove stale entries f
 
 The CLI and daemon use the client's working directory for `.cache/bpurs/<digest>.bpkg`. Group registry and Git sources by package root. In topological order, hash each module's path, source, foreign code, artifact settings and imported module keys. Hash the ordered module keys for each package. Exclude packages that depend on workspace modules, directly or transitively. Include the emitted paths in each module's artifact fingerprint for CoreFn, docs and source maps. Preserve resolver order in cached interfaces and track that order for module re-exports.
 
-With an empty output manifest, check archive bounds, membership, manifest checksum and every artifact hash before writing. Restore only packages whose dependencies also passed. Restore `module.psmi` files before admitting consumers to the scheduler. Other files can be created during compilation. Join those writes before committing the manifest and propagate failures to dependents. Each output owns its files.
+With an empty output manifest, check archive bounds, membership, manifest checksum and every artifact hash before writing. Restore only packages whose dependencies also passed. Restore `module.psmi` files before admitting consumers to the scheduler. Use up to four workers for validation, package publication and interface writes according to the task pool, job limit and batch size. Use up to six writers for a large backlog of restored files. Share writers between restoration and compilation. Claim contiguous groups of 32 files and service pending compiler output between groups. When restoring packages, reserve up to half of the default worker pool for writes. Honor explicit job limits. Include the manifest schema in package keys. Join those writes before committing the manifest and propagate failures to dependents. Each output owns its files.
 
 Publish complete packages atomically, including when a separate application branch fails. Read and verify artifacts in parallel batches of up to 192 modules and 12 MiB, allowing a single larger package. Keep at most 512 MiB of package archives per working directory by pruning older archives after publication. This limit is best effort under concurrent builds. `--no-cache` bypasses reuse.
+
+Accept repeated requests through `daemon client` using newline-delimited arrays of compile arguments. Keep one process per client and obtain the current connection details on each request.
+
+Use synchronous kqueue notifications on macOS for one active output tree. Register files and directories, then validate all stamps before trusting the watch. Keep checking signalled file paths through subsequent atomic replacements. Discard the watch on directory moves, queue errors or more than 128 dirty files. Require at least 128 files, at most 8,192 files and module directories combined, and spare descriptor capacity. Validate every output stamp whenever notifications are unavailable.
 
 On a warm request, validate the input set, file stamps, flags, output manifest and artifacts. Reuse the topological order and transitive dependency bitsets across nonstructural workspace edits. Schedule the edited modules and their possible consumers, then use dependency reads to decide which consumers need recompilation. Refresh only changed manifest entries and output stamps. Rebuild the plan on changes to imports, package inputs, library verification, flags or external outputs.
 
@@ -214,6 +220,8 @@ Verify `Data.Ord` and `Data.Ordering` before specializing comparisons and array 
 
 Lift non-escaping recursive ordered-collection workers before specializing the ordering dictionary. Remove the dictionary argument from concrete workers only after checking every self-call. Keep the dispatch separate when inlining would introduce private references into exported unfoldings. A local recursive function wrapped by `mkFnN` can initialize directly when all self-references are under its lambda.
 
+Restrict destructive map construction to a fresh empty tree and verified primitive insertions. Reverse the search path during descent, restore links during ascent and stop rebalancing once the subtree height settles. Keep subtree counts accurate through duplicate keys and rotations. Fuse verified ascending array enumeration into a pure left fold only for a single-use producer. Construct the tuple in Core so scalar replacement can remove it when the callback only reads its fields.
+
 ### 6.5 Representation and control flow
 
 Run enum specialization, nullable `Maybe`, scalar replacement, decision-tree lowering and shape and integer simplification as part of the same pipeline. Preserve singleton identity on escape, exclude ambiguous nullish payloads recursively and evaluate removed aggregate fields when effects require it. Pattern optimization must not change source exhaustiveness warnings.
@@ -224,6 +232,7 @@ Verify final Core before recomputing or publishing optimization facts. `--verify
 
 - Run `./scripts/check.sh`, `./scripts/test.sh` and `./scripts/test_all.sh`. Exercise the production CLI and daemon with cold, incremental and repaired outputs. Run the pinned upstream and ecosystem suites for broad compiler changes.
 - Use [the benchmark harnesses](tests/bench/README.md) to compare the same source corpus, build settings, targets and hardware. Record wall time, CPU time, peak RSS, output bytes and runtime results separately. Distinguish fresh-process reuse from daemon reuse.
+- Run `node tests/bench/check_performance.mjs ./bpurs` on an idle benchmark host with a stripped release build to enforce time, memory, size and generated runtime budgets.
 - Compile every pinned backend snapshot. Check IR, successful loads, expected failures and observable values on Node and Bun. Enforce the byte limits in `tests/bench/backend_es_parity.mjs`. Check representative applications and hot loops before accepting an optimizer change.
 - Add each new optimization to the shared pipeline with positive cases, adversarial cases and a measured benefit. Keep the implementation conservative when a transformation's preconditions cannot be proved.
 
