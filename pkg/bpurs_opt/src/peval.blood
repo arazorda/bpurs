@@ -98,6 +98,9 @@ priv fn try_fold_prim_op(mut arena: bpurs_core.CoreArena, op: bpurs_base.PrimOp,
             .IntMul => return .Some(arena.expr_int(bpurs_base.eval_int_mul(x, y), reg, span)?),
             .IntDiv => {
                 let q = bpurs_base.eval_int_div(x, y)
+                // Stock uses -Math.floor(x / -y). An Int literal loses the
+                // observable minus sign when the quotient is zero.
+                if q == 0i64 && y < 0i32 { return .None }
                 if q >= -2147483648i64 && q <= 2147483647i64 {
                     return .Some(arena.expr_int(q.to_i32(), reg, span)?)
                 }
@@ -203,24 +206,19 @@ priv fn try_fold_prim_op(mut arena: bpurs_core.CoreArena, op: bpurs_base.PrimOp,
             _ => (),
         }
     }
-    if op == .IntAdd {
-        if n1.tag == bpurs_core.CE_LIT_INT && n1.a == 0u32 && bpurs_core.can_dce(arena.exprs[args[1].raw.to_u64()].effect, mode) {
-            return .Some(args[0])
-        }
-        if n0.tag == bpurs_core.CE_LIT_INT && n0.a == 0u32 && bpurs_core.can_dce(arena.exprs[args[0].raw.to_u64()].effect, mode) {
-            return .Some(args[1])
-        }
-    } else if op == .IntSub {
-        if n1.tag == bpurs_core.CE_LIT_INT && n1.a == 0u32 && bpurs_core.can_dce(arena.exprs[args[1].raw.to_u64()].effect, mode) {
-            return .Some(args[0])
-        }
-    } else if op == .IntMul {
-        if n1.tag == bpurs_core.CE_LIT_INT && n1.a == 1u32 && bpurs_core.can_dce(arena.exprs[args[1].raw.to_u64()].effect, mode) {
-            return .Some(args[0])
-        }
-        if n0.tag == bpurs_core.CE_LIT_INT && n0.a == 1u32 && bpurs_core.can_dce(arena.exprs[args[0].raw.to_u64()].effect, mode) {
-            return .Some(args[1])
-        }
+    if op is .IntAdd | .IntSub | .IntMul {
+        let identity = if op == .IntMul { 1u32 } else { 0u32 }
+        let keep = if n1.tag == bpurs_core.CE_LIT_INT && n1.a == identity {
+            0u64
+        } else if op != .IntSub && n0.tag == bpurs_core.CE_LIT_INT && n0.a == identity {
+            1u64
+        } else { return .None }
+        if !bpurs_core.can_dce(arena.exprs[args[1 - keep].raw.to_u64()].effect, mode) { return .None }
+        let x = args[keep]
+        if arena.known_int32(x) { return .Some(x) }
+        // x + 0, x - 0 and x * 1 all normalize the result with | 0.
+        let effect = arena.exprs[x.raw.to_u64()].effect
+        return .Some(arena.expr_prim_op(.IntOr, [x, arena.expr_int(0i32, reg, span)?], effect, .Canonical, reg, span)?)
     }
     .None
 }
@@ -1001,6 +999,13 @@ priv fn try_inline_cross_mod_app(mut arena: bpurs_core.CoreArena, mut m: bpurs_c
     .None
 }
 
+priv fn binary_prim_lambda(mut arena: bpurs_core.CoreArena, op: bpurs_base.PrimOp, node: bpurs_core.CoreExprNode) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let a = arena.alloc_param_var("a")?
+    let b = arena.alloc_param_var("b")?
+    let body = arena.expr_prim_op(op, [arena.expr_var(a, node.span)?, arena.expr_var(b, node.span)?], bpurs_core.EffectSummary.pure(), .Canonical, node.region_id, node.span)?
+    arena.expr_lam(a, arena.expr_lam(b, body, .PureValue, node.region_id, node.span)?, .PureValue, node.region_id, node.span)?
+}
+
 @inline(never)
 priv fn peval_app(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, node: bpurs_core.CoreExprNode, mut scratch: PevalScratch, top_cands: InlineCandidates, dep_facts: bpurs_core.DepOptFacts, use_stats: VarUseStats, cfg: OptConfig, mut fuel: OptFuel, mut stats: PevalStats, mut changed: bool, in_lam: bool, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
     let sp = node.span
@@ -1029,11 +1034,8 @@ priv fn peval_app(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule,
                     _ => false,
                 }
                 if total && bpurs_base.lookup_prim_op(md, dict, name, 2u8) is .Some(spec) && fuel.consume() {
-                    let a = arena.alloc_param_var("a")?
-                    let b = arena.alloc_param_var("b")?
-                    let body = arena.expr_prim_op(spec.op, [arena.expr_var(a, sp)?, arena.expr_var(b, sp)?], bpurs_core.EffectSummary.pure(), .Canonical, node.region_id, sp)?
                     changed = true
-                    return arena.expr_lam(a, arena.expr_lam(b, body, .PureValue, node.region_id, sp)?, .PureValue, node.region_id, sp)?
+                    return binary_prim_lambda(mut arena, spec.op, node)?
                 }
             }
         }
@@ -1267,6 +1269,69 @@ priv fn peval_uncurried_app(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.C
     arena.expr_uncurried_app(nfn, new_args.view_of(), node.aux, node.effect, node.repr, node.region_id, (node.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, sp)?
 }
 
+/// The ANF for a series of binary calls starts with pairs of bindings:
+/// let f = op x; let v = f y. Reject partial applications and any other
+/// use of op. In particular it must never escape as a function value.
+priv fn literal_calls(arena: bpurs_core.CoreArena, lam: bpurs_core.CoreExprNode, uses: VarUseStats) -> u16 {
+    if lam.a.to_u64() >= uses.counts.len() { return 0u16 }
+    let param = bpurs_core.CoreVarId { raw: lam.a }
+    let cur = arena.exprs[lam.b.to_u64()]
+    let calls = 0u16
+    while cur.tag == bpurs_core.CE_LET {
+        let b = arena.binds[cur.a.to_u64()]
+        let next = arena.exprs[cur.b.to_u64()]
+        if next.tag != bpurs_core.CE_LET || b.is_lazy || b.directive == .Never { break }
+        let v = arena.binds[next.a.to_u64()]
+        let f = arena.exprs[b.expr.raw.to_u64()]
+        let g = arena.exprs[v.expr.raw.to_u64()]
+        if v.is_lazy || v.directive == .Never || f.tag != bpurs_core.CE_APP || g.tag != bpurs_core.CE_APP
+            || !is_ref(arena, bpurs_core.CoreExprId { raw: f.a }, param)
+            || !is_ref(arena, bpurs_core.CoreExprId { raw: g.a }, b.var_id)
+            || arena.exprs[f.b.to_u64()].tag >= bpurs_core.CE_VAR || arena.exprs[g.b.to_u64()].tag >= bpurs_core.CE_VAR
+            || var_use_count(uses, b.var_id) != 1u32 { break }
+        calls += 1u16
+        cur = arena.exprs[next.b.to_u64()]
+    }
+    if calls.to_u32() == var_use_count(uses, param) { calls } else { 0u16 }
+}
+
+/// A local function called with a known dictionary method can be cheaper
+/// than its raw node count suggests. Credit only saturated literal calls.
+@inline(never)
+priv fn specialize_literal_calls(mut arena: bpurs_core.CoreArena, b: bpurs_core.CoreBind, call: bpurs_core.CoreExprNode, cands: InlineCandidates, uses: VarUseStats, cfg: OptConfig, mut fuel: OptFuel, in_lam: bool) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if b.is_lazy || b.directive == .Never || !is_ref(arena, bpurs_core.CoreExprId { raw: call.b }, b.var_id) { return .None }
+    let fn_node = arena.exprs[call.a.to_u64()]
+    if fn_node.tag != bpurs_core.CE_VAR { return .None }
+    let cand = lookup_inline_cand(cands, bpurs_core.CoreVarId { raw: fn_node.a }) ?? return .None
+    let lam = arena.exprs[cand.expr.raw.to_u64()]
+    if lam.tag != bpurs_core.CE_LAM || cand.cost >= 256u16 || !fuel.has_growth(cand.cost.to_u32()) { return .None }
+    let rhs = arena.exprs[b.expr.raw.to_u64()]
+    if !bpurs_core.reprs_agree(arena.vars[lam.a.to_u64()].repr, rhs.repr)
+        || !bpurs_core.reprs_agree(arena.exprs[lam.b.to_u64()].repr, call.repr) { return .None }
+    let method = arena.exprs[rhs.a.to_u64()]
+    let dict = arena.exprs[rhs.b.to_u64()]
+    if method.tag != bpurs_core.CE_VAR || dict.tag != bpurs_core.CE_VAR { return .None }
+    let m = arena.vars[method.a.to_u64()]
+    let d = arena.vars[dict.a.to_u64()]
+    if m.kind != .VarImported || d.kind != .VarImported || m.module_name != d.module_name || m.module_name == bpurs_core.INVALID_CORE_TEXT { return .None }
+    let spec = bpurs_base.lookup_prim_op(arena.resolve_text(m.module_name), arena.resolve_text(d.name), arena.resolve_text(m.name), 2u8) ?? return .None
+    // A short-circuiting operator is safe here only because both operands
+    // of every call are literals. Keep all other higher-order exceptions.
+    if spec.higher_order_diverges && !spec.short_circuit { return .None }
+    let calls = literal_calls(arena, lam, uses)
+    if calls == 0u16 { return .None }
+    // Two lets and two applications cost eight nodes. Discount half of
+    // those, charging for a primitive even when it will fold to a literal.
+    let cost = cand.cost - std.num.min(cand.cost, calls * 4u16)
+    if !bpurs_core.should_inline_with_directive(cand.effect, cand.directive, var_use_count(uses, cand.var_id), var_under_lambda(uses, cand.var_id, in_lam), 1u16, cost, cfg.max_inline_cost, cfg.fast_and_loose) { return .None }
+    if !fuel.consume() { return .None }
+    fuel.commit_growth(cand.cost.to_i64())
+    let arg = binary_prim_lambda(mut arena, spec.op, rhs)?
+    let copy = clone_expr_alpha(mut arena, cand.expr, [], [])?
+    let f = arena.exprs[copy.raw.to_u64()]
+    .Some(wrap_beta_lets(mut arena, [bpurs_core.CoreVarId { raw: f.a }], [arg], bpurs_core.CoreExprId { raw: f.b }, call.span)?)
+}
+
 @inline(never)
 priv fn peval_let(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, mut scratch: PevalScratch, top_cands: InlineCandidates, dep_facts: bpurs_core.DepOptFacts, use_stats: VarUseStats, cfg: OptConfig, mut fuel: OptFuel, mut stats: PevalStats, mut changed: bool, in_lam: bool, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
     let mark = scratch.env.len()
@@ -1279,6 +1344,16 @@ priv fn peval_let(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule,
         let b = arena.binds[cnode.a.to_u64()]
         let obody = bpurs_core.CoreExprId { raw: cnode.b }
         if arena.exprs[b.expr.raw.to_u64()].tag == bpurs_core.CE_APP {
+            let call = arena.exprs[obody.raw.to_u64()]
+            if call.tag == bpurs_core.CE_APP && specialize_literal_calls(mut arena, b, call, top_cands, use_stats, cfg, mut fuel, in_lam)? is .Some(result) {
+                changed = true
+                stats.inlines += 1u32
+                stats.beta_reductions += 1u32
+                scratch.uses.dropped += 1u32
+                scratch.uses.skipped += 1u32
+                cur = result
+                continue
+            }
             if specialize_anf_call(mut arena, mut m, cur, scratch.env, dep_facts, use_stats, !scratch.rec_vars.is_empty(), mut fuel)? is .Some((reduced, has_outer)) {
                 changed = true
                 stats.inlines += 1u32

@@ -53,7 +53,8 @@ priv struct LocalAdtCtorMeta {
 priv struct CoreJsCtx {
     priv record_props: Vec<bpurs_js.JsPropEntry>
     priv direct_lazy: Vec<bool>
-    priv top_lams: Vec<CoreExprId>
+    // Selected top-level lambdas and immutable local primitive bindings.
+    priv known_rhs: Vec<CoreExprId>
     priv uses: Vec<u32>
     priv needs_fail: bool = false
     priv needs_obj_insert: bool = false
@@ -70,6 +71,16 @@ priv struct CoreJsCtx {
     priv join_targets: Vec<JoinEmitTarget>
     priv fresh_counter: u32
     priv needs_euclidean_ring_imp: bool
+}
+
+/// Inspect a bound value without re-emitting or duplicating its computation.
+priv fn CoreJsCtx.definition(ctx: CoreJsCtx, core: CoreArena, e: CoreExprId) -> CoreExprId {
+    let n = core.exprs[e.raw.to_u64()]
+    if n.tag == CE_VAR {
+        let rhs = ctx.known_rhs[n.a.to_u64()]
+        if rhs != INVALID_CORE_EXPR { return rhs }
+    }
+    e
 }
 
 priv fn CoreJsCtx.lookup_local_ctor(ctx: CoreJsCtx, mod_tid: CoreTextId, ctor_tid: CoreTextId) -> Option<LocalAdtCtorMeta> {
@@ -899,12 +910,8 @@ priv fn try_emit_fn_call(core: CoreArena, m: CoreModule, ps: bpurs_base.PsStrInt
     let callee = CoreExprId { raw: n.a }
     let target = CoreExprId { raw: n.b }
     if fn_arity(core, callee, "mkFn") is .Some(arity) {
-        let arg = core.exprs[n.b.to_u64()]
-        let lam = target
-        if arg.tag == CE_VAR && ctx.top_lams[arg.a.to_u64()] != INVALID_CORE_EXPR {
-            lam = ctx.top_lams[arg.a.to_u64()]
-        }
         if arity > 1 {
+            let lam = ctx.definition(core, target)
             if try_emit_mk_fn_native(core, m, ps, mut js, lam, arity, sp, mut ctx)? is .Some(native) {
                 return .Some(native)
             }
@@ -912,12 +919,8 @@ priv fn try_emit_fn_call(core: CoreArena, m: CoreModule, ps: bpurs_base.PsStrInt
         return .Some(emit_fn_adapter(core, m, ps, mut js, target, [], arity, true, sp, mut ctx, mut out)?)
     }
     if effect_fn_arity(core, callee, true) is .Some(arity) {
-        let arg = core.exprs[n.b.to_u64()]
-        let lam = target
-        if arg.tag == CE_VAR && ctx.top_lams[arg.a.to_u64()] != INVALID_CORE_EXPR {
-            lam = ctx.top_lams[arg.a.to_u64()]
-        }
         if arity >= 1 {
+            let lam = ctx.definition(core, target)
             if try_emit_mk_effect_fn_native(core, m, ps, mut js, lam, arity, sp, mut ctx)? is .Some(native) {
                 return .Some(native)
             }
@@ -1096,8 +1099,9 @@ priv fn emit_prim_op(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStr
     if (desc.op == .IntDiv || desc.op == .IntMod) && jargs.len() >= 2 {
         if jargs.len() == 2 {
             let by = js.exprs[jargs[1].raw.to_u64()]
-            if by.tag == bpurs_js.E_INT_LIT && by.a.to_i32() > 0 {
-                return emit_div_by_constant(mut js, desc.op == .IntDiv, jargs[0], by.a.to_i32(), sp)?
+            if by.tag == bpurs_js.E_INT_LIT && by.a != 0u32 {
+                let int32 = core.known_int32(ctx.definition(core, core.expr_lists[s]))
+                return emit_div_by_constant(mut js, desc.op == .IntDiv, jargs[0], by.a.to_i32(), int32, sp)?
             }
         }
         let dict_e = if ctx.current_mod_str == "Data.EuclideanRing" {
@@ -1346,23 +1350,35 @@ priv fn emit_materialize(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.P
     emit_materialize_expr(core, core_mod, mut js, inner, desc.from_repr, desc.to_repr, mat_type, mat_mod, sp, mut ctx)?
 }
 
-/// Euclidean division or remainder of an `Int` by the positive constant `by`.
-priv fn emit_div_by_constant(mut js: bpurs_js.JsArena, is_div: bool, x: bpurs_js.JsExprId, by: i32, sp: bpurs_base.Span) -> bpurs_js.JsExprId fails { bpurs_base.InternalError } {
-    if (by & (by - 1)) == 0 {
-        if !is_div { return js.expr_binary(.BinBitAnd, x, js.expr_int(by - 1, sp)?, sp)? }
-        let shift: i32 = 0
-        while (by >> shift) != 1 {
-            shift += 1
+/// Euclidean division or remainder by a nonzero constant. Work in u32 so
+/// the magnitude of minBound fits. Only the quotient takes the divisor's sign.
+priv fn emit_div_by_constant(mut js: bpurs_js.JsArena, is_div: bool, x: bpurs_js.JsExprId, by: i32, int32: bool, sp: bpurs_base.Span) -> bpurs_js.JsExprId fails { bpurs_base.InternalError } {
+    let magnitude = if by < 0 { (0i64 - by.to_i64()).to_u32() } else { by.to_u32() }
+    let negative = is_div && by < 0
+    let dividend = js.exprs[x.raw.to_u64()]
+    if negative && dividend.tag == bpurs_js.E_INT_LIT && dividend.a < magnitude {
+        // This is the one zero the signed Int literal in Core cannot encode.
+        return js.expr_unary(.UnaryNeg, js.expr_int(0i32, sp)?, sp)?
+    }
+    // A shift coerces its dividend. Math.floor preserves -0 and wide quotients.
+    let power = (magnitude & (magnitude - 1u32)) == 0u32
+    if !is_div && power {
+        return js.expr_binary(.BinBitAnd, x, js.expr_int((magnitude - 1u32).to_i32(), sp)?, sp)?
+    }
+    let q = if int32 && power {
+        let shift = 0u32
+        while (magnitude >> shift) != 1u32 { shift += 1u32 }
+        js.expr_binary(.BinShr, x, js.expr_int(shift.to_i32(), sp)?, sp)?
+    } else {
+        let d = if magnitude > 2147483647u32 { js.expr_num(2147483648.0, sp)? } else { js.expr_int(magnitude.to_i32(), sp)? }
+        if !is_div {
+            let rem = js.expr_binary(.BinMod, x, d, sp)?
+            return js.expr_binary(.BinMod, js.expr_binary(.BinAdd, rem, d, sp)?, d, sp)?
         }
-        return js.expr_binary(.BinShr, x, js.expr_int(shift, sp)?, sp)?
-    }
-    let d = js.expr_int(by, sp)?
-    if is_div {
         let floor = js.expr_member(js.expr_ident("Math", sp)?, "floor", sp)?
-        return js.expr_call(floor, [js.expr_binary(.BinDiv, x, d, sp)?], false, sp)?
+        js.expr_call(floor, [js.expr_binary(.BinDiv, x, d, sp)?], false, sp)?
     }
-    let rem = js.expr_binary(.BinMod, x, d, sp)?
-    js.expr_binary(.BinMod, js.expr_binary(.BinAdd, rem, d, sp)?, d, sp)?
+    if negative { js.expr_unary(.UnaryNeg, q, sp)? } else { q }
 }
 
 priv fn emit_ctor_app_expr(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStrInterner, mut js: bpurs_js.JsArena, desc_idx: u32, repr: ReprKind, sp: bpurs_base.Span, mut ctx: CoreJsCtx) -> bpurs_js.JsExprId fails { bpurs_base.InternalError } {
@@ -1914,8 +1930,8 @@ priv fn emit_let_chain(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsS
                 cur = rest
                 continue
             }
-            let target = if rhs_n.tag == CE_VAR { ctx.top_lams[rhs_n.a.to_u64()] } else { b.expr }
-            if target != INVALID_CORE_EXPR && core.exprs[target.raw.to_u64()].tag == CE_LAM {
+            let target = ctx.definition(core, b.expr)
+            if core.exprs[target.raw.to_u64()].tag == CE_LAM {
                 if body_n.tag == CE_APP {
                     let mk_ar = match_mk_fn_arity(core, CoreExprId { raw: body_n.a })
                     let arg_n = core.exprs[body_n.b.to_u64()]
@@ -1964,6 +1980,9 @@ priv fn emit_let_chain(core: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsS
             } else {
                 let vname = ctx.var_js_names[b.var_id.raw.to_u64()]
                 out.push(js.stmt_const(vname, rhs, core_span_to_js(b.span))?)
+                if rhs_n.tag == CE_PRIM_OP || rhs_n.tag == CE_LIT_INT {
+                    ctx.known_rhs[b.var_id.raw.to_u64()] = b.expr
+                }
             }
             cur = body_e
         } else if lnode.tag == CE_LET_REC {
@@ -2489,7 +2508,6 @@ pub fn lower_core_to_js_module(core_arena: CoreArena, core_mod: CoreModule, ps: 
     if scan_core_scope(core_arena, core_mod, mut uses) is .Err(msg) {
         fail bpurs_base.InternalError.new("bpurs_core.to_js", msg)
     }
-    let top_lams = Vec.filled(core_arena.vars.len(), INVALID_CORE_EXPR)
     let direct_lazy = Vec.filled(core_arena.vars.len(), false)
     for group in core_mod.bind_groups {
         let start = group.binds.start.to_u64()
@@ -2507,7 +2525,7 @@ pub fn lower_core_to_js_module(core_arena: CoreArena, core_mod: CoreModule, ps: 
     let ctx = CoreJsCtx {
         record_props: [],
         direct_lazy: move direct_lazy,
-        top_lams: move top_lams,
+        known_rhs: Vec.filled(core_arena.vars.len(), INVALID_CORE_EXPR),
         uses: move uses,
         excluded: [],
         current_mod: core_mod.name,
@@ -2613,7 +2631,7 @@ pub fn lower_core_to_js_module(core_arena: CoreArena, core_mod: CoreModule, ps: 
             if rnode.tag != CE_LAZY_THUNK {
                 let init_e = emit_core_expr(core_arena, core_mod, ps, mut js, rhs, mut ctx)?
                 if rnode.tag == CE_LAM && !grp.is_rec && !b.is_exported && b.directive != .Never {
-                    ctx.top_lams[b.var_id.raw.to_u64()] = b.expr
+                    ctx.known_rhs[b.var_id.raw.to_u64()] = b.expr
                 }
                 let jname = ctx.var_js_names[b.var_id.raw.to_u64()]
                 let stmt = js.stmt_var(jname, init_e, core_span_to_js(b.span))?

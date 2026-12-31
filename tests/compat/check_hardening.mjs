@@ -395,15 +395,21 @@ opaque :: Int -> Int
 opaque x = x
 same :: Int -> Int
 same x = x
+combine :: Int -> Int -> Int
+combine x y = x + y
 result = same 1
 `,
   InlineConsumer: `
-import InlineProvider (same, opaque)
+import InlineProvider (same, opaque, combine)
 -- @inline InlineProvider.same never
 -- @inline InlineProvider.opaque always
 use :: Int -> Int
 use n = same (opaque n)
-result = use 2
+run :: Int -> Int -> Int
+run x y = combine x y
+partial :: Int -> Int
+partial = combine 3
+result = [use 2, run 7 8, partial 9]
 `,
   Appends: `
 chain :: Array Int -> Array Int
@@ -430,6 +436,30 @@ both r = r # over (prop (Proxy :: _ "x")) (add 1) # over (prop (Proxy :: _ "y"))
 original = { foo: { "odd key": 3, other: 7 }, x: 1, y: 2 }
 getter = withGetter (over (prop (Proxy :: _ "foo")) (add 1))
 result = { original, field: read original, nested: nested original, both: both original, getter }
+`,
+  IntQuotients: `
+negativeZero :: Int
+negativeZero = 1 / (-2)
+wide :: Int
+wide = (-2147483648) / (-1)
+probe :: Int -> Array Int
+probe x = [ x, x + 0, 0 + x, x - 0, x * 1, 1 * x, x / 2, x / 1, x / 3, x / (-1) ]
+result = [ probe negativeZero, probe wide ]
+`,
+  LiteralCalls: `
+ints :: forall a. (Int -> Int -> a) -> Array a
+ints op = [ op 2 5, op 7 11, op 13 17, op 19 23, op 29 31 ]
+bools :: (Boolean -> Boolean -> Boolean) -> Array Boolean
+bools op = [ op false true, op true true, op true false ]
+sums = ints (+)
+products = ints (*)
+both = bools (&&)
+capture :: (Int -> Int -> Int) -> { value :: Int, escaped :: Int -> Int -> Int }
+capture op = { value: op 4 6, escaped: op }
+captured = capture (+)
+partial :: (Int -> Int -> Int) -> (Int -> Int)
+partial op = op 3
+result = { sums, products, both, comparisons: ints (<), value: captured.value, partial: partial (-) 7 }
 `,
   PrimitiveComparisons: String.raw`
 strings :: (String -> String -> Boolean) -> Array Boolean
@@ -630,6 +660,14 @@ function differential(tmp, deps) {
         const value = name === "LongCode" ? mod.result() : mod.result;
         if (value === undefined) throw new Error(name + ": missing result");
         results[name] = value;
+        if (name === "IntQuotients") {
+          // JSON.stringify otherwise turns both signs of zero into 0.
+          results[name] = value.map(row => row.map(x => Object.is(x, -0) ? "-0" : x));
+        }
+        if (name === "LiteralCalls") {
+          const { semiringInt } = await import("./Data.Semiring/index.js");
+          results[name] = [value, mod.captured.escaped === semiringInt.add];
+        }
         if (name === "Lenses") {
           const reads = [];
           const input = { get x() { reads.push("x"); return 1; }, get y() { reads.push("y"); return 2; }, z: 3 };
@@ -676,8 +714,12 @@ function differential(tmp, deps) {
       assert.match(code("Lenses"), /\$recordSet\([^;]*, true\)/);
       assert.equal(code("Lenses").match(/hasOwnProperty/g)?.length, 1);
       assert.doesNotMatch(code("PrimitiveComparisons"), /ordString|ordChar|ordBoolean/);
+      assert.match(code("LiteralCalls"), /sums = \[7, 18, 30, 42, 60\]/);
+      assert.match(code("LiteralCalls"), /both = \[false, true, false\]/);
       assert.match(code("InlineConsumer"), /InlineProvider\.same/);
       assert.match(code("InlineConsumer"), /InlineProvider\.opaque/);
+      assert.doesNotMatch(code("InlineProvider"), /combine\$2/);
+      assert.match(code("InlineConsumer"), /partial = .*InlineProvider\.combine\(3\)/);
       assert.doesNotMatch(code("Records"), /RowCons|RecordCons|FieldsCons/, `${mode}: a record instance was not specialized`);
       assert.doesNotMatch(code("Fusion"), /Effect_Ref\.|ST_Internal\.(for|foreach|modify)/, `${mode}: a loop or ref was not fused`);
     }
@@ -697,6 +739,9 @@ function differential(tmp, deps) {
   assert.equal(ref.Lenses[0].getter, 2);
   assert.deepEqual(ref.Lenses.slice(1), [{x: 2, y: 44, z: 3}, ["x", "x", "y"], true, null]);
   assert.deepEqual(ref.Appends.slice(3, 5), [true, true]);
+  assert.deepEqual(ref.IntQuotients[0], ["-0", 0, 0, 0, 0, 0, "-0", "-0", "-0", 0]);
+  assert.equal(ref.IntQuotients[1][6], 1073741824);
+  assert.equal(ref.LiteralCalls[1], true);
   assert.deepEqual(ref.MaybeCases.units, [false, true, false]);
   assert.equal(ref.SharedRecords.negativeZero, true);
   assert.deepEqual(ref.SharedRecords.same, [[true, false], [false, true], [true, false]]);

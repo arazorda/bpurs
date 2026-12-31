@@ -48,8 +48,8 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const MANIFEST_PATH = path.join(REPO_ROOT, "tests", "oracles", "manifest.json");
 
-/** Release output for all snapshots was 111,757 bytes when this was set. Lower it with the output. */
-const MAX_RELEASE_SNAPSHOT_BYTES = 114_000;
+/** Release output for all snapshots was 108,245 bytes when this was set. Lower it with the output. */
+const MAX_RELEASE_SNAPSHOT_BYTES = 110_000;
 
 function parseArgs(argv) {
   const opts = {
@@ -501,7 +501,7 @@ function runSnapshotParity(tmpRoot) {
     console.log(`  [OK] ${m.label}: ${bpursSnapNames.length}/${allSnapNames.length} compiled + --verify-ir PASS (${cr.ms.toFixed(0)} ms)`);
   }
 
-  // 5. Runtime semantic parity across Node (V8) & Bun (JSC) for all 142 common snapshots!
+  // 5. Runtime semantic parity across Node (V8) and Bun (JSC) for all common snapshots.
   const refNode = evalSnapshotsInRuntime("node", outPurs, bpursSnapNames, failsMap);
   const refBun = evalSnapshotsInRuntime("bun", outPurs, bpursSnapNames, failsMap);
 
@@ -556,7 +556,7 @@ function runSnapshotParity(tmpRoot) {
     const nodeChk = checkRt(resNode, refNode);
     const bunChk = checkRt(resBun, refBun);
 
-    // Measure raw JS size over the 142 common Snapshot.* modules AND minified barrel size!
+    // Measure raw JS for the common Snapshot.* modules and the minified barrel size.
     const snapSet = new Set(bpursSnapNames);
     const rawSizes = sumJsBytes(info.outDir, (d) => snapSet.has(d));
 
