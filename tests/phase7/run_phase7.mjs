@@ -454,6 +454,20 @@ try {
         assert.ok(repaired.ok && repaired.compiled > 0, repaired.stderr);
         assert.ok(fs.statSync(page).size > 6);
         assert.strictEqual((await request()).compiled, 0);
+
+        // Renaming a module in place keeps the source list and artifact
+        // count unchanged, but changes the paths indexed by the watch.
+        const mainFile = path.join(workSrc, "Main.purs");
+        const main = fs.readFileSync(mainFile, "utf8");
+        fs.writeFileSync(mainFile, main.replace("module Main where", "module ZzzRenamedMain where"));
+        assert.strictEqual((await request()).compiled, 1);
+        assert.strictEqual((await request()).compiled, 0);
+        const renamed = path.join(outDir, "ZzzRenamedMain/index.js");
+        const original = fs.readFileSync(renamed);
+        fs.writeFileSync(renamed, Buffer.alloc(original.length, 32));
+        assert.strictEqual((await request()).compiled, 1, "missed an edit to a renamed module's output");
+        assert.deepStrictEqual(fs.readFileSync(renamed), original);
+        assert.strictEqual((await request()).compiled, 0);
       } finally {
         await resident.close();
       }
