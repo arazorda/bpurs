@@ -8,6 +8,7 @@
  * If its npm dependencies are absent, npm ci installs the locked packages under /tmp.
  */
 import assert from "node:assert/strict";
+import { spagoSources } from "../ecosystem/spago_sources.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -97,6 +98,12 @@ instance Ord Desc where
 
 build :: Int -> Map.Map String Int
 build n = Map.fromFoldable (map (\\i -> Tuple (show i) i) (Array.range 1 n))
+fromInts :: Array (Tuple Int Int) -> Map.Map Int Int
+fromInts xs = Map.fromFoldable xs
+fromDesc :: Array (Tuple Desc Int) -> Map.Map Desc Int
+fromDesc xs = Map.fromFoldable xs
+extend :: Map.Map Int Int -> Array (Tuple Int Int) -> Map.Map Int Int
+extend start = Array.foldl (\\acc (Tuple k v) -> Map.insert k v acc) start
 original = build 257
 edited = Map.delete "125" (Map.insert "17" 999 original)
 ints = Map.fromFoldable (map (\\i -> Tuple i (i * 2)) (Array.range 1 300))
@@ -767,7 +774,8 @@ function libraryGuards(tmp, deps) {
     fs.cpSync(src, dest, { recursive: true });
     return path.join(dest, "**/*.purs");
   });
-  inputs.push(path.join(tests, "bench/OptimizerLoops.purs"));
+  const ordering = path.join(tests, "compat/OrderingProbe.purs");
+  inputs.push(ordering, path.join(tests, "bench/OptimizerLoops.purs"));
   const build = (...extra) => run(tmp, compiler, ["compile", "--verify-ir", "-g", "js,sourcemaps", "-o", out, ...extra, ...inputs]);
   function checkActions(expected) {
     for (const runtime of ["node", "bun"]) {
@@ -782,6 +790,28 @@ function libraryGuards(tmp, deps) {
   assert.match(code("Parsing.String"), /input\.codePointAt/);
   assert.match(code("Parsing"), /more !== More\.create/);
   checkActions([3, 10, 10]);
+  const ord = path.join(tmp, "guard-inputs/prelude/Data/Ord.js");
+  const originalOrd = fs.readFileSync(ord, "utf8");
+  const reverse = originalOrd.replace("ordIntImpl = unsafeCompareImpl;",
+    "ordIntImpl = lt => eq => gt => unsafeCompareImpl(gt)(eq)(lt);");
+  assert.notEqual(reverse, originalOrd);
+  function checkOrdering(key) {
+    const script = 'import {first,built,sorted,results} from "./OrderingProbe/index.js";' +
+      'console.log(JSON.stringify([first(1)(2),first(2)(1),built(1)(2),built(2)(1),sorted(1)(2),results]))';
+    for (const runtime of ["node", "bun"]) {
+      const result = run(out, runtime, ["--input-type=module", "-e", script]);
+      assert.deepEqual(JSON.parse(result.stdout), [key, key, key, key, [key, 3 - key], [key === 1, key === 2]]);
+    }
+  }
+  checkOrdering(1);
+  fs.writeFileSync(ord, reverse);
+  build();
+  checkOrdering(2);
+  build("--no-cache");
+  checkOrdering(2);
+  fs.writeFileSync(ord, originalOrd);
+  build();
+  checkOrdering(1);
   const originals = new Map();
   const change = (name, from, to) => {
     const file = path.join(tmp, "guard-inputs/transformers/Control/Monad", name, "Trans.purs");
@@ -810,7 +840,7 @@ function libraryGuards(tmp, deps) {
   assert.doesNotMatch(code("Parsing"), /more !== More\.create/);
   run(out, "node", ["--input-type=module", "-e",
     'import {eqArray, eqInt} from "./Data.Eq/index.js"; if (!eqArray(eqInt).eq([1])([2])) throw Error("ignored local Eq.js");']);
-  console.log("PASS modified transformer, Prelude and Parsing producers use ordinary lowering");
+  console.log("PASS modified transformer, Prelude, ordering and Parsing producers use ordinary lowering");
 }
 
 function differential(tmp, deps) {
@@ -869,6 +899,30 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
         if (value === undefined) throw new Error(name + ": missing result");
         results[name] = value;
         if (name === "CaptureAccumulator") results[name] = [value.a, value.b, value.previous()];
+        if (name === "OrderedTree") {
+          const {Tuple} = await import("./Data.Tuple/index.js");
+          const {insert, Leaf} = await import("./Data.Map.Internal/index.js");
+          const {ordInt} = await import("./Data.Ord/index.js");
+          const put = insert(ordInt);
+          let seed = 7;
+          const trees = [];
+          for (let i = 0; i < 36; i++) {
+            let ref = Leaf.value;
+            const pairs = Array.from({length:i * 4}, (_, j) => {
+              seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
+              const k = i % 3 === 0 ? seed % 11 : i % 3 === 1 ? j : seed;
+              ref = put(k)(j)(ref);
+              return new Tuple(k, j);
+            });
+            const tree = mod.fromInts(pairs);
+            if (JSON.stringify(tree) !== JSON.stringify(ref)) throw Error("map shape or duplicate keys");
+            const copy = JSON.stringify(tree);
+            mod.extend(tree)([new Tuple(0, 42), new Tuple(-1, 0)]);
+            if (JSON.stringify(tree) !== copy) throw Error("persistent input changed");
+            trees.push([tree.value0, tree.value1, tree.value2, mod.fromDesc(pairs).value2]);
+          }
+          results[name] = [value, trees];
+        }
         if (name === "StrictCountdown") {
           for (const f of [mod.testPartial, mod.testOrder]) {
             let threw = false;
@@ -1029,6 +1083,7 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.doesNotMatch(code("Data.Map.Internal"), /\$runtime_lazy\(/);
       assert.doesNotMatch(code("Data.Map.Internal"), /\$ord(?:Int|String)\$\d+ = \(dict,/);
       assert.match(code("OptimizerLoops"), /if \([^\n]* < 0\) \{ return new [\w$]+\.Left\("neg"\)/);
+      assert.match(code("OrderedTree"), /\$mapBuildInsert\([\w$]+\.Node,/);
       assert.doesNotMatch(code("OrderedTree"), /\.fromFoldable\$2\(Data_Ord\.ordString/);
       assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
       assert.match(code("Parsing.String"), /input\.codePointAt/);
@@ -1198,22 +1253,6 @@ function nesting(tmp, deps) {
     }
   }
   console.log(`PASS long code: ${names.length} shapes up to 4000 parts with and without IR verification; 20000 parts are errors`);
-}
-
-function spagoSources(root) {
-  const lock = JSON.parse(fs.readFileSync(path.join(root, "spago.lock"), "utf8"));
-  const globs = [".spago/BuildInfo.purs"];
-  for (const [name, pkg] of Object.entries(lock.packages)) {
-    const dir = pkg.type === "git" ? path.join(name, pkg.rev, pkg.subdir ?? "") : name + "-" + pkg.version;
-    globs.push(path.join(".spago/p", dir, "src/**/*.purs"));
-  }
-  for (const pkg of Object.values(lock.workspace.packages)) {
-    for (const subdir of ["src", "test"]) {
-      const dir = path.join(pkg.path, subdir);
-      if (fs.existsSync(path.join(root, dir))) globs.push(path.join(dir, "**/*.purs"));
-    }
-  }
-  return globs;
 }
 
 // Always evaluate ESM with Node even when Bun is driving the test suite.

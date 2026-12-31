@@ -42,11 +42,11 @@ Pass the same source globs for the project and its dependencies to `graph` and `
 
 ## Incremental builds
 
-Each build validates the output manifest, module interfaces and requested artifacts. When the output is fresh, the compiler can restore the closed set of Spago dependencies from `.cache/bpurs/` in the working directory. Both registry and Git packages are eligible. Sources, foreign files, compiler settings and path-sensitive outputs must match. Workspace modules stay outside the package snapshot. With source maps enabled, output directories at the same depth can share a snapshot when the source base and relative map paths match.
+Each build validates the output manifest, module interfaces and requested artifacts. When the output is fresh, the CLI and daemon can restore individual Spago registry and Git packages from `.cache/bpurs/` in the client's working directory. A package is reusable only when its sources, foreign files, compiler settings, output paths and imported modules match. A change to one dependency leaves unrelated packages available. Workspace modules stay outside the archives.
 
-The daemon uses the client's working directory for the cache. A successful dependency build can populate it even if an application module fails. After publishing, the compiler removes the oldest package archives when their combined size exceeds 512 MiB. Outputs remain independent of the cache.
+The compiler publishes complete packages atomically, even if an independent application module fails. It prunes the oldest archives when their combined size exceeds 512 MiB. Each output owns its files. Missing or damaged archives cause the compiler to rebuild the affected packages and their consumers. Use `--no-cache` to rebuild from source and check incremental results.
 
-Missing, damaged or incompatible cache entries trigger recompilation. `--no-cache` rebuilds from source and writes fresh outputs. It is useful for checking incremental results and measuring cold builds.
+The daemon checks files on each request and keeps the dependency graph across ordinary edits. Workspaces can share immutable sources, interfaces and optimizer facts. The daemon evicts the least recently used workspaces above eight entries or 64 MiB of estimated cache weight. `daemon status` reports this estimate separately from the number of cached sources and workspaces. Active builds and allocator overhead also contribute to process memory.
 
 ## Optimization and correctness
 
@@ -60,7 +60,8 @@ The optimizer preserves observable behavior in foreign code, including these cas
 - A private array builder can replace an empty-array fold when every branch returns the accumulator or appends one element. Capturing the accumulator in a callback prevents the rewrite.
 - The compiler checks the relevant Prelude implementations before folding `Data.Bounded` constants or specializing primitive array equality. Custom equality functions still run.
 - Eligible `State` range traversals and recursive `StateT` and `ReaderT` actions compile to loops. A `ReaderT` loop runs inside its effect thunk, so each invocation starts a fresh loop.
-- Ordered map updates can reuse recursive workers specialized for integer and string keys. Other orderings keep their supplied comparison function.
+- The optimizer verifies the Prelude ordering implementation before specializing comparisons and sorting. Editing its foreign JavaScript invalidates dependent specializations.
+- `Map.fromFoldable` over an array of integer or string keys can build a tree in place when no intermediate map escapes. The resulting map preserves the library's tree shape and duplicate-key behavior. Updates to an existing map remain persistent.
 - Parser rewrites recognize the pinned `parsing` 11.0.0 implementations. Failures of `string` and `takeN` retain the library's error behavior. Custom runners retain their continuation semantics.
 
 ## Verification

@@ -1210,6 +1210,55 @@ instance limitInt :: Limit Int where
     }
   });
 
+  await runCase("17. Reuse independent packages across dependency changes", async () => {
+    const root = makeTempDir("bpurs_packs_");
+    const base = ".spago/p/base-1/src/Base.purs";
+    const dep = ".spago/p/dep-1/src/Dep.purs";
+    const side = ".spago/g/repo/rev/src/Side.purs";
+    const inputs = ["App.purs", dep, side, base];
+    const cache = path.join(root, ".cache/bpurs");
+    const compile = (out, expected, extra = []) => {
+      const r = runBpurs(root, out, inputs, extra);
+      assertEq(r.status, 0, r.stderr);
+      assertEq(r.compiledModules.sort(), expected, out);
+    };
+    try {
+      writeFiles(root, {
+        [base]: "module Base where\nx = 1\n",
+        [dep]: "module Dep where\nimport Base (x)\ny = x\n",
+        [side]: "module Side where\nz = 0\n",
+        "App.purs": "module App where\nimport Dep (y)\nimport Side (z)\na = [y,z]\n",
+      });
+      const all = ["App", "Base", "Dep", "Side"];
+      compile("a", all);
+      const old = fs.readdirSync(cache);
+      assertEq(old.length, 3, "one archive per package");
+      compile("b", ["App"]);
+      writeFiles(root, { [side]: "module Side where\nz = 2\n" });
+      compile("c", ["App", "Side"]);
+      const added = fs.readdirSync(cache).filter(name => !old.includes(name));
+      assertEq(added.length, 1, "only the edited archive was published");
+      compile("clean", all, ["--no-cache"]);
+      assertDirsByteEqual(path.join(root, "clean"), path.join(root, "c"), "partial restore");
+      fs.truncateSync(path.join(cache, added[0]), 32);
+      compile("d", ["App", "Side"]);
+      compile("e", ["App"]);
+      writeFiles(root, { [base]: "module Base where\nx = 5\n" });
+      compile("f", ["App", "Base", "Dep"]);
+      compile("g", ["App"]);
+      compile("clean2", all, ["--no-cache"]);
+      assertDirsByteEqual(path.join(root, "clean2"), path.join(root, "g"), "transitive package key");
+      writeFiles(root, { [side]: "module Side where\nz = 7\n" });
+      const update = runBpurs(root, "g", inputs);
+      assertEq(update.status, 0, update.stderr);
+      compile("h", ["App"]);
+      assertDirsByteEqual(path.join(root, "g"), path.join(root, "h"), "republish an incremental edit");
+      return "Independent, corrupt, transitive and in-place package changes";
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   const passed = results.filter((r) => r.ok).length;
   const total = results.length;
   if (opts.json) {

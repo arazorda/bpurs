@@ -41,12 +41,24 @@ priv struct DaemonScanResult {
     priv errors: Vec<CompileResolvedDiag>
 }
 
+/// A plan is reusable only with the same files, ordered imports, library
+/// proofs, flags and validated outputs. Entries live in the manifest between
+/// requests and move into scheduler nodes only for the duration of a build.
+priv struct DaemonPlan {
+    priv nodes: Vec<CompileModuleNode>
+    priv bits: TransDepBits
+    priv by_file: Vec<u64>
+    priv by_manifest: Vec<u64> = []
+    priv output_starts: Vec<u64> = []
+}
+
 priv struct DaemonWorkspace {
+    priv plan: Option<DaemonPlan> = .None
+    priv last_used: u64 = 0
+    priv weight: u64 = 0
     priv output_dir: str
     priv manifest: bpurs_cache.BuildManifest
-    priv manifest_mtime_ns: i64
-    priv manifest_size: u64
-    priv has_manifest_stat: bool
+    priv manifest_stamp: Option<bpurs_cache.FileStatStamp> = .None
     priv last_globs: Vec<str>
     priv last_globs_files: Vec<str>
     priv last_excludes: Vec<str>
@@ -98,14 +110,14 @@ priv fn daemon_total_cached_modules(workspaces: Map<str, DaemonWorkspace>) -> u6
     total
 }
 
-priv fn daemon_manifest_stat(output_dir: view str) -> Option<(i64, u64)> needs { std.sys.Fs } {
+priv fn daemon_manifest_stat(output_dir: view str) -> Option<bpurs_cache.FileStatStamp> needs { std.sys.Fs } {
     let mpath = if output_dir.is_empty() {
         bpurs_cache.MANIFEST_FILENAME.clone()
     } else {
         std.path.join_in(std.path.host_flavor(), output_dir.to_owned(), bpurs_cache.MANIFEST_FILENAME.clone())
     }
     match try std.sys.Fs.stat(mpath) {
-        .Ok(st) => .Some((st.modified.ns, st.len)),
+        .Ok(st) => if st.kind == .File { .Some(bpurs_cache.FileStatStamp.from_stat(st)) } else { .None },
         .Err(_) => .None,
     }
 }
@@ -122,11 +134,7 @@ priv fn resolve_flags_against_cwd(move flags: CommonFlags, cwd: view str) -> Com
     out
 }
 
-priv fn daemon_payload_key(out_key: view str, rel_path: view str) -> str {
-    "${out_key}\n${rel_path}"
-}
-
-priv fn daemon_scan_single_file(file_idx: u64, path: str, out_key: view str, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags) -> DaemonScanResult needs { std.sys.Fs } {
+priv fn daemon_scan_single_file(file_idx: u64, path: str, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags) -> DaemonScanResult needs { std.sys.Fs } {
     let errs: Vec<CompileResolvedDiag> = Vec.new()
     let st = match try follow_stat(path) {
         .Ok(s) => s,
@@ -205,7 +213,7 @@ priv fn daemon_scan_single_file(file_idx: u64, path: str, out_key: view str, tar
     if !herrs.is_empty() { return DaemonScanResult { file: .None, errors: move herrs } }
     let .Some(ghe) = move hdr_opt else { return DaemonScanResult { file: .None, errors: move errs } }
     let li = (move li_opt) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 }
-    let pkey = daemon_payload_key(out_key, snap.path)
+    let pkey = "${source_fp.to_hex()}${foreign_fp.to_hex()}"
     DaemonScanResult {
         file: .Some((
             DaemonCachedFile {
@@ -369,9 +377,6 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         .None => DaemonWorkspace {
             output_dir: flags.output_dir.clone(),
             manifest: bpurs_cache.BuildManifest.empty(),
-            manifest_mtime_ns: 0i64,
-            manifest_size: 0,
-            has_manifest_stat: false,
             last_globs: Vec.new(),
             last_globs_files: Vec.new(),
             last_excludes: Vec.new(),
@@ -387,11 +392,13 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         },
     }
     let manifest_matches_disk = match daemon_manifest_stat(flags.output_dir) {
-        .Some((mt, sz)) => ws.has_manifest_stat && ws.manifest_mtime_ns == mt && ws.manifest_size == sz,
+        .Some(st) => ws.manifest_stamp == .Some(st),
         .None => false,
     }
-    if has_ws && !manifest_matches_disk {
-        state.warm_ifaces.invalidate_opt_facts_for(flags.output_dir)
+    if has_ws && (!manifest_matches_disk || ws.output_dir != flags.output_dir) {
+        state.warm_ifaces.invalidate_opt_facts_for(ws.output_dir)
+        ws.output_dir = flags.output_dir.clone()
+        ws.warm_ready = false
     }
     let can_reuse_file_list = has_ws && ws.last_globs == flags.globs && ws.last_globs_files == flags.source_globs_files && ws.last_excludes == flags.exclude_files && ws.trace.holds()
     let file_set_changed = false
@@ -410,7 +417,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
                 ws.last_excludes = flags.exclude_files.clone()
             },
             .Err(err) => {
-                state.workspaces.insert(out_key, move ws)
+                retain_workspace(mut state, move out_key, move ws)
                 let msg = err.message()
                 if flags.json_errors {
                     let bag = bpurs_base.DiagBag.new()
@@ -452,7 +459,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
             let _ = bpurs_cache.invalidate_stock_cache_db(flags.output_dir) ?? .NotPresent
         }
         let skipped = ws.last_module_count
-        state.workspaces.insert(out_key, move ws)
+        retain_workspace(mut state, move out_key, move ws)
         if flags.json_errors {
             stdout.push_str("{\"warnings\":[],\"errors\":[]}\n")
         }
@@ -484,6 +491,8 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         for sp in stale_paths {
             if ws.files_by_path.remove(sp) is .Some(old_cf) {
                 state.warm_ifaces.remove_source_payload(old_cf.payload_key)
+                ws.weight -= old_cf.size + old_cf.foreign_size
+                forget_warm_module(mut state.warm_ifaces, ws.output_dir, old_cf.header_entry.module_name)
             }
         }
     }
@@ -491,21 +500,21 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     for fi in 0..total_files {
         if !current[fi] { dirty_indices.push(fi) }
     }
+    let reuse_plan = flags_unchanged && !file_set_changed && trust_daemon_disk && ws.plan is .Some(_)
     let early_errors: Vec<CompileResolvedDiag> = Vec.new()
     if dirty_indices.len() == 1 {
         let fi = dirty_indices[0]
         let path = ws.cached_files[fi]
-        let res = daemon_scan_single_file(fi, path, out_key, target_js, frontend_flags)
+        let res = daemon_scan_single_file(fi, path, target_js, frontend_flags)
         early_errors.append_move(move res.errors)
         if (move res.file) is .Some((cf, payload)) {
-            state.warm_ifaces.put_source_payload(cf.payload_key, std.sync.Shared.new(move payload))
-            ws.files_by_path.insert(path.clone(), move cf)
+            if reuse_plan { reuse_plan = same_plan_input(ws, path, cf, flags.comments) }
+            cache_source(mut ws, mut state.warm_ifaces, move cf, move payload)
         }
     } else if dirty_indices.len() > 1 {
         let dirty_items = [(fi, ws.cached_files[fi].clone()) for fi in dirty_indices]
-        let out_key_copy = out_key.clone()
         let scan_results = std.tasks.par_map_dynamic(dirty_items, 8u64) { pair =>
-            daemon_scan_single_file(pair.0, pair.1, out_key_copy, target_js, frontend_flags)
+            daemon_scan_single_file(pair.0, pair.1, target_js, frontend_flags)
         }
         let di: u64 = 0
         for res in move scan_results {
@@ -513,14 +522,14 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
             di += 1
             early_errors.append_move(move res.errors)
             if (move res.file) is .Some((cf, payload)) {
-                state.warm_ifaces.put_source_payload(cf.payload_key, std.sync.Shared.new(move payload))
-                ws.files_by_path.insert(ws.cached_files[fi].clone(), move cf)
+                if reuse_plan { reuse_plan = same_plan_input(ws, ws.cached_files[fi], cf, flags.comments) }
+                cache_source(mut ws, mut state.warm_ifaces, move cf, move payload)
             }
         }
     }
     if !early_errors.is_empty() {
         ws.warm_ready = false
-        state.workspaces.insert(out_key, move ws)
+        retain_workspace(mut state, move out_key, move ws)
         let err_cnt = early_errors.len().to_u32()
         render_compile_diags_output(Vec.new(), diags_within(early_errors, source_base), flags, mut stdout, mut stderr)
         return CompileRunOutput {
@@ -548,342 +557,252 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     for pmi in 0..prev_manifest.modules.len() {
         prev_by_mod.insert(prev_manifest.modules[pmi].module_name.clone(), pmi)
     }
-    let header_entries: Vec<bpurs_resolve.GraphHeaderEntry> = Vec.with_capacity(total_files)
-    for fi in 0..total_files {
-        if ws.files_by_path.get_view_str(ws.cached_files[fi]) is .Some(sc) {
-            header_entries.push(bpurs_resolve.GraphHeaderEntry {
-                source_id: bpurs_base.SourceId { raw: fi.to_u32() },
-                module_name: sc.header_entry.module_name.clone(),
-                filename: sc.header_entry.filename.clone(),
-                header_span: sc.header_entry.header_span,
-                imports: sc.header_entry.imports.clone(),
-                import_spans: sc.header_entry.import_spans.clone(),
-            })
-        }
-    }
-    let graph_diags = bpurs_base.DiagBag.new(128u32, 128u32)
-    let graph = bpurs_resolve.build_module_graph(header_entries, .CompileStrict, mut graph_diags)
-    if graph_diags.has_errors() {
-        let resolved_graph_errs: Vec<CompileResolvedDiag> = Vec.with_capacity(graph_diags.errors.len())
-        for d in graph_diags.errors {
-            let matched = false
-            if d.span is .Some(fs) {
-                let fidx = fs.source.raw.to_u64()
-                if fidx < total_files {
-                    if ws.files_by_path.get_view_str(ws.cached_files[fidx]) is .Some(sc) {
-                        if state.warm_ifaces.share_source_payload(sc.payload_key) is .Some(sp) {
-                            let resolved = sp.with { p => resolve_diag_item(d, p.content, p.line_index, sc.rel_path) }
-                            std.sync.Shared.release(move sp)
-                            resolved_graph_errs.push(move resolved)
-                            matched = true
-                        }
-                    }
-                }
+    let packages = new_package_snapshot(flags, map_base)
+    let restored = false
+    let removed_modules: Vec<str> = []
+    let affected: Vec<bool> = []
+    let cached = ws.plan.take()
+    let plan = if reuse_plan {
+        let assert .Some(plan) = move cached
+        affected = refresh_plan(mut plan, ws, dirty_indices)
+        for i in 0..affected.len() {
+            if !affected[i] { continue }
+            let dir = join_out_path(flags.output_dir, plan.nodes[i].module_name)
+            if !((try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind == .Dir) {
+                ws.warm_ready = false
+                ws.manifest = move prev_manifest
+                retain_workspace(mut state, move out_key, move ws)
+                return daemon_compile_error("Cannot use module directory '${dir}'")
             }
-            if !matched {
-                resolved_graph_errs.push(CompileResolvedDiag {
-                    severity: .Error,
-                    code: d.code.clone(),
-                    message: d.message.clone(),
-                    filename: d.filename.clone(),
-                    module_name: d.module_name.clone(),
-                    primary: .None,
-                    all_spans: Vec.new(),
+        }
+        let entries = move prev_manifest.modules
+        prev_manifest.modules = Vec.with_capacity(plan.nodes.len())
+        let index = 0u64
+        for entry in move entries {
+            plan.nodes[plan.by_manifest[index]].prev_entry = .Some(move entry)
+            index += 1
+        }
+        move plan
+    } else {
+        let header_entries: Vec<bpurs_resolve.GraphHeaderEntry> = Vec.with_capacity(total_files)
+        for fi in 0..total_files {
+            if ws.files_by_path.get_view_str(ws.cached_files[fi]) is .Some(sc) {
+                header_entries.push(bpurs_resolve.GraphHeaderEntry {
+                    source_id: bpurs_base.SourceId { raw: fi.to_u32() },
+                    module_name: sc.header_entry.module_name.clone(),
+                    filename: sc.header_entry.filename.clone(),
+                    header_span: sc.header_entry.header_span,
+                    imports: sc.header_entry.imports.clone(),
+                    import_spans: sc.header_entry.import_spans.clone(),
                 })
             }
         }
-        ws.manifest = move prev_manifest
-        ws.warm_ready = false
-        state.workspaces.insert(out_key, move ws)
-        let err_cnt = resolved_graph_errs.len().to_u32()
-        render_compile_diags_output(Vec.new(), diags_within(resolved_graph_errs, source_base), flags, mut stdout, mut stderr)
-        return CompileRunOutput {
-            exit_code: 1u8,
-            total_files,
-            compiled_modules: 0,
-            skipped_modules: 0,
-            error_count: err_cnt,
-            warning_count: 0u32,
-            elapsed_ms: timer.elapsed_ms(),
-            stdout_bytes: move stdout,
-            stderr_bytes: move stderr,
-        }
-    }
-    let mod_dir_names = [node.module_name.clone() for node in graph.nodes]
-    let out_dir_check = flags.output_dir.clone()
-    let dir_check_errs: Vec<Option<str>> = std.tasks.par_map_dynamic(mod_dir_names, 32u64) { (mname) -> Option<str> =>
-        let dir = std.path.join_in(std.path.host_flavor(), out_dir_check, mname)
-        match try std.sys.Fs.lstat(dir) {
-            .Ok(st) => {
-                if st.kind == .Symlink { .Some("Refusing symlinked module directory '${dir}'") } else { .None }
-            },
-            .Err(err) => {
-                if err.kind != .NotFound { .Some("Cannot check module directory '${dir}'") } else { .None }
-            },
-        }
-    }
-    for cerr_opt in dir_check_errs {
-        if cerr_opt is .Some(msg) {
-            ws.manifest = move prev_manifest
-            state.workspaces.insert(out_key, move ws)
-            return daemon_compile_error(msg)
-        }
-    }
-    let n = graph.nodes.len()
-    let topo_rank = Vec.filled(n, 0u32)
-    for pos in 0..graph.topo_order.len() {
-        topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
-    }
-    let builds = empty_builds(n, artifacts_fp)
-    let packages = new_package_snapshot(flags, map_base)
-    for pos in graph.topo_order {
-        let i = pos.to_u64()
-        let fpath = ws.cached_files[graph.nodes[i].source_id.raw.to_u64()]
-        let assert .Some(sc) = ws.files_by_path.get_view_str(fpath)
-        builds[i] = module_build(graph, i, builds, flags, artifacts_fp, sc.rel_path, source_base, map_base, sc.source_fp, sc.foreign_fp)
-    }
-    let restored = false
-    if prev_manifest.modules.is_empty() && !flags.no_cache {
-        let key = package_key(artifacts_fp, frontend_flags_fp)
-        for i in 0..n {
-            let fpath = ws.cached_files[graph.nodes[i].source_id.raw.to_u64()]
-            let assert .Some(sc) = ws.files_by_path.get_view_str(fpath)
-            add_package_source(mut packages, mut key, i, sc.header_entry.module_name, sc.abs_path, builds[i].artifacts, sc.source_fp, sc.foreign_fp, sc.foreign_present)
-        }
-        restored = try_restore_packages(mut packages, key, flags.output_dir, mut prev_manifest, mut prev_by_mod)
-    }
-    let removed_modules = [pe.module_name.clone() for pe in prev_manifest.modules if graph.find_node(pe.module_name) is .None]
-    let direct_deps_all: Vec<Vec<u64>> = Vec.with_capacity(n)
-    let direct_names_all: Vec<Vec<str>> = Vec.with_capacity(n)
-    let prev_entries: Vec<Option<bpurs_cache.ManifestModuleEntry>> = Vec.with_capacity(n)
-    let force_rechecks: Vec<bool> = Vec.with_capacity(n)
-    let dep_statuses: Vec<bpurs_cache.DepMatchStatus> = Vec.with_capacity(n)
-    for ni in 0..n {
-        let gnode = graph.nodes[ni]
-        let fpath = ws.cached_files[gnode.source_id.raw.to_u64()]
-        let assert .Some(sc) = ws.files_by_path.get_view_str(fpath)
-        let ddeps: Vec<u64> = Vec.with_capacity(gnode.dep_indices.len())
-        let dnames: Vec<str> = Vec.with_capacity(gnode.dep_indices.len())
-        for di in gnode.dep_indices {
-            let du = di.to_u64()
-            ddeps.push(topo_rank[du].to_u64())
-            dnames.push(graph.nodes[du].module_name.clone())
-        }
-        ddeps.sort()
-        for d in mut ddeps { d = graph.topo_order[d].to_u64() }
-        dnames.sort()
-        let pe_opt: Option<bpurs_cache.ManifestModuleEntry> = if flags.no_cache {
-            .None
-        } else if prev_by_mod.get_view_str(gnode.module_name) is .Some(mi) {
-            let e = prev_manifest.modules[mi]
-            if e.source_path == sc.abs_path { .Some(e.clone()) } else { .None }
-        } else {
-            .None
-        }
-        let force_rc = flags.no_cache
-        let dstat_match = bpurs_cache.DepMatchStatus {}
-        if !force_rc {
-            if pe_opt is .Some(pe) {
-                dstat_match = prev_manifest.check_dependencies(pe, prev_by_mod)
-                force_rc = !dstat_match.deps_complete
-                if !force_rc {
-                    for dep_n in pe.direct_deps {
-                        if graph.find_node(dep_n) is .None {
-                            force_rc = true
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        direct_deps_all.push(move ddeps)
-        direct_names_all.push(move dnames)
-        prev_entries.push(move pe_opt)
-        force_rechecks.push(force_rc)
-        dep_statuses.push(dstat_match)
-    }
-    let committed_at = if flags.no_cache || restored || trust_daemon_disk { 0i64 } else { bpurs_cache.manifest_change_time(flags.output_dir) }
-    let disk_statuses: Vec<bpurs_cache.DiskVerifyResult> = if flags.no_cache || restored || trust_daemon_disk {
-        [.Valid for _ in 0..n]
-    } else {
-        let verify_items = [vi for vi in 0..n]
-        let out_dir_v = flags.output_dir.clone()
-        std.tasks.par_map_dynamic(verify_items, 8u64) { m =>
-            let fpath = ws.cached_files[graph.nodes[m].source_id.raw.to_u64()]
-            match ws.files_by_path.get_view_str(fpath) {
-                .Some(sc) => match prev_entries[m] {
-                    .Some(pe) => {
-                        if !force_rechecks[m] && pe.fingerprints.source == sc.source_fp {
-                            bpurs_cache.verify_module_artifacts_on_disk(out_dir_v, pe, cache_codegen, sc.foreign_present, committed_at)
-                        } else {
-                            .Valid
-                        }
-                    },
-                    .None => .Valid,
-                },
-                .None => .Valid,
-            }
-        }
-    }
-    let mod_names = [graph.nodes[i].module_name.clone() for i in 0..n]
-    let prev_sem_leaves: Vec<Option<bpurs_cache.Digest128>> = Vec.with_capacity(n)
-    for ni in 0..n {
-        prev_sem_leaves.push(match prev_entries[ni] {
-            .Some(pe) => .Some(bpurs_cache.dep_sem_leaf(mod_names[ni], pe.fingerprints.semantic)),
-            .None => .None,
-        })
-    }
-    let trans_bits = build_trans_dep_bits(n, mod_names, direct_deps_all, graph.topo_order)
-    let all_noop = !restored && !flags.no_cache
-    let opt_disk_cache: Map<str, CachedOptFacts> = Map.new()
-    let noop_refreshed: Vec<bpurs_cache.ManifestModuleEntry> = Vec.new()
-    for ni in 0..n {
-        if !all_noop { break }
-        if force_rechecks[ni] {
-            all_noop = false
-        } else {
-            let fpath = ws.cached_files[graph.nodes[ni].source_id.raw.to_u64()]
-            let assert .Some(sc) = ws.files_by_path.get_view_str(fpath)
-            let dm = dep_statuses[ni]
-            let trans_sem_ok = if !dm.semantic_changed {
-                match prev_entries[ni] {
-                    .Some(pe) => compute_trans_sem_fp_bits(trans_bits, ni, prev_sem_leaves) == .Some(pe.trans_sem_fp),
-                    .None => false,
-                }
-            } else {
-                false
-            }
-            if !trans_sem_ok || dm.semantic_changed {
-                all_noop = false
-                break
-            }
-            let (rec_reads, cur_facts, reads_avail): (Vec<bpurs_cache.OptDepRead>, Vec<bpurs_cache.CurrentOptFact>, bool) = if dm.opt_facts_changed && !dm.runtime_abi_changed && cache_codegen.needs_js() {
-                match prev_entries[ni] {
-                    .Some(pe) => eval_manifest_opt_dep_reads(flags.output_dir, pe, prev_manifest, prev_by_mod, mut opt_disk_cache),
-                    .None => (Vec.new(), Vec.new(), false),
-                }
-            } else {
-                (Vec.new(), Vec.new(), true)
-            }
-            let dec = bpurs_cache.evaluate_module_invalidation(bpurs_cache.EvalInput {
-                cached_entry: prev_entries[ni].clone(),
-                current_source_fp: sc.source_fp,
-                current_foreign_fp: sc.foreign_fp,
-                current_artifacts_fp: builds[ni].artifacts,
-                requested_targets: cache_codegen,
-                current_has_foreign: sc.foreign_present,
-                dep_changes: bpurs_cache.DepFingerprintChange {
-                    semantic_changed: false,
-                    runtime_abi_changed: dm.runtime_abi_changed,
-                    opt_facts_changed: dm.opt_facts_changed,
-                },
-                recorded_opt_reads: move rec_reads,
-                current_opt_facts: move cur_facts,
-                opt_reads_available: reads_avail,
-                disk_status: disk_statuses[ni].clone(),
-            })
-            if dec.level != .Skip {
-                all_noop = false
-            } else if prev_entries[ni] is .Some(pe) {
-                let stamp_changed = pe.source_stamp != sc.source_stamp || pe.foreign_stamp != sc.foreign_stamp || pe.source_flags_fp != frontend_flags_fp
-                if dm.opt_facts_changed || stamp_changed {
-                    let ref_e = pe.clone()
-                    if dm.opt_facts_changed {
-                        for dep in mut ref_e.dependencies {
-                            if prev_by_mod.get_view_str(dep.module_name) is .Some(di) {
-                                dep.opt_facts = prev_manifest.modules[di].fingerprints.opt_facts
+        let graph_diags = bpurs_base.DiagBag.new(128u32, 128u32)
+        let graph = bpurs_resolve.build_module_graph(header_entries, .CompileStrict, mut graph_diags)
+        if graph_diags.has_errors() {
+            let resolved_graph_errs: Vec<CompileResolvedDiag> = Vec.with_capacity(graph_diags.errors.len())
+            for d in graph_diags.errors {
+                let matched = false
+                if d.span is .Some(fs) {
+                    let fidx = fs.source.raw.to_u64()
+                    if fidx < total_files {
+                        if ws.files_by_path.get_view_str(ws.cached_files[fidx]) is .Some(sc) {
+                            if state.warm_ifaces.share_source_payload(sc.payload_key) is .Some(sp) {
+                                let resolved = sp.with { p => resolve_diag_item(d, p.content, p.line_index, sc.rel_path) }
+                                std.sync.Shared.release(move sp)
+                                resolved_graph_errs.push(move resolved)
+                                matched = true
                             }
                         }
                     }
-                    if stamp_changed {
-                        ref_e.source_stamp = sc.source_stamp
-                        ref_e.foreign_stamp = sc.foreign_stamp
-                        ref_e.source_flags_fp = frontend_flags_fp
+                }
+                if !matched {
+                    resolved_graph_errs.push(CompileResolvedDiag {
+                        severity: .Error,
+                        code: d.code.clone(),
+                        message: d.message.clone(),
+                        filename: d.filename.clone(),
+                        module_name: d.module_name.clone(),
+                        primary: .None,
+                        all_spans: Vec.new(),
+                    })
+                }
+            }
+            ws.manifest = move prev_manifest
+            ws.warm_ready = false
+            retain_workspace(mut state, move out_key, move ws)
+            let err_cnt = resolved_graph_errs.len().to_u32()
+            render_compile_diags_output(Vec.new(), diags_within(resolved_graph_errs, source_base), flags, mut stdout, mut stderr)
+            return CompileRunOutput {
+                exit_code: 1u8,
+                total_files,
+                compiled_modules: 0,
+                skipped_modules: 0,
+                error_count: err_cnt,
+                warning_count: 0u32,
+                elapsed_ms: timer.elapsed_ms(),
+                stdout_bytes: move stdout,
+                stderr_bytes: move stderr,
+            }
+        }
+        let mod_dir_names = [node.module_name.clone() for node in graph.nodes]
+        let out_dir_check = flags.output_dir.clone()
+        let dir_check_errs: Vec<Option<str>> = std.tasks.par_map_dynamic(mod_dir_names, 32u64) { (mname) -> Option<str> =>
+            let dir = std.path.join_in(std.path.host_flavor(), out_dir_check, mname)
+            match try std.sys.Fs.lstat(dir) {
+                .Ok(st) => {
+                    if st.kind == .Symlink { .Some("Refusing symlinked module directory '${dir}'") } else { .None }
+                },
+                .Err(err) => {
+                    if err.kind != .NotFound { .Some("Cannot check module directory '${dir}'") } else { .None }
+                },
+            }
+        }
+        for cerr_opt in dir_check_errs {
+            if cerr_opt is .Some(msg) {
+                ws.warm_ready = false
+                ws.manifest = move prev_manifest
+                retain_workspace(mut state, move out_key, move ws)
+                return daemon_compile_error(msg)
+            }
+        }
+        let n = graph.nodes.len()
+        let topo_rank = Vec.filled(n, 0u32)
+        for pos in 0..graph.topo_order.len() {
+            topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
+        }
+        let builds = empty_builds(n, artifacts_fp)
+        for pos in graph.topo_order {
+            let i = pos.to_u64()
+            let fpath = ws.cached_files[graph.nodes[i].source_id.raw.to_u64()]
+            let assert .Some(sc) = ws.files_by_path.get_view_str(fpath)
+            builds[i] = module_build(graph, i, builds, flags, artifacts_fp, sc.rel_path, source_base, map_base, sc.source_fp, sc.foreign_fp)
+        }
+        let fresh = prev_manifest.modules.is_empty()
+        if !flags.no_cache && (fresh || file_set_changed || !flags_unchanged || dirty_indices.any({ fi => is_package_source(ws.cached_files[fi]) })) {
+            for pos in graph.topo_order {
+                let i = pos.to_u64()
+                let fpath = ws.cached_files[graph.nodes[i].source_id.raw.to_u64()]
+                let assert .Some(sc) = ws.files_by_path.get_view_str(fpath)
+                add_package_source(mut packages, graph, i, sc.abs_path, builds[i].artifacts, sc.source_fp, sc.foreign_fp, sc.foreign_present)
+            }
+            package_paths(mut packages)
+            if fresh { restored = try_restore_packages(mut packages, flags.output_dir, mut prev_manifest, mut prev_by_mod) }
+        }
+        removed_modules = [pe.module_name.clone() for pe in prev_manifest.modules if graph.find_node(pe.module_name) is .None]
+        let direct_deps_all: Vec<Vec<u64>> = Vec.with_capacity(n)
+        let direct_names_all: Vec<Vec<str>> = Vec.with_capacity(n)
+        let prev_entries: Vec<Option<bpurs_cache.ManifestModuleEntry>> = Vec.with_capacity(n)
+        let force_rechecks: Vec<bool> = Vec.with_capacity(n)
+        let dep_statuses: Vec<bpurs_cache.DepMatchStatus> = Vec.with_capacity(n)
+        for ni in 0..n {
+            let gnode = graph.nodes[ni]
+            let fpath = ws.cached_files[gnode.source_id.raw.to_u64()]
+            let assert .Some(sc) = ws.files_by_path.get_view_str(fpath)
+            let ddeps: Vec<u64> = Vec.with_capacity(gnode.dep_indices.len())
+            let dnames: Vec<str> = Vec.with_capacity(gnode.dep_indices.len())
+            for di in gnode.dep_indices {
+                let du = di.to_u64()
+                ddeps.push(topo_rank[du].to_u64())
+                dnames.push(graph.nodes[du].module_name.clone())
+            }
+            ddeps.sort()
+            for d in mut ddeps { d = graph.topo_order[d].to_u64() }
+            dnames.sort()
+            let pe_opt: Option<bpurs_cache.ManifestModuleEntry> = if flags.no_cache {
+                .None
+            } else if prev_by_mod.get_view_str(gnode.module_name) is .Some(mi) {
+                let e = prev_manifest.modules[mi]
+                if e.source_path == sc.abs_path { .Some(e.clone()) } else { .None }
+            } else {
+                .None
+            }
+            let force_rc = flags.no_cache
+            let dstat_match = bpurs_cache.DepMatchStatus {}
+            if !force_rc {
+                if pe_opt is .Some(pe) {
+                    dstat_match = prev_manifest.check_dependencies(pe, prev_by_mod)
+                    force_rc = !dstat_match.deps_complete
+                    if !force_rc {
+                        for dep_n in pe.direct_deps {
+                            if graph.find_node(dep_n) is .None {
+                                force_rc = true
+                                break
+                            }
+                        }
                     }
-                    noop_refreshed.push(move ref_e)
+                }
+            }
+            direct_deps_all.push(move ddeps)
+            direct_names_all.push(move dnames)
+            prev_entries.push(move pe_opt)
+            force_rechecks.push(force_rc)
+            dep_statuses.push(dstat_match)
+        }
+        let committed_at = if flags.no_cache || restored || trust_daemon_disk { 0i64 } else { bpurs_cache.manifest_change_time(flags.output_dir) }
+        let disk_statuses: Vec<bpurs_cache.DiskVerifyResult> = if flags.no_cache || restored || trust_daemon_disk {
+            [.Valid for _ in 0..n]
+        } else {
+            let verify_items = [vi for vi in 0..n]
+            let out_dir_v = flags.output_dir.clone()
+            std.tasks.par_map_dynamic(verify_items, 8u64) { m =>
+                let fpath = ws.cached_files[graph.nodes[m].source_id.raw.to_u64()]
+                match ws.files_by_path.get_view_str(fpath) {
+                    .Some(sc) => match prev_entries[m] {
+                        .Some(pe) => {
+                            if !force_rechecks[m] && pe.fingerprints.source == sc.source_fp {
+                                bpurs_cache.verify_module_artifacts_on_disk(out_dir_v, pe, cache_codegen, sc.foreign_present, committed_at)
+                            } else {
+                                .Valid
+                            }
+                        },
+                        .None => .Valid,
+                    },
+                    .None => .Valid,
                 }
             }
         }
+        let mod_names = [graph.nodes[i].module_name.clone() for i in 0..n]
+        let trans_bits = build_trans_dep_bits(n, mod_names, direct_deps_all, graph.topo_order)
+        let trans_deps_all = compute_canonical_transitive_deps(n, direct_deps_all, topo_rank)
+        let by_file = Vec.filled(total_files, 0u64)
+        let compile_nodes: Vec<CompileModuleNode> = Vec.with_capacity(n)
+        for ci in 0..n {
+            let gnode = graph.nodes[ci]
+            by_file[gnode.source_id.raw.to_u64()] = ci
+            let fpath = ws.cached_files[gnode.source_id.raw.to_u64()]
+            let assert .Some(sc) = ws.files_by_path.get_view_str(fpath)
+            compile_nodes.push(CompileModuleNode {
+                mod_idx: ci,
+                build: builds[ci],
+                module_name: gnode.module_name.clone(),
+                rel_path: sc.rel_path.clone(),
+                abs_path: sc.abs_path.clone(),
+                src_text: .None,
+                src_byte_len: sc.size,
+                line_index: .None,
+                foreign_js: .None,
+                direct_deps: direct_deps_all[ci].clone(),
+                direct_names: direct_names_all[ci].clone(),
+                trans_deps: trans_deps_all[ci].clone(),
+                topo_rank: topo_rank[ci],
+                source_fp: sc.source_fp,
+                foreign_fp: sc.foreign_fp,
+                has_foreign: sc.foreign_present,
+                source_stamp: sc.source_stamp,
+                foreign_stamp: sc.foreign_stamp,
+                source_flags_fp: frontend_flags_fp,
+                warm_source_key: .Some(sc.payload_key.clone()),
+                prev_entry: prev_entries[ci].take(),
+                disk_status: disk_statuses[ci].clone(),
+                force_recheck: force_rechecks[ci],
+            })
+        }
+        DaemonPlan { nodes: move compile_nodes, bits: move trans_bits, by_file: move by_file }
     }
-    if all_noop && n > 0 {
-        if bpurs_cache.has_stock_cache_db(flags.output_dir) ?? false {
-            let _ = bpurs_cache.invalidate_stock_cache_db(flags.output_dir) ?? .NotPresent
-        }
-        let _ = ensure_esm_package_json(flags.output_dir)
-        let manifest_changed = restored || !noop_refreshed.is_empty() || !removed_modules.is_empty()
-        let updated_manifest = if manifest_changed {
-            match try bpurs_cache.commit_partial_manifest(flags.output_dir, prev_manifest.clone(), move noop_refreshed, removed_modules) {
-                .Ok(m) => move m,
-                .Err(_) => move prev_manifest,
-            }
-        } else {
-            move prev_manifest
-        }
-        let (mt, sz, has_ms) = match daemon_manifest_stat(flags.output_dir) {
-            .Some((m, s)) => (m, s, true),
-            .None => (0i64, 0u64, false),
-        }
-        ws.manifest = move updated_manifest
-        ws.manifest_mtime_ns = mt
-        ws.manifest_size = sz
-        ws.has_manifest_stat = has_ms
-        if !trust_daemon_disk || manifest_changed {
-            ws.outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
-        }
-        ws.last_source_base = source_base.clone()
-        ws.last_artifacts_fp = artifacts_fp
-        ws.last_module_count = n
-        ws.warm_ready = true
-        state.workspaces.insert(out_key, move ws)
-        if flags.json_errors {
-            stdout.push_str("{\"warnings\":[],\"errors\":[]}\n")
-        }
-        return CompileRunOutput {
-            exit_code: 0u8,
-            total_files,
-            compiled_modules: 0,
-            skipped_modules: n,
-            error_count: 0u32,
-            warning_count: 0u32,
-            elapsed_ms: timer.elapsed_ms(),
-            stdout_bytes: move stdout,
-            stderr_bytes: move stderr,
-        }
-    }
+    let n = plan.nodes.len()
     let _ = bpurs_cache.prepare_output_dir(flags.output_dir) ?? .NotPresent
     let _ = ensure_esm_package_json(flags.output_dir)
-    let trans_deps_all = compute_canonical_transitive_deps(n, direct_deps_all, topo_rank)
-    let compile_nodes: Vec<CompileModuleNode> = Vec.with_capacity(n)
-    for ci in 0..n {
-        let gnode = graph.nodes[ci]
-        let fpath = ws.cached_files[gnode.source_id.raw.to_u64()]
-        let assert .Some(sc) = ws.files_by_path.get_view_str(fpath)
-        compile_nodes.push(CompileModuleNode {
-            mod_idx: ci,
-            build: builds[ci],
-            module_name: gnode.module_name.clone(),
-            rel_path: sc.rel_path.clone(),
-            abs_path: sc.abs_path.clone(),
-            src_text: .None,
-            src_byte_len: sc.size,
-            line_index: .None,
-            foreign_js: .None,
-            direct_deps: direct_deps_all[ci].clone(),
-            direct_names: direct_names_all[ci].clone(),
-            trans_deps: trans_deps_all[ci].clone(),
-            topo_rank: topo_rank[ci],
-            source_fp: sc.source_fp,
-            foreign_fp: sc.foreign_fp,
-            has_foreign: sc.foreign_present,
-            source_stamp: sc.source_stamp,
-            foreign_stamp: sc.foreign_stamp,
-            source_flags_fp: frontend_flags_fp,
-            warm_source_key: .Some(sc.payload_key.clone()),
-            prev_entry: prev_entries[ci].clone(),
-            disk_status: disk_statuses[ci].clone(),
-            force_recheck: force_rechecks[ci],
-        })
-    }
     let sched_cfg = CompileSchedConfig {
         output_dir: flags.output_dir.clone(),
         map_root: source_map_root(if map_output.is_empty() { flags.output_dir } else { map_output }),
@@ -897,7 +816,16 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         workers: flags.jobs,
         max_active_bytes: COMPILE_MAX_ACTIVE_BYTES,
     }
-    let dag_out = run_compile_dag_scheduler_with_warm(mut compile_nodes, sched_cfg, mut state.warm_ifaces, true, packages.pending)
+    if !reuse_plan && !flags.no_cache && !state.workspaces.is_empty() {
+        share_verified_modules(mut state.warm_ifaces, state.workspaces, flags.output_dir, prev_manifest, prev_by_mod)
+    }
+    let dag_out = run_compile_dag_scheduler_with_warm(mut plan.nodes, sched_cfg, mut state.warm_ifaces, true, packages.pending, plan.bits, affected)
+    if reuse_plan {
+        for i in plan.by_manifest {
+            let assert .Some(entry) = plan.nodes[i].prev_entry.take()
+            prev_manifest.modules.push(move entry)
+        }
+    }
     let compiled_modules = dag_out.succeeded_entries.len()
     for name in dag_out.unfinished_modules {
         if prev_by_mod.contains_str(name) {
@@ -906,39 +834,59 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     }
     let entries_to_commit = move dag_out.succeeded_entries
     entries_to_commit.append_move(move dag_out.refreshed_entries)
-    if !restored && !packages.sources.is_empty() {
-        publish_packages(packages, flags.output_dir, entries_to_commit)
-    }
+    publish_packages(packages, flags.output_dir, entries_to_commit, prev_manifest, prev_by_mod, removed_modules)
+    for name in removed_modules { forget_warm_module(mut state.warm_ifaces, flags.output_dir, name) }
     let manifest_changed = restored || !entries_to_commit.is_empty() || !removed_modules.is_empty()
-    let updated_manifest = if manifest_changed {
-        match try bpurs_cache.commit_partial_manifest(flags.output_dir, prev_manifest.clone(), move entries_to_commit, removed_modules) {
-            .Ok(m) => move m,
-            .Err(_) => move prev_manifest,
+    let keep_plan = !dag_out.has_errors
+    if reuse_plan && keep_plan && removed_modules.is_empty() {
+        for entry in move entries_to_commit {
+            let assert .Some(index) = prev_by_mod.get_view_str(entry.module_name)
+            prev_manifest.modules[index] = move entry
+        }
+        ws.manifest = move prev_manifest
+        if manifest_changed && (try bpurs_cache.save_manifest_atomic(flags.output_dir, mut ws.manifest)) is .Err(_) {
+            keep_plan = false
+        }
+        if keep_plan {
+            for mid in dag_out.compiled_order {
+                let assert .Some(index) = prev_by_mod.get_view_str(plan.nodes[mid].module_name)
+                if !refresh_output_stamps(mut ws, index, plan.output_starts[index]) { keep_plan = false }
+            }
         }
     } else {
-        move prev_manifest
-    }
-    let (mt, sz, has_ms) = match daemon_manifest_stat(flags.output_dir) {
-        .Some((m, s)) => (m, s, true),
-        .None => (0i64, 0u64, false),
-    }
-    ws.manifest = move updated_manifest
-    ws.manifest_mtime_ns = mt
-    ws.manifest_size = sz
-    ws.has_manifest_stat = has_ms
-    if !trust_daemon_disk || manifest_changed || compiled_modules > 0 {
+        ws.manifest = if manifest_changed {
+            match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, move entries_to_commit, removed_modules) {
+                .Ok(m) => move m,
+                .Err(_) => {
+                    keep_plan = false
+                    bpurs_cache.BuildManifest.empty()
+                },
+            }
+        } else {
+            move prev_manifest
+        }
         ws.outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
+        keep_plan = keep_plan && index_plan(mut plan, ws.manifest)
     }
+    ws.manifest_stamp = if keep_plan { daemon_manifest_stat(flags.output_dir) } else { .None }
+    keep_plan = keep_plan && ws.manifest_stamp is .Some(_)
     ws.last_source_base = source_base.clone()
     ws.last_artifacts_fp = artifacts_fp
     ws.last_module_count = n
-    ws.warm_ready = !dag_out.has_errors
-    state.workspaces.insert(out_key, move ws)
+    ws.warm_ready = keep_plan
+    if !reuse_plan && keep_plan && !state.workspaces.is_empty() {
+        let current: Map<str, u64> = Map.new()
+        for i in 0..ws.manifest.modules.len() { current.insert(ws.manifest.modules[i].module_name.clone(), i) }
+        share_verified_modules(mut state.warm_ifaces, state.workspaces, flags.output_dir, ws.manifest, current)
+    }
+    ws.weight = workspace_weight(ws, plan)
     let compiled_total = dag_out.compiled_order.len()
     for pi in 0..compiled_total {
         let mid = dag_out.compiled_order[pi]
-        stderr.push_str("[${pi + 1} of ${compiled_total}] Compiling ${graph.nodes[mid].module_name}\n")
+        stderr.push_str("[${pi + 1} of ${compiled_total}] Compiling ${plan.nodes[mid].module_name}\n")
     }
+    if keep_plan { ws.plan = .Some(move plan) }
+    retain_workspace(mut state, move out_key, move ws)
     let err_count = dag_out.errors.len().to_u32()
     let warn_count = dag_out.warnings.len().to_u32()
     let exit_code: u8 = if dag_out.has_errors { 1u8 } else { 0u8 }
@@ -979,6 +927,10 @@ priv fn daemon_encode_status_json(state: DaemonState) -> std.bytes.Bytes needs {
     out.push_u64(daemon_total_cached_modules(state.workspaces))
     out.push_str(",\"cached_ifaces\":")
     out.push_u64(state.warm_ifaces.count())
+    out.push_str(",\"cached_sources\":")
+    out.push_u64(state.warm_ifaces.source_slot.len())
+    out.push_str(",\"cache_weight_bytes\":")
+    out.push_u64(daemon_weight(state.workspaces))
     out.push_str("}\n")
     out
 }

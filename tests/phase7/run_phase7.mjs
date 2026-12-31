@@ -413,6 +413,47 @@ try {
       assert.ok(stJson.requests_served >= 9);
       assert.ok(stJson.cached_ifaces >= 360);
 
+      // Check the warm graph across import, membership and external output changes.
+      const extra = path.join(client, "src/Extra.purs");
+      const warm = () => compilePaths(daemon, "warm", false);
+      warm();
+      assert.strictEqual(warm(), 0);
+      fs.writeFileSync(extra, "module Extra where\nimport Lib (x)\nz = x\n");
+      fs.writeFileSync(app, "module App where\nimport Extra (z)\ny = z\n");
+      assert.strictEqual(warm(), 2);
+      assert.strictEqual(warm(), 0);
+      fs.writeFileSync(app, "module App where\nimport Lib (x)\ny = x\n");
+      assert.strictEqual(warm(), 1);
+      fs.unlinkSync(extra);
+      assert.strictEqual(warm(), 0);
+      const target = path.join(client, "warm/App/index.js");
+      const emitted = fs.readFileSync(target);
+      fs.writeFileSync(target, Buffer.alloc(emitted.length, 32));
+      assert.strictEqual(warm(), 1);
+      assert.deepStrictEqual(fs.readFileSync(target), emitted);
+      assert.strictEqual(warm(), 0);
+
+      // A foreign-only edit can change the ordering used by transitive consumers.
+      const original = spagoPurs.find(f => f.endsWith("/Data/Ord.purs"));
+      const ord = path.join(dir, "Ord.purs");
+      fs.copyFileSync(original, ord);
+      const js = fs.readFileSync(original.replace(/\.purs$/, ".js"), "utf8");
+      const reversed = js.replace("ordIntImpl = unsafeCompareImpl;",
+        "ordIntImpl = lt => eq => gt => unsafeCompareImpl(gt)(eq)(lt);");
+      assert.notStrictEqual(js, reversed);
+      const guards = path.join(dir, "guards.globs");
+      fs.writeFileSync(guards, [...spagoPurs.map(f => f === original ? ord : f),
+        path.join(repoRoot, "tests/compat/OrderingProbe.purs")].join("\n") + "\n");
+      for (const [source, key] of [[js, 1], [reversed, 2], [js, 1]]) {
+        fs.writeFileSync(path.join(dir, "Ord.js"), source);
+        const r = runSync(compilerBin, [...daemon, "-g", "js", "--source-globs-file", guards, "-o", "guarded"], { cwd: dir });
+        assert.strictEqual(r.status, 0, r.stderr);
+        const probe = runSync("node", ["--input-type=module", "-e",
+          'import {first,built} from "./guarded/OrderingProbe/index.js"; console.log(first(1)(2),built(1)(2))'], { cwd: dir });
+        assert.strictEqual(probe.status, 0, probe.stderr);
+        assert.strictEqual(probe.stdout.trim(), [key, key].join(" "));
+      }
+
       // 5. Graceful stop
       const sp = runSync(compilerBin, ["daemon", "stop", "--port-file", portFile], { cwd: dir });
       assert.strictEqual(sp.status, 0, `daemon stop failed:\n${sp.stderr}`);

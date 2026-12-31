@@ -1,0 +1,159 @@
+namespace bpurs_driver
+
+priv fn same_plan_input(ws: DaemonWorkspace, path: str, file: DaemonCachedFile, comments: bool) -> bool {
+    let old = ws.files_by_path.get_view_str(path) ?? return false
+    if file.abs_path != old.abs_path || file.header_entry.module_name != old.header_entry.module_name ||
+        file.header_entry.imports != old.header_entry.imports || file.foreign_present != old.foreign_present ||
+        is_package_source(file.abs_path) { return false }
+    let name = file.header_entry.module_name
+    library_producer(name, old.source_fp, old.foreign_fp, comments) == library_producer(name, file.source_fp, file.foreign_fp, comments)
+}
+
+priv fn index_plan(mut plan: DaemonPlan, manifest: bpurs_cache.BuildManifest) -> bool {
+    if manifest.modules.len() != plan.nodes.len() { return false }
+    let next = 1u64
+    for i in 0..plan.nodes.len() {
+        let m = plan.bits.lex_order[i]
+        if manifest.modules[i].module_name != plan.nodes[m].module_name { return false }
+        plan.by_manifest.push(m)
+        plan.output_starts.push(next)
+        next += manifest.modules[i].artifacts.len()
+        plan.nodes[m].prev_entry = .None
+        plan.nodes[m].disk_status = .Valid
+        plan.nodes[m].force_recheck = false
+    }
+    true
+}
+
+/// A dirty module may change any transitive semantic or optimization read.
+priv fn refresh_plan(mut plan: DaemonPlan, ws: DaemonWorkspace, dirty: Vec<u64>) -> Vec<bool> {
+    let affected = Vec.filled(plan.nodes.len(), false)
+    for fi in dirty {
+        let m = plan.by_file[fi]
+        let assert .Some(file) = ws.files_by_path.get_view_str(ws.cached_files[fi])
+        plan.nodes[m].src_byte_len = file.size
+        plan.nodes[m].source_fp = file.source_fp
+        plan.nodes[m].foreign_fp = file.foreign_fp
+        plan.nodes[m].source_stamp = file.source_stamp
+        plan.nodes[m].foreign_stamp = file.foreign_stamp
+        plan.nodes[m].warm_source_key = .Some(file.payload_key.clone())
+        affected[m] = true
+        for i in 0..affected.len() {
+            if plan.bits.contains(i, m) { affected[i] = true }
+        }
+    }
+    move affected
+}
+
+/// Every unchanged output has already been verified this request. Retain its
+/// old stamp so a concurrent external write cannot be mistaken for ours.
+priv fn refresh_output_stamps(mut ws: DaemonWorkspace, index: u64, first: u64) -> bool needs { std.sys.Fs } {
+    let artifacts = ws.manifest.modules[index].artifacts
+    for j in 0..artifacts.len() {
+        let file = first + j
+        if file >= ws.outputs.len() { return false }
+        let path = ws.outputs[file].path.clone()
+        let st = std.sys.Fs.stat(path) ?? return false
+        if st.kind != .File || st.len != artifacts[j].byte_len { return false }
+        ws.outputs[file] = PathStamp.from_stat(path, st)
+    }
+    true
+}
+
+/// Admission uses source, interface and manifest sizes, graph storage and
+/// a per-module allowance. Allocator overhead and active jobs are separate.
+priv const DAEMON_CACHE_BYTES: u64 = 64u64 * 1024 * 1024
+priv const DAEMON_WORKSPACES: u64 = 8u64
+
+priv fn workspace_weight(ws: DaemonWorkspace, plan: DaemonPlan) -> u64 {
+    let size = match ws.manifest_stamp { .Some(st) => st.size, .None => 0u64 }
+    let weight = size + ws.files_by_path.len() * 4096 + plan.bits.bits.len() * 8
+    for file in ws.files_by_path.values_view() { weight += file.size + file.foreign_size }
+    for node in plan.nodes { weight += (node.direct_deps.len() + node.trans_deps.len()) * 8 }
+    for entry in ws.manifest.modules {
+        for art in entry.artifacts {
+            if art.kind == .ModulePsmi { weight += art.byte_len }
+        }
+    }
+    weight
+}
+
+priv fn daemon_weight(workspaces: Map<str, DaemonWorkspace>) -> u64 {
+    let total = 0u64
+    for ws in workspaces.values_view() { total += ws.weight }
+    total
+}
+
+priv fn cache_source(mut ws: DaemonWorkspace, mut warm: WarmIfaceCache, move file: DaemonCachedFile, move payload: CachedSourcePayload) {
+    if ws.files_by_path.get_view_str(file.rel_path) is .Some(old) {
+        ws.weight -= old.size + old.foreign_size
+        warm.remove_source_payload(old.payload_key)
+        if old.header_entry.module_name != file.header_entry.module_name {
+            forget_warm_module(mut warm, ws.output_dir, old.header_entry.module_name)
+        }
+    }
+    ws.weight += file.size + file.foreign_size
+    warm.put_source_payload(file.payload_key, std.sync.Shared.new(move payload))
+    ws.files_by_path.insert(file.rel_path.clone(), move file)
+}
+
+priv fn retain_workspace(mut state: DaemonState, move key: str, move ws: DaemonWorkspace) needs { std.sys.Clock } {
+    ws.last_used = state.start_timer.elapsed_ns()
+    state.workspaces.insert(move key, move ws)
+    let total = daemon_weight(state.workspaces)
+    while state.workspaces.len() > DAEMON_WORKSPACES || total > DAEMON_CACHE_BYTES {
+        let oldest = 0xFFFFFFFFFFFFFFFFu64
+        let victim = ""
+        for k in state.workspaces.keys_view() {
+            if state.workspaces.get_view_str(k) is .Some(candidate) && candidate.last_used <= oldest {
+                oldest = candidate.last_used
+                victim = k.clone()
+            }
+        }
+        let dropped = state.workspaces.remove(victim) ?? break
+        total -= dropped.weight
+        state.warm_ifaces.invalidate_opt_facts_for(dropped.output_dir)
+        for file in dropped.files_by_path.values_view() { state.warm_ifaces.remove_source_payload(file.payload_key) }
+    }
+}
+
+priv fn forget_warm_module(mut warm: WarmIfaceCache, output: str, name: str) {
+    let key = warm_cache_key(output, name)
+    let _ = warm.mod_sem.remove(key)
+    let _ = warm.mod_slot.remove(key)
+    let _ = warm.sem_sum_slot.remove(key)
+    let _ = warm.opt_slot.remove(key)
+}
+
+/// An exact .psmi match covers both exported facts and the producer's
+/// private dependency reads. Each output retains independent slot mappings.
+priv fn share_verified_modules(mut warm: WarmIfaceCache, workspaces: Map<str, DaemonWorkspace>, output: str, manifest: bpurs_cache.BuildManifest, by_name: Map<str, u64>) {
+    for ws in workspaces.values_view() {
+        if !ws.warm_ready || ws.output_dir == output { continue }
+        for other in ws.manifest.modules {
+            let i = by_name.get_view_str(other.module_name) ?? continue
+            let entry = manifest.modules[i]
+            let a = entry.find_artifact(.ModulePsmi) ?? continue
+            let b = other.find_artifact(.ModulePsmi) ?? continue
+            if a.content_hash != b.content_hash { continue }
+            let src = warm_cache_key(ws.output_dir, entry.module_name)
+            let dst = warm_cache_key(output, entry.module_name)
+            if warm.mod_slot.get_view_str(src) is .Some(slot) && warm.mod_sem.get_view_str(src) == .Some(entry.fingerprints.semantic) {
+                let index = slot
+                if warm.mod_slot.get_view_str(dst) is .Some(old) && old != index { warm.evicted = true }
+                warm.mod_slot.insert(dst.clone(), index)
+                warm.mod_sem.insert(dst.clone(), entry.fingerprints.semantic)
+            }
+            if warm.sem_sum_slot.get_view_str(src) is .Some(slot) {
+                let index = slot
+                if warm.sem_sum_slot.get_view_str(dst) is .Some(old) && old != index { warm.evicted = true }
+                warm.sem_sum_slot.insert(dst.clone(), index)
+            }
+            if warm.opt_slot.get_view_str(src) is .Some(slot) {
+                let index = slot
+                if warm.opt_slot.get_view_str(dst) is .Some(old) && old != index { warm.evicted = true }
+                warm.opt_slot.insert(dst.clone(), index)
+            }
+        }
+    }
+}

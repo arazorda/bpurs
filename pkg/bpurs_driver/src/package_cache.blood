@@ -1,6 +1,8 @@
 namespace bpurs_driver
 
 priv struct PackageInput {
+    priv group: u64
+    priv key: bpurs_cache.Digest32
     priv path: str
     priv artifacts: bpurs_cache.Digest32
     priv mod_idx: u64
@@ -9,11 +11,19 @@ priv struct PackageInput {
     priv has_foreign: bool
 }
 
-/// The CLI and daemon share immutable snapshots of closed Spago dependencies.
-/// The manifest versions, checksums and describes each artifact. Files are
-/// copied into new outputs so modifying one output cannot affect another.
-priv struct PackageSnapshot {
+/// Each archive owns one package. Its key covers the exact imported
+/// modules, including their transitive inputs, independently of the app.
+priv struct PackageGroup {
     priv path: str = ""
+    priv names: Vec<str> = []
+    priv deps: Vec<u64> = []
+    priv restored: bool = false
+    priv closed: bool = true
+}
+
+priv struct PackageSnapshot {
+    priv groups: Vec<PackageGroup> = []
+    priv roots: Map<str, u64>
     priv sources: Map<str, PackageInput>
     priv dir: str
     priv pending: RestoreWrites = RestoreWrites {}
@@ -23,39 +33,98 @@ priv struct PackageSnapshot {
 priv const PACKAGE_DIR: str = ".cache/bpurs"
 
 priv fn new_package_snapshot(flags: CommonFlags, cwd: str) -> PackageSnapshot {
-    PackageSnapshot { sources: Map.new(), dir: join_out_path(cwd, PACKAGE_DIR), targets: driver_to_cache_codegen(flags.codegen) }
-}
-
-priv fn package_key(artifacts: bpurs_cache.Digest32, frontend: bpurs_cache.Digest32) -> bpurs_cache.CanonicalBuf {
-    let key = bpurs_cache.CanonicalBuf.new()
-    key.begin("bpurs.spago.v1")
-    key.update_digest(artifacts)
-    key.update_digest(frontend)
-    move key
+    PackageSnapshot { roots: Map.new(), sources: Map.new(), dir: join_out_path(cwd, PACKAGE_DIR), targets: driver_to_cache_codegen(flags.codegen) }
 }
 
 priv fn is_package_source(path: view str) -> bool {
     path.contains("/.spago/p/") || path.contains("/.spago/g/")
 }
 
-priv fn add_package_source(mut snapshot: PackageSnapshot, mut key: bpurs_cache.CanonicalBuf, mod_idx: u64, name: str, path: str, artifacts: bpurs_cache.Digest32, source: bpurs_cache.Digest32, foreign: bpurs_cache.Digest32, has_foreign: bool) {
-    if !is_package_source(path) { return }
-    snapshot.sources.insert(name.clone(), PackageInput { mod_idx, artifacts, path: path.clone(), source, foreign, has_foreign })
-    key.update_str(name)
+/// Registry packages have a single name-version component. Git packages
+/// are identified by their repository and revision.
+priv fn package_root(path: view str) -> Option<str> {
+    let bs: [u8] = path
+    if bs.len < 12 { return .None }
+    let i = bs.len - 10
+    while i > 0 {
+        i -= 1
+        if bs[i] != 47u8 || bs[i + 9] != 47u8 { continue }
+        let marker = path[i..i + 10]
+        if marker != "/.spago/p/" && marker != "/.spago/g/" { continue }
+        let left = if bs[i + 8] == 103u8 { 2u64 } else { 1u64 }
+        for j in (i + 10)..bs.len {
+            if bs[j] == 47u8 {
+                left -= 1
+                if left == 0 { return .Some(path[0..j].clone()) }
+            }
+        }
+    }
+    .None
+}
+
+/// Called in topological order. Never cache a package module importing
+/// an application module, even indirectly.
+priv fn add_package_source(mut snapshot: PackageSnapshot, graph: bpurs_resolve.ModuleGraph, i: u64, path: str, artifacts: bpurs_cache.Digest32, source: bpurs_cache.Digest32, foreign: bpurs_cache.Digest32, has_foreign: bool) {
+    let root = package_root(path) ?? return
+    let group = if snapshot.roots.get_view_str(root) is .Some(idx) { idx } else {
+        let idx = snapshot.groups.len()
+        snapshot.roots.insert(move root, idx)
+        snapshot.groups.push(PackageGroup {})
+        idx
+    }
+    let node = graph.nodes[i]
+    let key = bpurs_cache.CanonicalBuf.new()
+    key.begin("bpurs.spago.module.v2")
+    key.update_str(node.module_name)
     key.update_str(path)
     key.update_digest(artifacts)
     key.update_digest(source)
     key.update_bool(has_foreign)
     key.update_digest(foreign)
+    let deps: Vec<u64> = []
+    for dep in node.dep_indices {
+        let .Some(parent) = snapshot.sources.get_view_str(graph.nodes[dep.to_u64()].module_name) else {
+            snapshot.groups[group].closed = false
+            return
+        }
+        key.update_digest(parent.key)
+        deps.push(parent.group)
+    }
+    for other in deps {
+        if other != group && !snapshot.groups[group].deps.contains(other) { snapshot.groups[group].deps.push(other) }
+    }
+    snapshot.groups[group].names.push(node.module_name.clone())
+    snapshot.sources.insert(node.module_name.clone(), PackageInput { group, key: key.digest(), mod_idx: i, artifacts, path: path.clone(), source, foreign, has_foreign })
 }
 
-priv fn try_restore_packages(mut snapshot: PackageSnapshot, key: bpurs_cache.CanonicalBuf, output: str, mut previous: bpurs_cache.BuildManifest, mut by_mod: Map<str, u64>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
-    if snapshot.sources.is_empty() { return false }
-    let hash = key.digest().to_hex()
-    snapshot.path = join_out_path(snapshot.dir, "${hash}.bpkg")
-    if !restore_packages(mut snapshot, output, mut previous) { return false }
-    for i in 0..previous.modules.len() { by_mod.insert(previous.modules[i].module_name.clone(), i) }
-    true
+priv fn close_package_set(groups: Vec<PackageGroup>, mut available: Vec<bool>) {
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..available.len() {
+            if available[i] && groups[i].deps.any({ dep => !available[dep] }) {
+                available[i] = false
+                changed = true
+            }
+        }
+    }
+}
+
+priv fn package_paths(mut snapshot: PackageSnapshot) {
+    let available = [group.closed for group in snapshot.groups]
+    close_package_set(snapshot.groups, mut available)
+    for i in 0..snapshot.groups.len() {
+        snapshot.groups[i].closed = available[i]
+        if !available[i] { continue }
+        snapshot.groups[i].names.sort()
+        let key = bpurs_cache.CanonicalBuf.new()
+        key.begin("bpurs.spago.package.v2")
+        for name in snapshot.groups[i].names {
+            let assert .Some(src) = snapshot.sources.get_view_str(name)
+            key.update_digest(src.key)
+        }
+        snapshot.groups[i].path = join_out_path(snapshot.dir, "${key.digest().to_hex()}.bpkg")
+    }
 }
 
 priv fn closed_package(snapshot: PackageSnapshot, entry: bpurs_cache.ManifestModuleEntry) -> bool {
@@ -90,18 +159,17 @@ priv fn is_archive_name(name: str) -> bool {
 
 /// Best effort under concurrent publishers. Ignore other files and links,
 /// and avoid deleting an archive that has changed since enumeration.
-priv fn trim_packages(snapshot: PackageSnapshot, length: u64) needs { std.sys.Fs } {
+priv fn trim_packages(snapshot: PackageSnapshot) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(snapshot.dir) ?? return
     let old: Vec<PathStamp> = []
-    let total = length
+    let total = 0u64
     for ent in entries {
         if ent.kind != .File || !is_archive_name(ent.name) { continue }
         let path = join_out_path(snapshot.dir, ent.name)
-        if path == snapshot.path { continue }
         let st = std.sys.Fs.lstat(path) ?? continue
         if st.kind != .File { continue }
         old.push(PathStamp.from_stat(path, st))
-        total += st.len
+        total += std.num.min(st.len, PACKAGE_BUDGET + 1)
     }
     if total <= PACKAGE_BUDGET { return }
     let order = [(old[i].modified, i) for i in 0..old.len()]
@@ -111,111 +179,169 @@ priv fn trim_packages(snapshot: PackageSnapshot, length: u64) needs { std.sys.Fs
         let st = std.sys.Fs.lstat(stamp.path) ?? continue
         if st.kind != .File || !stamp.matches(st) { continue }
         std.sys.Fs.remove(stamp.path) ?? continue
-        total -= stamp.len
+        total -= std.num.min(stamp.len, PACKAGE_BUDGET + 1)
         if total <= PACKAGE_BUDGET { break }
     }
 }
 
-priv fn checked_contents(output: str, item: bpurs_cache.ManifestModuleEntry) -> Option<Vec<std.bytes.Bytes>> needs { std.sys.Fs } {
-    let data: Vec<std.bytes.Bytes> = Vec.with_capacity(item.artifacts.len())
-    for art in item.artifacts {
-        let buf = std.bytes.Bytes.new()
-        std.sys.Fs.read_into(join_out_path(output, art.relative_path), mut buf) ?? return .None
-        if buf.len() != art.byte_len || bpurs_cache.Digest32.hash_bytes(buf.view_of()) != art.content_hash { return .None }
-        data.push(move buf)
-    }
-    .Some(move data)
+priv struct PackageWrite {
+    priv group: u64
+    priv length: u64
+    priv header: std.bytes.Bytes
+    priv manifest: bpurs_cache.BuildManifest
 }
 
-@inline(never)
-priv fn publish_packages(snapshot: PackageSnapshot, output: str, entries: Vec<bpurs_cache.ManifestModuleEntry>) needs { std.sys.Fs, std.tasks.Tasks } {
-    let manifest = bpurs_cache.BuildManifest.empty()
-    for e in entries {
-        if !snapshot.sources.contains_str(e.module_name) { continue }
-        if !closed_package(snapshot, e) { return }
-        manifest.modules.push(e.clone())
-    }
-    if manifest.modules.len() != snapshot.sources.len() { return }
-    let header = bpurs_cache.encode_manifest(mut manifest) ?? return
-    if header.len() > 0xFFFFFFFFu64 { return }
-    let length = 4u64 + header.len()
+priv fn package_write(group: u64, move manifest: bpurs_cache.BuildManifest) -> Option<PackageWrite> {
+    let header = bpurs_cache.encode_manifest(mut manifest) ?? return .None
+    if header.len() > PACKAGE_BUDGET - 36 { return .None }
+    let length = 36u64 + header.len()
     for e in manifest.modules {
         for art in e.artifacts {
-            if art.byte_len > 0xFFFFFFFFFFFFFFFFu64 - length { return }
+            if art.byte_len > PACKAGE_BUDGET - length { return .None }
             length += art.byte_len
         }
     }
-    if length > PACKAGE_BUDGET { return }
-    let packed = std.bytes.Bytes.with_capacity(length)
-    packed.push_u32_le(header.len().to_u32())
-    packed.push_bytes(header.view_of())
+    .Some(PackageWrite { group, length, header: move header, manifest: move manifest })
+}
+
+/// Include unchanged members when an in-place edit creates a new package.
+/// A failed module cannot contribute its old entry to a new archive.
+priv fn publish_packages(snapshot: PackageSnapshot, output: str, entries: Vec<bpurs_cache.ManifestModuleEntry>, previous: bpurs_cache.BuildManifest, by_mod: Map<str, u64>, removed: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if snapshot.groups.is_empty() { return }
+    let updated: Map<str, u64> = Map.new()
+    for i in 0..entries.len() { updated.insert(entries[i].module_name.clone(), i) }
+    let writes: Vec<PackageWrite> = []
+    for idx in 0..snapshot.groups.len() {
+        let group = snapshot.groups[idx]
+        if !group.closed || group.restored || !group.names.any({ name => updated.contains_str(name) }) { continue }
+        let manifest = bpurs_cache.BuildManifest.empty()
+        for name in group.names {
+            if removed.contains(name) { break }
+            if updated.get_view_str(name) is .Some(i) {
+                manifest.modules.push(entries[i].clone())
+            } else if by_mod.get_view_str(name) is .Some(i) {
+                manifest.modules.push(previous.modules[i].clone())
+            } else { break }
+            if !closed_package(snapshot, manifest.modules[manifest.modules.len() - 1]) { break }
+        } else {
+            if package_write(idx, move manifest) is .Some(job) { writes.push(move job) }
+        }
+    }
+    if writes.is_empty() { return }
+    std.sys.Fs.make_dir_all(snapshot.dir) ?? return
+    // Bound the sum of concurrent buffers. A single large archive runs
+    // alone. Distribute atomic renames and reads across packages together.
     let first = 0u64
-    while first < manifest.modules.len() {
+    while first < writes.len() {
         let stop = first
-        let byte_count = 0u64
-        while stop < manifest.modules.len() && stop - first < 192 {
-            let n = 0u64
-            for art in manifest.modules[stop].artifacts { n += art.byte_len }
-            if stop > first && byte_count + n > 12u64 * 1024 * 1024 { break }
-            byte_count += n
+        let count = 0u64
+        let length = 0u64
+        while stop < writes.len() {
+            let job = writes[stop]
+            if stop != first && (count + job.manifest.modules.len() > 192 || length + job.length > 12u64 * 1024 * 1024) { break }
+            length += job.length
+            count += job.manifest.modules.len()
             stop += 1
         }
         let indices = [i for i in first..stop]
-        let checked = std.tasks.par_map_dynamic(indices, 4u64) { i =>
-            checked_contents(output, manifest.modules[i])
-        }
-        for item in checked {
-            let .Some(payload) = item else { return }
-            for part in payload { packed.push_bytes(part.view_of()) }
+        let _ = std.tasks.par_map_dynamic(indices, 1u64) { i =>
+            publish_package(snapshot.groups[writes[i].group].path, output, writes[i])
         }
         first = stop
     }
-    std.sys.Fs.make_dir_all(snapshot.dir) ?? return
-    std.sys.Fs.write_atomic(snapshot.path, packed.view_of()) ?? return
-    trim_packages(snapshot, length)
+    trim_packages(snapshot)
 }
 
-/// Validate the full archive before creating any output. A missing, damaged
-/// or incomplete snapshot is a normal cache miss. Only create fresh files.
 @inline(never)
-priv fn restore_packages(mut snapshot: PackageSnapshot, output: str, mut previous: bpurs_cache.BuildManifest) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
-    let st = std.sys.Fs.lstat(snapshot.path) ?? return false
-    if st.kind != .File || st.len > PACKAGE_BUDGET { return false }
-    let packed = std.bytes.Bytes.new()
-    std.sys.Fs.read_into(snapshot.path, mut packed) ?? return false
-    let data = packed.view_of()
-    if data.len < 4 { return false }
-    let header_len = data[0].to_u64() | data[1].to_u64() << 8 | data[2].to_u64() << 16 | data[3].to_u64() << 24
-    let offset = 4 + header_len
-    if offset > data.len { return false }
-    let manifest = bpurs_cache.decode_manifest(data[4..offset]) ?? return false
-    if manifest.modules.len() != snapshot.sources.len() { return false }
-    let starts: Vec<u64> = Vec.with_capacity(manifest.modules.len())
-    let seen: Set<str> = Set.new()
-    for e in manifest.modules {
-        if !seen.insert(e.module_name.clone()) || !closed_package(snapshot, e) { return false }
-        starts.push(offset)
-        for art in e.artifacts {
-            if art.byte_len > data.len - offset { return false }
-            offset += art.byte_len
+priv fn publish_package(path: str, output: str, job: PackageWrite) -> bool needs { std.sys.Fs } {
+    let packed = std.bytes.Bytes.with_capacity(job.length)
+    packed.push_u32_le(job.header.len().to_u32())
+    packed.push_bytes(bpurs_cache.Digest32.hash_bytes(job.header.view_of()).bytes)
+    packed.push_bytes(job.header.view_of())
+    let buf = std.bytes.Bytes.new()
+    for entry in job.manifest.modules {
+        for art in entry.artifacts {
+            buf.clear()
+            std.sys.Fs.read_into(join_out_path(output, art.relative_path), mut buf) ?? return false
+            if buf.len() != art.byte_len || bpurs_cache.Digest32.hash_bytes(buf.view_of()) != art.content_hash { return false }
+            packed.push_bytes(buf.view_of())
         }
     }
-    if offset != data.len { return false }
-    // Bounds and membership are established above. Hash independent slices
-    // in parallel and finish every check before exposing even one file.
-    let indices = [i for i in 0..manifest.modules.len()]
-    let verified = std.tasks.par_map_dynamic(indices, 8u64) { i =>
-        let at = starts[i]
-        let valid = for art in manifest.modules[i].artifacts {
-            let end = at + art.byte_len
-            if bpurs_cache.Digest32.hash_bytes(packed.view_of()[at..end]) != art.content_hash {
-                break false
-            }
-            at = end
-        } else { true }
-        valid
+    (try std.sys.Fs.write_atomic(path, packed.view_of())) is .Ok(_)
+}
+
+priv struct ValidatedPackage {
+    priv packed: std.bytes.Bytes
+    priv manifest: bpurs_cache.BuildManifest
+    priv starts: Vec<u64>
+}
+
+@inline(never)
+priv fn read_package(snapshot: PackageSnapshot, group: u64, length: u64) -> Option<ValidatedPackage> needs { std.sys.Fs } {
+    let pack = snapshot.groups[group]
+    let packed = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(pack.path, mut packed) ?? return .None
+    let data = packed.view_of()
+    if data.len != length || data.len < 36 { return .None }
+    let header_len = data[0].to_u64() | data[1].to_u64() << 8 | data[2].to_u64() << 16 | data[3].to_u64() << 24
+    let offset = 36 + header_len
+    if offset > data.len { return .None }
+    let checksum = bpurs_cache.Digest32.hash_bytes(data[36..offset])
+    for i in 0..32 { if checksum.bytes[i] != data[i + 4] { return .None } }
+    let manifest = bpurs_cache.decode_manifest(data[36..offset]) ?? return .None
+    if manifest.modules.len() != pack.names.len() { return .None }
+    let starts: Vec<u64> = Vec.with_capacity(manifest.modules.len())
+    for i in 0..manifest.modules.len() {
+        let e = manifest.modules[i]
+        if e.module_name != pack.names[i] || !closed_package(snapshot, e) { return .None }
+        starts.push(offset)
+        for art in e.artifacts {
+            if art.byte_len > data.len - offset { return .None }
+            let end = offset + art.byte_len
+            if bpurs_cache.Digest32.hash_bytes(data[offset..end]) != art.content_hash { return .None }
+            offset = end
+        }
     }
-    if verified.contains(false) { return false }
+    if offset != data.len { return .None }
+    .Some(ValidatedPackage { packed: move packed, manifest: move manifest, starts: move starts })
+}
+
+/// Admit only a closed subset. This also handles cycles between packages
+/// whose individual modules form a DAG. Validate all bytes before writing.
+@inline(never)
+priv fn try_restore_packages(mut snapshot: PackageSnapshot, output: str, mut previous: bpurs_cache.BuildManifest, mut by_mod: Map<str, u64>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if snapshot.groups.is_empty() { return false }
+    let remaining = PACKAGE_BUDGET
+    let candidates: Vec<(u64, u64)> = []
+    for i in 0..snapshot.groups.len() {
+        if !snapshot.groups[i].closed { continue }
+        let st = std.sys.Fs.lstat(snapshot.groups[i].path) ?? continue
+        if st.kind != .File || st.len > remaining { continue }
+        candidates.push((i, st.len))
+        remaining -= st.len
+    }
+    if candidates.is_empty() { return false }
+    let validated = std.tasks.par_map_dynamic(candidates, 1u64) { pair =>
+        read_package(snapshot, pair.0, pair.1)
+    }
+    let available = Vec.filled(snapshot.groups.len(), false)
+    for i in 0..validated.len() { available[candidates[i].0] = validated[i] is .Some(_) }
+    close_package_set(snapshot.groups, mut available)
+    if !available.contains(true) { return false }
+    let manifest = bpurs_cache.BuildManifest.empty()
+    let packs: Vec<std.bytes.Bytes> = []
+    let starts: Vec<(u64, u64)> = []
+    let idx = 0u64
+    for option in move validated {
+        let group = candidates[idx].0
+        idx += 1
+        if !available[group] { continue }
+        let .Some(pack) = move option else { return false }
+        for start in pack.starts { starts.push((packs.len(), start)) }
+        packs.push(move pack.packed)
+        manifest.modules.append_move(move pack.manifest.modules)
+    }
+    let indices = [i for i in 0..manifest.modules.len()]
     let _ = bpurs_cache.prepare_output_dir(output) ?? return false
     // A module interface is the only file compilation can read. Publish it
     // first. The scheduler joins all other writes before committing a manifest.
@@ -225,12 +351,12 @@ priv fn restore_packages(mut snapshot: PackageSnapshot, output: str, mut previou
     let ok = std.tasks.par_map_dynamic(indices, chunk) { i =>
         let e = manifest.modules[i]
         let success = ensure_module_dir(join_out_path(output, e.module_name)) is .Ok(true)
-        let at = starts[i]
+        let (pack, at) = starts[i]
         for art in e.artifacts {
             if !success { break }
             let end = at + art.byte_len
             if art.kind == .ModulePsmi {
-                success = write_new_file(join_out_path(output, art.relative_path), packed.view_of()[at..end])
+                success = write_new_file(join_out_path(output, art.relative_path), packs[pack].view_of()[at..end])
                 break
             }
             at = end
@@ -242,21 +368,24 @@ priv fn restore_packages(mut snapshot: PackageSnapshot, output: str, mut previou
     for i in indices {
         let e = manifest.modules[i]
         let assert .Some(input) = snapshot.sources.get_view_str(e.module_name)
-        let at = starts[i]
+        let (pack, at) = starts[i]
         for art in e.artifacts {
             let end = at + art.byte_len
             if art.kind != .ModulePsmi {
-                pending.push(RestoreFile { mod_idx: input.mod_idx, relative: art.relative_path.clone(), at, end })
+                pending.push(RestoreFile { pack, mod_idx: input.mod_idx, relative: art.relative_path.clone(), at, end })
             }
             at = end
         }
     }
-    snapshot.pending = RestoreWrites { packed: move packed, files: move pending }
+    for i in 0..available.len() { snapshot.groups[i].restored = available[i] }
+    snapshot.pending = RestoreWrites { packs: move packs, files: move pending }
+    for i in indices { by_mod.insert(manifest.modules[i].module_name.clone(), i) }
     previous = move manifest
     true
 }
 
 priv struct RestoreFile {
+    priv pack: u64
     priv mod_idx: u64
     priv relative: str
     priv at: u64
@@ -264,7 +393,7 @@ priv struct RestoreFile {
 }
 
 priv struct RestoreWrites {
-    priv packed: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv packs: Vec<std.bytes.Bytes> = []
     priv files: Vec<RestoreFile> = Vec.new()
 }
 
@@ -273,7 +402,7 @@ priv fn restore_chunk(output: str, pending: RestoreWrites, start: u64, end: u64)
     for i in start..end {
         let file = pending.files[i]
         let dest = join_out_path(output, file.relative)
-        if !write_new_file(dest, pending.packed.view_of()[file.at..file.end]) {
+        if !write_new_file(dest, pending.packs[file.pack].view_of()[file.at..file.end]) {
             failed.push(ArtifactWriteFailure { mod_idx: file.mod_idx, dest, reason: "could not restore package artifact" })
         }
     }
