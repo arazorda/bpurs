@@ -286,6 +286,7 @@ All compiler source code lives directly in `pkg/*/src/*.blood` (plain stock Bloo
 - **Phase 7 independent tooling** (`bundle`, `daemon`, `ide`, `docs`, `hierarchy`, `repl`): `node tests/phase7/run_phase7.mjs --compiler ./bpurs`
 - **Hardening and Spago imports** — `node tests/compat/check_hardening.mjs --compiler ./bpurs --spago-self` after `./tests/ecosystem/setup.sh`. Omit `--spago-self` to run the standard hardening checks.
 - **Official PureScript `v0.15.17` 825-test suite**: `node tests/upstream/run_upstream.mjs --suite all --mode dev --jobs 8 --compiler ./bpurs`
+- **Diagnostic parity** — Save matching suite runs with `--json stock.json` and `--json actual.json`, then run `node tests/upstream/compare_diagnostics.mjs stock.json actual.json [baseline.json]`. This compares codes, multiplicities, file names and source ranges, including warnings on rejected programs. An optional baseline permits existing differences and fails on new ones.
 - **Spago `1.0.6` 4-suite ecosystem harness (2,240 modules)**: `node tests/ecosystem/run_ecosystem.mjs --bpurs ./bpurs`
 - **147-snapshot `purs-backend-es` parity & 361-module real-app V8/JSC benchmarks**: `node tests/bench/backend_es_parity.mjs --bpurs ./bpurs`
 - **Compile benchmarks**: `./tests/bench/run_bench.sh --compiler ./bpurs --label bpurs --out /tmp/bpurs-bench.json`. See [the methodology](tests/bench/RESULTS.md) for the daemon requests, native release modes and PGO pairs.

@@ -705,6 +705,166 @@ priv fn case_norm_case(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExpr
     merge_case_fallthrough(mut arena, base, mut stats)?
 }
 
+/// Only eliminate the box when every reference is the scrutinee of a Maybe
+/// pattern match. Keep the search bounded for large chains of unrelated lets.
+priv fn maybe_consumers(arena: bpurs_core.CoreArena, v: bpurs_core.CoreVarId, body: bpurs_core.CoreExprId) -> Option<Vec<bpurs_core.CoreExprId>> {
+    let work: Vec<bpurs_core.CoreExprId> = [body]
+    let uses: Vec<bpurs_core.CoreExprId> = []
+    let budget = 512u32
+    while work.try_pop() is .Some(e) {
+        if budget == 0u32 || is_ref(arena, e, v) { return .None }
+        budget -= 1u32
+        let n = arena.exprs[e.raw.to_u64()]
+        if n.tag == bpurs_core.CE_CASE {
+            let d = arena.case_descs[n.a.to_u64()]
+            if is_ref(arena, d.scrutinee, v) {
+                if uses.contains(e) { continue }
+                uses.push(e)
+                for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+                    let alt = arena.alts[i]
+                    match alt.pat {
+                        .PatCtor { module_name, ctor_name, fields, .. } => {
+                            if module_name == bpurs_core.INVALID_CORE_TEXT || arena.resolve_text(module_name) != "Data.Maybe" { return .None }
+                            let name = arena.resolve_text(ctor_name)
+                            if name != "Just" && name != "Nothing" || fields.len > 1u32 { return .None }
+                        },
+                        .PatDefault => (),
+                        _ => return .None,
+                    }
+                    work.push(alt.branch.body)
+                }
+                if d.default_branch != bpurs_core.INVALID_CORE_EXPR { work.push(d.default_branch) }
+                continue
+            }
+        }
+        push_opt_children(arena, n, mut work)
+    }
+    if uses.is_empty() { .None } else { .Some(move uses) }
+}
+
+/// Strip Just around a non-undefined value. An arbitrary payload (including
+/// Unit) must never be encoded using undefined as a sentinel.
+priv fn known_maybe_payload(mut arena: bpurs_core.CoreArena, e: bpurs_core.CoreExprId, depth: u32, mut budget: u32) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if depth > 12u32 || budget == 0u32 { return .None }
+    budget -= 1u32
+    let n = arena.exprs[e.raw.to_u64()]
+    if n.tag == bpurs_core.CE_CASE {
+        let d = arena.case_descs[n.a.to_u64()]
+        if d.alts.len > 12u32 { return .None }
+        let alts: Vec<bpurs_core.CoreAlt> = []
+        for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+            let alt = arena.alts[i]
+            let body = known_maybe_payload(mut arena, alt.branch.body, depth + 1u32, mut budget)? ?? return .None
+            let bn = arena.exprs[body.raw.to_u64()]
+            alts.push(bpurs_core.CoreAlt { pat: alt.pat, branch: bpurs_core.CoreBranch { body, effect: bn.effect, repr: bn.repr, span: alt.branch.span } })
+        }
+        let fallback = d.default_branch
+        if fallback != bpurs_core.INVALID_CORE_EXPR {
+            fallback = known_maybe_payload(mut arena, fallback, depth + 1u32, mut budget)? ?? return .None
+        }
+        return .Some(arena.expr_case(d.scrutinee, alts.view_of(), fallback, d.is_partial, n.repr, n.region_id, n.span)?)
+    }
+    if n.tag == bpurs_core.CE_VAR {
+        let v = arena.vars[n.a.to_u64()]
+        if v.kind == .VarAdtCtor && v.module_name != bpurs_core.INVALID_CORE_TEXT && arena.resolve_text(v.module_name) == "Data.Maybe" && arena.resolve_text(v.name) == "Nothing" {
+            return .Some(arena.expr_unit(n.region_id, n.span)?)
+        }
+    }
+    if n.tag != bpurs_core.CE_CTOR_APP { return .None }
+    let c = arena.ctor_descs[n.a.to_u64()]
+    if c.module_name == bpurs_core.INVALID_CORE_TEXT || arena.resolve_text(c.module_name) != "Data.Maybe" { return .None }
+    if arena.resolve_text(c.ctor_name) == "Nothing" { return .Some(arena.expr_unit(n.region_id, n.span)?) }
+    if arena.resolve_text(c.ctor_name) != "Just" || c.args.len != 1u32 { return .None }
+    let value = arena.expr_lists[c.args.start.to_u64()]
+    let p = arena.exprs[value.raw.to_u64()]
+    if p.repr != .Canonical { return .None }
+    if p.tag < bpurs_core.CE_LIT_UNIT
+        || p.tag == bpurs_core.CE_VAR && arena.vars[p.a.to_u64()].kind == .VarAdtCtor && arena.vars[p.a.to_u64()].arity == 0u16
+        || p.tag == bpurs_core.CE_CTOR_APP && !arena.ctor_descs[p.a.to_u64()].is_newtype && arena.ctor_descs[p.a.to_u64()].arity == 0u32 {
+        return .Some(value)
+    }
+    .None
+}
+
+@inline(never)
+priv fn scalarize_maybe(mut arena: bpurs_core.CoreArena, b: bpurs_core.CoreBind, rhs: bpurs_core.CoreExprId, body: bpurs_core.CoreExprId, mut stats: CaseNormStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    let n = arena.exprs[rhs.raw.to_u64()]
+    if n.repr != .Canonical || b.repr != .Canonical { return .None }
+    let reg = n.region_id
+    let sp = n.span
+    let bindings: Vec<bpurs_core.CoreBind> = []
+    let payload = bpurs_core.INVALID_CORE_EXPR
+    let present = bpurs_core.INVALID_CORE_EXPR
+    if n.tag == bpurs_core.CE_APP {
+        let fn_node = arena.exprs[n.a.to_u64()]
+        if fn_node.tag != bpurs_core.CE_APP || imported_name(arena, bpurs_core.CoreExprId { raw: fn_node.a }, "Data.Array") != "index" { return .None }
+    } else if n.tag == bpurs_core.CE_CASE {
+        let budget = 64u32
+        payload = known_maybe_payload(mut arena, rhs, 0u32, mut budget)? ?? return .None
+    } else { return .None }
+    let uses = maybe_consumers(arena, b.var_id, body) ?? return .None
+    let v = arena.alloc_local_var("value", .Canonical, reg, sp)?
+    let value = arena.expr_var(v, sp)?
+    let unit = arena.expr_unit(reg, sp)?
+    if n.tag == bpurs_core.CE_APP {
+        // Evaluate both arguments once, left to right, and read the element
+        // only on the in-bounds path. Just undefined is distinct from Nothing.
+        let xs = bind_atom(mut arena, "xs", bpurs_core.CoreExprId { raw: arena.exprs[n.a.to_u64()].b }, sp, mut bindings)?
+        let ix = bind_atom(mut arena, "ix", bpurs_core.CoreExprId { raw: n.b }, sp, mut bindings)?
+        let neg = arena.expr_prim_op(.IntLt, [ix, arena.expr_int(0i32, reg, sp)?], bpurs_core.EffectSummary.pure(), .Canonical, reg, sp)?
+        let high = arena.expr_prim_op(.IntGte, [ix, make_array_len(mut arena, xs, reg, sp)?], bpurs_core.EffectSummary.unknown(), .Canonical, reg, sp)?
+        let outside = arena.expr_prim_op(.BoolOr, [neg, high], bpurs_core.EffectSummary.unknown(), .Canonical, reg, sp)?
+        let ok = arena.expr_prim_op(.BoolNot, [outside], bpurs_core.EffectSummary.unknown(), .Canonical, reg, sp)?
+        present = bind_atom(mut arena, "present", ok, sp, mut bindings)?
+        payload = bool_choice(mut arena, present, make_array_index(mut arena, xs, ix, reg, sp)?, unit, .Canonical, reg, sp)?
+    } else {
+        present = arena.expr_prim_op(.IntNotEq, [value, unit], bpurs_core.EffectSummary.pure(), .Canonical, reg, sp)?
+    }
+    for use_id in uses {
+        let cn = arena.exprs[use_id.raw.to_u64()]
+        let d = arena.case_descs[cn.a.to_u64()]
+        let alts: Vec<bpurs_core.CoreAlt> = []
+        for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+            let alt = arena.alts[i]
+            if alt.pat is .PatCtor { ctor_name, fields, .. } {
+                let branch = alt.branch
+                if fields.len == 1u32 {
+                    branch.body = bind_local(mut arena, arena.var_lists[fields.start.to_u64()], value, branch.body, branch.span)?
+                }
+                alts.push(bpurs_core.CoreAlt { pat: .PatLitBool(arena.resolve_text(ctor_name) == "Just"), branch })
+            } else { alts.push(alt) }
+        }
+        let replacement = arena.expr_case(present, alts.view_of(), d.default_branch, d.is_partial, cn.repr, cn.region_id, cn.span)?
+        arena.exprs[use_id.raw.to_u64()] = arena.exprs[replacement.raw.to_u64()]
+    }
+    stats.case_of_case_folded += 1u32
+    .Some(wrap_binds(mut arena, bindings, bind_local(mut arena, v, payload, body, sp)?, sp)?)
+}
+
+/// ANF can name the partial application before evaluating the index.
+priv fn scalarize_index_let(mut arena: bpurs_core.CoreArena, partial: bpurs_core.CoreVarId, rhs: bpurs_core.CoreExprId, body: bpurs_core.CoreExprId, mut stats: CaseNormStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    let n = arena.exprs[rhs.raw.to_u64()]
+    if n.tag != bpurs_core.CE_APP || imported_name(arena, bpurs_core.CoreExprId { raw: n.a }, "Data.Array") != "index" || !arena.is_atom(bpurs_core.CoreExprId { raw: n.b }) { return .None }
+    let middle: Vec<bpurs_core.CoreBind> = []
+    let cur = body
+    while middle.len() < 8 {
+        let ln = arena.exprs[cur.raw.to_u64()]
+        if ln.tag != bpurs_core.CE_LET { break }
+        let b = arena.binds[ln.a.to_u64()]
+        if b.is_lazy || b.is_exported { break }
+        let call = arena.exprs[b.expr.raw.to_u64()]
+        cur = bpurs_core.CoreExprId { raw: ln.b }
+        if call.tag == bpurs_core.CE_APP && is_ref(arena, bpurs_core.CoreExprId { raw: call.a }, partial) {
+            if expr_references_var_twice(arena, body, partial) { break }
+            let app = arena.expr_app(rhs, bpurs_core.CoreExprId { raw: call.b }, call.effect, call.repr, call.region_id, false, call.span)?
+            let result = scalarize_maybe(mut arena, b, app, cur, mut stats)? ?? return .None
+            return .Some(wrap_binds(mut arena, middle, result, ln.span)?)
+        }
+        middle.push(b)
+    }
+    .None
+}
+
 @inline(never)
 priv fn case_norm_let(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, node: bpurs_core.CoreExprNode, mut stats: CaseNormStats, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
     let sp = node.span
@@ -728,6 +888,8 @@ priv fn case_norm_let(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprI
                 let rn = arena.exprs[cur.raw.to_u64()]
                 let inner_let = if try_fold_case_of_case(mut arena, b.var_id, cur, nbody, mut stats)? is .Some(folded) {
                     folded
+                } else if scalarize_maybe(mut arena, b, cur, nbody, mut stats)? is .Some(fused) {
+                    fused
                 } else if try_push_let_case_of_app(mut arena, b.var_id, cur, nbody, mut stats)? is .Some(pushed) {
                     pushed
                 } else {
@@ -745,6 +907,8 @@ priv fn case_norm_let(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprI
         if try_fold_case_of_case(mut arena, b.var_id, nrhs, nbody, mut stats)? is .Some(folded) {
             return folded
         }
+        if scalarize_index_let(mut arena, b.var_id, nrhs, nbody, mut stats)? is .Some(fused) { return fused }
+        if scalarize_maybe(mut arena, b, nrhs, nbody, mut stats)? is .Some(fused) { return fused }
         if try_push_let_case_of_app(mut arena, b.var_id, nrhs, nbody, mut stats)? is .Some(pushed) {
             return pushed
         }

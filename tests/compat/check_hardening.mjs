@@ -55,7 +55,7 @@ function libraries(tmp) {
     run(tmp, "spago", ["fetch"]);
     dir = path.join(tmp, ".spago/p");
   }
-  const deps = new Set(["arrays", "lists", "effect", "refs", "exceptions", "foreign-object", "unsafe-coerce"]);
+  const deps = new Set(["profunctor-lenses", "integers", "arrays", "lists", "effect", "refs", "exceptions", "foreign-object", "unsafe-coerce"]);
   for (const name of deps) for (const dep of packages[name].dependencies) deps.add(dep);
   return [...deps].map(name => path.join(dir, name + "-" + packages[name].version, "src/**/*.purs"));
 }
@@ -389,7 +389,69 @@ result =
   , member: [ Object.member "a" object, Object.member "z" object, Object.member "toString" object ]
   }
 `,
-  // `Eq`, `Ord` and `Show` of a record read its fields without a dictionary per field.
+  InlineProvider: `
+same :: Int -> Int
+same x = x
+result = same 1
+`,
+  InlineConsumer: `
+import InlineProvider (same)
+-- @inline InlineProvider.same never
+use :: Int -> Int
+use n = same n
+result = use 2
+`,
+  Lenses: String.raw`
+import Data.Lens (over, view)
+import Data.Lens.Record (prop)
+import Type.Proxy (Proxy(..))
+
+foreign import withGetter :: ({ foo :: Int } -> { foo :: Int }) -> Int
+read r = view (prop (Proxy :: _ "foo")) r
+nested r = over (prop (Proxy :: _ "foo") <<< prop (Proxy :: _ "odd key")) (add 1) r
+both r = r # over (prop (Proxy :: _ "x")) (add 1) # over (prop (Proxy :: _ "y")) (add 42)
+original = { foo: { "odd key": 3, other: 7 }, x: 1, y: 2 }
+getter = withGetter (over (prop (Proxy :: _ "foo")) (add 1))
+result = { original, field: read original, nested: nested original, both: both original, getter }
+`,
+  PrimitiveComparisons: String.raw`
+strings :: (String -> String -> Boolean) -> Array Boolean
+strings cmp = [cmp "😀" "", cmp "a" "aa", cmp "a" "a"]
+numbers :: (Number -> Number -> Boolean) -> Boolean
+numbers cmp = cmp 1.0 (0.0 / 0.0)
+result =
+  { utf16: strings (<), greater: strings (>=), direct: "😀" < ""
+  , nan: [numbers (>), numbers (<=)]
+  , chars: 'a' < 'b', bool: false <= true
+  }
+`,
+  MaybeCases: String.raw`
+import Data.Array as A
+import Data.Maybe (Maybe(..))
+
+data Item = A | B
+decode s = if s == "a" then Just A else if s == "b" then Just B else Nothing
+label s = case decode s of
+  Just A -> 1
+  Just B -> 2
+  Nothing -> 0
+inBounds :: Array Unit -> Int -> Boolean
+inBounds xs i = case A.index xs i of
+  Nothing -> false
+  Just _ -> true
+escape :: Array Int -> Int -> Maybe Int
+escape xs i =
+  let value = A.index xs i
+  in case value of
+    Nothing -> Nothing
+    Just _ -> value
+result =
+  { known: map label ["a", "b", "c"]
+  , units: map (inBounds [unit]) [-1, 0, 1]
+  , escaped: show (map (escape [1]) [-1, 0, 1])
+  }
+`,
+  // Closed record dictionaries can use the known labels directly.
   Records: String.raw`
 import Data.Maybe (Maybe(..))
 
@@ -422,6 +484,7 @@ result =
   , shown: show (N { a: -1, b: Nothing })
   , poly: [ polyEq (N { a: 1, b: Nothing }) (N { a: 1, b: Nothing }), polyEq 1.5 2.5, P { p: 1, q: [ 2 ] } < P { p: 1, q: [ 3 ] } ]
   , polyShow: [ polyShow 1, polyShow { deep: "\"" } ]
+  , appended: { a: "a", b: { xs: [1] } } <> { a: "b", b: { xs: [2] } }
   , wider: show (wider { k: 1, z: "z" } { k: 2, z: "a" })
   , literal: [ { a: 1, b: "x" } == { a: 1, b: "x" }, { a: 1, b: "x" } == { a: 1, b: "y" }, {} == {} ]
   }
@@ -429,9 +492,17 @@ result =
   // A top-level record is one object, also when a newtype wraps it.
   SharedRecords: String.raw`
 import Data.Array (sort, sortBy)
-import Data.Maybe (Maybe(..))
+import Data.Array as Array
+import Data.Int (fromString, toNumber)
+import Data.Maybe (Maybe(..), fromMaybe)
 
 foreign import unsafeRefEq :: forall a. a -> a -> Boolean
+
+probe :: String -> Number
+probe s =
+  let x = fromMaybe 0 (fromString s)
+      xs = Array.sort (map (\i -> if i == 2 then x else i) (Array.range 1 5))
+  in 1.0 / toNumber (fromMaybe 123 (Array.head xs))
 
 data Category = Upper | Lower
 newtype Rule = Rule { cat :: Category, shift :: Int }
@@ -454,6 +525,7 @@ result =
   , some: case some of
       Just r -> unsafeRefEq r upper
       Nothing -> false
+  , negativeZero: probe "-0" < 0.0
   , sorted: sort [ 3, -2, 10, 2147483647, 0, -2147483648, 9 ]
   , numbers: sort [ 3.5, -2.0, 10.0, 0.0, 9.0 ]
   , down: sortBy (flip compare) [ "b", "a", "c" ]
@@ -523,6 +595,12 @@ function differential(tmp, deps) {
   for (const [name, body] of Object.entries(programs)) {
     fs.writeFileSync(path.join(name === "LongCode" ? tmp : src, name + ".purs"), `module ${name} where\nimport Prelude\n${body}\n`);
   }
+  fs.writeFileSync(path.join(src, "Lenses.js"), `
+    export const withGetter = update => {
+      let reads = 0;
+      return update({ get foo() { return ++reads; } }).foo;
+    };
+  `);
   fs.writeFileSync(path.join(src, "SharedRecords.js"), "export const unsafeRefEq = a => b => a === b;\n");
   function execute(bin, flags, out, reference) {
     const longCode = !flags.includes("--fast-and-loose");
@@ -551,6 +629,9 @@ function differential(tmp, deps) {
     }
     if (flags.includes("--release")) {
       const code = name => fs.readFileSync(path.join(tmp, out, name, "index.js"), "utf8");
+      assert.doesNotMatch(code("Lenses"), /Data_Lens_Record\.prop|strongForget|strongFn/);
+      assert.doesNotMatch(code("PrimitiveComparisons"), /ordString|ordChar|ordBoolean/);
+      assert.match(code("InlineConsumer"), /InlineProvider\.same/);
       assert.doesNotMatch(code("Records"), /RowCons|RecordCons|FieldsCons/, `${mode}: a record instance was not specialized`);
       assert.doesNotMatch(code("Fusion"), /Effect_Ref\.|ST_Internal\.(for|foreach|modify)/, `${mode}: a loop or ref was not fused`);
     }
@@ -567,6 +648,9 @@ function differential(tmp, deps) {
     a: 22, k: 8, aFold: 5, aTrav: 70, bFold: [4, 6, 8], bText: "234", bTrav: 12, bSeq: "untouched[(Just 5)]",
   });
   assert.deepEqual(ref.Shared, { n: 3, h: 1, used: [[1, 2, 3], [1, 2, 3], [1, 2, 3], []] });
+  assert.equal(ref.Lenses.getter, 2);
+  assert.deepEqual(ref.MaybeCases.units, [false, true, false]);
+  assert.equal(ref.SharedRecords.negativeZero, true);
   assert.deepEqual(ref.SharedRecords.same, [[true, false], [false, true], [true, false]]);
   assert.deepEqual(ref.LongCode, [400, 400, 1, 200, 0]);
   assert.equal(ref.LargeList, 100000);

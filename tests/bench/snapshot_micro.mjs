@@ -42,6 +42,24 @@ const BENCHES = {
     const b = { ...a };
     return () => M.test2(a)(b);
   }],
+  "Lens view": ["ProfunctorLenses01", (M) => {
+    const rows = ints(256).map(foo => ({ foo, bar: foo + 1 }));
+    return i => M.test2(rows[i & 255]);
+  }],
+  "Two lens updates": ["ProfunctorLenses01", (M) => {
+    const rows = ints(256).map(foo => ({ foo, bar: foo + 1, other: foo * 2 }));
+    return i => {
+      const r = M.test8(rows[i & 255]);
+      return r.foo + r.bar + r.other;
+    };
+  }],
+  "Record append": ["DefaultRulesSemigroup02", (M) => {
+    const rows = ints(256).map(i => ({ foo: "p" + i, bar: ["q" + i] }));
+    return i => {
+      const r = M.test2(rows[i & 255])(rows[(i + 7) & 255]);
+      return r.foo.length + r.bar[1].length;
+    };
+  }],
   "Array pattern loop": ["CaseLeafTco", (M) => () => M.test1(true)([5, 6, 7]).length],
   "Maybe of an enum": ["KnownConstructors05", (M) => {
     const keys = ["foo", "bar", "baz", "qux", "zz"];
@@ -53,7 +71,9 @@ function bestNs(call) {
   let count = 1;
   const batch = () => {
     const t = performance.now();
-    for (let i = 0; i < count; i++) call(i);
+    let sum = 0;
+    for (let i = 0; i < count; i++) sum = (sum + Number(call(i))) | 0;
+    globalThis.snapshotChecksum = sum;
     return performance.now() - t;
   };
   for (let ms = batch(); ms < BATCH_MS; ms = batch()) count = Math.ceil(count * Math.min(10, (1.2 * BATCH_MS) / Math.max(ms, 0.01)));
