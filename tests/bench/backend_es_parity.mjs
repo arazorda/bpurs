@@ -48,8 +48,9 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const MANIFEST_PATH = path.join(REPO_ROOT, "tests", "oracles", "manifest.json");
 
-/** Release output for all snapshots was 108,245 bytes when this was set. Lower it with the output. */
-const MAX_RELEASE_SNAPSHOT_BYTES = 110_000;
+/** Release output for all snapshots was 106,803 bytes raw and 64,298 bundled. */
+const MAX_RELEASE_SNAPSHOT_BYTES = 108_000;
+const MAX_RELEASE_BUNDLE_BYTES = 66_000;
 
 function parseArgs(argv) {
   const opts = {
@@ -322,6 +323,35 @@ function evalSnapshotsInRuntime(runtime, outDir, snapNames, failsMap) {
   return JSON.parse(r.stdout);
 }
 
+function checkRecordBuilders(modeOutputs, bpursModes) {
+  for (const { key, label } of bpursModes) {
+    if (key === "bpurs_dev") continue;
+    const code = fs.readFileSync(path.join(modeOutputs[key].outDir, "RecordBuilders/index.js"), "utf8");
+    if (/\.(hmapWithIndexRecord|convertOptionsWithDefaultsRecord)\b/.test(code)) {
+      throw new Error(`${label} did not specialize known record builders`);
+    }
+    if (!/\.mapRecordWithIndexCons\b/.test(code)) {
+      throw new Error(`${label} did not keep the __proto__ fallback`);
+    }
+    if (code.match(/hasOwnProperty\.call/g)?.length !== 1) {
+      throw new Error(`${label} expected one shared own-property loop`);
+    }
+  }
+  for (const runtime of ["node", "bun"]) {
+    const evaluate = ({ outDir, label }) => {
+      const r = runCmd(runtime, [path.join(__dirname, "record_builders.mjs"), outDir]);
+      if (r.status !== 0) throw new Error(`${runtime} ${label} record builders failed: ${r.stderr}`);
+      return r.stdout;
+    };
+    const expected = evaluate(modeOutputs.purs);
+    for (const { key, label } of bpursModes) {
+      const actual = evaluate(modeOutputs[key]);
+      if (actual !== expected) throw new Error(`${runtime} ${label} record builders differ from purs\n${actual}\n${expected}`);
+    }
+  }
+  console.log("  [OK] Record builder results, getter order and partial applications match purs on Node and Bun");
+}
+
 function runSnapshotParity(tmpRoot) {
   console.log("\n==> [Part A] Pinned purs-backend-es Snapshot Parity Suite");
   const allSnapFiles = fs
@@ -344,6 +374,8 @@ function runSnapshotParity(tmpRoot) {
   const convGlob = path.join(EXTRA_DIR, ".spago", "p", "convertable-options-1.0.0", "src", "**", "*.purs");
   const hetGlob = path.join(EXTRA_DIR, ".spago", "p", "heterogeneous-0.7.0", "src", "**", "*.purs");
   const assertFile = path.join(SNAP_DIR, "Assert.purs");
+  // Test the same packages without adding the probe to the measured barrel.
+  const builderProbe = path.join(__dirname, "RecordBuilders.purs");
 
   // 1. Stock purs 0.15.17 (all 147 snapshots + Assert)
   const outPurs = path.join(tmpRoot, "snap_purs");
@@ -354,6 +386,7 @@ function runSnapshotParity(tmpRoot) {
     "-g",
     "corefn,js",
     path.join(SNAP_DIR, "*.purs"),
+    builderProbe,
     corpusSpagoGlob,
     convGlob,
     hetGlob,
@@ -438,9 +471,6 @@ function runSnapshotParity(tmpRoot) {
 
   const bpursSnapNames = allSnapNames.filter((n) => !knownFrontendBlocked.has(n));
   const bpursSnapPaths = bpursSnapNames.map((n) => path.join(SNAP_DIR, snapFileByMod.get(n)));
-  const batchExtraGlobs = [];
-  if (!knownFrontendBlocked.has("Snapshot.ConvertableOptions01")) batchExtraGlobs.push(convGlob);
-  if (!knownFrontendBlocked.has("Snapshot.Heterogeneous01")) batchExtraGlobs.push(hetGlob);
 
   // 4. Compile ALL frontend-compatible snapshots together in ONE multi-module batch across all 4 bpurs modes!
   const bpursModes = [
@@ -480,8 +510,10 @@ function runSnapshotParity(tmpRoot) {
       ...m.args,
       assertFile,
       ...bpursSnapPaths,
+      builderProbe,
       corpusSpagoGlob,
-      ...batchExtraGlobs,
+      convGlob,
+      hetGlob,
     ]);
     if (cr.status !== 0) {
       let errSummary = cr.stderr.slice(0, 600);
@@ -502,6 +534,7 @@ function runSnapshotParity(tmpRoot) {
   }
 
   // 5. Runtime semantic parity across Node (V8) and Bun (JSC) for all common snapshots.
+  checkRecordBuilders(modeOutputs, bpursModes);
   const refNode = evalSnapshotsInRuntime("node", outPurs, bpursSnapNames, failsMap);
   const refBun = evalSnapshotsInRuntime("bun", outPurs, bpursSnapNames, failsMap);
 
@@ -1225,6 +1258,11 @@ function main() {
     const releaseBytes = snapshots.modes.bpurs_release.snapshotJsRawBytes;
     if (releaseBytes > MAX_RELEASE_SNAPSHOT_BYTES) {
       console.error(`ERROR: release snapshots emit ${releaseBytes} bytes of JS, over the limit of ${MAX_RELEASE_SNAPSHOT_BYTES}`);
+      process.exit(1);
+    }
+    const bundleBytes = snapshots.modes.bpurs_release.minifiedBundleBytes;
+    if (bundleBytes > MAX_RELEASE_BUNDLE_BYTES) {
+      console.error(`ERROR: minified release bundle is ${bundleBytes} bytes, over the limit of ${MAX_RELEASE_BUNDLE_BYTES}`);
       process.exit(1);
     }
   } finally {
