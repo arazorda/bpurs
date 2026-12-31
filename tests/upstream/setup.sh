@@ -4,7 +4,7 @@ set -euo pipefail
 # Idempotent, reproducible setup for the Official Upstream PureScript 0.15.17 Test Suite.
 # 1. Shallow-clones purescript/purescript at tag v0.15.17 into tests/upstream/.vendor/purescript-0.15.17/
 # 2. Fetches the official tests/support package-set libraries via spago into tests/upstream/.vendor/support/
-# 3. Verifies stock /opt/homebrew/bin/purs 0.15.17 compiles all support libraries cleanly.
+# 3. Verifies stock purs 0.15.17 compiles all support libraries cleanly.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENDOR_DIR="${SCRIPT_DIR}/.vendor"
@@ -13,8 +13,8 @@ PURS_TAG="v0.15.17"
 PURS_COMMIT="84157b377d3ca712c27bfe181dc16c4c8a3b8000"
 PURS_REPO_DIR="${VENDOR_DIR}/purescript-0.15.17"
 SUPPORT_DIR="${VENDOR_DIR}/support"
-PURS_BIN="${PURS_BIN:-/opt/homebrew/bin/purs}"
-SPAGO_BIN="${SPAGO_BIN:-/opt/homebrew/bin/spago}"
+PURS_BIN="${PURS_BIN:-purs}"
+SPAGO_BIN="${SPAGO_BIN:-spago}"
 
 mkdir -p "${VENDOR_DIR}"
 

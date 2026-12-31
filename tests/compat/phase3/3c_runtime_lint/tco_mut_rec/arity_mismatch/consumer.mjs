@@ -5,14 +5,11 @@ import { pathToFileURL } from "node:url";
 const outDir = process.argv[2];
 const Main = await import(pathToFileURL(path.join(outDir, "Main", "index.js")).href);
 
-// Small depth returns exact value on both V8 and JSC
-assert.equal(Main.f(10)(42), 42);
-
-// On V8 (Node), baseline non-TCO arity-mismatched mutual recursion MUST overflow with RangeError.
-// On JSC (Bun), ES6 strict-mode Proper Tail Calls execute `return g(...)(acc)` in constant stack.
-if (typeof Bun === "undefined") {
-  assert.throws(() => Main.f(100000)(42), RangeError, "Expected RangeError stack overflow on V8 for arity-mismatched mutual recursion");
-} else {
-  assert.equal(Main.f(100000)(42), 42);
+// Exercise both termination paths and reuse the partially applied function.
+const depth = Number(process.argv[3] ?? 100);
+for (const n of [0, 1, 10, depth, depth + 1]) {
+  const partial = Main.f(n);
+  assert.equal(partial(42), 42);
+  assert.equal(partial(-7), -7);
 }
 console.log("tco_arity_mismatch: OK");

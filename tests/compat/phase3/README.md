@@ -1,4 +1,4 @@
-# `tests/compat/phase3/` — Phase 3A/3B/3C PureScript `0.15.17` Compatibility Suite
+# `tests/compat/phase3/` — PureScript `0.15.17` Compatibility Suite
 
 Self-contained, Prelude-free (or minimal-Prim) PureScript `0.15.17` compatibility fixtures pre-verified against local `/opt/homebrew/bin/purs 0.15.17`, Node, and Bun, covering `PLAN.md` §5.2, §5.3, §5.4, §7 (Phases 3A–3C), and §8.
 
@@ -28,7 +28,7 @@ Self-contained, Prelude-free (or minimal-Prim) PureScript `0.15.17` compatibilit
 - `deriving_and_newtype/`: `derive instance` (`Eq`, `Ord`, `Functor`, `Generic`, `Newtype`) + `derive newtype instance` (including higher-kinded trailing param eta-reduction); negative `MissingNewtypeSuperclassInstance` warning and `InvalidNewtypeInstance` trailing-parameter error.
 
 ### 3. `3c_runtime_lint/` — Runtime, Exhaustiveness, Lint & CoreFn (5 fixtures, 10 cases, 18 checks)
-- `tco_mut_rec/`: 100,000-call 2-way, 2-arg accumulator, and 3-way mutual TCO passing on Node & Bun + separate arity-mismatch expected stack-overflow case (`RangeError` on V8/Node).
+- `tco_mut_rec/` covers deep mutual recursion and reuse of partial applications. The hardening suite also checks mismatched arities at depth 100,000 on both engines.
 - `lazy_init_recursive_dict/`: guarded `$runtime_lazy` recursive `Eff` `Functor`/`Apply`/`Applicative`/`Bind` dictionary initialization succeeding + forced cycle throwing `ReferenceError` on Node & Bun.
 - `partial_exhaustiveness/`: non-exhaustive match without `Partial` (`NoInstanceFound`), redundant pattern (`OverlappingPattern`), guards + `Partial` runtime check.
 - `general_and_unused_lint/`: `UnusedName`, `ShadowedName`, `MissingTypeDeclaration`, `MissingKindDeclaration`, `UnusedExplicitImport`, `UnusedDctorExplicitImport`, plus dedicated positive check verifying coercion-only constructor import (`Age(Age)`) produces zero warnings.
@@ -37,7 +37,7 @@ Self-contained, Prelude-free (or minimal-Prim) PureScript `0.15.17` compatibilit
 ## Running
 
 ```bash
-# Default self-check against stock purs 0.15.17 (runs on both node and bun):
+# Compare ./bpurs to stock purs 0.15.17 on both Node and Bun
 node tests/oracles/check_phase3.mjs --suite all
 bun  tests/oracles/check_phase3.mjs --suite all
 

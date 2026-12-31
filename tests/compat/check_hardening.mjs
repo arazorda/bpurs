@@ -1,16 +1,15 @@
 #!/usr/bin/env node
 /**
  * node|bun tests/compat/check_hardening.mjs --compiler PATH [--fuzz-count N] [--spago-self]
- * Each generated module is an independent program. Batch them so each mode compiles the
+ * Each generated module is an independent program. Batch them so each compiler compiles the
  * pinned library dependencies only once. Generated files live in /tmp.
- * Uses tests/oracles/.vendor or fetches the pinned corpus in a temporary project.
+ * Requires the pinned corpus installed by tests/oracles/setup.sh.
  * --spago-self also needs tests/ecosystem/.vendor/spago-src and its fetched .spago sources.
  * If its npm dependencies are absent, npm ci installs the locked packages under /tmp.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -25,10 +24,7 @@ assert(values.compiler && /^\d+$/.test(values["fuzz-count"]) && Number.isSafeInt
   "Usage: check_hardening.mjs --compiler PATH [--fuzz-count N] [--spago-self]");
 const compiler = path.resolve(values.compiler);
 const tests = fileURLToPath(new URL("../", import.meta.url));
-const modes = [
-  ["--dev"], ["--release"], ["--release", "--tier2"],
-  ...["tagged-int", "tagged-str"].map(abi => ["--release", "--fast-and-loose", "--abi=" + abi]),
-];
+const checks = [[], ["--verify-ir"]];
 
 function run(cwd, cmd, args, status = 0) {
   const r = spawnSync(cmd, args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120000 });
@@ -39,22 +35,11 @@ function run(cwd, cmd, args, status = 0) {
   return r;
 }
 
-function vendor(suite, subdir) {
-  // Reuse the main checkout's read-only caches from linked worktrees.
-  const roots = [tests, path.join(os.homedir(), "Development/bpurs/tests")];
-  return roots.map(root => path.join(root, suite, ".vendor", subdir)).find(p => fs.existsSync(p));
-}
-
-function libraries(tmp) {
+function libraries() {
   const corpus = path.join(tests, "oracles/corpus");
   const { packages } = JSON.parse(fs.readFileSync(path.join(corpus, "spago.lock"), "utf8"));
-  let dir = vendor("oracles", "corpus/.spago/p");
-  if (!dir) {
-    // A clean checkout can use Spago's package cache without running the ecosystem setup.
-    for (const file of ["spago.yaml", "spago.lock"]) fs.copyFileSync(path.join(corpus, file), path.join(tmp, file));
-    run(tmp, "spago", ["fetch"]);
-    dir = path.join(tmp, ".spago/p");
-  }
+  const dir = path.join(tests, "oracles/.vendor/corpus/.spago/p");
+  assert(fs.existsSync(dir), "Run tests/oracles/setup.sh to install the pinned corpus.");
   const deps = new Set(["parsing", "transformers", "profunctor-lenses", "integers", "arrays", "lists", "effect", "refs", "exceptions", "foreign-object", "unsafe-coerce"]);
   for (const name of deps) for (const dep of packages[name].dependencies) deps.add(dep);
   return [...deps].map(name => path.join(dir, name + "-" + packages[name].version, "src/**/*.purs"));
@@ -717,7 +702,7 @@ function libraryGuards(tmp, deps) {
     fs.cpSync(src, dest, { recursive: true });
     return path.join(dest, "**/*.purs");
   });
-  const build = () => run(tmp, compiler, ["compile", "--release", "--verify-ir", "-g", "js,sourcemaps", "-o", out, ...inputs]);
+  const build = () => run(tmp, compiler, ["compile", "--verify-ir", "-g", "js,sourcemaps", "-o", out, ...inputs]);
   const code = name => fs.readFileSync(path.join(out, name, "index.js"), "utf8");
   build();
   assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
@@ -768,9 +753,8 @@ function differential(tmp, deps) {
     export const events = () => trace;
   `);
   function execute(bin, flags, out, reference) {
-    const longCode = !flags.includes("--fast-and-loose");
-    const names = Object.keys(programs).filter(name => longCode || name !== "LongCode");
-    const inputs = longCode ? ["src/*.purs", "LongCode.purs"] : ["src/*.purs"];
+    const names = Object.keys(programs);
+    const inputs = ["src/*.purs", "LongCode.purs"];
     const evaluate = `
       const results = {};
       for (const name of ${JSON.stringify(names)}) {
@@ -783,7 +767,7 @@ function differential(tmp, deps) {
           const values = [1, 2, 17, 300].map(n => [mod.stateRec(n), mod.stateEither(n), mod.stateFor(n), mod.runApp(n)(), mod.runPoly(n)]);
           const builders = ["appendOne", "snocOne", "filteredAppend", "filteredSnoc"].map(k =>
             [[], [-7, 0, 1, 2147483647, -1, 4]].map(xs => mod[k](Object.freeze(xs))));
-          if (${flags.includes("--release")}) {
+          if (${bin === compiler}) {
             if (mod.stateRec(100000) !== (5000050000 | 0)) throw Error("deep State loop");
             if (mod.stateEither(100000) !== -1) throw Error("deep StateT/Either loop");
           }
@@ -791,7 +775,7 @@ function differential(tmp, deps) {
           const trace = [];
           const custom = Eq.eqArray({ eq: x => { trace.push(x); return y => x === y; } }).eq;
           const numbers = Eq.eqArray(Eq.eqNumber).eq;
-          const watch = tag => new Proxy([1, 2], { get(a, k) { trace.push(tag + String(k)); return a[k]; } });
+        const watch = tag => new Proxy([1, 2], { get(a, k) { trace.push(tag + String(k)); return a[k]; } });
           const eq = [mod.eqInts([1, 2])([1, 2]), mod.eqInts([1])([]), mod.eqInts([, 3])([undefined, 3]),
             mod.eqInts(watch("a"))(watch("b")), numbers([NaN])([NaN]), numbers([-0])([+0]), custom([1, 2, 3])([1, 0, 3]), trace];
           const P = await import("./Parsing/index.js");
@@ -884,53 +868,37 @@ function differential(tmp, deps) {
           const sparse = [5,,7];
           const got = mod.chain(sparse);
           const reads = [];
-          if (${!flags.includes("--fast-and-loose")}) {
-            const watch = label => new Proxy([1, 2], { get(a, k) { reads.push(label + String(k)); return a[k]; } });
-            mod.chain(watch("x"));
-            mod.pair(watch("a"))(watch("b"));
-            const xs = [7];
-            xs.concat = ys => [42, ...ys];
-            reads.push(mod.custom(xs));
-          }
+          const watch = label => new Proxy([1, 2], { get(a, k) { reads.push(label + String(k)); return a[k]; } });
+          mod.chain(watch("x"));
+          mod.pair(watch("a"))(watch("b"));
+          const xs = [7];
+          xs.concat = ys => [42, ...ys];
+          reads.push(mod.custom(xs));
           results[name] = [value, got, Object.keys(got), mod.left(sparse) === sparse, mod.right(sparse) === sparse, reads];
         }
       }
       process.stdout.write(JSON.stringify(results));
     `;
-    const mode = flags.join(" ") || "purs";
+    const mode = bin === compiler ? ["bpurs", ...flags].join(" ") : "purs";
     run(tmp, bin, ["compile", ...flags, "-o", out, ...inputs, ...deps]);
     fs.writeFileSync(path.join(tmp, out, "run.mjs"), evaluate);
     for (const runtime of ["node", "bun"]) {
       const actual = JSON.parse(run(tmp, runtime, [out + "/run.mjs"]).stdout);
       reference ??= actual;
       for (const name of names) {
-        let expected = reference[name];
-        if (flags.includes("--fast-and-loose")) {
-          if (name === "Appends") expected = [...expected.slice(0, -1), []];
-          if (name === "RecordClient") expected = [0, false, ["la", "ra", "lb", "rb", "lc", "rc"], [1, 2, 3]];
-          if (name === "RecordConstants") expected = [...expected.slice(0, -1), ["a", "a", "b"]];
-        }
-        // The baseline emitter evaluates let bindings eagerly. Fast-and-loose
-        // also permits reordering. Both must preserve the PureScript values.
-        if (name === "Getters" && (flags.includes("--dev") || flags.includes("--fast-and-loose"))) {
-          assert.deepEqual(actual[name].map(x => x[0]), expected.map(x => x[0]), mode);
-          continue;
-        }
+        const expected = reference[name];
         assert.deepEqual(actual[name], expected,
           `${mode} / ${runtime} / ${name}: ${JSON.stringify(actual[name])} vs ${JSON.stringify(reference[name])}`);
       }
     }
-    if (flags.includes("--release")) {
+    if (bin === compiler) {
       const code = name => fs.readFileSync(path.join(tmp, out, name, "index.js"), "utf8");
       assert.doesNotMatch(code("Lenses"), /Data\.Lens\.Record\/index|strongForget|strongFn/);
       assert.equal(code("OptimizerLoops").match(/\.push\(/g)?.length, 4);
       assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
-      if (!flags.includes("--fast-and-loose")) {
-        assert.match(code("Parsing.String"), /input\.codePointAt/);
-        assert.match(code("Parsing"), /more !== More\.create/);
-      }
+      assert.match(code("Parsing.String"), /input\.codePointAt/);
+      assert.match(code("Parsing"), /more !== More\.create/);
       assert.match(code("Appends"), /\[1, 2\]\.concat\(/);
-      if (flags.includes("--fast-and-loose")) assert.match(code("Appends"), /\[1, 2\]\.concat\((\w+), \1, \[3, 4\]\)/);
       assert.match(code("Lenses"), /\$recordSet\([^;]*, true\)/);
       assert.equal(code("Lenses").match(/hasOwnProperty/g)?.length, 1);
       assert.doesNotMatch(code("PrimitiveComparisons"), /ordString|ordChar|ordBoolean/);
@@ -970,11 +938,8 @@ function differential(tmp, deps) {
   assert.deepEqual(ref.SharedRecords.same, [[true, false], [false, true], [true, false]]);
   assert.deepEqual(ref.LongCode, [400, 400, 1, 200, 0]);
   assert.equal(ref.LargeList, 100000);
-  let id = 0;
-  for (const mode of modes) {
-    for (const flags of [mode, [...mode, "--verify-ir"]]) execute(compiler, flags, "out" + id++, ref);
-  }
-  console.log(`PASS P0-1/3/4/5/6, P1-2/3 and ${count} differential programs across 10 builds`);
+  for (const [id, flags] of checks.entries()) execute(compiler, flags, "out" + id, ref);
+  console.log(`PASS P0-1/3/4/5/6, P1-2/3 and ${count} differential programs with and without IR verification`);
 }
 
 function diagnostics(tmp, deps) {
@@ -1049,7 +1014,7 @@ function diagnostics(tmp, deps) {
 }
 
 // Use the pinned workspace lockfile instead of invoking Spago in its read-only checkout.
-// Long but legal code compiles in every mode; code past the limit is an error, not a crash.
+// Long but legal code compiles; code past the limit is an error, not a crash.
 function nesting(tmp, deps) {
   const list = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join("");
   const programs = {
@@ -1076,8 +1041,7 @@ function nesting(tmp, deps) {
   const names = Object.keys(programs), files = names.map(name => name + ".purs");
   const expected = names.map(name => write(name, sizes[name]));
   fs.writeFileSync(path.join(tmp, "TailCall.js"), "export const ext = n => n;\n");
-  const flagSets = [["--dev"], ["--release", "--verify-ir"], ["--release", "--tier2", "--verify-ir"]];
-  flagSets.forEach((flags, id) => {
+  checks.forEach((flags, id) => {
     const out = "nesting" + id;
     run(tmp, compiler, ["compile", ...flags, "-o", out, ...files, ...deps]);
     fs.writeFileSync(path.join(tmp, out, "run.mjs"), `
@@ -1091,14 +1055,14 @@ function nesting(tmp, deps) {
     assert.deepEqual(JSON.parse(run(tmp, "node", ["--stack-size=4000", out + "/run.mjs"]).stdout), expected);
   });
   for (const name of names) write(name, 20_000);
-  for (const flags of flagSets) {
+  for (const flags of checks) {
     for (const name of names) {
       const r = run(tmp, compiler, ["compile", "--json-errors", ...flags, "-o", "too-deep", name + ".purs", ...deps], 1);
       const { errors } = JSON.parse(r.stdout);
       assert(errors.length && errors.every(e => e.moduleName === name), `${name}: ${r.stdout.slice(0, 400)}`);
     }
   }
-  console.log(`PASS long code: ${names.length} shapes up to 4000 parts in 3 modes; 20000 parts are errors`);
+  console.log(`PASS long code: ${names.length} shapes up to 4000 parts with and without IR verification; 20000 parts are errors`);
 }
 
 function spagoSources(root) {
@@ -1144,8 +1108,8 @@ const loader = String.raw`
 `;
 
 function spagoSelf(tmp) {
-  const root = vendor("ecosystem", "spago-src");
-  assert(root, "Missing spago-self workspace. Run tests/ecosystem/setup.sh first.");
+  const root = path.join(tests, "ecosystem/.vendor/spago-src");
+  assert(fs.existsSync(root), "Missing spago-self workspace. Run tests/ecosystem/setup.sh first.");
   const globs = spagoSources(root);
   const required = [
     "CSS.Selector", "CSS.Stylesheet", "Codec.JSON.DecodeError", "Codec.Json.Unidirectional.Value",
@@ -1169,9 +1133,9 @@ function spagoSelf(tmp) {
   }
 
   const failures = [];
-  for (const [i, mode] of modes.slice(0, 3).entries()) {
-    const flags = i === 0 ? mode : [...mode, "--verify-ir"];
-    const label = flags.join(" ");
+  for (const [i, check] of checks.entries()) {
+    const flags = [...check, "--no-cache"];
+    const label = ["bpurs", ...check].join(" ");
     const out = path.join(dir, "out" + i);
     const darwin = process.platform === "darwin";
     const options = darwin ? ["-l"] : ["-f", "peak-kib %M"];
@@ -1206,7 +1170,13 @@ function spagoSelf(tmp) {
 const tmp = fs.mkdtempSync("/tmp/bpurs-hardening-");
 try {
   assert.match(run(tmp, "purs", ["--version"]).stdout, /^0\.15\.17\b/);
-  const deps = libraries(tmp);
+  const deps = libraries();
+  // Stock purs overflows Node's stack for the deep input. The shared oracle
+  // checks both branches on small inputs. Here we also require stack safety.
+  const mixedArity = path.join(tests, "compat/phase3/3c_runtime_lint/tco_mut_rec/arity_mismatch");
+  const output = path.join(tmp, "mixed-arity");
+  run(mixedArity, compiler, ["compile", "Main.purs", "-o", output]);
+  for (const runtime of ["node", "bun"]) run(mixedArity, runtime, ["consumer.mjs", output, "100000"]);
   diagnostics(tmp, deps);
   libraryGuards(tmp, deps);
   differential(tmp, deps);

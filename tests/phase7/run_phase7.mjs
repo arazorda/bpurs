@@ -6,7 +6,7 @@
  *   node tests/phase7/run_phase7.mjs --compiler /path/to/bpurs
  *   bun  tests/phase7/run_phase7.mjs --compiler /path/to/bpurs
  *
- * Independently verifies EVERY Phase 7 tool against the built `--release` `bpurs` binary:
+ * Independently verifies EVERY Phase 7 tool against the built `bpurs` binary:
  *   1. `bpurs bundle` & `bpurs compile --bundle` (`pure_tree_shaking` + 360-module corpus on Node & Bun)
  *   2. `bpurs daemon` (`start`, cold compile, warm no-op <15ms, warm 1-mod edit <50ms, `status`, `stop`)
  *   3. `bpurs ide server` + `bpurs ide client` (`cwd`, `load`, `type`, `complete`, `usages`, `list`, `rebuild`, `quit`)
@@ -31,13 +31,12 @@ const EXPECTED_CORPUS_STDOUT =
   'bpurs:true:{"summary":"bpurs-corpus: n=20 head=1 sum=299486107 avg=14974305.35","size":2,"checksum":299486107}';
 
 function parseArgs(argv) {
-  const opts = { compiler: null, skipCorpus: false };
+  const opts = { compiler: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--compiler") opts.compiler = argv[++i];
-    else if (a === "--skip-corpus") opts.skipCorpus = true;
     else if (a === "-h" || a === "--help") {
-      console.log("Usage: node|bun tests/phase7/run_phase7.mjs --compiler <path> [--skip-corpus]");
+      console.log("Usage: node|bun tests/phase7/run_phase7.mjs --compiler <path>");
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${a}`);
@@ -196,72 +195,70 @@ try {
     return `bundle=${js1.length}B, minified=${b.stdout.length}B (0 DEAD_MARKER_ retained)`;
   });
 
-  if (!opts.skipCorpus && fs.existsSync(path.join(corpusVendorDir, ".spago", "p"))) {
-    await runTest("1b. bpurs bundle 360-module real corpus Main.main (Node & Bun byte-identical)", async () => {
-      const dir = path.join(tmpRoot, "bundle-360");
-      const outDir = path.join(dir, "output");
-      const bundleRun = path.join(dir, "corpus-main.mjs");
-      const bundleMin = path.join(dir, "corpus-main.min.mjs");
-      fs.mkdirSync(dir, { recursive: true });
+  await runTest("1b. bpurs bundle 360-module real corpus Main.main (Node & Bun byte-identical)", async () => {
+    const dir = path.join(tmpRoot, "bundle-360");
+    const outDir = path.join(dir, "output");
+    const bundleRun = path.join(dir, "corpus-main.mjs");
+    const bundleMin = path.join(dir, "corpus-main.min.mjs");
+    fs.mkdirSync(dir, { recursive: true });
 
-      const spagoPurs = findFiles(path.join(corpusVendorDir, ".spago", "p"), (f) => f.endsWith(".purs"));
-      const srcPurs = findFiles(path.join(corpusVendorDir, "src"), (f) => f.endsWith(".purs"));
-      const globsFile = path.join(dir, "sources.globs");
-      fs.writeFileSync(globsFile, [...spagoPurs, ...srcPurs].join("\n") + "\n", "utf8");
+    const spagoPurs = findFiles(path.join(corpusVendorDir, ".spago", "p"), (f) => f.endsWith(".purs"));
+    const srcPurs = findFiles(path.join(corpusVendorDir, "src"), (f) => f.endsWith(".purs"));
+    const globsFile = path.join(dir, "sources.globs");
+    fs.writeFileSync(globsFile, [...spagoPurs, ...srcPurs].join("\n") + "\n", "utf8");
 
-      const c = runSync(compilerBin, [
-        "compile",
-        "--codegen",
-        "js",
-        "--source-globs-file",
-        globsFile,
-        "-o",
-        outDir,
-      ]);
-      assert.strictEqual(c.status, 0, `360-module compile failed:\n${c.stderr}`);
+    const c = runSync(compilerBin, [
+      "compile",
+      "--codegen",
+      "js",
+      "--source-globs-file",
+      globsFile,
+      "-o",
+      outDir,
+    ]);
+    assert.strictEqual(c.status, 0, `360-module compile failed:\n${c.stderr}`);
 
-      // Shorthand `--entry Main` (defaults ident to `main`) + `--run-main`
-      const b1 = runSync(compilerBin, [
-        "bundle",
-        "--entry",
-        "Main",
-        "-o",
-        outDir,
-        "--bundle-out",
-        bundleRun,
-        "--run-main",
-      ]);
-      assert.strictEqual(b1.status, 0, `360-module bundle failed:\n${b1.stderr}`);
+    // Shorthand `--entry Main` (defaults ident to `main`) + `--run-main`
+    const b1 = runSync(compilerBin, [
+      "bundle",
+      "--entry",
+      "Main",
+      "-o",
+      outDir,
+      "--bundle-out",
+      bundleRun,
+      "--run-main",
+    ]);
+    assert.strictEqual(b1.status, 0, `360-module bundle failed:\n${b1.stderr}`);
 
-      // Explicit `--entry Main.main` + `--run-main` + `--minify`
-      const b2 = runSync(compilerBin, [
-        "bundle",
-        "--entry",
-        "Main.main",
-        "-o",
-        outDir,
-        "--bundle-out",
-        bundleMin,
-        "--run-main",
-        "--minify",
-      ]);
-      assert.strictEqual(b2.status, 0, `360-module minified bundle failed:\n${b2.stderr}`);
+    // Explicit `--entry Main.main` + `--run-main` + `--minify`
+    const b2 = runSync(compilerBin, [
+      "bundle",
+      "--entry",
+      "Main.main",
+      "-o",
+      outDir,
+      "--bundle-out",
+      bundleMin,
+      "--run-main",
+      "--minify",
+    ]);
+    assert.strictEqual(b2.status, 0, `360-module minified bundle failed:\n${b2.stderr}`);
 
-      const nodeOut1 = execEsmBundle(bundleRun, "node");
-      const bunOut1 = execEsmBundle(bundleRun, "bun");
-      const nodeOut2 = execEsmBundle(bundleMin, "node");
-      const bunOut2 = execEsmBundle(bundleMin, "bun");
+    const nodeOut1 = execEsmBundle(bundleRun, "node");
+    const bunOut1 = execEsmBundle(bundleRun, "bun");
+    const nodeOut2 = execEsmBundle(bundleMin, "node");
+    const bunOut2 = execEsmBundle(bundleMin, "bun");
 
-      assert.strictEqual(nodeOut1, EXPECTED_CORPUS_STDOUT);
-      assert.strictEqual(bunOut1, EXPECTED_CORPUS_STDOUT);
-      assert.strictEqual(nodeOut2, EXPECTED_CORPUS_STDOUT);
-      assert.strictEqual(bunOut2, EXPECTED_CORPUS_STDOUT);
+    assert.strictEqual(nodeOut1, EXPECTED_CORPUS_STDOUT);
+    assert.strictEqual(bunOut1, EXPECTED_CORPUS_STDOUT);
+    assert.strictEqual(nodeOut2, EXPECTED_CORPUS_STDOUT);
+    assert.strictEqual(bunOut2, EXPECTED_CORPUS_STDOUT);
 
-      const sz1 = fs.statSync(bundleRun).size;
-      const sz2 = fs.statSync(bundleMin).size;
-      return `std=${round(sz1 / 1024, 1)} KiB, min=${round(sz2 / 1024, 1)} KiB | ${b1.stderr.trim()}`;
-    });
-  }
+    const sz1 = fs.statSync(bundleRun).size;
+    const sz2 = fs.statSync(bundleMin).size;
+    return `std=${round(sz1 / 1024, 1)} KiB, min=${round(sz2 / 1024, 1)} KiB | ${b1.stderr.trim()}`;
+  });
 
   // ---------------------------------------------------------------------------
   // 2. Persistent Build Daemon (`bpurs daemon start|compile|status|stop`)
@@ -272,45 +269,25 @@ try {
     const portFile = path.join(dir, "daemon.port");
     fs.mkdirSync(dir, { recursive: true });
 
-    const useCorpus = !opts.skipCorpus && fs.existsSync(path.join(corpusVendorDir, ".spago", "p"));
-    let globsFile;
-    let targetFile;
-    let origTarget;
-    let mutateTarget;
-
-    if (useCorpus) {
-      const workSrc = path.join(dir, "src");
-      fs.mkdirSync(workSrc, { recursive: true });
-      for (const f of fs.readdirSync(path.join(corpusVendorDir, "src"))) {
-        fs.copyFileSync(path.join(corpusVendorDir, "src", f), path.join(workSrc, f));
-      }
-      const spagoPurs = findFiles(path.join(corpusVendorDir, ".spago", "p"), (f) => f.endsWith(".purs"));
-      const localPurs = findFiles(workSrc, (f) => f.endsWith(".purs"));
-      globsFile = path.join(dir, "sources.globs");
-      fs.writeFileSync(globsFile, [...spagoPurs, ...localPurs].join("\n") + "\n", "utf8");
-      targetFile = path.join(workSrc, "BenchTarget.purs");
-      origTarget = fs.readFileSync(targetFile, "utf8");
-      mutateTarget = (iter) => {
-        const next = origTarget.replace(
-          "foldl (\\acc x -> ((acc * 31) + x) + 7) 17 xs",
-          `foldl (\\acc x -> ((acc * 31) + x) + ${7 + iter}) 17 xs`
-        );
-        assert.notStrictEqual(next, origTarget);
-        fs.writeFileSync(targetFile, next, "utf8");
-      };
-    } else {
-      const workSrc = path.join(dir, "src");
-      fs.mkdirSync(workSrc, { recursive: true });
-      fs.writeFileSync(path.join(workSrc, "A.purs"), 'module A where\nvalA :: Int\nvalA = 10\n', "utf8");
-      targetFile = path.join(workSrc, "B.purs");
-      origTarget = "module B where\nimport A (valA)\nvalB :: Int\nvalB = valA\n";
-      fs.writeFileSync(targetFile, origTarget, "utf8");
-      globsFile = path.join(dir, "sources.globs");
-      fs.writeFileSync(globsFile, `${path.join(workSrc, "A.purs")}\n${targetFile}\n`, "utf8");
-      mutateTarget = (iter) => {
-        fs.writeFileSync(targetFile, `module B where\nimport A (valA)\nvalB :: Int\nvalB = ${100 + iter}\n`, "utf8");
-      };
+    const workSrc = path.join(dir, "src");
+    fs.mkdirSync(workSrc, { recursive: true });
+    for (const f of fs.readdirSync(path.join(corpusVendorDir, "src"))) {
+      fs.copyFileSync(path.join(corpusVendorDir, "src", f), path.join(workSrc, f));
     }
+    const spagoPurs = findFiles(path.join(corpusVendorDir, ".spago", "p"), (f) => f.endsWith(".purs"));
+    const localPurs = findFiles(workSrc, (f) => f.endsWith(".purs"));
+    const globsFile = path.join(dir, "sources.globs");
+    fs.writeFileSync(globsFile, [...spagoPurs, ...localPurs].join("\n") + "\n", "utf8");
+    const targetFile = path.join(workSrc, "BenchTarget.purs");
+    const origTarget = fs.readFileSync(targetFile, "utf8");
+    const mutateTarget = (iter) => {
+      const next = origTarget.replace(
+        "foldl (\\acc x -> ((acc * 31) + x) + 7) 17 xs",
+        `foldl (\\acc x -> ((acc * 31) + x) + ${7 + iter}) 17 xs`
+      );
+      assert.notStrictEqual(next, origTarget);
+      fs.writeFileSync(targetFile, next, "utf8");
+    };
 
     const daemonProc = spawn(compilerBin, ["daemon", "start", "--port", "0", "--port-file", portFile], {
       cwd: dir,
@@ -343,7 +320,19 @@ try {
       const cold = runSync(compilerBin, commonArgs, { cwd: dir });
       assert.strictEqual(cold.status, 0, `daemon cold compile failed:\n${cold.stderr}\n${daemonStderr}`);
 
-      // 2. Warm no-op (1 warmup + 3 measured) -> MUST be <15 ms!
+      // A new output only needs the application modules. Both commands
+      // must accept the archive produced by the daemon's first build.
+      const args = ["--codegen", "js", "--source-globs-file", globsFile, "-o"];
+      for (const [cmd, output] of [[["compile"], "cli-restored"], [commonArgs.slice(0, 4), "daemon-restored"]]) {
+        const r = runSync(compilerBin, [...cmd, ...args, output], { cwd: dir });
+        assert.strictEqual(r.status, 0, r.stderr);
+        assert.strictEqual((r.stderr.match(/\] Compiling /g) ?? []).length, localPurs.length, r.stderr);
+        for (const file of ["Main/index.js", "Prelude/index.js", "Prelude/module.psmi"]) {
+          assert.deepStrictEqual(fs.readFileSync(path.join(dir, output, file)), fs.readFileSync(path.join(outDir, file)));
+        }
+      }
+
+      // 2. Warm no-op
       const noopWarm = runSync(compilerBin, commonArgs, { cwd: dir });
       assert.strictEqual(noopWarm.status, 0);
       const noopSamples = [];
@@ -376,7 +365,7 @@ try {
       const stJson = JSON.parse(st.stdout);
       assert.strictEqual(stJson.status, "running");
       assert.ok(stJson.requests_served >= 9);
-      assert.ok(stJson.cached_ifaces >= (useCorpus ? 360 : 2));
+      assert.ok(stJson.cached_ifaces >= 360);
 
       // 5. Graceful stop
       const sp = runSync(compilerBin, ["daemon", "stop", "--port-file", portFile], { cwd: dir });
@@ -386,7 +375,7 @@ try {
       const exitCode = await waitForExit(daemonProc, 5000);
       assert.strictEqual(exitCode, 0);
 
-      return `${useCorpus ? "360-mod" : "2-mod"} cold=${round(cold.wallMs, 1)}ms, noop=${noopMed}ms (<15ms), 1-mod-edit=${editMed}ms (<50ms), ifaces=${stJson.cached_ifaces}`;
+      return `360-mod cold=${round(cold.wallMs, 1)}ms, noop=${noopMed}ms (<15ms), 1-mod-edit=${editMed}ms (<50ms), ifaces=${stJson.cached_ifaces}`;
     } finally {
       if (daemonProc.exitCode === null) {
         try {

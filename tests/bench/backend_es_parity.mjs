@@ -21,17 +21,14 @@
  *         3. `Parsing` (structured key=val CSV parser via Parsing.String + Combinators)
  *         4. `OrderedCollections` (Data.Map insert/lookup/delete/fold over 200 keys)
  *         5. `Arrays` (range/mapWithIndex/filter/sort/zipWith/foldl over 500 elements)
- *     - Runs OptimizerLoops.purs in isolated processes for transformer and array timings.\n *     - Measures 7 modes on BOTH Node (V8) & Bun (JSC), verifying 100% identical outputs:
+ *     - Runs OptimizerLoops.purs in isolated processes for transformer and array timings.\n *     - Measures 4 configurations on BOTH Node (V8) & Bun (JSC), verifying 100% identical outputs:
  *         1. Stock `purs 0.15.17`
  *         2. Stock `purs 0.15.17` + `purs-backend-es 1.4.3` (default)
  *         3. Stock `purs 0.15.17` + `purs-backend-es 1.4.3 --int-tags`
- *         4. `bpurs --dev`
- *         5. `bpurs --release` (Canonical ABI + cross-module opt)
- *         6. `bpurs --release --fast-and-loose --abi=tagged-int` (cross-module opt)
- *         7. `bpurs --release --tier2` (cross-module opt + Tier-2)
+ *         4. `bpurs`
  *
  * Usage:
- *   node tests/bench/backend_es_parity.mjs --bpurs /tmp/bpurs-xmod [--iterations 200] [--runs 5]
+ *   node tests/bench/backend_es_parity.mjs --compiler ./bpurs [--iterations 200] [--runs 5]
  *                                          [--out /tmp/bes.json] [--md-out /tmp/bes.md]
  *                                          [--vendor /path/to/.vendor] [--no-write] [--keep-tmp]
  */
@@ -49,12 +46,12 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const MANIFEST_PATH = path.join(REPO_ROOT, "tests", "oracles", "manifest.json");
 
 /** Release output for all snapshots was 104,856 bytes raw and 63,557 bundled. */
-const MAX_RELEASE_SNAPSHOT_BYTES = 106_000;
-const MAX_RELEASE_BUNDLE_BYTES = 65_000;
+const MAX_SNAPSHOT_BYTES = 106_000;
+const MAX_BUNDLE_BYTES = 65_000;
 
 function parseArgs(argv) {
   const opts = {
-    compiler: "/tmp/bpurs-xmod",
+    compiler: path.join(REPO_ROOT, "bpurs"),
     vendor: path.join(REPO_ROOT, "tests", "oracles", ".vendor"),
     out: null,
     mdOut: null,
@@ -68,7 +65,7 @@ function parseArgs(argv) {
     const eq = raw.indexOf("=");
     const flag = eq >= 0 ? raw.slice(0, eq) : raw;
     const nextVal = () => (eq >= 0 ? raw.slice(eq + 1) : argv[++i]);
-    if (flag === "--compiler" || flag === "--bpurs") opts.compiler = nextVal();
+    if (flag === "--compiler") opts.compiler = nextVal();
     else if (flag === "--vendor") opts.vendor = nextVal();
     else if (flag === "--out") opts.out = nextVal();
     else if (flag === "--md-out") opts.mdOut = nextVal();
@@ -78,7 +75,7 @@ function parseArgs(argv) {
     else if (flag === "--keep-tmp") opts.keepTmp = true;
     else if (flag === "-h" || flag === "--help") {
       console.log(
-        "Usage: node tests/bench/backend_es_parity.mjs [--bpurs|--compiler PATH] [--out PATH] [--md-out PATH] [--vendor PATH] [--iterations N] [--runs N] [--no-write] [--keep-tmp]"
+        "Usage: node tests/bench/backend_es_parity.mjs [--compiler PATH] [--out PATH] [--md-out PATH] [--vendor PATH] [--iterations N] [--runs N] [--no-write] [--keep-tmp]"
       );
       process.exit(0);
     } else throw new Error(`Unknown flag: ${raw}`);
@@ -261,7 +258,7 @@ function evalSnapshotsInRuntime(runtime, outDir, snapNames, failsMap) {
       // Only inspect plain records (prototype === Object.prototype), NOT ADT class instances!
       if (ty === "object" && Object.getPrototypeOf(v) === Object.prototype) {
         const keys = Object.keys(v).sort();
-        // Skip purs-backend-es / tagged-int ADT objects that carry a "tag" property with value0/value1
+        // Skip purs-backend-es ADT objects that carry a "tag" property with value0/value1
         if (keys.includes("tag") && (keys.includes("_1") || keys.includes("value0") || keys.length === 1)) {
           return undefined;
         }
@@ -326,19 +323,17 @@ function evalSnapshotsInRuntime(runtime, outDir, snapNames, failsMap) {
   return JSON.parse(r.stdout);
 }
 
-function checkRecordBuilders(modeOutputs, bpursModes) {
-  for (const { key, label } of bpursModes) {
-    if (key === "bpurs_dev") continue;
-    const code = fs.readFileSync(path.join(modeOutputs[key].outDir, "RecordBuilders/index.js"), "utf8");
-    if (/\.(hmapWithIndexRecord|convertOptionsWithDefaultsRecord)\b/.test(code)) {
-      throw new Error(`${label} did not specialize known record builders`);
-    }
-    if (!/\.mapRecordWithIndexCons\b/.test(code)) {
-      throw new Error(`${label} did not keep the __proto__ fallback`);
-    }
-    if (code.match(/hasOwnProperty\.call/g)?.length !== 1) {
-      throw new Error(`${label} expected one shared own-property loop`);
-    }
+function checkRecordBuilders(modeOutputs) {
+  const { label } = modeOutputs.bpurs;
+  const code = fs.readFileSync(path.join(modeOutputs.bpurs.outDir, "RecordBuilders/index.js"), "utf8");
+  if (/\.(hmapWithIndexRecord|convertOptionsWithDefaultsRecord)\b/.test(code)) {
+    throw new Error(`${label} did not specialize known record builders`);
+  }
+  if (!/\.mapRecordWithIndexCons\b/.test(code)) {
+    throw new Error(`${label} did not keep the __proto__ fallback`);
+  }
+  if (code.match(/hasOwnProperty\.call/g)?.length !== 1) {
+    throw new Error(`${label} expected one shared own-property loop`);
   }
   for (const runtime of ["node", "bun"]) {
     const evaluate = ({ outDir, label }) => {
@@ -347,10 +342,8 @@ function checkRecordBuilders(modeOutputs, bpursModes) {
       return r.stdout;
     };
     const expected = evaluate(modeOutputs.purs);
-    for (const { key, label } of bpursModes) {
-      const actual = evaluate(modeOutputs[key]);
-      if (actual !== expected) throw new Error(`${runtime} ${label} record builders differ from purs\n${actual}\n${expected}`);
-    }
+    const actual = evaluate(modeOutputs.bpurs);
+    if (actual !== expected) throw new Error(`${runtime} ${label} record builders differ from purs\n${actual}\n${expected}`);
   }
   console.log("  [OK] Record builder results, getter order and partial applications match purs on Node and Bun");
 }
@@ -414,78 +407,8 @@ function runSnapshotParity(tmpRoot) {
   }
   console.log(`  [OK] purs-backend-es 1.4.3 (--int-tags): ${allSnapNames.length}/${allSnapNames.length} (${besIntRes.ms.toFixed(0)} ms)`);
 
-  // 3. Probe which snapshots have upstream frontend gaps vs compile cleanly with bpurs
-  //    First compile base libs + Assert once, then probe each snapshot only if needed.
-  const knownFrontendBlocked = new Set([
-    "Snapshot.CaseGuarded",
-    "Snapshot.ConvertableOptions01",
-    "Snapshot.Heterogeneous01",
-    "Snapshot.Variant01",
-    "Snapshot.Variant02",
-  ]);
-  const frontendFailures = [];
-  const probeBaseOut = path.join(tmpRoot, "snap_probe_base");
-  const probeBaseRes = runCmd(COMPILER, [
-    "compile",
-    "--json-errors",
-    "-o",
-    probeBaseOut,
-    "--release",
-    "--verify-ir",
-    assertFile,
-    corpusSpagoGlob,
-  ]);
-  if (probeBaseRes.status !== 0) {
-    throw new Error(`bpurs base libs failed: ${probeBaseRes.stdout.slice(0, 500)}`);
-  }
-
-  for (const name of [...knownFrontendBlocked].sort()) {
-    const sf = path.join(SNAP_DIR, snapFileByMod.get(name) || `${name}.purs`);
-    const extra = [];
-    if (name === "Snapshot.ConvertableOptions01") extra.push(convGlob);
-    if (name === "Snapshot.Heterogeneous01") extra.push(hetGlob);
-    const pr = runCmd(COMPILER, [
-      "compile",
-      "--json-errors",
-      "-o",
-      probeBaseOut,
-      "--release",
-      "--verify-ir",
-      sf,
-      assertFile,
-      corpusSpagoGlob,
-      ...extra,
-    ]);
-    if (pr.status === 0) {
-      knownFrontendBlocked.delete(name);
-    } else {
-      let code = "UnknownError";
-      let msg = pr.stderr.trim().slice(0, 160);
-      try {
-        const j = JSON.parse(pr.stdout);
-        if (j.errors && j.errors.length > 0) {
-          code = j.errors[0].errorCode || code;
-          msg = `${j.errors[0].moduleName || name}: ${(j.errors[0].message || "").trim().split("\n")[0]}`;
-        }
-      } catch {}
-      frontendFailures.push({ snapshot: name, errorCode: code, detail: msg });
-    }
-  }
-
-  const bpursSnapNames = allSnapNames.filter((n) => !knownFrontendBlocked.has(n));
-  const bpursSnapPaths = bpursSnapNames.map((n) => path.join(SNAP_DIR, snapFileByMod.get(n)));
-
-  // 4. Compile ALL frontend-compatible snapshots together in ONE multi-module batch across all 4 bpurs modes!
-  const bpursModes = [
-    { key: "bpurs_dev", label: "bpurs --dev", args: ["--dev", "--verify-ir"] },
-    { key: "bpurs_release", label: "bpurs --release", args: ["--release", "--verify-ir"] },
-    {
-      key: "bpurs_fl_int",
-      label: "bpurs --release --fast-and-loose --abi=tagged-int",
-      args: ["--release", "--fast-and-loose", "--abi=tagged-int", "--verify-ir"],
-    },
-    { key: "bpurs_tier2", label: "bpurs --release --tier2", args: ["--release", "--tier2", "--verify-ir"] },
-  ];
+  // Require every pinned snapshot to compile in the same batch.
+  const bpursSnapPaths = allSnapNames.map((n) => path.join(SNAP_DIR, snapFileByMod.get(n)));
 
   const modeOutputs = {
     purs: { label: "purs 0.15.17", outDir: outPurs, compileMs: pursRes.ms, compiled: allSnapNames.length },
@@ -503,14 +426,14 @@ function runSnapshotParity(tmpRoot) {
     },
   };
 
-  for (const m of bpursModes) {
-    const outDir = path.join(tmpRoot, `snap_${m.key}`);
+  {
+    const outDir = path.join(tmpRoot, "snap_bpurs");
     const cr = runCmd(COMPILER, [
       "compile",
       "--json-errors",
       "-o",
       outDir,
-      ...m.args,
+      "--verify-ir", "--no-cache",
       assertFile,
       ...bpursSnapPaths,
       builderProbe,
@@ -524,27 +447,27 @@ function runSnapshotParity(tmpRoot) {
         const j = JSON.parse(cr.stdout);
         if (j.errors && j.errors.length > 0) errSummary = JSON.stringify(j.errors.slice(0, 3), null, 2);
       } catch {}
-      throw new Error(`${m.label} failed on ${bpursSnapNames.length} snapshots:\n${errSummary}`);
+      throw new Error(`bpurs failed on ${allSnapNames.length} snapshots:\n${errSummary}`);
     }
-    modeOutputs[m.key] = {
-      label: m.label,
+    modeOutputs.bpurs = {
+      label: "bpurs",
       outDir,
       compileMs: cr.ms,
-      compiled: bpursSnapNames.length,
-      verifyIrPassed: bpursSnapNames.length,
+      compiled: allSnapNames.length,
+      verifyIrPassed: allSnapNames.length,
     };
-    console.log(`  [OK] ${m.label}: ${bpursSnapNames.length}/${allSnapNames.length} compiled + --verify-ir PASS (${cr.ms.toFixed(0)} ms)`);
+    console.log(`  [OK] bpurs: ${allSnapNames.length}/${allSnapNames.length} compiled + --verify-ir PASS (${cr.ms.toFixed(0)} ms)`);
   }
 
-  // 5. Runtime semantic parity across Node (V8) and Bun (JSC) for all common snapshots.
-  checkRecordBuilders(modeOutputs, bpursModes);
-  const refNode = evalSnapshotsInRuntime("node", outPurs, bpursSnapNames, failsMap);
-  const refBun = evalSnapshotsInRuntime("bun", outPurs, bpursSnapNames, failsMap);
+  // Runtime semantic parity across Node (V8) and Bun (JSC) for all common snapshots.
+  checkRecordBuilders(modeOutputs);
+  const refNode = evalSnapshotsInRuntime("node", outPurs, allSnapNames, failsMap);
+  const refBun = evalSnapshotsInRuntime("bun", outPurs, allSnapNames, failsMap);
 
   const runtimeSummary = {};
   for (const [key, info] of Object.entries(modeOutputs)) {
-    const resNode = key === "purs" ? refNode : evalSnapshotsInRuntime("node", info.outDir, bpursSnapNames, failsMap);
-    const resBun = key === "purs" ? refBun : evalSnapshotsInRuntime("bun", info.outDir, bpursSnapNames, failsMap);
+    const resNode = key === "purs" ? refNode : evalSnapshotsInRuntime("node", info.outDir, allSnapNames, failsMap);
+    const resBun = key === "purs" ? refBun : evalSnapshotsInRuntime("bun", info.outDir, allSnapNames, failsMap);
 
     const checkRt = (actualMap, refMap) => {
       let loadedOk = 0;
@@ -556,7 +479,7 @@ function runSnapshotParity(tmpRoot) {
       let valMatched = 0;
       const mismatches = [];
 
-      for (const name of bpursSnapNames) {
+      for (const name of allSnapNames) {
         const act = actualMap[name];
         const ref = refMap[name];
         if (failsMap[name]) {
@@ -586,19 +509,19 @@ function runSnapshotParity(tmpRoot) {
           }
         }
       }
-      return { loadedOk, loadableTotal: bpursSnapNames.length - failsTotal, mainPass, mainTotal, failsPass, failsTotal, valMatched, valChecked, mismatches };
+      return { loadedOk, loadableTotal: allSnapNames.length - failsTotal, mainPass, mainTotal, failsPass, failsTotal, valMatched, valChecked, mismatches };
     };
 
     const nodeChk = checkRt(resNode, refNode);
     const bunChk = checkRt(resBun, refBun);
 
     // Measure raw JS for the common Snapshot.* modules and the minified barrel size.
-    const snapSet = new Set(bpursSnapNames);
+    const snapSet = new Set(allSnapNames);
     const rawSizes = sumJsBytes(info.outDir, (d) => snapSet.has(d));
 
     // Barrel importing all non-`@fails` executable/loadable snapshots to measure real tree-shaken/minified size!
     const barrelPath = path.join(tmpRoot, `barrel_${key}.mjs`);
-    const loadableSnaps = bpursSnapNames.filter((n) => !failsMap[n]);
+    const loadableSnaps = allSnapNames.filter((n) => !failsMap[n]);
     const barrelLines = loadableSnaps.map((n, i) => `import * as S${i} from ${JSON.stringify(path.join(info.outDir, n, "index.js"))};`);
     barrelLines.push(`export const all = [${loadableSnaps.map((_, i) => `S${i}`).join(",")}];`);
     fs.writeFileSync(barrelPath, barrelLines.join("\n"), "utf8");
@@ -638,14 +561,13 @@ function runSnapshotParity(tmpRoot) {
     for (const [name, byDir] of Object.entries(JSON.parse(res.stdout))) {
       const ns = Object.fromEntries(keys.map((k) => [k, byDir[modeOutputs[k].outDir]]));
       micro[runtime][name] = ns;
-      console.log(`  [micro ${runtime}] ${name}: bpurs ${ns.bpurs_release} ns, backend-es ${ns.bes_default} ns (${(ns.bpurs_release / ns.bes_default).toFixed(2)}x)`);
+      console.log(`  [micro ${runtime}] ${name}: bpurs ${ns.bpurs} ns, backend-es ${ns.bes_default} ns (${(ns.bpurs / ns.bes_default).toFixed(2)}x)`);
     }
   }
 
   return {
     totalSnapshots: allSnapNames.length,
-    commonCompiledSnapshots: bpursSnapNames.length,
-    frontendBlockedSnapshots: frontendFailures,
+    commonCompiledSnapshots: allSnapNames.length,
     modes: runtimeSummary,
     micro,
   };
@@ -880,25 +802,14 @@ function runRealAppBenchmarks(tmpRoot) {
     { key: "bes_int", label: "purs + purs-backend-es 1.4.3 --int-tags", outDir: outBesInt, compileMs: pursRes.ms + besIntRes.ms },
   ];
 
-  const bpursConfigs = [
-    { key: "bpurs_dev", label: "bpurs --dev", args: ["--dev"] },
-    { key: "bpurs_release", label: "bpurs --release", args: ["--release", "--verify-ir"] },
-    {
-      key: "bpurs_fl_int",
-      label: "bpurs --release --fast-and-loose --abi=tagged-int",
-      args: ["--release", "--fast-and-loose", "--abi=tagged-int", "--verify-ir"],
-    },
-    { key: "bpurs_tier2", label: "bpurs --release --tier2", args: ["--release", "--tier2", "--verify-ir"] },
-  ];
-
-  for (const bc of bpursConfigs) {
-    const outDir = path.join(tmpRoot, `app_${bc.key}`);
-    const cr = runCmd(COMPILER, ["compile", "-o", outDir, ...bc.args, srcGlob, spagoGlob]);
+  {
+    const outDir = path.join(tmpRoot, "app_bpurs");
+    const cr = runCmd(COMPILER, ["compile", "-o", outDir, "--verify-ir", "--no-cache", srcGlob, spagoGlob]);
     if (cr.status !== 0) {
-      throw new Error(`${bc.label} failed on 362-module corpus:\n${cr.stderr}\n${cr.stdout.slice(0, 1000)}`);
+      throw new Error(`bpurs failed on 362-module corpus:\n${cr.stderr}\n${cr.stdout.slice(0, 1000)}`);
     }
-    console.log(`  [OK] ${bc.label} compiled 362 modules (${cr.ms.toFixed(0)} ms)`);
-    configs.push({ key: bc.key, label: bc.label, outDir, compileMs: cr.ms });
+    console.log(`  [OK] bpurs compiled 362 modules (${cr.ms.toFixed(0)} ms)`);
+    configs.push({ key: "bpurs", label: "bpurs", outDir, compileMs: cr.ms });
   }
 
   const timings = {}, loops = {};
@@ -1020,23 +931,18 @@ function buildMarkdownReport(data) {
   lines.push(
     `Pinned \`purescript-backend-optimizer\` commit \`${data.tools.backendOptimizerCommit.slice(0, 12)}\` contains **${s.totalSnapshots}** \`Snapshot.*.purs\` modules (+ \`Assert.purs\` = ${s.totalSnapshots + 1} modules).`
   );
-  const bpursKeys = ["bpurs_dev", "bpurs_release", "bpurs_fl_int", "bpurs_tier2"];
-  const allBpursPerfect =
-    s.commonCompiledSnapshots === s.totalSnapshots &&
-    bpursKeys.every((k) => {
-      const m = s.modes[k];
-      return m.node.mismatches.length === 0 && m.bun.mismatches.length === 0;
-    });
-  const relSnap = s.modes.bpurs_release;
+  const relSnap = s.modes.bpurs;
+  const allBpursPerfect = s.commonCompiledSnapshots === s.totalSnapshots &&
+    !relSnap.node.mismatches.length && !relSnap.bun.mismatches.length;
   const pctCompiled = ((s.commonCompiledSnapshots / s.totalSnapshots) * 100).toFixed(1);
   if (allBpursPerfect) {
     lines.push(
-      `All **${s.commonCompiledSnapshots}/${s.totalSnapshots} (100.0%)** snapshots compile cleanly across all 4 \`bpurs\` modes with **0 Core IR \`--verify-ir\` errors**, **0 optimizer crashes**, **${relSnap.node.loadedOk}/${relSnap.node.loadableTotal} (100%)** clean ESM loads, **${relSnap.node.mainPass}/${relSnap.node.mainTotal}** \`main\` Assert suites, **${relSnap.node.failsPass}/${relSnap.node.failsTotal}** \`@fails\` recursive-init traps, and **${relSnap.node.valMatched}/${relSnap.node.valChecked} (100%)** exported-value parity on both Node (V8) & Bun (JSC).`
+      `All **${s.commonCompiledSnapshots}/${s.totalSnapshots} (100.0%)** snapshots compile cleanly with \`bpurs\` with **0 Core IR \`--verify-ir\` errors**, **0 optimizer crashes**, **${relSnap.node.loadedOk}/${relSnap.node.loadableTotal} (100%)** clean ESM loads, **${relSnap.node.mainPass}/${relSnap.node.mainTotal}** \`main\` Assert suites, **${relSnap.node.failsPass}/${relSnap.node.failsTotal}** \`@fails\` recursive-init traps, and **${relSnap.node.valMatched}/${relSnap.node.valChecked} (100%)** exported-value parity on both Node (V8) & Bun (JSC).`
     );
   } else {
     const mismatchCount = relSnap.node.mismatches.length + relSnap.bun.mismatches.length;
     lines.push(
-      `**${s.commonCompiledSnapshots}/${s.totalSnapshots} (${pctCompiled}%)** snapshots compile cleanly with **0 Core IR \`--verify-ir\` errors**, **0 optimizer crashes**, **${relSnap.node.loadedOk}/${relSnap.node.loadableTotal}** Node loads, **${relSnap.node.mainPass}/${relSnap.node.mainTotal}** \`main\` Assert suites, **${relSnap.node.failsPass}/${relSnap.node.failsTotal}** \`@fails\` traps, and **${relSnap.node.valMatched}/${relSnap.node.valChecked}** Node / **${relSnap.bun.valMatched}/${relSnap.bun.valChecked}** Bun exported-value parity in \`bpurs --release\` (${mismatchCount} total release mismatch(es)).`
+      `**${s.commonCompiledSnapshots}/${s.totalSnapshots} (${pctCompiled}%)** snapshots compile cleanly with **0 Core IR \`--verify-ir\` errors**, **0 optimizer crashes**, **${relSnap.node.loadedOk}/${relSnap.node.loadableTotal}** Node loads, **${relSnap.node.mainPass}/${relSnap.node.mainTotal}** \`main\` Assert suites, **${relSnap.node.failsPass}/${relSnap.node.failsTotal}** \`@fails\` traps, and **${relSnap.node.valMatched}/${relSnap.node.valChecked}** Node / **${relSnap.bun.valMatched}/${relSnap.bun.valChecked}** Bun exported-value parity in \`bpurs\` (${mismatchCount} total release mismatch(es)).`
     );
   }
   lines.push("");
@@ -1044,7 +950,7 @@ function buildMarkdownReport(data) {
     `| Mode | Compiled | \`--verify-ir\` | Node Load | Node \`main\` / \`@fails\` | Node Value Parity | Bun Value Parity | Raw JS (${s.commonCompiledSnapshots} snaps) | Minified Bundle (\`bun build\`) | vs \`purs\` Min | vs \`backend-es\` Min |`
   );
   lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
-  for (const key of ["purs", "bes_default", "bes_int", "bpurs_dev", "bpurs_release", "bpurs_fl_int", "bpurs_tier2"]) {
+  for (const key of ["purs", "bes_default", "bes_int", "bpurs"]) {
     const m = s.modes[key];
     const ver = m.verifyIrPassed === null ? "—" : `${m.verifyIrPassed}/${m.compiled}`;
     lines.push(
@@ -1053,24 +959,13 @@ function buildMarkdownReport(data) {
   }
   lines.push("");
 
-  if (s.frontendBlockedSnapshots.length > 0) {
-    lines.push(`### Frontend-Blocked Snapshots (${s.frontendBlockedSnapshots.length}/${s.totalSnapshots}, outside \`bpurs_core\`/\`bpurs_opt\`/\`bpurs_driver\`)`);
-    lines.push("");
-    lines.push("| Snapshot | Error Code | Upstream Frontend Cause |");
-    lines.push("| --- | --- | --- |");
-    for (const f of s.frontendBlockedSnapshots) {
-      lines.push(`| \`${f.snapshot}\` | \`${f.errorCode}\` | ${f.detail.replace(/\|/g, "\\|")} |`);
-    }
-    lines.push("");
-  }
-
   lines.push("### Hot loops from the snapshots (median ns per call, three isolated processes per build)");
   lines.push("");
-  lines.push("| Benchmark | Engine | `purs` | `backend-es` | `bpurs --release` | `--tier2` | release vs `backend-es` |");
-  lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("| Benchmark | Engine | `purs` | `backend-es` | `bpurs` | bpurs / backend-es |");
+  lines.push("| --- | --- | ---: | ---: | ---: | ---: |");
   for (const [runtime, engine] of [["node", "Node (V8)"], ["bun", "Bun (JSC)"]]) {
     for (const [name, ns] of Object.entries(s.micro[runtime])) {
-      lines.push(`| ${name} | ${engine} | ${ns.purs} | ${ns.bes_default} | ${ns.bpurs_release} | ${ns.bpurs_tier2} | ${(ns.bpurs_release / ns.bes_default).toFixed(2)}x |`);
+      lines.push(`| ${name} | ${engine} | ${ns.purs} | ${ns.bes_default} | ${ns.bpurs} | ${(ns.bpurs / ns.bes_default).toFixed(2)}x |`);
     }
   }
   lines.push("");
@@ -1088,7 +983,7 @@ function buildMarkdownReport(data) {
     "| Mode | Compile Time | Node V8 Combined (ms) | Speedup vs `purs` | Bun JSC Combined (ms) | Speedup vs `purs` | `RealAppBench` Min (gz) | vs `purs` Min | `Main` Min (gz) | All 362 Raw JS |"
   );
   lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
-  for (const key of ["purs", "bes_default", "bes_int", "bpurs_dev", "bpurs_release", "bpurs_fl_int", "bpurs_tier2"]) {
+  for (const key of ["purs", "bes_default", "bes_int", "bpurs"]) {
     const m = a.modes[key];
     const nSpd = `${(pursApp.nodeMedianMs.Combined / m.nodeMedianMs.Combined).toFixed(2)}x`;
     const bSpd = `${(pursApp.bunMedianMs.Combined / m.bunMedianMs.Combined).toFixed(2)}x`;
@@ -1129,25 +1024,6 @@ function buildMarkdownReport(data) {
   lines.push(`Each workload runs in isolation. The ${a.runs} batches rotate across ${Math.min(a.runs, 3)} processes per build. Each process runs ${a.warmupIterations} untimed iterations before steady-state batches of ${a.steadyIterations} iterations. Each batch uses the same input sequence and must match the stock checksum.`);
   lines.push("");
   runtimeTable("nodeSteadyMedianUs", "bunSteadyMedianUs");
-
-  lines.push("### 2.5 Comparison (`bpurs --release` vs `purs-backend-es 1.4.3`)");
-  lines.push("");
-  const br = a.modes.bpurs_release;
-  const bfl = a.modes.bpurs_fl_int;
-  const bt2 = a.modes.bpurs_tier2;
-  lines.push(
-    `- **Compile speed**: \`bpurs --release --verify-ir\` compiles and cross-module-optimizes all ${a.moduleCount} modules in **${br.compileMs.toFixed(0)} ms** vs **${besApp.compileMs.toFixed(0)} ms** for \`purs + purs-backend-es\` (**${(besApp.compileMs / br.compileMs).toFixed(1)}x faster** end-to-end).`
-  );
-  lines.push(
-    `- **V8 (Node) runtime**: \`bpurs --release\` = ${br.nodeMedianMs.Combined.toFixed(2)} ms (${(pursApp.nodeMedianMs.Combined / br.nodeMedianMs.Combined).toFixed(2)}x vs \`purs\`), \`--fast-and-loose --abi=tagged-int\` = ${bfl.nodeMedianMs.Combined.toFixed(2)} ms (${(pursApp.nodeMedianMs.Combined / bfl.nodeMedianMs.Combined).toFixed(2)}x), \`--tier2\` = ${bt2.nodeMedianMs.Combined.toFixed(2)} ms (${(pursApp.nodeMedianMs.Combined / bt2.nodeMedianMs.Combined).toFixed(2)}x), vs \`purs-backend-es\` = ${besApp.nodeMedianMs.Combined.toFixed(2)} ms (${(pursApp.nodeMedianMs.Combined / besApp.nodeMedianMs.Combined).toFixed(2)}x).`
-  );
-  lines.push(
-    `- **JSC (Bun) runtime**: \`bpurs --release\` = ${br.bunMedianMs.Combined.toFixed(2)} ms (${(pursApp.bunMedianMs.Combined / br.bunMedianMs.Combined).toFixed(2)}x vs \`purs\`), \`--fast-and-loose --abi=tagged-int\` = ${bfl.bunMedianMs.Combined.toFixed(2)} ms (${(pursApp.bunMedianMs.Combined / bfl.bunMedianMs.Combined).toFixed(2)}x), \`--tier2\` = ${bt2.bunMedianMs.Combined.toFixed(2)} ms (${(pursApp.bunMedianMs.Combined / bt2.bunMedianMs.Combined).toFixed(2)}x), vs \`purs-backend-es\` = ${besApp.bunMedianMs.Combined.toFixed(2)} ms (${(pursApp.bunMedianMs.Combined / besApp.bunMedianMs.Combined).toFixed(2)}x).`
-  );
-  lines.push(
-    `- **Bundle size**: \`RealAppBench\` minified bundle is ${fmtBytes(br.realAppBundleMinBytes)} (\`bpurs --release\`, ${pctDelta(br.realAppBundleMinBytes, pursApp.realAppBundleMinBytes)} vs \`purs\`), ${fmtBytes(bfl.realAppBundleMinBytes)} (\`--abi=tagged-int\`), ${fmtBytes(bt2.realAppBundleMinBytes)} (\`--tier2\`), vs ${fmtBytes(besApp.realAppBundleMinBytes)} (\`purs-backend-es\`, ${pctDelta(besApp.realAppBundleMinBytes, pursApp.realAppBundleMinBytes)} vs \`purs\`).`
-  );
-  lines.push("");
 
   return lines.join("\n");
 }
@@ -1218,26 +1094,18 @@ function main() {
       console.log(`\n==> Wrote ${disp.join(" and ")}`);
     }
 
-    // Verify ZERO new optimizer regressions vs bpurs --dev across all 3 release modes!
-    const devSnap = snapshots.modes.bpurs_dev;
-    const devFailSet = new Set(devSnap.node.mismatches.map((m) => `${m.name}:${m.kind}`));
-    for (const key of ["bpurs_release", "bpurs_fl_int", "bpurs_tier2"]) {
-      const m = snapshots.modes[key];
-      const newNodeFails = m.node.mismatches.filter((x) => !devFailSet.has(`${x.name}:${x.kind}`));
-      const newBunFails = m.bun.mismatches.filter((x) => !devFailSet.has(`${x.name}:${x.kind}`));
-      if (newNodeFails.length > 0 || newBunFails.length > 0) {
-        console.error(`ERROR: Optimizer regression(s) in ${key} vs bpurs --dev:`, { newNodeFails, newBunFails });
-        process.exit(1);
-      }
+    for (const engine of ["node", "bun"]) {
+      const { mismatches } = snapshots.modes.bpurs[engine];
+      if (mismatches.length) throw new Error(`bpurs differs from purs on ${engine}: ${JSON.stringify(mismatches)}`);
     }
-    const releaseBytes = snapshots.modes.bpurs_release.snapshotJsRawBytes;
-    if (releaseBytes > MAX_RELEASE_SNAPSHOT_BYTES) {
-      console.error(`ERROR: release snapshots emit ${releaseBytes} bytes of JS, over the limit of ${MAX_RELEASE_SNAPSHOT_BYTES}`);
+    const jsBytes = snapshots.modes.bpurs.snapshotJsRawBytes;
+    if (jsBytes > MAX_SNAPSHOT_BYTES) {
+      console.error(`ERROR: bpurs snapshots emit ${jsBytes} bytes of JS, over the limit of ${MAX_SNAPSHOT_BYTES}`);
       process.exit(1);
     }
-    const bundleBytes = snapshots.modes.bpurs_release.minifiedBundleBytes;
-    if (bundleBytes > MAX_RELEASE_BUNDLE_BYTES) {
-      console.error(`ERROR: minified release bundle is ${bundleBytes} bytes, over the limit of ${MAX_RELEASE_BUNDLE_BYTES}`);
+    const bundleBytes = snapshots.modes.bpurs.minifiedBundleBytes;
+    if (bundleBytes > MAX_BUNDLE_BYTES) {
+      console.error(`ERROR: minified bpurs bundle is ${bundleBytes} bytes, over the limit of ${MAX_BUNDLE_BYTES}`);
       process.exit(1);
     }
   } finally {

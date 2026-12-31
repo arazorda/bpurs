@@ -5,7 +5,7 @@
  *
  * Tests 16 incremental compilation scenarios:
  *   1. No-op rebuild (0 modules compiled, fast fresh-process latency, byte-identical artifacts)
- *   2. Private / body-only edit (early cutoff: only edited module recompiles, byte-identical to clean)
+ *   2. Same-interface body edit invalidates consumers of inlined code
  *   3. Exported type / interface edit (invalidates dependents, byte-identical to clean)
  *   4. FFI edit & target switch (`corefn,docs` <-> `js`)
  *   5. Failed-build partial-commit recovery (fix failing leaf -> compiles ONLY leaf)
@@ -21,8 +21,8 @@
  *  16. Restore a closed Spago package snapshot across fresh output directories
  *
  * Usage:
- *   node tests/incremental/run_incremental.mjs --compiler /tmp/bpurs-p4 [--seed 42] [--fuzz-steps 20] [--json]
- *   bun  tests/incremental/run_incremental.mjs --compiler /tmp/bpurs-p4 [--seed 42] [--fuzz-steps 20] [--json]
+ *   node tests/incremental/run_incremental.mjs --compiler ./bpurs [--seed 42] [--fuzz-steps 20] [--json]
+ *   bun  tests/incremental/run_incremental.mjs --compiler ./bpurs [--seed 42] [--fuzz-steps 20] [--json]
  */
 
 import fs from "node:fs";
@@ -366,8 +366,8 @@ async function main() {
     }
   });
 
-  // 2. Private / body-only edit (early cutoff!)
-  await runCase("2. Private & body-only edit (early cutoff skips dependents)", async () => {
+  // 2. Changed optimizer inputs
+  await runCase("2. Inlined body edit (only consumers rebuild)", async () => {
     const root = makeTempDir("bpurs_p4_priv_");
     try {
       const proj = path.join(root, "proj");
@@ -383,7 +383,7 @@ async function main() {
       writeFiles(proj, makeDiamondProject({ privFactor: 100, mathBodyBonus: 7 }));
       const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
       assertEq(r2.status, 0, "build 2 exit");
-      assertEq(r2.compiledModules, ["MathLib"], "ONLY MathLib should recompile (App & Main skipped via early cutoff)");
+      assertEq(r2.compiledModules, ["MathLib", "App", "Main"], "rebuild the transitive consumers of compute");
 
       const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--codegen", "corefn,docs,js,sourcemaps"]);
       assertEq(rc.status, 0, "clean build exit");
@@ -391,7 +391,7 @@ async function main() {
 
       const ans = await importExportVal(outIncr, "Main", "answer");
       assertEq(ans, 3 + 10 + 100 + 7 + 5, "updated runtime answer");
-      return `recompiled ONLY [MathLib], ${nfiles} files byte-identical, answer=${ans}`;
+      return `recompiled [MathLib, App, Main], ${nfiles} files byte-identical, answer=${ans}`;
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -785,8 +785,8 @@ async function main() {
     }
   });
 
-  // 10. Cross-module `--release` `Absent -> Present` negative-dep transition
-  await runCase("10. Cross-mod --release Absent->Present transition invalidates consumer & matches clean", async () => {
+  // 10. Cross-module `Absent -> Present` negative-dep transition
+  await runCase("10. Cross-mod Absent->Present transition invalidates consumer & matches clean", async () => {
     const root = makeTempDir("bpurs_xmod_abs_pres_");
     try {
       const proj = path.join(root, "proj");
@@ -820,7 +820,7 @@ async function main() {
 
       // Step 1: `ModA.calc` is `-- @inline never` (arity 1 -> absent opt fact -> ModB records Negative Absent dep!)
       writeFiles(proj, makeProj("-- @inline never", 5));
-      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--verify-ir"]);
       assertEq(r1.status, 0, `build 1 failed: ${r1.stdout} ${r1.stderr}`);
       assertEq(r1.compiledModules.length, 3, "initial build compiles all 3 modules");
       const jsB1 = fs.readFileSync(path.join(outIncr, "ModB", "index.js"), "utf8");
@@ -829,7 +829,7 @@ async function main() {
 
       // Step 2: Make `ModA.calc` newly inlineable (`-- @inline always`, same type sig!) -> Absent -> Present!
       writeFiles(proj, makeProj("-- @inline always", 5));
-      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--verify-ir"]);
       assertEq(r2.status, 0, `build 2 failed: ${r2.stdout} ${r2.stderr}`);
       assertTrue(r2.compiledModules.includes("ModA"), "ModA must recompile");
       assertTrue(r2.compiledModules.includes("ModB"), `ModB MUST re-optimize on Absent->Present transition! compiled=[${r2.compiledModules.join(",")}]`);
@@ -838,20 +838,20 @@ async function main() {
       const jsB2 = fs.readFileSync(path.join(outIncr, "ModB", "index.js"), "utf8");
       assertTrue(!jsB2.includes("ModA.calc("), `expected ModA.calc to be inlined into ModB in step 2:\n${jsB2}`);
 
-      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--release", "--verify-ir"]);
-      assertEq(rc.status, 0, "clean --release build failed");
+      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--verify-ir"]);
+      assertEq(rc.status, 0, "clean build failed");
       const nfiles = assertDirsByteEqual(outIncr, outClean, "xmod-absent-to-present");
       assertEq(await importExportVal(outIncr, "ModB", "answer"), 15, "step 2 answer");
       // Change only the exported policy. Both transitions must invalidate the
       // consumer, even when the producer's function body is byte-identical.
       for (const policy of ["never", "always"]) {
         writeFiles(proj, makeProj(`-- @inline export calc ${policy}`, 5));
-        const edited = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+        const edited = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--verify-ir"]);
         assertEq(edited.status, 0, edited.stderr);
         assertTrue(edited.compiledModules.includes("ModB"), `consumer skipped on export calc ${policy}`);
         const js = fs.readFileSync(path.join(outIncr, "ModB", "index.js"), "utf8");
         assertEq(js.includes("ModA.calc("), policy === "never", `wrong policy for ModB on ${policy}`);
-        const clean = runBpurs(proj, outClean, ["src/**/*.purs"], ["--release", "--verify-ir", "--no-cache"]);
+        const clean = runBpurs(proj, outClean, ["src/**/*.purs"], ["--verify-ir", "--no-cache"]);
         assertEq(clean.status, 0, clean.stderr);
         assertDirsByteEqual(outIncr, outClean, `export-calc-${policy}`);
       }
@@ -861,8 +861,8 @@ async function main() {
     }
   });
 
-  // 11. Cross-module `--release` body edit of inlined & workerized functions
-  await runCase("11. Cross-mod --release inlined & workerized body edit matches clean byte-for-byte", async () => {
+  // 11. Cross-module body edit of inlined & workerized functions
+  await runCase("11. Cross-mod inlined & workerized body edit matches clean byte-for-byte", async () => {
     const root = makeTempDir("bpurs_xmod_body_");
     try {
       const proj = path.join(root, "proj");
@@ -898,7 +898,7 @@ async function main() {
       });
 
       writeFiles(proj, makeProj(1, 10));
-      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--verify-ir"]);
       assertEq(r1.status, 0, `build 1 failed: ${r1.stdout} ${r1.stderr}`);
       const jsB1 = fs.readFileSync(path.join(outIncr, "ModB", "index.js"), "utf8");
       assertTrue(!jsB1.includes("ModA.tinyAdd"), `tinyAdd should be inlined cross-module:\n${jsB1}`);
@@ -906,11 +906,11 @@ async function main() {
 
       // Edit 11a: change body of inlined `ModA.tinyAdd` -> MUST invalidate & re-optimize `ModB`!
       writeFiles(proj, makeProj(100, 10));
-      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--verify-ir"]);
       assertEq(r2.status, 0, `build 2 failed: ${r2.stdout} ${r2.stderr}`);
       assertTrue(r2.compiledModules.includes("ModA"), "ModA must recompile on tinyAdd edit");
       assertTrue(r2.compiledModules.includes("ModB"), `ModB MUST re-optimize when inlined ModA.tinyAdd changes! compiled=[${r2.compiledModules.join(",")}]`);
-      const rc1 = runBpurs(proj, outClean1, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      const rc1 = runBpurs(proj, outClean1, ["src/**/*.purs"], ["--verify-ir"]);
       assertEq(rc1.status, 0, "clean build 11a failed");
       assertDirsByteEqual(outIncr, outClean1, "xmod-inlined-body-edit");
 
@@ -926,10 +926,10 @@ async function main() {
       // Edit 11b: change body of non-inlined workerized `ModA.heavyPair` (same arity/effect!)
       // -> `ModB` keeps calling `ModA.heavyPair$2` (early cutoff!) AND matches clean byte-for-byte!
       writeFiles(proj, makeProj(100, 500));
-      const r3 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      const r3 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--verify-ir"]);
       assertEq(r3.status, 0, `build 3 failed: ${r3.stdout} ${r3.stderr}`);
       assertEq(r3.compiledModules, ["ModA"], `ONLY ModA should recompile when @inline never worker body changes with same arity/effect! got=[${r3.compiledModules.join(",")}]`);
-      const rc2 = runBpurs(proj, outClean2, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      const rc2 = runBpurs(proj, outClean2, ["src/**/*.purs"], ["--verify-ir"]);
       assertEq(rc2.status, 0, "clean build 11b failed");
       const nfiles = assertDirsByteEqual(outIncr, outClean2, "xmod-worker-body-edit");
       assertEq(evalRun(outIncr, 5), 610, "11b runtime run(5)");
@@ -939,8 +939,8 @@ async function main() {
     }
   });
 
-  // 12. Cross-module `--release` un-inlined private body edit preserves early cutoff
-  await runCase("12. Cross-mod --release un-inlined private body edit preserves early cutoff", async () => {
+  // 12. Cross-module un-inlined private body edit preserves early cutoff
+  await runCase("12. Cross-mod un-inlined private body edit preserves early cutoff", async () => {
     const root = makeTempDir("bpurs_xmod_priv_cutoff_");
     try {
       const proj = path.join(root, "proj");
@@ -975,21 +975,21 @@ async function main() {
       });
 
       writeFiles(proj, makeProj(5));
-      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      const r1 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--verify-ir"]);
       assertEq(r1.status, 0, `build 1 failed: ${r1.stdout} ${r1.stderr}`);
       assertEq(await importExportVal(outIncr, "ModB", "answer"), 46, "step 1 answer");
 
       // Edit private helper body in ModA (publicApi stays @inline never, arity 1) -> ModB MUST be skipped!
       writeFiles(proj, makeProj(500));
-      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+      const r2 = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--verify-ir"]);
       assertEq(r2.status, 0, `build 2 failed: ${r2.stdout} ${r2.stderr}`);
-      assertEq(r2.compiledModules, ["ModA"], `ONLY ModA should recompile under --release private body edit! got=[${r2.compiledModules.join(",")}]`);
+      assertEq(r2.compiledModules, ["ModA"], `ONLY ModA should recompile under private body edit! got=[${r2.compiledModules.join(",")}]`);
 
-      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--release", "--verify-ir"]);
-      assertEq(rc.status, 0, "clean --release build failed");
+      const rc = runBpurs(proj, outClean, ["src/**/*.purs"], ["--verify-ir"]);
+      assertEq(rc.status, 0, "clean build failed");
       const nfiles = assertDirsByteEqual(outIncr, outClean, "xmod-private-body-cutoff");
       assertEq(await importExportVal(outIncr, "ModB", "answer"), 541, "step 2 answer");
-      return `recompiled ONLY [ModA] under --release, ModB skipped via early cutoff, ${nfiles} files byte-identical, answer=541`;
+      return `recompiled ONLY [ModA] after the edit, ModB skipped via early cutoff, ${nfiles} files byte-identical, answer=541`;
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -1024,14 +1024,14 @@ async function main() {
     }
   });
 
-  await runCase("14. Recover inlined Lib.val after sibling failure (--release and --tier2)", async () => {
+  await runCase("14. Recover inlined Lib.val after sibling failure", async () => {
     const root = makeTempDir("bpurs_retry_body_");
     try {
       const sibling = "module Sibling where\ny :: Int\ny = 0\n";
-      for (const mode of ["release", "tier2"]) {
+      for (const mode of ["default", "verified"]) {
         const out = path.join(root, mode);
         const clean = path.join(root, mode + "_clean");
-        const flags = mode === "release" ? ["--release"] : ["--release", "--tier2"];
+        const flags = mode === "verified" ? ["--verify-ir"] : [];
         const build = (dir = out) => runBpurs(root, dir, ["*.purs"], flags);
         writeFiles(root, { "Lib.purs": libInt(1), "Main.purs": main, "Sibling.purs": sibling });
         assertEq(build().status, 0, `${mode} initial build`);
@@ -1049,7 +1049,7 @@ async function main() {
         assertEq(build(clean).status, 0, `${mode} clean build`);
         assertDirsByteEqual(out, clean, `${mode} sibling recovery`);
       }
-      return "Main.answer changed from 1 to 2, both modes byte-identical to clean";
+      return "Main.answer changed from 1 to 2, both builds byte-identical to clean";
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -1080,9 +1080,8 @@ instance limitInt :: Limit Int where
 `,
         "Main.purs": "module Main where\nimport Data.Bounded (minimum)\nanswer :: Int\nanswer = minimum\n",
       });
-      for (const mode of ["release", "tier2"]) {
-        const flags = ["--release", "--verify-ir"];
-        if (mode === "tier2") flags.push("--tier2");
+      for (const mode of ["default", "verified"]) {
+        const flags = mode === "verified" ? ["--verify-ir"] : [];
         const out = path.join(root, mode);
         const build = dir => runBpurs(root, dir, ["*.purs"], flags);
         for (const n of [-2147483648, -117, -2147483648]) {
@@ -1100,7 +1099,7 @@ instance limitInt :: Limit Int where
           }
         }
       }
-      return "Foreign-only edits invalidated the importer in both release modes";
+      return "Foreign-only edits invalidated the importer in both builds";
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -1110,9 +1109,9 @@ instance limitInt :: Limit Int where
     const root = makeTempDir("bpurs_packages_");
     const dir = ".spago/p/local-1.0.0/src";
     const inputs = ["*.purs", dir + "/*.purs"];
-    const cache = path.join(root, "cache");
+    const cache = path.join(root, ".cache", "bpurs");
     const build = (out, extra = []) => {
-      const result = runBpurs(root, path.join(root, out), inputs, ["--release", "--package-cache", cache, ...extra]);
+      const result = runBpurs(root, path.join(root, out), inputs, extra);
       assertEq(result.status, 0, out);
       return result.compiledModules.sort();
     };
@@ -1137,8 +1136,8 @@ instance limitInt :: Limit Int where
       assertEq(build("repaired"), ["App"], "repopulate");
       fs.writeFileSync(archive, packed.subarray(0, 7));
       assertEq(build("short"), all, "reject truncated archive");
-      assertEq(build("flags", ["--tier2"]), all, "optimizer flags");
-      assertEq(build("abi", ["--fast-and-loose", "--abi=tagged-int"]), all, "different ABI");
+      assertEq(build("flags", ["--no-prefix"]), all, "prefix changed");
+      assertEq(build("target", ["-g", "js,corefn"]), all, "different targets");
       writeFiles(root, { [dir + "/Value.js"]: "export const value = 42;\n" });
       assertEq(build("foreign"), all, "foreign edit");
       assertEq(build("changed"), ["App"], "after foreign edit");

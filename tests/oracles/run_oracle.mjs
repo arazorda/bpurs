@@ -27,7 +27,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "manifest.json"
 function parseArgs(argv) {
   const opts = {
     oracle: manifest.tools.purs.path,
-    candidate: manifest.tools.purs.path,
+    candidate: path.resolve(__dirname, "../../bpurs"),
     suite: "all",
     fixturesDir: path.join(__dirname, "fixtures"),
     withCorpusGraph: false,
@@ -35,8 +35,8 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--oracle") opts.oracle = argv[++i];
-    else if (arg === "--candidate") opts.candidate = argv[++i];
+    if (arg === "--oracle") opts.oracle = path.resolve(argv[++i]);
+    else if (arg === "--candidate") opts.candidate = path.resolve(argv[++i]);
     else if (arg === "--suite") opts.suite = argv[++i];
     else if (arg === "--fixtures") opts.fixturesDir = argv[++i];
     else if (arg === "--with-corpus-graph") opts.withCorpusGraph = true;

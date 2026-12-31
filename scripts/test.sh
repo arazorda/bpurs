@@ -4,10 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-export BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
-if [[ ! -x "$BLOOD" ]] && command -v blood >/dev/null 2>&1; then
-  BLOOD="$(command -v blood)"
-fi
+export BLOOD="${BLOOD:-$(command -v blood || true)}"
 RUN_SANITIZERS="${RUN_SANITIZERS:-1}"
 
 if [[ ! -x "$BLOOD" ]]; then

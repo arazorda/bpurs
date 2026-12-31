@@ -1,6 +1,6 @@
-# `tests/oracles/` — Phase 0A Pinned Oracles & Differential Harness
+# `tests/oracles/` — Pinned Oracles & Differential Harness
 
-This directory defines the reproducible behavioral and optimization oracles for `bpurs` against stock **PureScript `0.15.17`** and pinned **`purs-backend-es` `1.4.3`** (`aristanetworks/purescript-backend-optimizer`), per [PLAN.md](../../PLAN.md) (§1.2, §1.3, §5.5, §7 Phase 0A).
+This directory defines the reproducible behavioral and optimization oracles for `bpurs` against stock **PureScript `0.15.17`** and pinned **`purs-backend-es` `1.4.3`** (`aristanetworks/purescript-backend-optimizer`).
 
 ## Pinned Toolchain & Upstream Digests (`manifest.json`)
 
@@ -47,11 +47,11 @@ node tests/oracles/verify_env.mjs
 bun tests/oracles/verify_env.mjs
 ```
 
-Run the automated 4-suite differential oracle harness (defaults to stock `purs 0.15.17` self-check; pass `--candidate /path/to/bpurs` in Phase 1+):
+After building `./bpurs`, compare it to stock `purs 0.15.17` with the four differential suites.
 
 ```bash
 node tests/oracles/run_oracle.mjs --with-corpus-graph
-# Or with a candidate compiler:
+# Use a different build
 node tests/oracles/run_oracle.mjs --candidate /path/to/bpurs --suite all --with-corpus-graph
 # Also runnable with Bun:
 bun tests/oracles/run_oracle.mjs

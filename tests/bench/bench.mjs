@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 /**
- * 4-Way Benchmark Harness for bpurs (Phase 0A+):
+ * Compiler and backend benchmarks:
  *   Mode 1 (Primary): Spago 4-target mode (`corefn,docs,js,sourcemaps`)
  *                     — clean build, fresh-process no-op, fresh-process 1-module body edit
  *   Mode 2:           Stock `purs` (`corefn`) + pinned `purs-backend-es`
- *                     (default string tags AND `--int-tags`, ready to compare vs
- *                      `bpurs --release` and `--fast-and-loose --abi=tagged-*`)
+ *                     (default string tags and `--int-tags`)
  *   Mode 3:           Minimal `--codegen js` only
  *                     — clean build, fresh-process no-op, fresh-process 1-module body edit
- *   Mode 4:           Persistent daemon hook placeholder (Phase 7)
  *
  * Measures wall time (hrtime ms), user/sys CPU (`/usr/bin/time -l`), peak RSS
  * (`maximum resident set size` & `peak memory footprint`), output byte counts
@@ -16,9 +14,9 @@
  * PureScript 0.15.17 corpus installed by `tests/oracles/setup.sh`.
  *
  * Usage:
- *   node tests/bench/bench.mjs [--runs 3] [--warmup 1] [--compiler /path/to/purs]
- *                              [--label stock-purs-0.15.17] [--write-baselines]
- *                              [--daemon-cmd CMD] [--out FILE]
+ *   node tests/bench/bench.mjs [--runs 3] [--warmup 1] [--compiler /path/to/bpurs]
+ *                              [--label bpurs]
+ *                              [--out FILE]
  */
 
 import fs from "node:fs";
@@ -38,26 +36,20 @@ function parseArgs(argv) {
   const opts = {
     runs: 3,
     warmup: 1,
-    compiler: manifest.tools.purs.path,
-    label: `stock-purs-${manifest.tools.purs.version}`,
-    writeBaselines: false,
+    compiler: path.resolve(__dirname, "../../bpurs"),
+    label: "bpurs",
     outFile: null,
-    daemonCmd: null,
-    skipBackendEs: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--runs") opts.runs = parseInt(argv[++i], 10);
     else if (arg === "--warmup") opts.warmup = parseInt(argv[++i], 10);
-    else if (arg === "--compiler") opts.compiler = argv[++i];
+    else if (arg === "--compiler") opts.compiler = path.resolve(argv[++i]);
     else if (arg === "--label") opts.label = argv[++i];
-    else if (arg === "--write-baselines") opts.writeBaselines = true;
     else if (arg === "--out") opts.outFile = argv[++i];
-    else if (arg === "--daemon-cmd") opts.daemonCmd = argv[++i];
-    else if (arg === "--skip-backend-es") opts.skipBackendEs = true;
     else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node tests/bench/bench.mjs [--runs N] [--warmup N] [--compiler CMD] [--label NAME] [--write-baselines] [--out PATH] [--daemon-cmd CMD]"
+        "Usage: node tests/bench/bench.mjs [--runs N] [--warmup N] [--compiler CMD] [--label NAME] [--out PATH]"
       );
       process.exit(0);
     } else {
@@ -73,7 +65,7 @@ if (!fs.existsSync(path.join(corpusVendorDir, ".spago", "p"))) {
   console.error("ERROR: Vendored corpus not found. Run `tests/oracles/setup.sh` first.");
   process.exit(1);
 }
-if (!opts.skipBackendEs && !fs.existsSync(backendEsBin)) {
+if (!fs.existsSync(backendEsBin)) {
   console.error("ERROR: Vendored purs-backend-es not found. Run `tests/oracles/setup.sh` first.");
   process.exit(1);
 }
@@ -336,6 +328,8 @@ function runScenario(label, totalRuns, warmup, fn) {
 
 try {
   console.log(`==> Measuring corpus graph & binary sizes (${opts.label})`);
+  // The snapshot cache spans output directories. A cold build must bypass it.
+  const cold = fs.realpathSync(opts.compiler) === fs.realpathSync(manifest.tools.purs.path) ? [] : ["--no-cache"];
   const corpusStats = measureCorpusStats(opts.compiler, allPursFiles, workDir);
   const binarySizes = measureBinarySizes(opts.compiler);
   console.log(
@@ -354,7 +348,7 @@ try {
     restoreBenchTarget();
     return timedExec(
       opts.compiler,
-      ["compile", "--codegen", "corefn,docs,js,sourcemaps", "--source-globs-file", globsFile, "-o", outSpago],
+      ["compile", ...cold, "--codegen", "corefn,docs,js,sourcemaps", "--source-globs-file", globsFile, "-o", outSpago],
       workDir
     );
   });
@@ -388,85 +382,82 @@ try {
   // Mode 2: Stock `purs` + `purs-backend-es`
   // =========================================================================
   console.log("\n==> [Mode 2] Stock `purs` (`corefn`) + pinned `purs-backend-es`");
-  let mode2Result = null;
-  if (!opts.skipBackendEs) {
-    const outCorefn = path.join(workDir, "output-corefn");
-    const outEsDefault = path.join(workDir, "output-es-default");
-    const outEsIntTags = path.join(workDir, "output-es-int-tags");
+  const outCorefn = path.join(workDir, "output-corefn");
+  const outEsDefault = path.join(workDir, "output-es-default");
+  const outEsIntTags = path.join(workDir, "output-es-int-tags");
 
-    const pursCorefnClean = runScenario("purs_corefn_clean", opts.runs, opts.warmup, () => {
-      fs.rmSync(outCorefn, { recursive: true, force: true });
-      return timedExec(
-        opts.compiler,
-        ["compile", "--codegen", "corefn", "--source-globs-file", globsFile, "-o", outCorefn],
-        workDir
-      );
-    });
-    const corefnOutputStats = measureOutputDir(outCorefn);
-
-    const besDefaultClean = runScenario("purs_backend_es_default_clean", opts.runs, opts.warmup, () => {
-      fs.rmSync(outEsDefault, { recursive: true, force: true });
-      return timedExec(
-        manifest.tools.node.path,
-        [backendEsBin, "build", "--corefn-dir", outCorefn, "--output-dir", outEsDefault],
-        workDir
-      );
-    });
-    const esDefaultOutputStats = measureOutputDir(outEsDefault);
-    const esDefaultNodeOut = verifyRuntimeOutput(
-      path.join(outEsDefault, "Main", "index.js"),
-      manifest.tools.node.path
+  const pursCorefnClean = runScenario("purs_corefn_clean", opts.runs, opts.warmup, () => {
+    fs.rmSync(outCorefn, { recursive: true, force: true });
+    return timedExec(
+      manifest.tools.purs.path,
+      ["compile", "--codegen", "corefn", "--source-globs-file", globsFile, "-o", outCorefn],
+      workDir
     );
-    const esDefaultBunOut = verifyRuntimeOutput(
-      path.join(outEsDefault, "Main", "index.js"),
-      manifest.tools.bun.path
-    );
-    if (esDefaultNodeOut !== spagoNodeOut || esDefaultBunOut !== spagoNodeOut) {
-      throw new Error(`purs-backend-es default runtime output differed from stock purs!`);
-    }
+  });
+  const corefnOutputStats = measureOutputDir(outCorefn);
 
-    const besIntTagsClean = runScenario("purs_backend_es_int_tags_clean", opts.runs, opts.warmup, () => {
-      fs.rmSync(outEsIntTags, { recursive: true, force: true });
-      return timedExec(
-        manifest.tools.node.path,
-        [backendEsBin, "build", "--int-tags", "--corefn-dir", outCorefn, "--output-dir", outEsIntTags],
-        workDir
-      );
-    });
-    const esIntTagsOutputStats = measureOutputDir(outEsIntTags);
-    const esIntTagsNodeOut = verifyRuntimeOutput(
-      path.join(outEsIntTags, "Main", "index.js"),
-      manifest.tools.node.path
+  const besDefaultClean = runScenario("purs_backend_es_default_clean", opts.runs, opts.warmup, () => {
+    fs.rmSync(outEsDefault, { recursive: true, force: true });
+    return timedExec(
+      manifest.tools.node.path,
+      [backendEsBin, "build", "--corefn-dir", outCorefn, "--output-dir", outEsDefault],
+      workDir
     );
-    if (esIntTagsNodeOut !== spagoNodeOut) {
-      throw new Error(`purs-backend-es --int-tags runtime output differed from stock purs!`);
-    }
-
-    mode2Result = {
-      description:
-        "Stock purs (`--codegen corefn`) followed by pinned purs-backend-es 1.4.3 (baseline for bpurs --release and --fast-and-loose --abi=tagged-*)",
-      pursCorefnClean,
-      corefnOutputStats,
-      pursBackendEsDefaultClean: besDefaultClean,
-      esDefaultOutputStats,
-      pursBackendEsIntTagsClean: besIntTagsClean,
-      esIntTagsOutputStats,
-      combinedDefault: {
-        medianWallMs: round(pursCorefnClean.medianWallMs + besDefaultClean.medianWallMs, 2),
-        medianWallSec: round((pursCorefnClean.medianWallMs + besDefaultClean.medianWallMs) / 1000, 4),
-        medianUserCpuSec: round(pursCorefnClean.medianUserCpuSec + besDefaultClean.medianUserCpuSec, 3),
-        medianSysCpuSec: round(pursCorefnClean.medianSysCpuSec + besDefaultClean.medianSysCpuSec, 3),
-        maxPeakRssMiB: Math.max(pursCorefnClean.medianPeakRssMiB, besDefaultClean.medianPeakRssMiB),
-      },
-      combinedIntTags: {
-        medianWallMs: round(pursCorefnClean.medianWallMs + besIntTagsClean.medianWallMs, 2),
-        medianWallSec: round((pursCorefnClean.medianWallMs + besIntTagsClean.medianWallMs) / 1000, 4),
-        medianUserCpuSec: round(pursCorefnClean.medianUserCpuSec + besIntTagsClean.medianUserCpuSec, 3),
-        medianSysCpuSec: round(pursCorefnClean.medianSysCpuSec + besIntTagsClean.medianSysCpuSec, 3),
-        maxPeakRssMiB: Math.max(pursCorefnClean.medianPeakRssMiB, besIntTagsClean.medianPeakRssMiB),
-      },
-    };
+  });
+  const esDefaultOutputStats = measureOutputDir(outEsDefault);
+  const esDefaultNodeOut = verifyRuntimeOutput(
+    path.join(outEsDefault, "Main", "index.js"),
+    manifest.tools.node.path
+  );
+  const esDefaultBunOut = verifyRuntimeOutput(
+    path.join(outEsDefault, "Main", "index.js"),
+    manifest.tools.bun.path
+  );
+  if (esDefaultNodeOut !== spagoNodeOut || esDefaultBunOut !== spagoNodeOut) {
+    throw new Error(`purs-backend-es default runtime output differed from stock purs!`);
   }
+
+  const besIntTagsClean = runScenario("purs_backend_es_int_tags_clean", opts.runs, opts.warmup, () => {
+    fs.rmSync(outEsIntTags, { recursive: true, force: true });
+    return timedExec(
+      manifest.tools.node.path,
+      [backendEsBin, "build", "--int-tags", "--corefn-dir", outCorefn, "--output-dir", outEsIntTags],
+      workDir
+    );
+  });
+  const esIntTagsOutputStats = measureOutputDir(outEsIntTags);
+  const esIntTagsNodeOut = verifyRuntimeOutput(
+    path.join(outEsIntTags, "Main", "index.js"),
+    manifest.tools.node.path
+  );
+  if (esIntTagsNodeOut !== spagoNodeOut) {
+    throw new Error(`purs-backend-es --int-tags runtime output differed from stock purs!`);
+  }
+
+  const mode2Result = {
+    description:
+      "Stock purs (`--codegen corefn`) followed by pinned purs-backend-es 1.4.3",
+    pursCorefnClean,
+    corefnOutputStats,
+    pursBackendEsDefaultClean: besDefaultClean,
+    esDefaultOutputStats,
+    pursBackendEsIntTagsClean: besIntTagsClean,
+    esIntTagsOutputStats,
+    combinedDefault: {
+      medianWallMs: round(pursCorefnClean.medianWallMs + besDefaultClean.medianWallMs, 2),
+      medianWallSec: round((pursCorefnClean.medianWallMs + besDefaultClean.medianWallMs) / 1000, 4),
+      medianUserCpuSec: round(pursCorefnClean.medianUserCpuSec + besDefaultClean.medianUserCpuSec, 3),
+      medianSysCpuSec: round(pursCorefnClean.medianSysCpuSec + besDefaultClean.medianSysCpuSec, 3),
+      maxPeakRssMiB: Math.max(pursCorefnClean.medianPeakRssMiB, besDefaultClean.medianPeakRssMiB),
+    },
+    combinedIntTags: {
+      medianWallMs: round(pursCorefnClean.medianWallMs + besIntTagsClean.medianWallMs, 2),
+      medianWallSec: round((pursCorefnClean.medianWallMs + besIntTagsClean.medianWallMs) / 1000, 4),
+      medianUserCpuSec: round(pursCorefnClean.medianUserCpuSec + besIntTagsClean.medianUserCpuSec, 3),
+      medianSysCpuSec: round(pursCorefnClean.medianSysCpuSec + besIntTagsClean.medianSysCpuSec, 3),
+      maxPeakRssMiB: Math.max(pursCorefnClean.medianPeakRssMiB, besIntTagsClean.medianPeakRssMiB),
+    },
+  };
 
   // =========================================================================
   // Mode 3: Minimal `--codegen js` only
@@ -479,7 +470,7 @@ try {
     restoreBenchTarget();
     return timedExec(
       opts.compiler,
-      ["compile", "--codegen", "js", "--source-globs-file", globsFile, "-o", outJs],
+      ["compile", ...cold, "--codegen", "js", "--source-globs-file", globsFile, "-o", outJs],
       workDir
     );
   });
@@ -503,37 +494,6 @@ try {
   });
   restoreBenchTarget();
 
-  // =========================================================================
-  // Mode 4: Persistent daemon hook placeholder (Phase 7)
-  // =========================================================================
-  console.log("\n==> [Mode 4] Persistent Daemon Mode (Phase 7 hook)");
-  let mode4Result;
-  if (opts.daemonCmd) {
-    console.log(`  Invoking custom daemon benchmark hook: ${opts.daemonCmd}`);
-    const daemonRes = spawnSync(opts.daemonCmd, [workDir, globsFile, benchTargetPath], {
-      shell: true,
-      encoding: "utf8",
-    });
-    if (daemonRes.status !== 0) {
-      throw new Error(`Daemon hook failed: ${daemonRes.stderr}`);
-    }
-    mode4Result = {
-      status: "measured",
-      command: opts.daemonCmd,
-      rawOutput: daemonRes.stdout.trim(),
-    };
-  } else {
-    console.log("  [PLACEHOLDER] Phase 7 persistent daemon not yet implemented (pass --daemon-cmd in Phase 7).");
-    mode4Result = {
-      status: "placeholder_phase_7",
-      description:
-        "Reserved hook for Phase 7 persistent build daemon (`bpurs daemon`). Pass `--daemon-cmd` once implemented.",
-      targets: {
-        noopWallMs: "<15",
-        oneModuleBodyEditWallMs: "<50",
-      },
-    };
-  }
 
   const report = {
     schemaVersion: 1,
@@ -581,11 +541,10 @@ try {
         oneModuleBodyEdit: js1ModEdit,
         outputStats: jsOutputStats,
       },
-      mode4_persistent_daemon: mode4Result,
     },
   };
 
-  const targetOut = opts.outFile || (opts.writeBaselines ? path.join(__dirname, "baselines.json") : null);
+  const targetOut = opts.outFile;
   if (targetOut) {
     fs.writeFileSync(targetOut, JSON.stringify(report, null, 2) + "\n", "utf8");
     console.log(`\nWrote benchmark report to ${targetOut}`);
@@ -601,14 +560,12 @@ try {
   console.log(
     `  Mode 1 (Spago 4-target) 1-mod edit:  ${spago1ModEdit.medianWallMs} ms | user=${spago1ModEdit.medianUserCpuSec}s | rss=${spago1ModEdit.medianPeakRssMiB} MiB`
   );
-  if (mode2Result) {
-    console.log(
-      `  Mode 2 (purs corefn + backend-es):   ${mode2Result.combinedDefault.medianWallMs} ms (${mode2Result.pursCorefnClean.medianWallMs} + ${mode2Result.pursBackendEsDefaultClean.medianWallMs}) | maxRss=${mode2Result.combinedDefault.maxPeakRssMiB} MiB | esOut=${round(mode2Result.esDefaultOutputStats.totalBytes / (1024 * 1024), 2)} MiB`
-    );
-    console.log(
-      `  Mode 2 (+ backend-es --int-tags):    ${mode2Result.combinedIntTags.medianWallMs} ms (${mode2Result.pursCorefnClean.medianWallMs} + ${mode2Result.pursBackendEsIntTagsClean.medianWallMs}) | maxRss=${mode2Result.combinedIntTags.maxPeakRssMiB} MiB | esOut=${round(mode2Result.esIntTagsOutputStats.totalBytes / (1024 * 1024), 2)} MiB`
-    );
-  }
+  console.log(
+    `  Mode 2 (purs corefn + backend-es):   ${mode2Result.combinedDefault.medianWallMs} ms (${mode2Result.pursCorefnClean.medianWallMs} + ${mode2Result.pursBackendEsDefaultClean.medianWallMs}) | maxRss=${mode2Result.combinedDefault.maxPeakRssMiB} MiB | esOut=${round(mode2Result.esDefaultOutputStats.totalBytes / (1024 * 1024), 2)} MiB`
+  );
+  console.log(
+    `  Mode 2 (+ backend-es --int-tags):    ${mode2Result.combinedIntTags.medianWallMs} ms (${mode2Result.pursCorefnClean.medianWallMs} + ${mode2Result.pursBackendEsIntTagsClean.medianWallMs}) | maxRss=${mode2Result.combinedIntTags.maxPeakRssMiB} MiB | esOut=${round(mode2Result.esIntTagsOutputStats.totalBytes / (1024 * 1024), 2)} MiB`
+  );
   console.log(
     `  Mode 3 (--codegen js only) clean:    ${jsClean.medianWallMs} ms | user=${jsClean.medianUserCpuSec}s | rss=${jsClean.medianPeakRssMiB} MiB | out=${round(jsOutputStats.totalBytes / (1024 * 1024), 2)} MiB (${jsOutputStats.totalFiles} files)`
   );

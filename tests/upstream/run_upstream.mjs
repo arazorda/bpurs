@@ -8,11 +8,10 @@
  *   bun  tests/upstream/run_upstream.mjs [options]
  *
  * Options:
- *   --compiler <path>     Compiler binary (default: /opt/homebrew/bin/purs)
+ *   --compiler <path>     Compiler binary (default: ./bpurs)
  *   --suite <name>        passing | failing | warning | all (default: all)
  *   --filter <substring>  Run only tests whose name or suite/name contains <substring>
  *   --limit <N>           Run at most N tests (after filtering)
- *   --mode <mode>         dev | release | tier2 (default: dev; bpurs-only flags)
  *   --jobs <N>            Parallel worker count (default: min(8, cpus))
  *   --json <outpath>      Write structured JSON report to <outpath>
  *   --timeout <ms>        Per-test compile timeout in ms (default: 30000)
@@ -40,11 +39,10 @@ const supportDir = path.join(vendorDir, "support");
 function parseArgs(argv) {
   const defaultJobs = Math.max(1, Math.min(8, os.cpus().length || 4));
   const opts = {
-    compiler: "/opt/homebrew/bin/purs",
+    compiler: path.resolve(__dirname, "../../bpurs"),
     suite: "all",
     filter: null,
     limit: null,
-    mode: "dev",
     jobs: defaultJobs,
     jsonOut: null,
     compileTimeoutMs: 30000,
@@ -64,8 +62,6 @@ function parseArgs(argv) {
     else if (a.startsWith("--filter=")) opts.filter = a.slice("--filter=".length);
     else if (a === "--limit") opts.limit = Number(argv[++i]);
     else if (a.startsWith("--limit=")) opts.limit = Number(a.slice("--limit=".length));
-    else if (a === "--mode") opts.mode = argv[++i];
-    else if (a.startsWith("--mode=")) opts.mode = a.slice("--mode=".length);
     else if (a === "--jobs" || a === "-j") opts.jobs = Number(argv[++i]);
     else if (a.startsWith("--jobs=")) opts.jobs = Number(a.slice("--jobs=".length));
     else if (a === "--json") opts.jsonOut = argv[++i];
@@ -81,11 +77,10 @@ function parseArgs(argv) {
       console.log(
         [
           "Usage: node tests/upstream/run_upstream.mjs [options]",
-          "  --compiler <path>     Compiler binary (default: /opt/homebrew/bin/purs)",
+          "  --compiler <path>     Compiler binary (default: ./bpurs)",
           "  --suite <name>        passing | failing | warning | all (default: all)",
           "  --filter <substring>  Substring filter on test name or suite/name",
           "  --limit <N>           Maximum number of tests to run",
-          "  --mode <mode>         dev | release | tier2 (default: dev)",
           "  --jobs <N>            Parallel worker count (default: min(8, cpus))",
           "  --json <outpath>      Write structured JSON results to <outpath>",
           "  --timeout <ms>        Compile timeout per test (default: 30000)",
@@ -103,9 +98,6 @@ function parseArgs(argv) {
 
   if (!["passing", "failing", "warning", "all"].includes(opts.suite)) {
     throw new Error(`Invalid --suite '${opts.suite}' (expected passing|failing|warning|all)`);
-  }
-  if (!["dev", "release", "tier2"].includes(opts.mode)) {
-    throw new Error(`Invalid --mode '${opts.mode}' (expected dev|release|tier2)`);
   }
   if (!Number.isInteger(opts.jobs) || opts.jobs < 1) {
     throw new Error(`Invalid --jobs '${opts.jobs}' (expected integer >= 1)`);
@@ -238,8 +230,7 @@ function detectCompiler(compilerPath) {
   const helpRes = spawnSync(resolved, ["compile", "--help"], { encoding: "utf8" });
   const helpOutput = (helpRes.stdout || "") + "\n" + (helpRes.stderr || "");
   const isBpurs =
-    helpOutput.includes("--tier2") ||
-    helpOutput.includes("--release") ||
+    helpOutput.includes("--verify-ir") ||
     path.basename(resolved).includes("bpurs");
 
   const st = fs.statSync(resolved);
@@ -254,14 +245,6 @@ function detectCompiler(compilerPath) {
     sizeBytes: st.size,
     sha256,
   };
-}
-
-function getModeFlags(compilerInfo, mode) {
-  if (!compilerInfo.isBpurs) return [];
-  if (mode === "dev") return ["--dev"];
-  if (mode === "release") return ["--release"];
-  if (mode === "tier2") return ["--release", "--tier2"];
-  return [];
 }
 
 function spawnAsync(bin, args, opts = {}) {
@@ -393,9 +376,8 @@ function findNodeBinary() {
   return "node";
 }
 
-async function ensureSupportCompiled(compilerInfo, mode, supportFiles) {
-  const modeKey = compilerInfo.isBpurs ? mode : "stock";
-  const cacheKey = `${compilerInfo.isBpurs ? "bpurs" : "purs"}-${modeKey}-${compilerInfo.sha256.slice(0, 12)}`;
+async function ensureSupportCompiled(compilerInfo, supportFiles) {
+  const cacheKey = `${compilerInfo.isBpurs ? "bpurs" : "purs"}-${compilerInfo.sha256.slice(0, 12)}`;
   const cacheRoot = path.join(workDir, "support-cache", cacheKey);
   const baseOutDir = path.join(cacheRoot, "output");
   const globsPath = path.join(cacheRoot, "support-globs.txt");
@@ -426,7 +408,6 @@ async function ensureSupportCompiled(compilerInfo, mode, supportFiles) {
     "--json-errors",
     "-o",
     baseOutDir,
-    ...getModeFlags(compilerInfo, mode),
     "--source-globs-file",
     globsPath,
   ];
@@ -437,7 +418,7 @@ async function ensureSupportCompiled(compilerInfo, mode, supportFiles) {
 
   if (res.timedOut || res.status !== 0) {
     throw new Error(
-      `Failed to pre-compile ${supportFiles.length} support modules with ${compilerInfo.path} (mode=${mode}, rc=${res.status}, timedOut=${res.timedOut}):\nSTDOUT:\n${res.stdout.slice(0, 2000)}\nSTDERR:\n${res.stderr.slice(0, 2000)}`
+      `Failed to pre-compile ${supportFiles.length} support modules with ${compilerInfo.path} (rc=${res.status}, timedOut=${res.timedOut}):\nSTDOUT:\n${res.stdout.slice(0, 2000)}\nSTDERR:\n${res.stderr.slice(0, 2000)}`
     );
   }
 
@@ -522,7 +503,6 @@ async function runSingleTest(tc, ctx) {
     "--json-errors",
     "-o",
     workerOutDir,
-    ...getModeFlags(compilerInfo, opts.mode),
     ...(compilerInfo.isBpurs && opts.jobs > 1 ? ["-j", "1"] : []),
     "--source-globs-file",
     workerGlobsFile,
@@ -774,13 +754,12 @@ async function main() {
 
   if (!opts.quiet) {
     console.log(
-      `==> Upstream PureScript v0.15.17 Runner | compiler=${compilerInfo.path} (${compilerInfo.isBpurs ? `bpurs mode=${opts.mode}` : "stock purs"}) | jobs=${opts.jobs} | tests=${allCases.length}`
+      `==> Upstream PureScript v0.15.17 Runner | compiler=${compilerInfo.path} (${compilerInfo.isBpurs ? "bpurs" : "stock purs"}) | jobs=${opts.jobs} | tests=${allCases.length}`
     );
   }
 
   const { baseOutDir, supportCompileMs, cached } = await ensureSupportCompiled(
     compilerInfo,
-    opts.mode,
     supportFiles
   );
   if (!opts.quiet) {
@@ -876,7 +855,6 @@ async function main() {
       path: compilerInfo.path,
       isBpurs: compilerInfo.isBpurs,
       version: compilerInfo.versionOutput,
-      mode: compilerInfo.isBpurs ? opts.mode : "stock",
       sha256: compilerInfo.sha256,
     },
     options: {

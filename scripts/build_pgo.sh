@@ -21,10 +21,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export BLOOD="${BLOOD:-/Users/givigelashvili/.blood/bin/blood}"
-if [[ ! -x "$BLOOD" ]] && command -v blood >/dev/null 2>&1; then
-  BLOOD="$(command -v blood)"
-fi
+export BLOOD="${BLOOD:-$(command -v blood || true)}"
 
 OPT="3"
 LTO="thin"
@@ -248,26 +245,20 @@ echo "==> [pgo] 2/4 Training instrumented bpurs on 360-module corpus (output in 
 # so libc `atexit` flushes standard `.profraw` profiles cleanly on exit without `%c`.
 CORPUS_GLOBS=( "${CORPUS_DIR}/.spago/p/*/src/**/*.purs" "${CORPUS_DIR}/src/**/*.purs" )
 
-echo "    - Training pass 1/5: --dev --codegen js (360 modules)"
-LLVM_PROFILE_FILE="${PROF_DIR}/bpurs-dev-js-%p.profraw" \
-  "$INST_BIN" compile -o "${TRAIN_OUT}/dev-js" --codegen js "${CORPUS_GLOBS[@]}" >/dev/null 2>&1
+cd "$TRAIN_OUT"
+echo "    - Training pass 1/3: --codegen js (360 modules)"
+LLVM_PROFILE_FILE="${PROF_DIR}/bpurs-js-%p.profraw" \
+  "$INST_BIN" compile --no-cache -o "${TRAIN_OUT}/js" --codegen js "${CORPUS_GLOBS[@]}" >/dev/null 2>&1
 
-echo "    - Training pass 2/5: --codegen corefn,docs,js,sourcemaps (Spago 4-target, 360 modules)"
+echo "    - Training pass 2/3: --codegen corefn,docs,js,sourcemaps (Spago 4-target, 360 modules)"
 LLVM_PROFILE_FILE="${PROF_DIR}/bpurs-spago-%p.profraw" \
   "$INST_BIN" compile -o "${TRAIN_OUT}/spago" --codegen corefn,docs,js,sourcemaps "${CORPUS_GLOBS[@]}" >/dev/null 2>&1
 
-echo "    - Training pass 3/5: Spago 4-target incremental no-op (hot cache/manifest path)"
+echo "    - Training pass 3/3: Spago 4-target incremental no-op (hot cache/manifest path)"
 LLVM_PROFILE_FILE="${PROF_DIR}/bpurs-spago-noop-%p.profraw" \
   "$INST_BIN" compile -o "${TRAIN_OUT}/spago" --codegen corefn,docs,js,sourcemaps "${CORPUS_GLOBS[@]}" >/dev/null 2>&1
 
-echo "    - Training pass 4/5: --release --codegen js (Tier-1 optimizer, 360 modules)"
-LLVM_PROFILE_FILE="${PROF_DIR}/bpurs-rel-t1-%p.profraw" \
-  "$INST_BIN" compile -o "${TRAIN_OUT}/rel-t1" --release --codegen js "${CORPUS_GLOBS[@]}" >/dev/null 2>&1
-
-echo "    - Training pass 5/5: --release --tier2 --codegen js (Tier-2 optimizer, 360 modules)"
-LLVM_PROFILE_FILE="${PROF_DIR}/bpurs-rel-t2-%p.profraw" \
-  "$INST_BIN" compile -o "${TRAIN_OUT}/rel-t2" --release --tier2 --codegen js "${CORPUS_GLOBS[@]}" >/dev/null 2>&1
-
+cd "$ROOT_DIR"
 shopt -s nullglob
 PROFRAW_FILES=( "${PROF_DIR}"/*.profraw )
 shopt -u nullglob

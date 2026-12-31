@@ -22,7 +22,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "manifest.json"
 
 function parseArgs(argv) {
   const opts = {
-    compiler: manifest.tools.purs.path,
+    compiler: path.join(repoRoot, "bpurs"),
     oracle: manifest.tools.purs.path,
     suite: "all",
     corpus: false,
@@ -30,8 +30,8 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--compiler") opts.compiler = argv[++i];
-    else if (arg === "--oracle") opts.oracle = argv[++i];
+    if (arg === "--compiler") opts.compiler = path.resolve(argv[++i]);
+    else if (arg === "--oracle") opts.oracle = path.resolve(argv[++i]);
     else if (arg === "--suite") opts.suite = argv[++i];
     else if (arg === "--corpus") opts.corpus = true;
     else if (arg === "--json") opts.json = true;

@@ -1,14 +1,13 @@
 /**
  * Compare two run_upstream.mjs --json reports, keeping duplicate diagnostics.
- *   node tests/upstream/compare_diagnostics.mjs stock.json actual.json [baseline.json]
- * With a baseline, fail only on new differences. The stock runner can reject
- * programs requiring non-CLI flags, so report those explicitly as unscored.
+ *   node tests/upstream/compare_diagnostics.mjs stock.json actual.json
+ * Report stock cases requiring non-CLI flags as unscored.
  */
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
-const [reference, candidate, baseline] = process.argv.slice(2);
-assert(candidate, "Expected stock and candidate report paths");
+const [reference, candidate] = process.argv.slice(2);
+assert(candidate && process.argv.length === 4, "Expected stock and candidate report paths");
 let tag;
 function read(file) {
   const { results, purescriptTag } = JSON.parse(readFileSync(file, "utf8"));
@@ -37,13 +36,11 @@ function differences(expected, actual, ranges) {
 
 const stock = read(reference);
 const current = read(candidate);
-const previous = baseline && read(baseline);
 const summary = {};
 let regressions = 0;
 for (const [id, ref] of stock) {
   const got = current.get(id);
-  const old = previous?.get(id);
-  assert(got && (!previous || old), 'Missing fixture ' + id);
+  assert(got, 'Missing fixture ' + id);
   if (got.status !== "pass") {
     console.error("Failed fixture", id);
     regressions++;
@@ -60,10 +57,8 @@ for (const [id, ref] of stock) {
     const diff = differences(ref[field], got[field], true);
     if (!diff.length) continue;
     counts.ranges++;
-    const prior = new Map(old && differences(ref[field], old[field], true));
-    const worse = diff.some(([k, n]) => (prior.get(k) ?? 0) * Math.sign(n) < Math.abs(n));
-    if (worse) regressions++;
-    console.log(JSON.stringify({ id, field, worse, diff }));
+    regressions++;
+    console.log(JSON.stringify({ id, field, diff }));
   }
 }
 console.error(JSON.stringify({ summary, regressions }, null, 2));

@@ -12,9 +12,7 @@
  * Modes tested per target:
  *   - stock-purs       : stock `purs 0.15.17 compile --codegen corefn,docs,js,sourcemaps`
  *   - stock-spago      : stock `spago build` (plus `spago test` for core-tests)
- *   - bpurs-dev        : `bpurs compile --dev --codegen corefn,docs,js,sourcemaps`
- *   - bpurs-release    : `bpurs compile --release --verify-ir --codegen corefn,docs,js,sourcemaps`
- *   - bpurs-tier2      : `bpurs compile --release --tier2 --verify-ir --codegen corefn,docs,js,sourcemaps`
+ *   - bpurs            : `bpurs compile --no-cache --codegen corefn,docs,js,sourcemaps`
  *   - bpurs-spago      : real `PATH="<bpurs-shim>:$PATH" spago build` (plus `spago test` for core-tests)
  *
  * Measures exact module counts, source LOC, clean build wall time (ms), user/sys CPU (s),
@@ -22,7 +20,7 @@
  * and byte-for-byte Node + Bun runtime execution parity vs stock `purs 0.15.17`.
  *
  * Usage:
- *   node tests/ecosystem/run_ecosystem.mjs [--bpurs /tmp/bpurs-eco] [--stock-purs /opt/homebrew/bin/purs]
+ *   node tests/ecosystem/run_ecosystem.mjs [--bpurs ./bpurs] [--stock-purs /path/to/purs]
  *                                          [--targets codec-suite,halogen-suite,core-tests,spago-self]
  *                                          [--out tests/ecosystem/results.json]
  */
@@ -34,16 +32,17 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const { tools } = JSON.parse(fs.readFileSync(path.join(__dirname, "../oracles/manifest.json"), "utf8"));
 const manifestPath = path.join(__dirname, "manifest.json");
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 
 function parseArgs(argv) {
   const opts = {
-    bpurs: "/tmp/bpurs-eco",
-    stockPurs: "/opt/homebrew/bin/purs",
-    spago: "/opt/homebrew/bin/spago",
-    nodeBin: process.env.NODE_BIN || "/Users/givigelashvili/.nvm/versions/node/v26.15.1/bin/node",
-    bunBin: process.env.BUN_BIN || "/Users/givigelashvili/.bun/bin/bun",
+    bpurs: path.resolve(__dirname, "../../bpurs"),
+    stockPurs: tools.purs.path,
+    spago: tools.spago.path,
+    nodeBin: process.env.NODE_BIN || tools.node.path,
+    bunBin: process.env.BUN_BIN || tools.bun.path,
     targets: Object.keys(manifest.targets),
     outFile: path.join(__dirname, "results.json"),
     keepOutputs: false,
@@ -416,7 +415,7 @@ function main() {
     const stockSpagoOut = path.join(targetOutRoot, "stock-spago");
     makeCleanDir(stockSpagoOut);
     const spagoBuildArgs = ["build", "--output", stockSpagoOut];
-    console.log(`  [1/6] stock-spago: spago ${spagoBuildArgs.join(" ")}`);
+    console.log(`  [1/4] stock-spago: spago ${spagoBuildArgs.join(" ")}`);
     const stockSpagoRes = timedExec(opts.spago, spagoBuildArgs, { cwd: suiteDir, env: stockEnv });
 
     // Now collect exact source globs (including generated `.spago/BuildInfo.purs`).
@@ -428,7 +427,7 @@ function main() {
     // 2. Direct stock `purs compile`
     const stockPursOut = path.join(targetOutRoot, "stock-purs");
     makeCleanDir(stockPursOut);
-    console.log(`  [2/6] stock-purs:  purs compile --codegen corefn,docs,js,sourcemaps (${srcInfo.moduleCount} mods)`);
+    console.log(`  [2/4] stock-purs:  purs compile --codegen corefn,docs,js,sourcemaps (${srcInfo.moduleCount} mods)`);
     const stockPursRes = timedExec(
       opts.stockPurs,
       ["compile", ...codegenArgs, "-o", stockPursOut, ...srcInfo.globs],
@@ -440,55 +439,25 @@ function main() {
       stockPursRes.stderr
     );
 
-    // 3. Direct `bpurs --dev`
-    const bpursDevOut = path.join(targetOutRoot, "bpurs-dev");
-    makeCleanDir(bpursDevOut);
-    console.log(`  [3/6] bpurs-dev:   bpurs compile --dev --codegen corefn,docs,js,sourcemaps`);
-    const bpursDevRes = timedExec(
+    // 3. Direct `bpurs --no-cache`
+    const bpursOut = path.join(targetOutRoot, "bpurs");
+    makeCleanDir(bpursOut);
+    console.log(`  [3/4] bpurs:       bpurs compile --no-cache --codegen corefn,docs,js,sourcemaps`);
+    const bpursRes = timedExec(
       opts.bpurs,
-      ["compile", "--dev", ...codegenArgs, "-o", bpursDevOut, ...srcInfo.globs],
+      ["compile", "--no-cache", ...codegenArgs, "-o", bpursOut, ...srcInfo.globs],
       { cwd: suiteDir }
     );
-    const bpursDevDiag = summarizeDiagnostics(
-      parseJsonErrors(bpursDevRes.stdout, bpursDevRes.stderr),
-      bpursDevRes.stdout,
-      bpursDevRes.stderr
+    const bpursDiag = summarizeDiagnostics(
+      parseJsonErrors(bpursRes.stdout, bpursRes.stderr),
+      bpursRes.stdout,
+      bpursRes.stderr
     );
 
-    // 4. Direct `bpurs --release --verify-ir`
-    const bpursRelOut = path.join(targetOutRoot, "bpurs-release");
-    makeCleanDir(bpursRelOut);
-    console.log(`  [4/6] bpurs-rel:   bpurs compile --release --verify-ir --codegen corefn,docs,js,sourcemaps`);
-    const bpursRelRes = timedExec(
-      opts.bpurs,
-      ["compile", "--release", "--verify-ir", ...codegenArgs, "-o", bpursRelOut, ...srcInfo.globs],
-      { cwd: suiteDir }
-    );
-    const bpursRelDiag = summarizeDiagnostics(
-      parseJsonErrors(bpursRelRes.stdout, bpursRelRes.stderr),
-      bpursRelRes.stdout,
-      bpursRelRes.stderr
-    );
-
-    // 5. Direct `bpurs --release --tier2 --verify-ir`
-    const bpursTier2Out = path.join(targetOutRoot, "bpurs-tier2");
-    makeCleanDir(bpursTier2Out);
-    console.log(`  [5/6] bpurs-tier2: bpurs compile --release --tier2 --verify-ir --codegen corefn,docs,js,sourcemaps`);
-    const bpursTier2Res = timedExec(
-      opts.bpurs,
-      ["compile", "--release", "--tier2", "--verify-ir", ...codegenArgs, "-o", bpursTier2Out, ...srcInfo.globs],
-      { cwd: suiteDir }
-    );
-    const bpursTier2Diag = summarizeDiagnostics(
-      parseJsonErrors(bpursTier2Res.stdout, bpursTier2Res.stderr),
-      bpursTier2Res.stdout,
-      bpursTier2Res.stderr
-    );
-
-    // 6. Real `PATH="<bpurs-bin>:$PATH" spago build`
+    // 4. Real `PATH="<bpurs-bin>:$PATH" spago build`
     const bpursSpagoOut = path.join(targetOutRoot, "bpurs-spago");
     makeCleanDir(bpursSpagoOut);
-    console.log(`  [6/6] bpurs-spago: PATH=<bpurs>:$PATH spago build --output ...`);
+    console.log(`  [4/4] bpurs-spago: PATH=<bpurs>:$PATH spago build --output ...`);
     const bpursSpagoRes = timedExec(opts.spago, ["build", "--output", bpursSpagoOut], {
       cwd: suiteDir,
       env: bpursEnv,
@@ -521,9 +490,7 @@ function main() {
       };
 
       const modesToRun = [
-        ["bpurs-dev", bpursDevRes.status === 0, bpursDevOut],
-        ["bpurs-release", bpursRelRes.status === 0, bpursRelOut],
-        ["bpurs-tier2", bpursTier2Res.status === 0, bpursTier2Out],
+        ["bpurs", bpursRes.status === 0, bpursOut],
         ["bpurs-spago", bpursSpagoRes.status === 0, bpursSpagoOut],
       ];
       for (const [label, builtOk, outDir] of modesToRun) {
@@ -574,36 +541,18 @@ function main() {
     const modes = {
       "stock-purs": packMode(stockPursRes, stockPursDiag),
       "stock-spago": packMode(stockSpagoRes, null),
-      "bpurs-dev": packMode(bpursDevRes, bpursDevDiag),
-      "bpurs-release": packMode(bpursRelRes, bpursRelDiag),
-      "bpurs-tier2": packMode(bpursTier2Res, bpursTier2Diag),
+      "bpurs": packMode(bpursRes, bpursDiag),
       "bpurs-spago": packMode(bpursSpagoRes, null),
     };
 
     const ratios = {
-      devWallSpeedupVsStockPurs:
-        modes["bpurs-dev"].ok && modes["stock-purs"].ok
-          ? round(modes["stock-purs"].wallMs / modes["bpurs-dev"].wallMs, 2)
+      wallSpeedupVsStockPurs:
+        modes["bpurs"].ok && modes["stock-purs"].ok
+          ? round(modes["stock-purs"].wallMs / modes["bpurs"].wallMs, 2)
           : null,
-      devRssRatioVsStockPurs:
-        modes["bpurs-dev"].ok && modes["stock-purs"].ok && modes["bpurs-dev"].peakRssBytes
-          ? round(modes["stock-purs"].peakRssBytes / modes["bpurs-dev"].peakRssBytes, 2)
-          : null,
-      releaseWallSpeedupVsStockPurs:
-        modes["bpurs-release"].ok && modes["stock-purs"].ok
-          ? round(modes["stock-purs"].wallMs / modes["bpurs-release"].wallMs, 2)
-          : null,
-      releaseRssRatioVsStockPurs:
-        modes["bpurs-release"].ok && modes["stock-purs"].ok && modes["bpurs-release"].peakRssBytes
-          ? round(modes["stock-purs"].peakRssBytes / modes["bpurs-release"].peakRssBytes, 2)
-          : null,
-      tier2WallSpeedupVsStockPurs:
-        modes["bpurs-tier2"].ok && modes["stock-purs"].ok
-          ? round(modes["stock-purs"].wallMs / modes["bpurs-tier2"].wallMs, 2)
-          : null,
-      tier2RssRatioVsStockPurs:
-        modes["bpurs-tier2"].ok && modes["stock-purs"].ok && modes["bpurs-tier2"].peakRssBytes
-          ? round(modes["stock-purs"].peakRssBytes / modes["bpurs-tier2"].peakRssBytes, 2)
+      rssRatioVsStockPurs:
+        modes["bpurs"].ok && modes["stock-purs"].ok && modes["bpurs"].peakRssBytes
+          ? round(modes["stock-purs"].peakRssBytes / modes["bpurs"].peakRssBytes, 2)
           : null,
       spagoBuildWallSpeedupVsStockSpago:
         modes["bpurs-spago"].ok && modes["stock-spago"].ok
@@ -655,7 +604,7 @@ function main() {
       );
     }
     if (cfg.runnable) {
-      for (const label of ["bpurs-dev", "bpurs-release", "bpurs-tier2", "bpurs-spago"]) {
+      for (const label of ["bpurs", "bpurs-spago"]) {
         const rt = runtime[label];
         if (!rt || rt.skipped) {
           console.log(`    runtime[${label}]: SKIPPED (${rt?.reason || "n/a"})`);
