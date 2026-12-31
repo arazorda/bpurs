@@ -1,0 +1,136 @@
+namespace bpurs_driver
+
+/// One immutable snapshot for the closed set of Spago dependencies. The
+/// manifest format already versions, checksums and describes every artifact.
+/// Package artifacts are concatenated in manifest order, never hard-linked
+/// into an output tree that a later build or external tool can modify.
+priv struct PackageSnapshot {
+    priv dir: str
+    priv path: str
+    priv sources: Map<str, u64>
+    priv artifacts: bpurs_cache.Digest32
+    priv targets: bpurs_cache.CodegenTargets
+}
+
+priv fn disabled_snapshot() -> PackageSnapshot {
+    PackageSnapshot { dir: "", path: "", sources: Map.new(), artifacts: bpurs_cache.Digest32.zero(), targets: driver_to_cache_codegen(CommonFlags.default().codegen) }
+}
+
+priv fn package_snapshot(flags: CommonFlags, scanned: Vec<ScannedSourceFile>, artifacts: bpurs_cache.Digest32, frontend: bpurs_cache.Digest32) -> PackageSnapshot {
+    let .Some(dir) = flags.package_cache else { return disabled_snapshot() }
+    let key = bpurs_cache.CanonicalBuf.new()
+    key.begin("bpurs.spago.v1")
+    key.update_digest(artifacts)
+    key.update_digest(frontend)
+    key.update_bool(flags.strict)
+    // Source maps contain paths relative to the destination.
+    if flags.codegen.sourcemaps { key.update_str(flags.output_dir) }
+    let sources: Map<str, u64> = Map.new()
+    for i in 0..scanned.len() {
+        let sc = scanned[i]
+        if !sc.abs_path.contains("/.spago/p/") && !sc.abs_path.contains("/.spago/g/") { continue }
+        sources.insert(sc.header_entry.module_name.clone(), i)
+        key.update_str(sc.header_entry.module_name)
+        key.update_str(sc.abs_path)
+        key.update_str(sc.rel_path)
+        key.update_digest(sc.source_fp)
+        key.update_bool(sc.has_foreign)
+        key.update_digest(sc.foreign_fp)
+    }
+    let hash = key.digest().to_hex()
+    PackageSnapshot { dir: dir.clone(), path: join_out_path(dir, "${hash}.bpkg"), sources: move sources, artifacts, targets: driver_to_cache_codegen(flags.codegen) }
+}
+
+priv fn closed_package(snapshot: PackageSnapshot, entry: bpurs_cache.ManifestModuleEntry) -> bool {
+    if entry.fingerprints.artifacts != snapshot.artifacts || entry.produced_targets != snapshot.targets { return false }
+    for dep in entry.direct_deps {
+        if !snapshot.sources.contains_str(dep) { return false }
+    }
+    for dep in entry.dependencies {
+        if !snapshot.sources.contains_str(dep.module_name) { return false }
+    }
+    let required = bpurs_cache.required_artifacts(snapshot.targets, entry.has_foreign)
+    if required.len() != entry.artifacts.len() { return false }
+    for kind in required {
+        let .Some(art) = entry.find_artifact(kind) else { return false }
+        if art.relative_path != "${entry.module_name}/${kind.default_filename()}" { return false }
+    }
+    true
+}
+
+@inline(never)
+priv fn publish_packages(snapshot: PackageSnapshot, output: str, entries: Vec<bpurs_cache.ManifestModuleEntry>) needs { std.sys.Fs } {
+    let manifest = bpurs_cache.BuildManifest.empty()
+    for e in entries {
+        if !snapshot.sources.contains_str(e.module_name) { continue }
+        if !closed_package(snapshot, e) { return }
+        manifest.modules.push(e.clone())
+    }
+    if manifest.modules.len() != snapshot.sources.len() { return }
+    let header = bpurs_cache.encode_manifest(mut manifest) ?? return
+    let packed = std.bytes.Bytes.new()
+    packed.push_u32_le(header.len().to_u32())
+    packed.push_bytes(header.view_of())
+    let buf = std.bytes.Bytes.new()
+    for e in manifest.modules {
+        for art in e.artifacts {
+            buf.clear()
+            std.sys.Fs.read_into(join_out_path(output, art.relative_path), mut buf) ?? return
+            if buf.len() != art.byte_len || bpurs_cache.Digest32.hash_bytes(buf.view_of()) != art.content_hash { return }
+            packed.push_bytes(buf.view_of())
+        }
+    }
+    std.sys.Fs.make_dir_all(snapshot.dir) ?? return
+    std.sys.Fs.write_atomic(snapshot.path, packed.view_of()) ?? ()
+}
+
+/// Validate the full archive before creating any output. A missing, damaged
+/// or incomplete snapshot is a normal cache miss. Only create fresh files.
+@inline(never)
+priv fn restore_packages(snapshot: PackageSnapshot, output: str, scanned: Vec<ScannedSourceFile>, mut previous: bpurs_cache.BuildManifest) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let packed = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(snapshot.path, mut packed) ?? return false
+    let data = packed.view_of()
+    if data.len < 4 { return false }
+    let header_len = data[0].to_u64() | data[1].to_u64() << 8 | data[2].to_u64() << 16 | data[3].to_u64() << 24
+    let offset = 4 + header_len
+    if offset > data.len { return false }
+    let manifest = bpurs_cache.decode_manifest(data[4..offset]) ?? return false
+    if manifest.modules.len() != snapshot.sources.len() { return false }
+    let starts: Vec<u64> = Vec.with_capacity(manifest.modules.len())
+    let seen: Set<str> = Set.new()
+    for e in manifest.modules {
+        let .Some(i) = snapshot.sources.get_view_str(e.module_name) else { return false }
+        if !seen.insert(e.module_name.clone()) || !closed_package(snapshot, e) { return false }
+        let sc = scanned[i]
+        if sc.abs_path != e.source_path || e.fingerprints.source != sc.source_fp || e.fingerprints.foreign != sc.foreign_fp || sc.has_foreign != e.has_foreign { return false }
+        starts.push(offset)
+        for art in e.artifacts {
+            if art.byte_len > data.len - offset { return false }
+            let end = offset + art.byte_len
+            if bpurs_cache.Digest32.hash_bytes(data[offset..end]) != art.content_hash { return false }
+            offset = end
+        }
+    }
+    if offset != data.len { return false }
+    let _ = bpurs_cache.prepare_output_dir(output) ?? return false
+    // Concurrent creates in the same output directory can serialize in the
+    // filesystem. Give each writer a contiguous group of modules.
+    let indices = [i for i in 0..manifest.modules.len()]
+    let chunk = std.num.max(1u64, (indices.len() + 3) / 4)
+    let ok = std.tasks.par_map_dynamic(indices, chunk) { i =>
+        let e = manifest.modules[i]
+        let success = ensure_module_dir(join_out_path(output, e.module_name)) is .Ok(true)
+        let at = starts[i]
+        for art in e.artifacts {
+            if !success { break }
+            let end = at + art.byte_len
+            success = write_new_file(join_out_path(output, art.relative_path), packed.view_of()[at..end])
+            at = end
+        }
+        success
+    }
+    if ok.contains(false) { return false }
+    previous = move manifest
+    true
+}

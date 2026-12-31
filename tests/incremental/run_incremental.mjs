@@ -3,7 +3,7 @@
  * Phase 4 Incremental-vs-Clean Equivalence & Fault-Injection Harness for `bpurs`.
  * Runnable on BOTH `node` and `bun` with zero external dependencies.
  *
- * Tests 15 incremental compilation scenarios:
+ * Tests 16 incremental compilation scenarios:
  *   1. No-op rebuild (0 modules compiled, fast fresh-process latency, byte-identical artifacts)
  *   2. Private / body-only edit (early cutoff: only edited module recompiles, byte-identical to clean)
  *   3. Exported type / interface edit (invalidates dependents, byte-identical to clean)
@@ -18,6 +18,7 @@
  *  13. Unchanged retry after an incompatible interface edit (also checked against stock purs)
  *  14. Recovery after an inlined value changes while an independent sibling fails
  *  15. Invalidate a folded bound when only its foreign implementation changes
+ *  16. Restore a closed Spago package snapshot across fresh output directories
  *
  * Usage:
  *   node tests/incremental/run_incremental.mjs --compiler /tmp/bpurs-p4 [--seed 42] [--fuzz-steps 20] [--json]
@@ -1100,6 +1101,59 @@ instance limitInt :: Limit Int where
         }
       }
       return "Foreign-only edits invalidated the importer in both release modes";
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  await runCase("16. Reuse and validate a precompiled Spago package snapshot", async () => {
+    const root = makeTempDir("bpurs_packages_");
+    const dir = ".spago/p/local-1.0.0/src";
+    const inputs = ["*.purs", dir + "/*.purs"];
+    const cache = path.join(root, "cache");
+    const build = (out, extra = []) => {
+      const result = runBpurs(root, path.join(root, out), inputs, ["--release", "--package-cache", cache, ...extra]);
+      assertEq(result.status, 0, out);
+      return result.compiledModules.sort();
+    };
+    const all = ["App", "Lib", "Value"];
+    try {
+      writeFiles(root, {
+        [dir + "/Value.purs"]: "module Value where\nforeign import value :: Int\n",
+        [dir + "/Value.js"]: "export const value = 41;\n",
+        [dir + "/Lib.purs"]: "module Lib where\nimport Value (value)\nx = value\n",
+        "App.purs": "module App where\nimport Lib (x)\nanswer = x\n",
+      });
+      assertEq(build("first"), all, "initial compile");
+      assertEq(build("second"), ["App"], "fresh output hit");
+      assertDirsByteEqual(path.join(root, "first"), path.join(root, "second"), "restored artifacts");
+      assertEq(build("second"), [], "incremental after restore");
+      assertEq(build("nocache", ["--no-cache"]), all, "bypass");
+      const archive = path.join(cache, fs.readdirSync(cache)[0]);
+      const packed = fs.readFileSync(archive);
+      packed[packed.length - 1] ^= 1;
+      fs.writeFileSync(archive, packed);
+      assertEq(build("corrupt"), all, "reject bad artifact");
+      assertEq(build("repaired"), ["App"], "repopulate");
+      fs.writeFileSync(archive, packed.subarray(0, 7));
+      assertEq(build("short"), all, "reject truncated archive");
+      assertEq(build("flags", ["--tier2"]), all, "optimizer flags");
+      assertEq(build("abi", ["--fast-and-loose", "--abi=tagged-int"]), all, "different ABI");
+      writeFiles(root, { [dir + "/Value.js"]: "export const value = 42;\n" });
+      assertEq(build("foreign"), all, "foreign edit");
+      assertEq(build("changed"), ["App"], "after foreign edit");
+      assertEq(await importExportVal(path.join(root, "changed"), "App", "answer"), 42, "changed value");
+      writeFiles(root, { [dir + "/Lib.purs"]: "module Lib where\nx = 43\n" });
+      assertEq(build("source"), all, "package source edit");
+      writeFiles(root, { "App.purs": "module App where\nimport Lib (x)\nanswer = [x]\n" });
+      assertEq(build("app"), ["App"], "local edit");
+      writeFiles(root, {
+        "Local.purs": "module Local where\ny = 3\n",
+        [dir + "/Lib.purs"]: "module Lib where\nimport Local (y)\nx = y\n",
+      });
+      build("open");
+      assertEq(build("open2"), ["App", "Lib", "Local", "Value"], "dependency outside package set");
+      return "Validated reuse, bypass, damage recovery, flags, source and foreign invalidation";
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

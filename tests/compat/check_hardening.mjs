@@ -55,7 +55,7 @@ function libraries(tmp) {
     run(tmp, "spago", ["fetch"]);
     dir = path.join(tmp, ".spago/p");
   }
-  const deps = new Set(["profunctor-lenses", "integers", "arrays", "lists", "effect", "refs", "exceptions", "foreign-object", "unsafe-coerce"]);
+  const deps = new Set(["parsing", "transformers", "profunctor-lenses", "integers", "arrays", "lists", "effect", "refs", "exceptions", "foreign-object", "unsafe-coerce"]);
   for (const name of deps) for (const dep of packages[name].dependencies) deps.add(dep);
   return [...deps].map(name => path.join(dir, name + "-" + packages[name].version, "src/**/*.purs"));
 }
@@ -397,10 +397,15 @@ same :: Int -> Int
 same x = x
 combine :: Int -> Int -> Int
 combine x y = x + y
+mix3 :: Int -> Int -> Int -> Int
+mix3 a b c = a + b * c
 result = same 1
 `,
   InlineConsumer: `
-import InlineProvider (same, opaque, combine)
+import InlineProvider (same, opaque, combine, mix3)
+-- @inline InlineProvider.mix3 never
+three :: Int -> Int -> Int
+three x y = mix3 x y 3
 -- @inline InlineProvider.same never
 -- @inline InlineProvider.opaque always
 use :: Int -> Int
@@ -409,7 +414,15 @@ run :: Int -> Int -> Int
 run x y = combine x y
 partial :: Int -> Int
 partial = combine 3
-result = [use 2, run 7 8, partial 9]
+result = [use 2, run 7 8, partial 9, three 1 2]
+`,
+  CaptureAccumulator: String.raw`
+import Data.Array as A
+foreign import keep :: Array Int -> Int -> Int
+foreign import previous :: Unit -> Array (Array Int)
+snoc xs = A.foldl (\acc n -> A.snoc acc (keep acc n)) [] xs
+append xs = A.foldl (\acc n -> acc <> [keep acc n]) [] xs
+result = { a: snoc [1, 2, 3], b: append [4, 5], previous }
 `,
   Appends: `
 chain :: Array Int -> Array Int
@@ -445,6 +458,37 @@ wide = (-2147483648) / (-1)
 probe :: Int -> Array Int
 probe x = [ x, x + 0, 0 + x, x - 0, x * 1, 1 * x, x / 2, x / 1, x / 3, x / (-1) ]
 result = [ probe negativeZero, probe wide ]
+`,
+  Getters: String.raw`
+type R = { x :: Int, y :: Int }
+twice :: R -> Int
+twice r = r.x + r.x
+unused :: R -> Int
+unused r = let v = r.x in 1
+letTwice :: R -> Int
+letTwice r = let a = r.x
+                 b = r.x in a + b
+foreign import tick :: Int -> Int
+beforeCall :: R -> Int
+beforeCall r = let a = r.x
+                   b = tick 5
+               in b + a
+pat :: R -> Int
+pat { x: 0 } = 0
+pat { x: 1, y } = y
+pat { x, y: 2 } = x
+pat _ = 9
+branch :: Boolean -> R -> Int
+branch c r = let a = r.x in if c then a else 0
+lam :: R -> Int -> Int
+lam r = let a = r.x in \z -> a + z
+argOrder :: R -> Int -> Int
+argOrder r k = if k > 0 then r.x + r.y * r.x else r.y
+upd :: R -> { x :: Int, y :: Int }
+upd r = r { x = r.x + 1 }
+nested :: { i :: R } -> Int
+nested o = o.i.x + o.i.y
+result = 0
 `,
   RecordConstants: `
 foreign import observe :: Int -> Int
@@ -661,14 +705,53 @@ result = map run [${pick(10)}, ${pick(100)}, step Empty ${pick(20)}]
 `;
 }
 
+// Replace the pinned producers in a private dependency tree. A foreign-only
+// edit must also remove the equality fast path on an incremental build.
+function libraryGuards(tmp, deps) {
+  const out = path.join(tmp, "library-guards");
+  const inputs = deps.map(glob => {
+    const src = path.dirname(path.dirname(glob));
+    const name = path.basename(path.dirname(src));
+    if (!/^(prelude|parsing)-\d/.test(name)) return glob;
+    const dest = path.join(tmp, "guard-inputs", name.split("-")[0]);
+    fs.cpSync(src, dest, { recursive: true });
+    return path.join(dest, "**/*.purs");
+  });
+  const build = () => run(tmp, compiler, ["compile", "--release", "--verify-ir", "-g", "js,sourcemaps", "-o", out, ...inputs]);
+  const code = name => fs.readFileSync(path.join(out, name, "index.js"), "utf8");
+  build();
+  assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
+  assert.match(code("Parsing.String"), /input\.codePointAt/);
+  assert.match(code("Parsing"), /more !== More\.create/);
+  const eq = path.join(tmp, "guard-inputs/prelude/Data/Eq.js");
+  fs.writeFileSync(eq, fs.readFileSync(eq, "utf8").replace("if (!f(xs[i])(ys[i]))", "if (false)"));
+  for (const file of ["Parsing.purs", "Parsing/String.purs"]) {
+    fs.appendFileSync(path.join(tmp, "guard-inputs/parsing", file), "\n-- local fork\n");
+  }
+  build();
+  assert.doesNotMatch(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
+  assert.doesNotMatch(code("Parsing.String"), /input\.codePointAt/);
+  assert.doesNotMatch(code("Parsing"), /more !== More\.create/);
+  run(out, "node", ["--input-type=module", "-e",
+    'import {eqArray, eqInt} from "./Data.Eq/index.js"; if (!eqArray(eqInt).eq([1])([2])) throw Error("ignored local Eq.js");']);
+  console.log("PASS modified Prelude and Parsing producers use ordinary lowering");
+}
+
 function differential(tmp, deps) {
   const src = path.join(tmp, "src");
   fs.mkdirSync(src);
-  const programs = { ...fixtures };
+  const loops = fs.readFileSync(path.join(tests, "bench/OptimizerLoops.purs"), "utf8");
+  const programs = { ...fixtures, OptimizerLoops: loops.split("import Prelude\n")[1] + "\nresult = 0\n" };
   for (let i = 0; i < count; i++) programs["Fuzz" + i] = fuzz(i);
   for (const [name, body] of Object.entries(programs)) {
     fs.writeFileSync(path.join(name === "LongCode" ? tmp : src, name + ".purs"), `module ${name} where\nimport Prelude\n${body}\n`);
   }
+  fs.writeFileSync(path.join(src, "CaptureAccumulator.js"), `
+    const kept = [];
+    export const keep = acc => n => { kept.push(acc); return n; };
+    export const previous = () => kept;
+  `);
+  fs.writeFileSync(path.join(src, "Getters.js"), 'export const tick = n => { globalThis.LOG?.push("tick"); return n; };\n');
   fs.writeFileSync(path.join(src, "Lenses.js"), `
     export const withGetter = update => {
       let reads = 0;
@@ -695,6 +778,69 @@ function differential(tmp, deps) {
         const value = name === "LongCode" ? mod.result() : mod.result;
         if (value === undefined) throw new Error(name + ": missing result");
         results[name] = value;
+        if (name === "CaptureAccumulator") results[name] = [value.a, value.b, value.previous()];
+        if (name === "OptimizerLoops") {
+          const values = [1, 2, 17, 300].map(n => [mod.stateRec(n), mod.stateEither(n), mod.stateFor(n), mod.runApp(n)(), mod.runPoly(n)]);
+          const builders = ["appendOne", "snocOne", "filteredAppend", "filteredSnoc"].map(k =>
+            [[], [-7, 0, 1, 2147483647, -1, 4]].map(xs => mod[k](Object.freeze(xs))));
+          if (${flags.includes("--release")}) {
+            if (mod.stateRec(100000) !== (5000050000 | 0)) throw Error("deep State loop");
+            if (mod.stateEither(100000) !== -1) throw Error("deep StateT/Either loop");
+          }
+          const Eq = await import("./Data.Eq/index.js");
+          const trace = [];
+          const custom = Eq.eqArray({ eq: x => { trace.push(x); return y => x === y; } }).eq;
+          const numbers = Eq.eqArray(Eq.eqNumber).eq;
+          const watch = tag => new Proxy([1, 2], { get(a, k) { trace.push(tag + String(k)); return a[k]; } });
+          const eq = [mod.eqInts([1, 2])([1, 2]), mod.eqInts([1])([]), mod.eqInts([, 3])([undefined, 3]),
+            mod.eqInts(watch("a"))(watch("b")), numbers([NaN])([NaN]), numbers([-0])([+0]), custom([1, 2, 3])([1, 0, 3]), trace];
+          const P = await import("./Parsing/index.js");
+          const S = await import("./Parsing.String/index.js");
+          // ParseError is a tagged constructor under the alternative ABIs.
+          const payload = a => typeof a === "string" ? a : [a.value0, a.value1];
+          const parse = (input, parser, consumed = true) => {
+            const calls = [];
+            const finish = tag => (s, a) => [tag, s.value0, s.value1, s.value2, payload(a), calls];
+            const more = f => { calls.push("more"); return f(); };
+            return parser(new P.ParseState(input, { line: 2, column: 7, index: 13 }, consumed),
+              more, () => { throw Error("unexpected lift"); }, finish("err"), finish("ok"));
+          };
+          const run = (input, parser) => payload(P.runParser(input)(parser).value0);
+          const parsers = [];
+          for (const input of ["", "hello", "a\\tbc", "a\\r\\nb", "\\r\\r", "\\n\\t", "😀\\t😀a", "\\ud800x", "\\udc00", "a\\ud800\\udc00"]) {
+            for (let n = -1; n <= input.length + 1; n++) {
+              parsers.push(parse(input, S.takeN(n)), parse(input, S.string(input.slice(0, n))),
+                parse(input, S.string(input + "!")));
+            }
+          }
+          const bind = P.bindParserT.bind;
+          const pair = bind(S.string("ab"))(() => S.takeN(0));
+          const bad = bind(S.takeN(3))(() => S.string("!"));
+          parsers.push(parse("abc", pair, false), parse("abc", bad), run("a\\r\\nc", bad));
+          let left = S.string("");
+          const step = () => S.takeN(1);
+          for (let i = 0; i < 20000; i++) left = bind(left)(step);
+          const right = n => n ? bind(S.takeN(1))(() => right(n - 1)) : S.string("!");
+          const many = "x".repeat(20000) + "!";
+          parsers.push(run(many, left), run(many, right(20000)));
+          results[name] = [values, builders, eq, parsers];
+        }
+        if (name === "Getters") {
+          const log = globalThis.LOG = [];
+          const rec = (x, y) => ({ get x() { log.push("x"); return x; }, get y() { log.push("y"); return y; } });
+          const check = f => { log.length = 0; return [f(), log.join(",")]; };
+          let n = 0;
+          results[name] = [
+            ...["twice", "unused", "letTwice", "beforeCall"].map(k => check(() => mod[k](rec(1, 2)))),
+            ...[[0, 2], [1, 2], [5, 2], [5, 7]].map(pair => check(() => mod.pat(rec(...pair)))),
+            check(() => mod.branch(false)(rec(1, 2))),
+            check(() => { const f = mod.lam(rec(1, 2)); log.push("|"); return f(1) + f(2); }),
+            check(() => mod.argOrder(rec(1, 2))(1)),
+            check(() => Object.keys(mod.upd(rec(1, 2)))),
+            check(() => mod.nested({ get i() { log.push("i"); return rec(1, 2); } })),
+            check(() => mod.twice({ get x() { return ++n; }, y: 0 })),
+          ];
+        }
         if (name === "RecordConstants") {
           const reads = [];
           const left = { get a() { reads.push("a"); return 1; }, get b() { reads.push("b"); return "b"; }, c: true };
@@ -758,8 +904,18 @@ function differential(tmp, deps) {
       const actual = JSON.parse(run(tmp, runtime, [out + "/run.mjs"]).stdout);
       reference ??= actual;
       for (const name of names) {
-        const expected = name === "Appends" && flags.includes("--fast-and-loose")
-          ? [...reference[name].slice(0, -1), []] : reference[name];
+        let expected = reference[name];
+        if (flags.includes("--fast-and-loose")) {
+          if (name === "Appends") expected = [...expected.slice(0, -1), []];
+          if (name === "RecordClient") expected = [0, false, ["la", "ra", "lb", "rb", "lc", "rc"], [1, 2, 3]];
+          if (name === "RecordConstants") expected = [...expected.slice(0, -1), ["a", "a", "b"]];
+        }
+        // The baseline emitter evaluates let bindings eagerly. Fast-and-loose
+        // also permits reordering. Both must preserve the PureScript values.
+        if (name === "Getters" && (flags.includes("--dev") || flags.includes("--fast-and-loose"))) {
+          assert.deepEqual(actual[name].map(x => x[0]), expected.map(x => x[0]), mode);
+          continue;
+        }
         assert.deepEqual(actual[name], expected,
           `${mode} / ${runtime} / ${name}: ${JSON.stringify(actual[name])} vs ${JSON.stringify(reference[name])}`);
       }
@@ -767,6 +923,12 @@ function differential(tmp, deps) {
     if (flags.includes("--release")) {
       const code = name => fs.readFileSync(path.join(tmp, out, name, "index.js"), "utf8");
       assert.doesNotMatch(code("Lenses"), /Data\.Lens\.Record\/index|strongForget|strongFn/);
+      assert.equal(code("OptimizerLoops").match(/\.push\(/g)?.length, 4);
+      assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
+      if (!flags.includes("--fast-and-loose")) {
+        assert.match(code("Parsing.String"), /input\.codePointAt/);
+        assert.match(code("Parsing"), /more !== More\.create/);
+      }
       assert.match(code("Appends"), /\[1, 2\]\.concat\(/);
       if (flags.includes("--fast-and-loose")) assert.match(code("Appends"), /\[1, 2\]\.concat\((\w+), \1, \[3, 4\]\)/);
       assert.match(code("Lenses"), /\$recordSet\([^;]*, true\)/);
@@ -776,10 +938,11 @@ function differential(tmp, deps) {
       assert.doesNotMatch(code("RecordConstants"), /same\$2|Data\.Bounded\/index/);
       assert.match(code("LiteralCalls"), /sums = \[7, 18, 30, 42, 60\]/);
       assert.match(code("LiteralCalls"), /both = \[false, true, false\]/);
-      assert.match(code("InlineConsumer"), /InlineProvider\.same/);
-      assert.match(code("InlineConsumer"), /InlineProvider\.opaque/);
+      assert.match(code("InlineConsumer"), /\.mix3\$3\(/);
+      assert.match(code("InlineConsumer"), /\.same\(/);
+      assert.match(code("InlineConsumer"), /\.opaque\(/);
       assert.doesNotMatch(code("InlineProvider"), /combine\$2/);
-      assert.match(code("InlineConsumer"), /partial = .*InlineProvider\.combine\(3\)/);
+      assert.match(code("InlineConsumer"), /partial = .*\.combine\(3\)/);
       assert.doesNotMatch(code("Records"), /RowCons|RecordCons|FieldsCons/, `${mode}: a record instance was not specialized`);
       assert.doesNotMatch(code("Fusion"), /Effect_Ref\.|ST_Internal\.(for|foreach|modify)/, `${mode}: a loop or ref was not fused`);
     }
@@ -1045,6 +1208,7 @@ try {
   assert.match(run(tmp, "purs", ["--version"]).stdout, /^0\.15\.17\b/);
   const deps = libraries(tmp);
   diagnostics(tmp, deps);
+  libraryGuards(tmp, deps);
   differential(tmp, deps);
   nesting(tmp, deps);
   if (values["spago-self"]) spagoSelf(tmp);

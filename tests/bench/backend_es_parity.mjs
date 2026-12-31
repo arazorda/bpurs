@@ -21,7 +21,7 @@
  *         3. `Parsing` (structured key=val CSV parser via Parsing.String + Combinators)
  *         4. `OrderedCollections` (Data.Map insert/lookup/delete/fold over 200 keys)
  *         5. `Arrays` (range/mapWithIndex/filter/sort/zipWith/foldl over 500 elements)
- *     - Measures 7 modes on BOTH Node (V8) & Bun (JSC), verifying 100% identical outputs:
+ *     - Runs OptimizerLoops.purs in isolated processes for transformer and array timings.\n *     - Measures 7 modes on BOTH Node (V8) & Bun (JSC), verifying 100% identical outputs:
  *         1. Stock `purs 0.15.17`
  *         2. Stock `purs 0.15.17` + `purs-backend-es 1.4.3` (default)
  *         3. Stock `purs 0.15.17` + `purs-backend-es 1.4.3 --int-tags`
@@ -82,6 +82,9 @@ function parseArgs(argv) {
       );
       process.exit(0);
     } else throw new Error(`Unknown flag: ${raw}`);
+  }
+  if (!Number.isSafeInteger(opts.runs) || opts.runs < 1 || !Number.isSafeInteger(opts.iterations) || opts.iterations < 1) {
+    throw new Error("--runs and --iterations must be positive integers");
   }
   return opts;
 }
@@ -794,110 +797,62 @@ benchAllChecksum seed =
 const warmupIterations = 2000;
 const steadyIterations = 1000;
 
-function runRuntimeBench(runtime, outDir, iterations, runs) {
+// Isolate the hot call site per engine, build and workload. Rotate the
+// build order between independent processes, including the combined case.
+function runRuntimeBench(runtime, configs, iterations, runs) {
+  const workloads = ["BenchTarget", "Argonaut", "Parsing", "OrderedCollections", "Arrays", "Combined"];
   const script = `
-    import path from "node:path";
-    import { pathToFileURL } from "node:url";
-
-    const outDir = process.argv[1];
-    const iterations = Number.parseInt(process.argv[2], 10);
-    const runs = Number.parseInt(process.argv[3], 10);
-
-    const benchUrl = pathToFileURL(path.join(outDir, "RealAppBench", "index.js")).href;
-    const mainUrl = pathToFileURL(path.join(outDir, "Main", "index.js")).href;
-
-    const B = await import(benchUrl);
-    const M = await import(mainUrl);
-
-    // Run Main.main() and capture verify checksums
-    const workloads = [
-      ["BenchTarget", B.benchBenchTarget],
-      ["Argonaut", B.benchArgonaut],
-      ["Parsing", B.benchParsing],
-      ["OrderedCollections", B.benchOrderedCollections],
-      ["Arrays", B.benchArrays],
-    ];
-
-    const checksums = {};
-    const times = {};
-
-    // Warmup
-    for (const [name, fn] of workloads) {
-      let acc = 0;
-      for (let i = 0; i < Math.min(30, iterations); i++) {
-        acc = (acc + fn(i)) | 0;
-      }
-      checksums[name] = acc;
-      times[name] = [];
-    }
-
-    // Timed runs
-    for (let r = 0; r < runs; r++) {
-      for (const [name, fn] of workloads) {
-        let acc = 0;
-        const t0 = performance.now();
-        for (let i = 0; i < iterations; i++) {
-          acc = (acc + fn(i)) | 0;
-        }
-        const dt = performance.now() - t0;
-        times[name].push(dt);
-        if (r === 0) checksums[name + "_full"] = acc;
-      }
-    }
-
-    // Combined workload
-    const totalTimes = [];
-    for (let r = 0; r < runs; r++) {
+    const [url, name, runs] = process.argv.slice(1);
+    const B = await import(url);
+    const fn = name === "Combined" ? B.benchAllChecksum : B["bench" + name];
+    const checksums = {}, times = [], steadyUs = [];
+    function batch(count, suffix, samples) {
       let acc = 0;
       const t0 = performance.now();
-      for (let i = 0; i < iterations; i++) {
-        acc = (acc + B.benchAllChecksum(i)) | 0;
-      }
-      totalTimes.push(performance.now() - t0);
-      if (r === 0) checksums.combined = acc;
+      for (let i = 0; i < count; i++) acc = (acc + fn(i)) | 0;
+      const elapsed = performance.now() - t0;
+      if (samples) samples.push(suffix === "_steady" ? elapsed * 1000 / count : elapsed);
+      const key = name + suffix;
+      if ((checksums[key] ??= acc) !== acc) throw new Error("Unstable checksum: " + key);
     }
-    times.Combined = totalTimes;
-
-    const steadyUs = {};
-    for (const [name, fn] of [...workloads, ["Combined", B.benchAllChecksum]]) {
-      const batch = (count) => {
-        let acc = 0;
-        for (let i = 0; i < count; i++) acc = (acc + fn(i)) | 0;
-        return acc;
-      };
-      checksums[name + "_warmup"] = batch(${warmupIterations});
-      const samples = [];
-      for (let r = 0; r < runs; r++) {
-        const t0 = performance.now();
-        const acc = batch(${steadyIterations});
-        samples.push((performance.now() - t0) * 1000 / ${steadyIterations});
-        const key = name + "_steady";
-        if (r === 0) checksums[key] = acc;
-        else if (acc !== checksums[key]) throw new Error("Unstable checksum: " + name);
-      }
-      steadyUs[name] = samples;
-    }
-
+    batch(Math.min(30, ${iterations}), "");
+    for (let i = 0; i < runs; i++) batch(${iterations}, "_full", times);
+    batch(${warmupIterations}, "_warmup");
+    for (let i = 0; i < runs; i++) batch(${steadyIterations}, "_steady", steadyUs);
     process.stdout.write(JSON.stringify({ checksums, times, steadyUs }));
   `;
-  const r = runCmd(runtime, ["--input-type=module", "-e", script, outDir, String(iterations), String(runs)]);
-  if (r.status !== 0) {
-    throw new Error(`${runtime} real-app bench failed on ${outDir}: ${r.stderr}`);
+  const results = Object.fromEntries(configs.map(c => [c.key, { times: {}, steadyUs: {}, checksums: {} }]));
+  const rounds = Math.min(3, runs);
+  for (const name of workloads) {
+    for (let round = 0; round < rounds; round++) {
+      const batches = Math.floor((runs + rounds - round - 1) / rounds);
+      for (let i = 0; i < configs.length; i++) {
+        const c = configs[(i + round) % configs.length];
+        const url = pathToFileURL(path.join(c.outDir, "RealAppBench", "index.js")).href;
+        const r = runCmd(runtime, ["--input-type=module", "-e", script, url, name, String(batches)]);
+        if (r.status !== 0) throw new Error(runtime + " " + name + " " + c.key + ": " + r.stderr);
+        const sample = JSON.parse(r.stdout), result = results[c.key];
+        for (const [key, value] of Object.entries(sample.checksums)) {
+          if ((result.checksums[key] ??= value) !== value) throw new Error("Unstable checksum: " + key);
+        }
+        (result.times[name] ??= []).push(...sample.times);
+        (result.steadyUs[name] ??= []).push(...sample.steadyUs);
+      }
+    }
   }
-  return JSON.parse(r.stdout);
+  return results;
 }
 
 function runRealAppBenchmarks(tmpRoot) {
   console.log(`\n==> [Part B] Real-App 360-Module Corpus V8 (Node) & JSC (Bun) Benchmarks (${OPTS.iterations} iters × ${OPTS.runs} runs)`);
 
-  // Write RealAppBench.purs into a temp src dir alongside copies of BenchTarget.purs & Main.purs
+  // Build both harnesses alongside the unchanged corpus.
   const benchSrcDir = path.join(tmpRoot, "bench_src");
   fs.mkdirSync(benchSrcDir, { recursive: true });
   fs.copyFileSync(path.join(CORPUS_DIR, "src", "BenchTarget.purs"), path.join(benchSrcDir, "BenchTarget.purs"));
   fs.copyFileSync(path.join(CORPUS_DIR, "src", "Main.purs"), path.join(benchSrcDir, "Main.purs"));
-  // Wait: check if Data.Map.foldSubmap requires Maybe(..) import in RealAppBench.purs -> fix Maybe(..) import!
-  const benchPursFixed = REAL_APP_BENCH_PURS;
-  fs.writeFileSync(path.join(benchSrcDir, "RealAppBench.purs"), benchPursFixed, "utf8");
+  fs.copyFileSync(path.join(__dirname, "OptimizerLoops.purs"), path.join(benchSrcDir, "OptimizerLoops.purs"));
+  fs.writeFileSync(path.join(benchSrcDir, "RealAppBench.purs"), REAL_APP_BENCH_PURS, "utf8");
 
   const srcGlob = path.join(benchSrcDir, "*.purs");
   const spagoGlob = path.join(CORPUS_DIR, ".spago", "p", "*", "src", "**", "*.purs");
@@ -907,7 +862,7 @@ function runRealAppBenchmarks(tmpRoot) {
   if (pursRes.status !== 0) {
     throw new Error(`Stock purs failed on RealAppBench:\n${pursRes.stdout}\n${pursRes.stderr}`);
   }
-  console.log(`  [OK] stock purs 0.15.17 compiled 361 modules (${pursRes.ms.toFixed(0)} ms)`);
+  console.log(`  [OK] stock purs 0.15.17 compiled 362 modules (${pursRes.ms.toFixed(0)} ms)`);
 
   const outBes = path.join(tmpRoot, "app_bes_default");
   const besRes = runCmd("node", [BES_CLI, "build", "--corefn-dir", outPurs, "--output-dir", outBes]);
@@ -940,10 +895,19 @@ function runRealAppBenchmarks(tmpRoot) {
     const outDir = path.join(tmpRoot, `app_${bc.key}`);
     const cr = runCmd(COMPILER, ["compile", "-o", outDir, ...bc.args, srcGlob, spagoGlob]);
     if (cr.status !== 0) {
-      throw new Error(`${bc.label} failed on 361-module corpus:\n${cr.stderr}\n${cr.stdout.slice(0, 1000)}`);
+      throw new Error(`${bc.label} failed on 362-module corpus:\n${cr.stderr}\n${cr.stdout.slice(0, 1000)}`);
     }
-    console.log(`  [OK] ${bc.label} compiled 361 modules (${cr.ms.toFixed(0)} ms)`);
+    console.log(`  [OK] ${bc.label} compiled 362 modules (${cr.ms.toFixed(0)} ms)`);
     configs.push({ key: bc.key, label: bc.label, outDir, compileMs: cr.ms });
+  }
+
+  const timings = {}, loops = {};
+  for (const engine of ["node", "bun"]) {
+    timings[engine] = runRuntimeBench(engine, configs, OPTS.iterations, OPTS.runs);
+    const res = runCmd(engine, [path.join(__dirname, "snapshot_micro.mjs"), "--loops", ...configs.map(c => c.outDir)]);
+    if (res.status !== 0) throw new Error("Optimizer loops failed on " + engine + ": " + res.stderr);
+    loops[engine] = Object.fromEntries(Object.entries(JSON.parse(res.stdout)).map(([name, byDir]) =>
+      [name, Object.fromEntries(configs.map(c => [c.key, byDir[c.outDir]]))]));
   }
 
   let refChecksums = null;
@@ -964,8 +928,8 @@ function runRealAppBenchmarks(tmpRoot) {
     }
 
     // Run V8 (Node) and JSC (Bun) timed benchmarks
-    const nodeRes = runRuntimeBench("node", c.outDir, OPTS.iterations, OPTS.runs);
-    const bunRes = runRuntimeBench("bun", c.outDir, OPTS.iterations, OPTS.runs);
+    const nodeRes = timings.node[c.key];
+    const bunRes = timings.bun[c.key];
 
     if (refChecksums === null) refChecksums = nodeRes.checksums;
     if (JSON.stringify(nodeRes.checksums) !== JSON.stringify(refChecksums)) {
@@ -986,7 +950,7 @@ function runRealAppBenchmarks(tmpRoot) {
       bunSteadyMedianUs[wk] = Number(median(bunRes.steadyUs[wk]).toFixed(3));
     }
 
-    // Measure raw 361-module JS + minified RealAppBench & Main bundles
+    // Measure raw 362-module JS + minified RealAppBench & Main bundles
     const rawAll = sumJsBytes(c.outDir);
     const appBundle = bundleMinified(path.join(c.outDir, "RealAppBench", "index.js"), tmpRoot, `app_${c.key}`);
     const mainBundle = bundleMinified(path.join(c.outDir, "Main", "index.js"), tmpRoot, `main_${c.key}`);
@@ -1008,12 +972,13 @@ function runRealAppBenchmarks(tmpRoot) {
     };
 
     console.log(
-      `  [${c.key}] Node=${nodeMedians.Combined}ms | Bun=${bunMedians.Combined}ms | warm Node/Bun=${nodeSteadyMedianUs.Combined}/${bunSteadyMedianUs.Combined} µs/iter | RealApp min=${fmtBytes(appBundle.minifiedBytes)} (gz ${fmtBytes(appBundle.gzipBytes)}) | Main min=${fmtBytes(mainBundle.minifiedBytes)} | raw361=${fmtBytes(rawAll.rawBytes)}`
+      `  [${c.key}] Node=${nodeMedians.Combined}ms | Bun=${bunMedians.Combined}ms | warm Node/Bun=${nodeSteadyMedianUs.Combined}/${bunSteadyMedianUs.Combined} µs/iter | RealApp min=${fmtBytes(appBundle.minifiedBytes)} (gz ${fmtBytes(appBundle.gzipBytes)}) | Main min=${fmtBytes(mainBundle.minifiedBytes)} | raw362=${fmtBytes(rawAll.rawBytes)}`
     );
   }
 
   return {
-    moduleCount: 361,
+    moduleCount: 362,
+    loops,
     iterations: OPTS.iterations,
     runs: OPTS.runs,
     warmupIterations,
@@ -1049,6 +1014,7 @@ function buildMarkdownReport(data) {
   lines.push(`  - \`bun\` (JSC): \`${data.tools.bun}\``);
   lines.push("");
 
+  lines.push("Run timings depend on host load. Compare modes within the same run and repeat on an idle machine before using small differences to choose a compiler or optimization.", "");
   lines.push("## 1. Pinned `purs-backend-es` Snapshot Parity (`backend-es/test/snapshots`)");
   lines.push("");
   lines.push(
@@ -1098,7 +1064,7 @@ function buildMarkdownReport(data) {
     lines.push("");
   }
 
-  lines.push("### Hot loops from the snapshots (best ns per call)");
+  lines.push("### Hot loops from the snapshots (median ns per call, three isolated processes per build)");
   lines.push("");
   lines.push("| Benchmark | Engine | `purs` | `backend-es` | `bpurs --release` | `--tier2` | release vs `backend-es` |");
   lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: |");
@@ -1109,17 +1075,17 @@ function buildMarkdownReport(data) {
   }
   lines.push("");
 
-  lines.push("## 2. Real-App Multi-Module V8 (Node) & JSC (Bun) Throughput + Bundle Size (361-Module Corpus)");
+  lines.push("## 2. Real-App Multi-Module V8 (Node) & JSC (Bun) Throughput + Bundle Size (362-Module Corpus)");
   lines.push("");
   lines.push(
-    `Benchmark harness (\`RealAppBench.purs\`) compiled alongside the full 360-module PureScript \`0.15.17\` corpus (${a.moduleCount} total modules), exercising **5 real-app multi-module workloads** (\`BenchTarget\`, \`Argonaut JSON\`, \`Parsing\`, \`OrderedCollections\`, \`Arrays\`) for **${a.iterations} iterations × ${a.runs} runs** (median reported). Every mode verified **100% byte-identical** \`Main.main()\` output and identical 32-bit workload checksums on both Node (V8) and Bun (JSC).`
+    `Benchmark harnesses (\`RealAppBench.purs\` and \`OptimizerLoops.purs\`) compiled alongside the full 360-module PureScript \`0.15.17\` corpus (${a.moduleCount} total modules), exercising **5 real-app multi-module workloads** (\`BenchTarget\`, \`Argonaut JSON\`, \`Parsing\`, \`OrderedCollections\`, \`Arrays\`) for **${a.iterations} iterations × ${a.runs} runs** (median reported). Every mode verified **100% byte-identical** \`Main.main()\` output and identical 32-bit workload checksums on both Node (V8) and Bun (JSC).`
   );
   lines.push("");
 
   lines.push("### 2.1 Overall Throughput, Compile Time & Bundle Size");
   lines.push("");
   lines.push(
-    "| Mode | Compile Time | Node V8 Combined (ms) | Speedup vs `purs` | Bun JSC Combined (ms) | Speedup vs `purs` | `RealAppBench` Min (gz) | vs `purs` Min | `Main` Min (gz) | All 361 Raw JS |"
+    "| Mode | Compile Time | Node V8 Combined (ms) | Speedup vs `purs` | Bun JSC Combined (ms) | Speedup vs `purs` | `RealAppBench` Min (gz) | vs `purs` Min | `Main` Min (gz) | All 362 Raw JS |"
   );
   lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const key of ["purs", "bes_default", "bes_int", "bpurs_dev", "bpurs_release", "bpurs_fl_int", "bpurs_tier2"]) {
@@ -1131,6 +1097,15 @@ function buildMarkdownReport(data) {
     );
   }
   lines.push("");
+
+  lines.push("### 2.2 Transformer and array loops (median ns per call)", "");
+  lines.push("Each engine, build and workload runs in isolation. Transformer loops use 297–300 steps, equality uses 1000 elements and builders use 512.", "");
+  for (const [engine, rows] of Object.entries(a.loops)) {
+    lines.push("| " + engine + " | " + Object.keys(a.modes).join(" | ") + " |");
+    lines.push("| --- |" + " ---: |".repeat(Object.keys(a.modes).length));
+    for (const [name, times] of Object.entries(rows)) lines.push("| " + name + " | " + Object.values(times).join(" | ") + " |");
+    lines.push("");
+  }
 
   function runtimeTable(nodeKey, bunKey) {
     const workloads = ["BenchTarget", "Argonaut", "Parsing", "OrderedCollections", "Arrays"];
@@ -1145,17 +1120,17 @@ function buildMarkdownReport(data) {
     lines.push("");
   }
 
-  lines.push("### 2.2 Per-Workload Median Runtime (ms) — Node (V8) & Bun (JSC)");
+  lines.push("### 2.3 Per-Workload Median Runtime (ms) — Node (V8) & Bun (JSC)");
   lines.push("");
   runtimeTable("nodeMedianMs", "bunMedianMs");
 
-  lines.push("### 2.3 Warm steady-state median (µs/iter)");
+  lines.push("### 2.4 Warm steady-state median (µs/iter)");
   lines.push("");
-  lines.push(`After the short benchmark, each workload (including Combined) runs ${a.warmupIterations} additional untimed iterations, then ${a.runs} timed batches of ${a.steadyIterations} iterations. Each batch uses the same input sequence and must match the stock checksum.`);
+  lines.push(`Each workload runs in isolation. The ${a.runs} batches rotate across ${Math.min(a.runs, 3)} processes per build. Each process runs ${a.warmupIterations} untimed iterations before steady-state batches of ${a.steadyIterations} iterations. Each batch uses the same input sequence and must match the stock checksum.`);
   lines.push("");
   runtimeTable("nodeSteadyMedianUs", "bunSteadyMedianUs");
 
-  lines.push("### 2.4 Honest Comparison Summary (`bpurs --release` vs `purs-backend-es 1.4.3`)");
+  lines.push("### 2.5 Comparison (`bpurs --release` vs `purs-backend-es 1.4.3`)");
   lines.push("");
   const br = a.modes.bpurs_release;
   const bfl = a.modes.bpurs_fl_int;
@@ -1195,7 +1170,7 @@ function main() {
         cores: os.cpus().length,
       },
       tools: {
-        bpursPath: COMPILER,
+        bpursPath: path.basename(COMPILER),
         bpursSizeBytes: fs.statSync(COMPILER).size,
         purs: toolVersion("purs"),
         pursBackendEs: toolVersion("node", [BES_CLI, "--version"]),

@@ -124,7 +124,9 @@ Each row used a separate loopback server and a cold build. The medians cover fiv
 | 1,030 | Four-target | 7.749 | 12.44 | 54.78 | 177.72 | 1,030 |
 | 1,030 | JS | 5.254 | 9.44 | 45.56 | 151.08 | 1,030 |
 
-### [361-module real-app benchmark and 147 snapshots](tests/bench/BACKEND_ES_PARITY.md)
+### Historical 361-module real-app benchmark and 147 snapshots
+
+The [current report](tests/bench/BACKEND_ES_PARITY.md) includes a second harness for transformer and array loops. It builds 362 modules and measures each workload in a separate process. The December 31 run shared a busy host, especially during Bun measurements. The older timings below used a shared process per build.
 
 The combined workload exercises checksums, Argonaut JSON, parsing, ordered collections and arrays. Short runs show median time across five runs of 200 iterations. Warm runs use 2,000 additional warmup iterations and five batches of 1,000. All modes matched stock output and checksums on both engines. Bundle sizes are for `RealAppBench`. The final column counts matching snapshot values on each engine.
 
@@ -199,6 +201,16 @@ PATH="$HOME/.local/bpurs-bin:$PATH" spago build
 
 You can also pass `bpurs` optimization flags via Spago's `pursArgs` (`--release`, `--fast-and-loose`, `--abi=tagged-int`, `--tier2`); `bpurs graph` accepts and forwards them cleanly. When writing into an existing `output/` directory created by stock `purs`, `bpurs` automatically invalidates `output/cache-db.json` so artifacts are never mixed across compilers.
 
+### Reuse packages in a fresh output directory
+
+Pass `--package-cache DIR` to `bpurs compile` to save a local snapshot of the dependencies in `.spago/p/` and `.spago/g/`. A subsequent build with an empty output directory can restore the package files and compile only your application.
+
+```bash
+bpurs compile --release --package-cache .cache/bpurs -o output 'src/**/*.purs' '.spago/p/*/src/**/*.purs'
+```
+
+The cache is experimental. Use a trusted local directory. A snapshot requires the same compiler build, flags, source paths, package contents and foreign files. Source maps also require the same output path. Dependencies on local application modules disable sharing. The compiler validates each artifact before restoring it. Missing or corrupt entries trigger a normal build. Restored modules follow incremental warning behavior. Pass `--no-cache` to force a full build and recheck all diagnostics. You can delete the cache directory between builds.
+
 ### CLI Commands
 
 | Command | Purpose |
@@ -237,6 +249,14 @@ bpurs compile --release --tier2 --verify-ir -o output "src/**/*.purs"
 # Compile and emit a minified standalone bundle in one command
 bpurs compile --release --bundle --entry Main.main --bundle-out dist/app.mjs --run-main --minify "src/**/*.purs"
 ```
+
+### Release optimization boundaries
+
+- Strict record equality evaluates field comparisons in the order used by stock PureScript. `--fast-and-loose` can stop at the first mismatch, so comparisons with observable getters or effectful foreign code can behave differently.
+- A fold into an empty array can use a private builder when every branch returns the accumulator or appends one element. Capturing the accumulator in a callback keeps the original fold.
+- The compiler can specialize imported, parameterized dictionaries and convert tail calls in the resulting state actions into loops. Specialization is bounded by the optimizer's code growth and work limits.
+- The primitive array equality path recognizes the stock `prelude` 6.0.3 implementation by its PureScript and foreign source contents. Custom equality functions still run for each compared element.
+- Canonical release builds recognize the `parsing` 11.0.0 implementations of `Parsing` and `Parsing.String` by source contents. The fast paths for `string` and `takeN` use the original parser for failures. A bounded number of binds can run between trampoline steps. A custom runner keeps its own continuation behavior.
 
 ---
 
@@ -288,7 +308,8 @@ All compiler source code lives directly in `pkg/*/src/*.blood` (plain stock Bloo
 - **Official PureScript `v0.15.17` 825-test suite**: `node tests/upstream/run_upstream.mjs --suite all --mode dev --jobs 8 --compiler ./bpurs`
 - **Diagnostic parity** — Save matching suite runs with `--json stock.json` and `--json actual.json`, then run `node tests/upstream/compare_diagnostics.mjs stock.json actual.json [baseline.json]`. This compares codes, multiplicities, file names and source ranges, including warnings on rejected programs. An optional baseline permits existing differences and fails on new ones.
 - **Spago `1.0.6` 4-suite ecosystem harness (2,240 modules)**: `node tests/ecosystem/run_ecosystem.mjs --bpurs ./bpurs`
-- **147-snapshot `purs-backend-es` parity & 361-module real-app V8/JSC benchmarks**: `node tests/bench/backend_es_parity.mjs --bpurs ./bpurs`
+- **147-snapshot `purs-backend-es` parity & 362-module real-app and optimizer benchmarks**: `node tests/bench/backend_es_parity.mjs --bpurs ./bpurs`
+- **Compare optimized loops across builds** — Compile [OptimizerLoops.purs](tests/bench/OptimizerLoops.purs) with its dependencies into a fresh directory for each build. Run `node tests/bench/snapshot_micro.mjs --loops output-before output-after` and repeat with `bun`. The harness checks results across builds and reports median nanoseconds per call.
 - **Compile benchmarks**: `./tests/bench/run_bench.sh --compiler ./bpurs --label bpurs --out /tmp/bpurs-bench.json`. See [the methodology](tests/bench/RESULTS.md) for the daemon requests, native release modes and PGO pairs.
 
 ---
@@ -300,6 +321,6 @@ All compiler source code lives directly in `pkg/*/src/*.blood` (plain stock Bloo
   - [`tests/upstream/REPORT.md`](tests/upstream/REPORT.md) — Official PureScript `v0.15.17` 825-test parity report
   - [`tests/ecosystem/REPORT.md`](tests/ecosystem/REPORT.md) — 4-suite Spago `1.0.6` ecosystem & self-hosting report
   - [`tests/bench/RESULTS.md`](tests/bench/RESULTS.md) — 4-way compile-time, CPU, RSS & daemon benchmark report
-  - [`tests/bench/BACKEND_ES_PARITY.md`](tests/bench/BACKEND_ES_PARITY.md) — 147-snapshot `purs-backend-es` parity & 361-module real-app V8/JSC benchmarks
+  - [`tests/bench/BACKEND_ES_PARITY.md`](tests/bench/BACKEND_ES_PARITY.md) — 147-snapshot `purs-backend-es` parity & 362-module real-app and optimizer benchmarks
 - **Architecture & Roadmap**: see [`PLAN.md`](PLAN.md) for the complete architecture, invariants, and phase exit gates.
 - **Contributor & Bug-Reporting Guidelines**: see [`AGENTS.md`](AGENTS.md) for Blood `0.0.26+` workflow rules and how to report Blood compiler/stdlib issues.

@@ -2,16 +2,17 @@
  * Small hot loops over compiled `backend-es` snapshots, each aimed at one optimization that the
  * real-app workloads barely exercise. Runs under Node and Bun.
  *
- *   node|bun tests/bench/snapshot_micro.mjs OUT_DIR...
+ *   node|bun tests/bench/snapshot_micro.mjs [--loops] OUT_DIR...
  *
- * Prints one JSON line: `{ [benchmark]: { [outDir]: best ns per call } }`. The best of several
- * batches is the figure least disturbed by a busy machine. The compiled outputs must agree.
+ * Prints one JSON line: `{ [benchmark]: { [outDir]: median ns per call } }`. Each case and build runs
+ * in its own process so different closures cannot change the JIT feedback at a call site.
  */
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const BATCH_MS = 20;
-const BATCHES = 7;
+const BATCH_MS = 8;
+const BATCHES = 5;
 
 const ints = (n) => Array.from({ length: n }, (_, i) => i);
 
@@ -84,7 +85,31 @@ const BENCHES = {
   }],
 };
 
-function bestNs(call) {
+// Vary the trip count to prevent loop-invariant calls. Measure the entire
+// public entry point, including creation and execution of the Effect thunk.
+const loops = {
+  ...Object.fromEntries(["stateRec", "stateFor", "stateEither", "runApp", "runPoly"].map(name => [
+    name, M => i => {
+      const value = M[name](300 - (i & 3));
+      return name === "runApp" ? value() : value;
+    },
+  ])),
+  eqInts: M => {
+    const xs = ints(1000), ys = ints(1000);
+    return i => i & 1 ? M.eqInts(xs)(ys) : M.eqInts(ys)(xs);
+  },
+  ...Object.fromEntries(["appendOne", "snocOne", "filteredAppend", "filteredSnoc"].map(name => [
+    name, M => {
+      const xs = ints(512).map(n => n - 256);
+      return i => {
+        const out = M[name](xs);
+        return out.length + out[i & 255];
+      };
+    },
+  ])),
+};
+
+function measureNs(call) {
   let count = 1;
   const batch = () => {
     const t = performance.now();
@@ -94,23 +119,42 @@ function bestNs(call) {
     return performance.now() - t;
   };
   for (let ms = batch(); ms < BATCH_MS; ms = batch()) count = Math.ceil(count * Math.min(10, (1.2 * BATCH_MS) / Math.max(ms, 0.01)));
-  let best = Infinity;
-  for (let i = 0; i < BATCHES; i++) best = Math.min(best, batch());
-  return (best / count) * 1e6;
+  return median(Array.from({ length: BATCHES }, () => batch() * 1e6 / count));
+}
+
+function median(values) {
+  return values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
 }
 
 const dirs = process.argv.slice(2);
-const results = {};
-for (const [name, [snapshot, make]] of Object.entries(BENCHES)) {
-  results[name] = {};
-  let expected;
-  for (const dir of dirs) {
-    const M = await import(pathToFileURL(path.resolve(dir, "Snapshot." + snapshot, "index.js")).href);
-    const call = make(M);
-    const got = JSON.stringify([0, 1, 2, 3, 4].map(call));
-    expected ??= got;
-    if (got !== expected) throw new Error(`${name}: ${dir} returned ${got}, expected ${expected}`);
-    results[name][dir] = Number(bestNs(call).toFixed(1));
+const loopMode = dirs[0] === "--loops";
+if (loopMode) dirs.shift();
+const cases = loopMode ? loops : BENCHES;
+if (dirs[0] === "--case") {
+  const [, name, dir] = dirs;
+  const [moduleName, make] = loopMode ? ["OptimizerLoops", loops[name]] : ["Snapshot." + BENCHES[name][0], BENCHES[name][1]];
+  const mod = await import(pathToFileURL(path.resolve(dir, moduleName, "index.js")).href);
+  const call = make(mod);
+  const values = [0, 1, 2, 3, 4].map(call);
+  console.log(JSON.stringify({ values, ns: measureNs(call) }));
+} else {
+  const results = {};
+  for (const name of Object.keys(cases)) {
+    const samples = Object.fromEntries(dirs.map(dir => [dir, []]));
+    let expected;
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < dirs.length; i++) {
+        const dir = dirs[(i + round) % dirs.length];
+        const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...(loopMode ? ["--loops"] : []), "--case", name, dir], { encoding: "utf8" });
+        if (child.status !== 0) throw new Error(name + " / " + dir + ": " + (child.error ?? child.stderr));
+        const { values, ns } = JSON.parse(child.stdout);
+        const got = JSON.stringify(values);
+        expected ??= got;
+        if (got !== expected || !Number.isFinite(ns)) throw new Error(name + " / " + dir + " invalid result " + got + ", expected " + expected);
+        samples[dir].push(ns);
+      }
+    }
+    results[name] = Object.fromEntries(dirs.map(dir => [dir, Number(median(samples[dir]).toFixed(1))]));
   }
+  console.log(JSON.stringify(results));
 }
-console.log(JSON.stringify(results));

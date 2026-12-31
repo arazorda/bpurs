@@ -1655,13 +1655,61 @@ priv fn emit_stream_foldr_loop(mut arena: bpurs_core.CoreArena, mut m: bpurs_cor
     .Some(wrap_hoisted_lets(mut arena, hoisted, loop_expr, sp)?)
 }
 
+/// Recognize the continuations exposed by cross-module inlining. The
+/// accumulator is fresh and must occur only as the array being extended.
+/// Never move the element expression past a different initializer.
+priv fn is_builder_var(arena: bpurs_core.CoreArena, id: u32, v: bpurs_core.CoreVarId) -> bool {
+    let n = arena.exprs[id.to_u64()]
+    n.tag == bpurs_core.CE_VAR && n.a == v.raw
+}
+
+priv fn expanded_append(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, n: bpurs_core.CoreExprNode, acc: bpurs_core.CoreVarId) -> Option<(bpurs_core.CoreExprId, Vec<bpurs_core.CoreBind>)> {
+    let first = arena.binds[n.a.to_u64()]
+    let app = arena.exprs[first.expr.raw.to_u64()]
+    if app.tag != bpurs_core.CE_APP || first.is_lazy || first.directive == .Never { return .None }
+    let head = bpurs_core.CoreExprId { raw: app.a }
+    let cur = arena.exprs[n.b.to_u64()]
+    // let action = push x in let run = withArray(action, acc) in run()
+    if is_sym_in_mod(arena, m, head, "Data.Array.ST", "push") {
+        if cur.tag != bpurs_core.CE_LET { return .None }
+        let run = arena.binds[cur.a.to_u64()]
+        let call = arena.exprs[run.expr.raw.to_u64()]
+        let end = arena.exprs[cur.b.to_u64()]
+        if run.is_lazy || run.directive == .Never || call.tag != bpurs_core.CE_UNCURRIED_APP || call.c != 2u32
+            || end.tag != bpurs_core.CE_UNCURRIED_APP || end.c != 0u32 || !is_builder_var(arena, end.a, run.var_id)
+            || !is_sym_in_mod(arena, m, bpurs_core.CoreExprId { raw: call.a }, "Data.Array.ST", r"withArray$2") { return .None }
+        let at = call.b.to_u64()
+        let item = bpurs_core.CoreExprId { raw: app.b }
+        if !is_builder_var(arena, arena.expr_lists[at].raw, first.var_id) || !is_builder_var(arena, arena.expr_lists[at + 1].raw, acc)
+            || expr_references_var(arena, item, acc) { return .None }
+        return .Some((item, []))
+    }
+    // let append = concatArray acc in let ... in let arg = [x] in append arg
+    if !is_sym_in_mod(arena, m, head, "Data.Semigroup", r"concatArray$f") || !is_builder_var(arena, app.b, acc) { return .None }
+    let pending: Vec<bpurs_core.CoreBind> = []
+    while cur.tag == bpurs_core.CE_LET && pending.len() < 24 {
+        let b = arena.binds[cur.a.to_u64()]
+        if b.is_lazy || b.directive == .Never || expr_references_var(arena, b.expr, acc) || expr_references_var(arena, b.expr, first.var_id) { return .None }
+        let rhs = arena.exprs[b.expr.raw.to_u64()]
+        cur = arena.exprs[cur.b.to_u64()]
+        if cur.tag == bpurs_core.CE_APP && rhs.tag == bpurs_core.CE_ARRAY_LIT && rhs.b == 1u32
+            && is_builder_var(arena, cur.a, first.var_id) && is_builder_var(arena, cur.b, b.var_id) {
+            return .Some((arena.expr_lists[rhs.a.to_u64()], move pending))
+        }
+        pending.push(b)
+    }
+    .None
+}
+
 /// Check whether `eid` linearly updates `acc_var` ONLY via tail `snoc(acc_var, elem)` or
 /// returning `acc_var` unchanged (with ZERO escaping uses of `acc_var` anywhere else!).
 priv fn is_linear_snoc_body(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, acc_var: bpurs_core.CoreVarId, depth: u32) -> bool {
     if depth > 24u32 || eid == bpurs_core.INVALID_CORE_EXPR { return false }
     let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag == bpurs_core.CE_FAIL { return true }
     if n.tag == bpurs_core.CE_VAR { return n.a == acc_var.raw }
     if n.tag == bpurs_core.CE_LET {
+        if expanded_append(arena, m, n, acc_var).is_some() { return true }
         let b = arena.binds[n.a.to_u64()]
         if expr_references_var(arena, b.expr, acc_var) { return false }
         return is_linear_snoc_body(arena, m, bpurs_core.CoreExprId { raw: n.b }, acc_var, depth + 1u32)
@@ -1689,10 +1737,16 @@ priv fn is_linear_snoc_body(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModul
 /// Rewrite a verified linear-snoc body into `arrayPush(out_var, elem)` + `cont_jump`!
 priv fn rewrite_linear_snoc_body(mut arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, acc_var: bpurs_core.CoreVarId, out_var: bpurs_core.CoreVarId, cont_jump: bpurs_core.CoreExprId, reg: bpurs_core.RegionId, sp: bpurs_base.Span, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
     let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag == bpurs_core.CE_FAIL { return eid }
     if n.tag == bpurs_core.CE_VAR && n.a == acc_var.raw {
         return clone_expr_alpha(mut arena, cont_jump, [], [])?
     }
     if n.tag == bpurs_core.CE_LET {
+        if expanded_append(arena, m, n, acc_var) is .Some((item, pending)) {
+            let push = make_array_push(mut arena, arena.expr_var(out_var, sp)?, item, reg, sp)?
+            let jump = clone_expr_alpha(mut arena, cont_jump, [], [])?
+            return wrap_binds(mut arena, pending, bind_discard(mut arena, push, jump, reg, sp)?, sp)?
+        }
         let b = arena.binds[n.a.to_u64()]
         let nb = rewrite_linear_snoc_body(mut arena, m, bpurs_core.CoreExprId { raw: n.b }, acc_var, out_var, cont_jump, reg, sp, depth + 1u32)?
         return arena.expr_let(b, nb, n.span)?
