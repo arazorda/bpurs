@@ -46,6 +46,33 @@ function libraries() {
 }
 
 const fixtures = {
+  StrictCountdown: String.raw`
+import Control.Monad.State (StateT, execStateT, modify_)
+import Data.Either (Either(..))
+import Partial.Unsafe (unsafeCrashWith)
+
+class Monad m <= Counter m where
+  bump :: Int -> m Unit
+
+instance Counter (StateT Int (Either String)) where
+  bump k = modify_ (\s -> if k < 0 then unsafeCrashWith "boom" else s + k)
+
+poly :: forall m. Counter m => Int -> m Unit
+poly 0 = pure unit
+poly k = bump k *> poly (k - 2)
+
+testPartial :: Int -> Int
+testPartial n =
+  let _ = (poly n :: StateT Int (Either String) Unit)
+  in 42
+
+testOrder :: Int -> Int
+testOrder n = case execStateT (poly n :: StateT Int (Either String) Unit) 0 of
+  Left _ -> -1
+  Right s -> s
+result = [testPartial 4, testOrder 4]
+`,
+
   StateActions: `
 import Control.Monad.State (StateT, execState, execStateT, modify_, lift)
 import Data.Array as Array
@@ -735,17 +762,43 @@ function libraryGuards(tmp, deps) {
   const inputs = deps.map(glob => {
     const src = path.dirname(path.dirname(glob));
     const name = path.basename(path.dirname(src));
-    if (!/^(prelude|parsing)-\d/.test(name)) return glob;
+    if (!/^(prelude|parsing|transformers)-\d/.test(name)) return glob;
     const dest = path.join(tmp, "guard-inputs", name.split("-")[0]);
     fs.cpSync(src, dest, { recursive: true });
     return path.join(dest, "**/*.purs");
   });
-  const build = () => run(tmp, compiler, ["compile", "--verify-ir", "-g", "js,sourcemaps", "-o", out, ...inputs]);
+  inputs.push(path.join(tests, "bench/OptimizerLoops.purs"));
+  const build = (...extra) => run(tmp, compiler, ["compile", "--verify-ir", "-g", "js,sourcemaps", "-o", out, ...extra, ...inputs]);
+  function checkActions(expected) {
+    for (const runtime of ["node", "bun"]) {
+      const js = 'import {runApp, stateFor, runPoly} from "./OptimizerLoops/index.js";' +
+        "console.log(JSON.stringify([runApp(3)(), stateFor(4), runPoly(4)]));";
+      assert.deepEqual(JSON.parse(run(out, runtime, ["--input-type=module", "-e", js]).stdout), expected);
+    }
+  }
   const code = name => fs.readFileSync(path.join(out, name, "index.js"), "utf8");
   build();
   assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
   assert.match(code("Parsing.String"), /input\.codePointAt/);
   assert.match(code("Parsing"), /more !== More\.create/);
+  checkActions([3, 10, 10]);
+  const originals = new Map();
+  const change = (name, from, to) => {
+    const file = path.join(tmp, "guard-inputs/transformers/Control/Monad", name, "Trans.purs");
+    const source = fs.readFileSync(file, "utf8");
+    assert(source.includes(from));
+    originals.set(file, source);
+    fs.writeFileSync(file, source.replace(from, to));
+  };
+  change("Reader", "m r >>= \\a -> case k a", "m r >>= \\_ -> m r >>= \\a -> case k a");
+  change("State", "  apply = ap", "  apply (StateT f) (StateT a) = StateT \\s -> f s >>= \\(Tuple _ u) -> f u >>= \\(Tuple fn t) -> a t >>= \\(Tuple x v) -> pure (Tuple (fn x) v)");
+  build();
+  checkActions([6, 20, 20]);
+  build("--no-cache");
+  checkActions([6, 20, 20]);
+  for (const [file, source] of originals) fs.writeFileSync(file, source);
+  build();
+  checkActions([3, 10, 10]);
   const eq = path.join(tmp, "guard-inputs/prelude/Data/Eq.js");
   fs.writeFileSync(eq, fs.readFileSync(eq, "utf8").replace("if (!f(xs[i])(ys[i]))", "if (false)"));
   for (const file of ["Parsing.purs", "Parsing/String.purs"]) {
@@ -757,7 +810,7 @@ function libraryGuards(tmp, deps) {
   assert.doesNotMatch(code("Parsing"), /more !== More\.create/);
   run(out, "node", ["--input-type=module", "-e",
     'import {eqArray, eqInt} from "./Data.Eq/index.js"; if (!eqArray(eqInt).eq([1])([2])) throw Error("ignored local Eq.js");']);
-  console.log("PASS modified Prelude and Parsing producers use ordinary lowering");
+  console.log("PASS modified transformer, Prelude and Parsing producers use ordinary lowering");
 }
 
 function differential(tmp, deps) {
@@ -765,6 +818,21 @@ function differential(tmp, deps) {
   fs.mkdirSync(src);
   const loops = fs.readFileSync(path.join(tests, "bench/OptimizerLoops.purs"), "utf8");
   const programs = { ...fixtures, OptimizerLoops: loops.split("import Prelude\n")[1] + "\nresult = 0\n" };
+  for (const [i, extra] of ["", "import Control.Apply as A", "import Data.Function as F",
+    "import Control.Apply as A\nimport Data.Function as F"].entries()) {
+    programs["StateRange" + i] = String.raw`
+import Control.Monad.State (execState, modify_)
+import Data.Foldable (for_)
+import Data.Array as Array
+${extra}
+sum :: Int -> Int
+sum n = execState (for_ (Array.range 1 n) \k -> modify_ (_ + k)) 0
+twice :: Int -> Int
+twice n = execState (for_ (Array.range 1 n) \k -> modify_ (_ + k)) 0
+        + execState (for_ (Array.range 2 n) \k -> modify_ (_ + k)) 0
+result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
+`;
+  }
   for (let i = 0; i < count; i++) programs["Fuzz" + i] = fuzz(i);
   for (const [name, body] of Object.entries(programs)) {
     fs.writeFileSync(path.join(name === "LongCode" ? tmp : src, name + ".purs"), `module ${name} where\nimport Prelude\n${body}\n`);
@@ -801,6 +869,20 @@ function differential(tmp, deps) {
         if (value === undefined) throw new Error(name + ": missing result");
         results[name] = value;
         if (name === "CaptureAccumulator") results[name] = [value.a, value.b, value.previous()];
+        if (name === "StrictCountdown") {
+          for (const f of [mod.testPartial, mod.testOrder]) {
+            let threw = false;
+            try { f(1); } catch (error) {
+              if (!(error instanceof RangeError)) throw error;
+              threw = true;
+            }
+            if (!threw) throw Error("discarded strict recursive action");
+          }
+        }
+        if (name.startsWith("StateRange") && ${bin === compiler}) {
+          if (mod.sum(60000) !== 1800030000) throw Error(name + " did not fuse");
+          if (mod.twice(60000) !== (3600059999 | 0)) throw Error(name + " skipped second traversal");
+        }
         if (name === "OptimizerLoops") {
           const values = [0, 1, 2, 17, 300].map(n => [mod.stateRec(n), mod.stateEither(n), mod.stateFor(n), mod.runApp(n)(), mod.runPoly(n)]);
           const descending = [-1, -5, -17].map(n => mod.stateFor(n));
@@ -944,7 +1026,9 @@ function differential(tmp, deps) {
       const code = name => fs.readFileSync(path.join(tmp, out, name, "index.js"), "utf8");
       assert.doesNotMatch(code("Lenses"), /Data\.Lens\.Record\/index|strongForget|strongFn/);
       assert.equal(code("OptimizerLoops").match(/\.push\(/g)?.length, 4);
-      assert.doesNotMatch(code("Data.Map.Internal"), /\$lazy_unsafeBalancedNode/);
+      assert.doesNotMatch(code("Data.Map.Internal"), /\$runtime_lazy\(/);
+      assert.doesNotMatch(code("Data.Map.Internal"), /\$ord(?:Int|String)\$\d+ = \(dict,/);
+      assert.match(code("OptimizerLoops"), /if \([^\n]* < 0\) \{ return new [\w$]+\.Left\("neg"\)/);
       assert.doesNotMatch(code("OrderedTree"), /\.fromFoldable\$2\(Data_Ord\.ordString/);
       assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
       assert.match(code("Parsing.String"), /input\.codePointAt/);

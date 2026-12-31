@@ -89,7 +89,11 @@ Record both successful and unsuccessful lookups of exported symbols and unfoldin
 
 Commit successful modules even when another branch fails. Remove stale entries for unfinished modules and validate on-disk content before reuse. Incremental builds must reproduce clean artifacts. Warning replay depends on which modules the invocation checked.
 
-For an empty manifest, the CLI and daemon can restore a closed set of dependencies from `.cache/bpurs/<digest>.bpkg`. Only `.spago/p/` and `.spago/g/` sources qualify. The key covers inputs and target configuration. With source maps enabled, the artifact fingerprint includes the source base and the relative path back from the module directory. Preserve resolver order in cached interfaces and track that order for module re-exports. Check archive bounds and membership, then validate artifact checksums in parallel before restoring any files. Only publish a complete set with all dependencies inside it. Copy artifacts into independent outputs. `--no-cache` bypasses reuse.
+The CLI and daemon use the client's working directory for `.cache/bpurs/<digest>.bpkg`. With an empty output manifest, restore only a closed set of `.spago/p/` and `.spago/g/` dependencies. Include the emitted paths in each module's artifact fingerprint for CoreFn, docs and source maps. Preserve resolver order in cached interfaces and track that order for module re-exports.
+
+Validate bounds, membership and checksums before writing any files. Restore `module.psmi` files before admitting consumers to the scheduler. Other files can be created during compilation. Join those writes before committing the manifest and propagate failures to dependents. Each output owns its files.
+
+Publish only complete dependency sets, including when a separate application branch fails. Read and verify artifacts in parallel batches of up to 192 modules and 12 MiB, allowing a single larger module. Append in manifest order and publish atomically. Keep at most 512 MiB of package archives per working directory by pruning older archives after publication. This limit is best effort under concurrent builds. `--no-cache` bypasses reuse.
 
 ### 4.6 Resource budgets
 
@@ -200,7 +204,9 @@ The pass order lives in [pipeline.blood](pkg/bpurs_opt/src/pipeline.blood). Eras
 
 Specialize dictionaries and parameterized instances using recorded dependency facts. Fuse Effect and ST computations only when order and aliasing permit it. Unbox references only if they cannot escape through closures or other aliases. Optimize array builders and loops without exposing mutable intermediates. Lower tail calls with simultaneous updates and fresh per-iteration values for captured variables. Recheck recursive initialization after hoisting and dead code elimination.
 
-Lower eligible State range traversals to the inclusive array loop. For recursive StateT actions, prove the sequenced update returns a successful unit result before moving it into a loop. Keep ReaderT effect loops inside the returned thunk so repeated execution starts from the original arguments. Lift non-escaping recursive ordered-collection workers before specializing the ordering dictionary. Keep the dispatch separate when inlining would introduce private references into exported unfoldings.
+Validate the source and foreign implementations used for transformer specialization. Propagate that evidence along dependency edges and include the resulting decisions in the module's artifact fingerprint. Recognize State range traversals before and after partial application of `applySecond` and inlining of `flip`. For strict recursive StateT construction require a terminating Int countdown and a successful unit update. Preserve the order of payload evaluation when combining a lifted failure with a conditional. Keep ReaderT effects inside the returned thunk so repeated execution starts from the original arguments.
+
+Lift non-escaping recursive ordered-collection workers before specializing the ordering dictionary. Remove the dictionary argument from concrete workers only after checking every self-call. Keep the dispatch separate when inlining would introduce private references into exported unfoldings. A local recursive function wrapped by `mkFnN` can initialize directly when all self-references are under its lambda.
 
 ### 6.5 Representation and control flow
 

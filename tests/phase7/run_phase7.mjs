@@ -349,6 +349,35 @@ try {
       assert.notStrictEqual(absoluteMap, firstMap);
       assert.strictEqual(buildMap(mapped, "mapped"), firstMap);
 
+      // Compile from a client working directory distinct from the daemon's.
+      const client = path.join(dir, "client");
+      const pkg = ".spago/p/lib-1.0.0/src";
+      fs.mkdirSync(path.join(client, pkg), { recursive: true });
+      fs.mkdirSync(path.join(client, "src"));
+      fs.writeFileSync(path.join(client, pkg, "Lib.purs"), "module Lib where\nx = 1\n");
+      const app = path.join(client, "src/App.purs");
+      fs.writeFileSync(app, "module App where\nimport Lib (x)\ny :: String\ny = x\n");
+      const daemon = commonArgs.slice(0, 4);
+      const compilePaths = (engine, output, absolute, extra = [], status = 0) => {
+        const r = runSync(compilerBin, [...engine, "-g", "js,corefn,docs", "-o", output, ...extra,
+          pkg + "/*.purs", absolute ? app : "src/*.purs"], { cwd: client });
+        assert.strictEqual(r.status, status, r.stderr);
+        return (r.stderr.match(/\] Compiling /g) ?? []).length;
+      };
+      compilePaths(daemon, "bad", false, [], 1);
+      fs.writeFileSync(app, "module App where\nimport Lib (x)\ny = x\n");
+      assert.strictEqual(compilePaths(["compile"], "cli", false), 1);
+      assert.strictEqual(compilePaths(daemon, "warm", false), 1);
+      compilePaths(daemon, "mixed", true);
+      compilePaths(daemon, "warm", true);
+      compilePaths(daemon, "clean", true, ["--no-cache"]);
+      for (const file of ["Lib/corefn.json", "App/corefn.json", "Lib/docs.json", "App/docs.json"]) {
+        const read = out => fs.readFileSync(path.join(client, out, file), "utf8");
+        assert.strictEqual(read("mixed"), read("clean"));
+        assert.strictEqual(read("warm"), read("clean"));
+      }
+      assert.strictEqual(fs.readdirSync(path.join(client, ".cache/bpurs")).length, 2);
+
       // 2. Warm no-op
       const noopWarm = runSync(compilerBin, commonArgs, { cwd: dir });
       assert.strictEqual(noopWarm.status, 0);

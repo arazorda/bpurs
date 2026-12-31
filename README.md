@@ -44,6 +44,8 @@ Pass the same source globs for the project and its dependencies to `graph` and `
 
 Each build validates the output manifest, module interfaces and requested artifacts. When the output is fresh, the compiler can restore the closed set of Spago dependencies from `.cache/bpurs/` in the working directory. Both registry and Git packages are eligible. Sources, foreign files, compiler settings and path-sensitive outputs must match. Workspace modules stay outside the package snapshot. With source maps enabled, output directories at the same depth can share a snapshot when the source base and relative map paths match.
 
+The daemon uses the client's working directory for the cache. A successful dependency build can populate it even if an application module fails. After publishing, the compiler removes the oldest package archives when their combined size exceeds 512 MiB. Outputs remain independent of the cache.
+
 Missing, damaged or incompatible cache entries trigger recompilation. `--no-cache` rebuilds from source and writes fresh outputs. It is useful for checking incremental results and measuring cold builds.
 
 ## Optimization and correctness

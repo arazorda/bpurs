@@ -1123,8 +1123,31 @@ instance limitInt :: Limit Int where
         [dir + "/Lib.purs"]: "module Lib where\nimport Value (value)\nz = value\nx = z\ninfixl 5 z as <+>\ninfixl 5 x as <!>\n",
         "App.purs": "module App (module Lib, answer) where\nimport Lib\nanswer = x\n",
       });
+      fs.mkdirSync(cache, { recursive: true });
+      const old = path.join(cache, "a".repeat(64) + ".bpkg");
+      const other = path.join(cache, "unrelated.bpkg");
+      fs.writeFileSync(old, "");
+      fs.truncateSync(old, 512 * 1024 * 1024);
+      fs.writeFileSync(other, "keep");
+      const before = fs.readdirSync(cache).sort();
+      const lib = path.join(root, dir, "Lib.purs");
+      const source = fs.readFileSync(lib);
+      fs.writeFileSync(lib, "module Lib where\nx :: Int\nx = false\n");
+      assertEq(runBpurs(root, "bad-lib", inputs).status, 1, "dependency type error");
+      assertEq(fs.readdirSync(cache).sort(), before, "no incomplete archive");
+      fs.writeFileSync(lib, source);
+      fs.mkdirSync(path.join(root, "blocked/Lib/index.js"), { recursive: true });
+      assertEq(runBpurs(root, "blocked", inputs).status, 1, "failed dependency write");
+      assertEq(fs.readdirSync(cache).sort(), before, "no archive after failed write");
       assertEq(build("first"), all, "initial compile");
+      assertTrue(!fs.existsSync(old), "over-budget archive evicted");
+      assertEq(fs.readFileSync(other, "utf8"), "keep", "unrelated files preserved");
+      fs.rmSync(other);
       assertEq(build("second"), ["App"], "fresh output hit");
+      const onlyPackages = runBpurs(root, "packages", [inputs[1]]);
+      assertEq(onlyPackages.status, 0, "archive-only restore");
+      assertEq(onlyPackages.compiledModules, [], "no application jobs");
+      assertTrue(fs.existsSync(path.join(root, "packages/Value/foreign.js")), "restore joined all writes");
       assertDirsByteEqual(path.join(root, "first"), path.join(root, "second"), "restored artifacts");
       assertEq(build("second"), [], "incremental after restore");
       assertEq(build("nocache", ["--no-cache"]), all, "bypass");
@@ -1138,6 +1161,11 @@ instance limitInt :: Limit Int where
       assertEq(build("short"), all, "reject truncated archive");
       assertEq(build("flags", ["--no-prefix"]), all, "prefix changed");
       assertEq(build("target", ["-g", "js,corefn"]), all, "different targets");
+      const absolute = inputs.map(file => path.join(fs.realpathSync(root), file));
+      const rebuilt = runBpurs(root, "target", absolute, ["-g", "js,corefn"]);
+      assertEq(rebuilt.status, 0, "switch spelling");
+      const libPath = JSON.parse(fs.readFileSync(path.join(root, "target/Lib/corefn.json"))).modulePath;
+      assertEq(libPath, path.join(fs.realpathSync(root), dir, "Lib.purs"), "absolute module path");
       const maps = ["-g", "js,corefn,docs,sourcemaps"];
       assertEq(build("mapped", maps), all, "first mapped build");
       assertEq(build("renamed", [...maps, "-j", "1"]), ["App"], "same depth, one worker");
@@ -1164,7 +1192,10 @@ instance limitInt :: Limit Int where
       build("ordered", ["--no-cache"]);
       assertDirsByteEqual(path.join(root, "changed"), path.join(root, "ordered"), "incremental export order");
       writeFiles(root, { [dir + "/Lib.purs"]: "module Lib where\nx = 43\n" });
-      assertEq(build("source"), all, "package source edit");
+      writeFiles(root, { "App.purs": "module App where\nimport Lib (x)\nanswer :: String\nanswer = x\n" });
+      assertEq(runBpurs(root, "bad-app", inputs).status, 1, "application type error");
+      writeFiles(root, { "App.purs": "module App where\nimport Lib (x)\nanswer = x\n" });
+      assertEq(build("source"), ["App"], "packages published despite application error");
       writeFiles(root, { "App.purs": "module App where\nimport Lib (x)\nanswer = [x]\n" });
       assertEq(build("app"), ["App"], "local edit");
       writeFiles(root, {
