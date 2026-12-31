@@ -3,8 +3,7 @@ namespace bpurs_driver
 priv fn same_plan_input(ws: DaemonWorkspace, path: str, file: DaemonCachedFile, comments: bool) -> bool {
     let old = ws.files_by_path.get_view_str(path) ?? return false
     if file.abs_path != old.abs_path || file.header_entry.module_name != old.header_entry.module_name ||
-        file.header_entry.imports != old.header_entry.imports || file.foreign_present != old.foreign_present ||
-        is_package_source(file.abs_path) { return false }
+        file.foreign_present != old.foreign_present { return false }
     let name = file.header_entry.module_name
     library_producer(name, old.source_fp, old.foreign_fp, comments) == library_producer(name, file.source_fp, file.foreign_fp, comments)
 }
@@ -25,9 +24,65 @@ priv fn index_plan(mut plan: DaemonPlan, manifest: bpurs_cache.BuildManifest) ->
     true
 }
 
+/// The module indices and source paths stay fixed for an edit. Update
+/// changed import lists in source order, then use the resolver's canonical
+/// ordering so instance search and diagnostics agree with a clean build.
+priv fn update_imports(mut plan: DaemonPlan, ws: DaemonWorkspace, dirty: Vec<u64>) -> bool {
+    let changed = false
+    for fi in dirty {
+        let m = plan.by_file[fi]
+        let assert .Some(file) = ws.files_by_path.get_view_str(ws.cached_files[fi])
+        let deps: Vec<u32> = []
+        for name in file.header_entry.imports {
+            let dep = plan.graph.find_node(name) ?? continue
+            if dep.to_u64() == m { return false }
+            if !deps.contains(dep) { deps.push(dep) }
+        }
+        if deps == plan.graph.nodes[m].dep_indices { continue }
+        changed = true
+        plan.graph.nodes[m].dep_indices = move deps
+    }
+    if !changed { return true }
+    if !plan.graph.reorder() { return false }
+    for i in 0..plan.nodes.len() {
+        plan.nodes[plan.graph.topo_order[i].to_u64()].topo_rank = i.to_u32()
+    }
+    plan.edges_changed = true
+    true
+}
+
+priv fn ranked_deps(nodes: Vec<CompileModuleNode>, deps: Vec<u64>) -> Vec<u64> {
+    let order = [(nodes[i].topo_rank, i) for i in deps]
+    order.sort()
+    [pair.1 for pair in order]
+}
+
+priv fn refresh_edges(mut plan: DaemonPlan, affected: Vec<bool>, flags: CommonFlags, artifacts_fp: bpurs_cache.Digest32, source_base: str, map_base: str) {
+    let builds = [node.build for node in plan.nodes]
+    for idx in plan.graph.topo_order {
+        let m = idx.to_u64()
+        if !affected[m] { continue }
+        let direct = [d.to_u64() for d in plan.graph.nodes[m].dep_indices]
+        let names = [plan.nodes[d].module_name.clone() for d in direct]
+        names.sort()
+        plan.bits.refresh(m, direct)
+        let transitive = ranked_deps(plan.nodes, plan.bits.deps_by_name(m))
+        let ordered = ranked_deps(plan.nodes, direct)
+        let node = plan.nodes[m]
+        let build = module_build(plan.graph, m, builds, flags, artifacts_fp, node.rel_path, source_base, map_base, node.source_fp, node.foreign_fp)
+        builds[m] = build
+        plan.nodes[m].build = build
+        plan.nodes[m].direct_names = move names
+        plan.nodes[m].direct_deps = move ordered
+        plan.nodes[m].trans_deps = move transitive
+    }
+    plan.edges_changed = false
+}
+
 /// A dirty module may change any transitive semantic or optimization read.
 priv fn refresh_plan(mut plan: DaemonPlan, ws: DaemonWorkspace, dirty: Vec<u64>) -> Vec<bool> {
     let affected = Vec.filled(plan.nodes.len(), false)
+    for m in plan.retry { affected[m] = true }
     for fi in dirty {
         let m = plan.by_file[fi]
         let assert .Some(file) = ws.files_by_path.get_view_str(ws.cached_files[fi])
@@ -47,12 +102,16 @@ priv fn refresh_plan(mut plan: DaemonPlan, ws: DaemonWorkspace, dirty: Vec<u64>)
 
 /// Every unchanged output has already been verified this request. Retain its
 /// old stamp so a concurrent external write cannot be mistaken for ours.
-priv fn refresh_output_stamps(mut ws: DaemonWorkspace, index: u64, first: u64) -> bool needs { std.sys.Fs } {
+priv fn refresh_output_stamps(mut ws: DaemonWorkspace, index: u64, starts: Vec<u64>, rank: u64) -> bool needs { std.sys.Fs } {
     let artifacts = ws.manifest.modules[index].artifacts
+    let first = starts[rank]
+    let stop = if rank + 1 < starts.len() { starts[rank + 1] } else { ws.outputs.len() }
+    if first + artifacts.len() != stop { return false }
     for j in 0..artifacts.len() {
         let file = first + j
         if file >= ws.outputs.len() { return false }
         let path = ws.outputs[file].path.clone()
+        if path != join_out_path(ws.output_dir, artifacts[j].relative_path) { return false }
         let st = std.sys.Fs.stat(path) ?? return false
         if st.kind != .File || st.len != artifacts[j].byte_len { return false }
         ws.outputs[file] = PathStamp.from_stat(path, st)
@@ -68,6 +127,7 @@ priv const DAEMON_WORKSPACES: u64 = 8u64
 priv fn workspace_weight(ws: DaemonWorkspace, plan: DaemonPlan) -> u64 {
     let size = match ws.manifest_stamp { .Some(st) => st.size, .None => 0u64 }
     let weight = size + ws.files_by_path.len() * 4096 + plan.bits.bits.len() * 8
+    for node in plan.graph.nodes { weight += 192 + node.module_name.len() + node.dep_indices.len() * 4 }
     for page in ws.page_stamps { weight += page.len }
     for file in ws.files_by_path.values_view() { weight += file.size + file.foreign_size }
     for node in plan.nodes { weight += (node.direct_deps.len() + node.trans_deps.len()) * 8 }
@@ -99,7 +159,7 @@ priv fn cache_source(mut ws: DaemonWorkspace, mut warm: WarmIfaceCache, move fil
 }
 
 priv fn retain_workspace(mut state: DaemonState, move key: str, move ws: DaemonWorkspace) needs { std.sys.Clock, std.sys.Fs } {
-    if ws.warm_ready && state.watch.root != key { state.watch.pending = key.clone() }
+    if ws.warm_ready && (state.watch.root != key || state.watch.rescan) { state.watch.pending = key.clone() }
     ws.last_used = state.start_timer.elapsed_ns()
     state.workspaces.insert(move key, move ws)
     let total = daemon_weight(state.workspaces)

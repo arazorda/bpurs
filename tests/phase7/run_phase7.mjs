@@ -127,7 +127,7 @@ function execEsmBundle(bundlePath, runtimeBin, invokeExport = null) {
   return r.stdout.trim();
 }
 
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bpurs-phase7-e2e-"));
+const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "bpurs-phase7-e2e-")));
 let passed = 0;
 let failed = 0;
 
@@ -411,6 +411,7 @@ try {
       assert.strictEqual(st.status, 0, `daemon status failed:\n${st.stderr}`);
       const stJson = JSON.parse(st.stdout);
       assert.strictEqual(stJson.status, "running");
+      assert.ok(Number.isInteger(stJson.watched_inputs));
       assert.ok(stJson.requests_served >= 9);
       assert.ok(stJson.cached_ifaces >= 360);
 
@@ -455,10 +456,94 @@ try {
         assert.ok(fs.statSync(page).size > 6);
         assert.strictEqual((await request()).compiled, 0);
 
-        // Renaming a module in place keeps the source list and artifact
-        // count unchanged, but changes the paths indexed by the watch.
+        // Change the glob list and directory membership independently.
+        // A second atomic replacement must not depend on the original inode.
         const mainFile = path.join(workSrc, "Main.purs");
         const main = fs.readFileSync(mainFile, "utf8");
+        const listing = fs.readFileSync(globsFile, "utf8");
+        const more = path.join(dir, "more");
+        fs.mkdirSync(more);
+        const replaceFile = (file, body) => {
+          fs.writeFileSync(file + ".new", body);
+          fs.renameSync(file + ".new", file);
+        };
+        const check = async (n) => {
+          const result = await request();
+          assert.ok(result.ok, result.error || result.stderr);
+          assert.equal(result.compiled, n, result.stderr);
+        };
+        const fail = async (pattern) => {
+          const result = await request();
+          assert.equal(result.ok, false);
+          assert.match(result.stderr, pattern);
+        };
+        replaceFile(globsFile, listing + more + "/*.purs\n");
+        await check(0);
+        const a = path.join(more, "WatchA.purs");
+        const b = path.join(more, "WatchB.purs");
+        const value = n => "module WatchA where\nv :: Int\nv = " + n + "\n";
+        fs.writeFileSync(a, value(1));
+        await check(1);
+        replaceFile(a, value(2));
+        await check(1);
+        replaceFile(a, value(3));
+        await check(1);
+        const linked = "module WatchB where\nimport WatchA (v)\ny = v\n";
+        fs.writeFileSync(b, linked);
+        await check(1);
+        fs.writeFileSync(mainFile, "module Main where\nimport WatchB (y)\nz = y\n");
+        await check(1);
+        fs.writeFileSync(b, "module WatchB where\ny = 4\n");
+        await check(2);
+        fs.writeFileSync(a, value(5));
+        await check(1);
+        fs.writeFileSync(b, linked);
+        await check(2);
+        await check(0);
+        // A failed module and both of its dependents are absent from the
+        // partial manifest. An unchanged request must still report the error.
+        fs.writeFileSync(a, value("true"));
+        await fail(/Int/);
+        await fail(/Int/);
+        fs.writeFileSync(a, value(6));
+        await check(3);
+        await check(0);
+        const verify = runSync(compilerBin, ["compile", ...commonArgs.slice(4)], { cwd: dir });
+        assert.equal(verify.status, 0, verify.stderr);
+        assert.doesNotMatch(verify.stderr, /\] Compiling /);
+        fs.writeFileSync(a, "module WatchA (\n");
+        fs.writeFileSync(b, linked + "-- concurrent edit\n");
+        await fail(/parse|expected|unexpected/i);
+        await fail(/parse|expected|unexpected/i);
+        fs.writeFileSync(a, value(8));
+        await check(3);
+        await check(0);
+        fs.writeFileSync(a, "module WatchA where\nimport WatchB (y)\nv = y\n");
+        await fail(/cycle|cyclic/i);
+        fs.writeFileSync(a, value(7));
+        await check(3);
+        await check(0);
+        // Creating a formerly absent foreign sibling has no source event.
+        const foreign = path.join(more, "WatchA.js");
+        fs.writeFileSync(a, "module WatchA where\nforeign import v :: Int\n");
+        await fail(/foreign/i);
+        fs.writeFileSync(foreign, "export const v = 8;\n");
+        assert.ok((await request()).ok);
+        await check(0);
+        replaceFile(foreign, "export const v = 9;\n");
+        assert.ok((await request()).ok);
+        assert.match(fs.readFileSync(path.join(outDir, "WatchA/foreign.js"), "utf8"), /v = 9/);
+        fs.unlinkSync(foreign);
+        await fail(/foreign/i);
+        fs.writeFileSync(mainFile, main);
+        fs.unlinkSync(a);
+        fs.unlinkSync(b);
+        await check(1);
+        replaceFile(globsFile, listing);
+        await check(0);
+
+        // Renaming a module in place keeps the source list and artifact
+        // count unchanged, but changes the paths indexed by the watch.
         fs.writeFileSync(mainFile, main.replace("module Main where", "module ZzzRenamedMain where"));
         assert.strictEqual((await request()).compiled, 1);
         assert.strictEqual((await request()).compiled, 0);

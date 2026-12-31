@@ -273,10 +273,14 @@ priv fn publish_package(path: str, output: str, job: PackageWrite) -> bool needs
     (try std.sys.Fs.write_atomic(path, packed.view_of())) is .Ok(_)
 }
 
+// Keep small artifacts and interfaces together. Large files are checked
+// at admission and again when a writer reads their exact byte range.
+priv const RESTORE_INLINE: u64 = 4096u64
+
 priv struct ValidatedPackage {
     priv packed: std.bytes.Bytes
     priv manifest: bpurs_cache.BuildManifest
-    priv starts: Vec<u64>
+    priv starts: Vec<(u64, u64)>
 }
 
 @inline(never)
@@ -292,20 +296,31 @@ priv fn read_package(snapshot: PackageSnapshot, group: u64, length: u64) -> Opti
     for i in 0..32 { if checksum.bytes[i] != data[i + 4] { return .None } }
     let manifest = bpurs_cache.decode_manifest(data[36..offset]) ?? return .None
     if !manifest.pages.is_empty() || manifest.modules.len() != pack.names.len() { return .None }
-    let starts: Vec<u64> = Vec.with_capacity(manifest.modules.len())
+    let starts: Vec<(u64, u64)> = Vec.with_capacity(manifest.modules.len())
+    let retained = 0u64
+    for entry in manifest.modules {
+        for art in entry.artifacts {
+            if art.kind == .ModulePsmi || art.byte_len < RESTORE_INLINE {
+                if art.byte_len > length - retained { return .None }
+                retained += art.byte_len
+            }
+        }
+    }
+    let small = std.bytes.Bytes.with_capacity(retained)
     for i in 0..manifest.modules.len() {
         let e = manifest.modules[i]
         if e.module_name != pack.names[i] || !closed_package(snapshot, e) { return .None }
-        starts.push(offset)
+        starts.push((small.len(), offset))
         for art in e.artifacts {
             if art.byte_len > data.len - offset { return .None }
             let end = offset + art.byte_len
             if bpurs_cache.Digest32.hash_bytes(data[offset..end]) != art.content_hash { return .None }
+            if art.kind == .ModulePsmi || art.byte_len < RESTORE_INLINE { small.push_bytes(data[offset..end]) }
             offset = end
         }
     }
     if offset != data.len { return .None }
-    .Some(ValidatedPackage { packed: move packed, manifest: move manifest, starts: move starts })
+    .Some(ValidatedPackage { packed: move small, manifest: move manifest, starts: move starts })
 }
 
 /// Admit only a closed subset. This also handles cycles between packages
@@ -334,14 +349,16 @@ priv fn try_restore_packages(mut snapshot: PackageSnapshot, output: str, mut pre
     if !available.contains(true) { return false }
     let manifest = bpurs_cache.BuildManifest.empty()
     let packs: Vec<std.bytes.Bytes> = []
-    let starts: Vec<(u64, u64)> = []
+    let paths: Vec<str> = []
+    let starts: Vec<(u64, u64, u64)> = []
     let idx = 0u64
     for option in move validated {
         let group = candidates[idx].0
         idx += 1
         if !available[group] { continue }
         let .Some(pack) = move option else { return false }
-        for start in pack.starts { starts.push((packs.len(), start)) }
+        for start in pack.starts { starts.push((packs.len(), start.0, start.1)) }
+        paths.push(snapshot.groups[group].path.clone())
         packs.push(move pack.packed)
         manifest.modules.append_move(move pack.manifest.modules)
     }
@@ -356,7 +373,7 @@ priv fn try_restore_packages(mut snapshot: PackageSnapshot, output: str, mut pre
     let ok = std.tasks.par_map_dynamic(indices, chunk) { i =>
         let e = manifest.modules[i]
         let success = ensure_module_dir(join_out_path(output, e.module_name)) is .Ok(true)
-        let (pack, at) = starts[i]
+        let (pack, at, _) = starts[i]
         for art in e.artifacts {
             if !success { break }
             let end = at + art.byte_len
@@ -364,7 +381,7 @@ priv fn try_restore_packages(mut snapshot: PackageSnapshot, output: str, mut pre
                 success = write_new_file(join_out_path(output, art.relative_path), packs[pack].view_of()[at..end])
                 break
             }
-            at = end
+            if art.byte_len < RESTORE_INLINE { at = end }
         }
         success
     }
@@ -373,17 +390,20 @@ priv fn try_restore_packages(mut snapshot: PackageSnapshot, output: str, mut pre
     for i in indices {
         let e = manifest.modules[i]
         let assert .Some(input) = snapshot.sources.get_view_str(e.module_name)
-        let (pack, at) = starts[i]
+        let (pack, at, offset) = starts[i]
         for art in e.artifacts {
-            let end = at + art.byte_len
+            let large = art.kind != .ModulePsmi && art.byte_len >= RESTORE_INLINE
             if art.kind != .ModulePsmi {
-                pending.push(RestoreFile { pack, mod_idx: input.mod_idx, relative: art.relative_path.clone(), at, end })
+                let start = if large { offset } else { at }
+                let hash: Option<bpurs_cache.Digest32> = if large { .Some(art.content_hash) } else { .None }
+                pending.push(RestoreFile { pack, mod_idx: input.mod_idx, relative: art.relative_path.clone(), at: start, end: start + art.byte_len, hash })
             }
-            at = end
+            if !large { at += art.byte_len }
+            offset += art.byte_len
         }
     }
     for i in 0..available.len() { snapshot.groups[i].restored = available[i] }
-    snapshot.pending = RestoreWrites { packs: move packs, files: move pending }
+    snapshot.pending = RestoreWrites { packs: move packs, files: move pending, paths: move paths }
     for i in indices { by_mod.insert(manifest.modules[i].module_name.clone(), i) }
     previous = move manifest
     true
@@ -403,11 +423,20 @@ priv struct RestoreFile {
     priv relative: str
     priv at: u64
     priv end: u64
+    priv hash: Option<bpurs_cache.Digest32> = .None
 }
 
 priv struct RestoreWrites {
+    priv paths: Vec<str> = []
     priv packs: Vec<std.bytes.Bytes> = []
     priv files: Vec<RestoreFile> = Vec.new()
+}
+
+priv fn restore_large(path: str, dest: str, file: RestoreFile, hash: bpurs_cache.Digest32) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, file.at, file.end - file.at) ?? return false
+    bpurs_cache.Digest32.hash_bytes(bytes.view_of()) == hash && write_new_file(dest, bytes.view_of())
 }
 
 priv fn restore_chunk(output: str, pending: RestoreWrites, start: u64, end: u64) -> Vec<ArtifactWriteFailure> needs { std.sys.Fs } {
@@ -415,7 +444,11 @@ priv fn restore_chunk(output: str, pending: RestoreWrites, start: u64, end: u64)
     for i in start..end {
         let file = pending.files[i]
         let dest = join_out_path(output, file.relative)
-        if !write_new_file(dest, pending.packs[file.pack].view_of()[file.at..file.end]) {
+        let ok = match file.hash {
+            .Some(hash) => restore_large(pending.paths[file.pack], dest, file, hash),
+            .None => write_new_file(dest, pending.packs[file.pack].view_of()[file.at..file.end]),
+        }
+        if !ok {
             failed.push(ArtifactWriteFailure { mod_idx: file.mod_idx, dest, reason: "could not restore package artifact" })
         }
     }

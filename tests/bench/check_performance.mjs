@@ -34,12 +34,22 @@ try {
   budget("Leaf manifest bytes rewritten", bench.editedBytes, 96 * 1024);
   budget("Package edit archive growth (bytes)", bench.addedBytes, 8192);
   if (process.platform === "darwin") {
-    budget("Peak restore RSS (MiB)", (hit.peakBytes || Infinity) / MiB, 260);
+    const limit = execFileSync("/bin/sh", ["-c", "ulimit -n"], { encoding: "utf8" }).trim();
+    if ((limit === "unlimited" || Number(limit) >= 16384) && bench.watchedInputs !== 1032) {
+      throw Error("Expected input watches for all 1032 sources, got " + bench.watchedInputs);
+    }
+    budget("Peak restore RSS (MiB)", (hit.peakBytes || Infinity) / MiB, 210);
     budget("Peak cold RSS (MiB)", Math.max(...cold.map(r => r.peakBytes || Infinity)) / MiB, 280);
   }
   budget("Retained daemon RSS (MiB)", Math.max(...memory.map(r => r.rssKiB || Infinity)) / 1024, 400);
   budget("Daemon cache weight (MiB)", Math.max(...memory.map(r => r.cacheBytes)) / MiB, 64);
-  budget("Persistent no-op (ms)", bench.noopMs, 5);
+  const idleLimit = bench.watchedInputs === 1032 ? 1 : 5;
+  budget("Persistent no-op (ms)", bench.noopMs, idleLimit);
+  budget("Persistent import edit (ms)", bench.importMs, 10);
+  budget("Persistent package edit (ms)", bench.packageMs, 10);
+  budget("Persistent type error (ms)", bench.errorMs, 10);
+  budget("Persistent error recovery (ms)", bench.fixMs, 10);
+  budget("First idle request after recovery (ms)", bench.afterFixMs, idleLimit);
   budget("Persistent leaf edit (ms)", bench.editMs, 10);
 
   const report = path.join(tmp, "parity.json");

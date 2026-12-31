@@ -48,7 +48,7 @@ The compiler publishes complete packages atomically, even if an independent appl
 
 Builds of up to 128 modules store the manifest in `bpurs-manifest.bin`. Larger builds place a directory in that file and store the entries in content-addressed `bpurs-page-*.bin` files beside it. An edit to one module replaces its page and the directory. Keep those files together when copying an output tree.
 
-The daemon checks input files on each request and keeps the dependency graph across ordinary edits. On macOS it watches the active output tree with kqueue when there are at least 128 artifacts and enough file descriptors. It checks changed paths directly. Other platforms and outputs outside the watch limits use file stamps for every artifact. `daemon status` reports the number of watched files in `watched_outputs`.
+The daemon keeps the module graph across edits to source bodies, imports and package files. After an error, it retries failed modules and their blocked dependents, even on an unchanged request. On macOS, kqueue watches the active workspace’s outputs, sources, foreign JavaScript, glob files and directories when the output has at least 128 artifacts and the process has enough file descriptors. The daemon checks changed paths directly and rescans when directory membership changes. It verifies file stamps for any set it cannot watch. `daemon status` reports source and artifact counts in `watched_inputs` and `watched_outputs`.
 
 Workspaces can share immutable sources, interfaces and optimizer facts. The daemon evicts the least recently used workspaces above eight entries or 64 MiB of estimated cache weight. `daemon status` reports this estimate separately from the number of cached sources and workspaces. Active builds and allocator overhead also contribute to process memory.
 
@@ -75,7 +75,7 @@ The compiler verifies the final Core module before emitting JavaScript or publis
 
 The optimizer preserves observable behavior in foreign code, including these cases.
 
-- Record comparisons evaluate fields in stock order. Array concatenation preserves observable reads and proxy behavior.
+- Record comparisons and chained lens updates preserve field access order. Repeated array appends can preallocate their result when the compiler verifies Prelude’s `Data.Semigroup`. Each append still observes the input length, spreadability and occupied indexes in order.
 - A private array builder can replace an empty-array fold when every branch returns the accumulator or appends one element. Capturing the accumulator in a callback prevents the rewrite.
 - The compiler checks the relevant Prelude implementations before folding `Data.Bounded` constants or specializing primitive array equality. Custom equality functions still run.
 - Eligible `State` range traversals and recursive `StateT` and `ReaderT` actions compile to loops. A `ReaderT` loop runs inside its effect thunk, so each invocation starts a fresh loop.

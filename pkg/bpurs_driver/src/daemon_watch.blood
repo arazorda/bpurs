@@ -10,6 +10,10 @@ priv linear struct OutputWatch {
     priv count: u64 = 0
     priv queue: i32 = -1i32
     priv pending: str = ""
+    priv input_start: u64 = 0
+    priv inputs: u64 = 0
+    priv changed: Vec<u64> = []
+    priv rescan: bool = false
 }
 
 priv fn new_output_watch() -> OutputWatch {
@@ -21,6 +25,10 @@ priv fn clear_output_watch(mut watch: OutputWatch) needs { std.sys.Fs } {
         let fd = Vec.pop_linear(mut watch.files) ?? break
         std.sys.Fs.close_quiet(move fd)
     }
+    watch.inputs = 0
+    watch.input_start = 0
+    watch.changed.clear()
+    watch.rescan = false
     watch.queue = -1i32
     watch.dirty.clear()
     watch.root = ""
@@ -69,14 +77,74 @@ priv fn arm_outputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs {
     daemon_outputs_untouched(ws.outputs)
 }
 
+// Input descriptors are a suffix of the active watch. A directory or
+// glob-list edit invalidates discovery and this suffix, leaving the much
+// larger set of emitted files registered. Missing foreign siblings are
+// covered by membership events on their source directory.
+priv fn drop_inputs(mut watch: OutputWatch) needs { std.sys.Fs } {
+    while Vec.len_linear(watch.files) > watch.input_start {
+        let fd = Vec.pop_linear(mut watch.files) ?? break
+        std.sys.Fs.close_quiet(move fd)
+    }
+    watch.changed.clear()
+    watch.inputs = 0
+    watch.rescan = false
+}
+
+priv fn arm_inputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs { std.os.KqueueSys, std.sys.Fs, std.tasks.Tasks } {
+    if !(std.os.target() is .MacOs) || watch.queue < 0i32 || !ws.trace.complete { return false }
+    let limit = provide { std.os.Libc } { std.os.nofile_soft_limit() }
+    let cap = std.num.min(16384u64, limit)
+    let reset = watch.count + 1
+    let ancestors: Set<str> = Set.new()
+    for stamp in ws.trace.dirs {
+        if Vec.len_linear(watch.files) + 128 >= cap || !watch_path(mut watch, stamp.path, reset, false) { return false }
+        // A rename of an upstream directory also changes path resolution.
+        let at = stamp.path.clone()
+        while true {
+            let dir = parent_dir(at) ?? break
+            if ws.trace.covers(dir) || ancestors.contains_str(dir) { break }
+            if Vec.len_linear(watch.files) + 128 >= cap || !watch_path(mut watch, dir, reset, true) { return false }
+            let _ = ancestors.insert_str_view(dir)
+            at = move dir
+        }
+    }
+    for i in 0..ws.cached_files.len() {
+        let path = ws.cached_files[i]
+        let file = ws.files_by_path.get_view_str(path) ?? return false
+        let dir = parent_dir(path) ?? return false
+        if !ws.trace.covers(dir) || Vec.len_linear(watch.files) + 130 >= cap { return false }
+        if !watch_path(mut watch, path, reset + 1 + i, false) { return false }
+        if file.foreign_present {
+            let js = file.foreign_path ?? return false
+            if !watch_path(mut watch, js, reset + 1 + i, false) { return false }
+        }
+    }
+    // Register first, then verify against the exact snapshot we compiled.
+    if !ws.trace.holds() { watch.rescan = true }
+    let current = input_stamps_current(ws, ws.last_target_js)
+    for i in 0..current.len() {
+        if !current[i] { watch.changed.push(i) }
+    }
+    if watch.changed.len() > 128 { watch.rescan = true }
+    watch.inputs = ws.cached_files.len()
+    true
+}
+
 priv fn install_output_watch(mut state: DaemonState) needs { std.os.KqueueSys, std.sys.Fs, std.tasks.Tasks } {
     if state.watch.pending.is_empty() { return }
     let key = std.mem.replace(mut state.watch.pending, "")
     let ws = state.workspaces.get_view_str(key) ?? return
-    if !ws.warm_ready || state.watch.root == key { return }
-    clear_output_watch(mut state.watch)
-    if !arm_outputs(mut state.watch, ws) { clear_output_watch(mut state.watch) }
-    state.watch.root = key.clone()
+    if !ws.warm_ready { return }
+    if state.watch.root != key {
+        clear_output_watch(mut state.watch)
+        if !arm_outputs(mut state.watch, ws) { clear_output_watch(mut state.watch) }
+        state.watch.root = key.clone()
+        state.watch.input_start = Vec.len_linear(state.watch.files)
+    } else {
+        drop_inputs(mut state.watch)
+    }
+    if !arm_inputs(mut state.watch, ws) { drop_inputs(mut state.watch) }
 }
 
 /// Notifications carry indices into the output list. A header edit can
@@ -105,9 +173,20 @@ priv fn collect_output_events(mut watch: OutputWatch) -> bool needs { std.os.Kqu
         let count = std.os.KqueueSys.kevent64_64(watch.queue, .None, 0i32, mut events, 64i32, 0u32, .Some(now)) ?? return false
         for i in 0..count.to_u64() {
             let e = events.items[i]
-            if e.flags & std.os.EV_ERROR != 0u16 || e.udata >= watch.count { return false }
-            if !watch.dirty.contains(e.udata) { watch.dirty.push(e.udata) }
-            if watch.dirty.len() > 128 { return false }
+            if e.flags & std.os.EV_ERROR != 0u16 || e.udata == watch.count { return false }
+            if e.udata > watch.count {
+                if e.udata == watch.count + 1 {
+                    watch.rescan = true
+                } else {
+                    let i = e.udata - watch.count - 2
+                    if i >= watch.inputs { return false }
+                    if !watch.changed.contains(i) { watch.changed.push(i) }
+                    if watch.changed.len() > 128 { watch.rescan = true }
+                }
+            } else {
+                if !watch.dirty.contains(e.udata) { watch.dirty.push(e.udata) }
+                if watch.dirty.len() > 128 { return false }
+            }
         }
         if count < 64i32 { break }
     }

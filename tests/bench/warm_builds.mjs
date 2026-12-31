@@ -81,9 +81,9 @@ try {
       cacheBytes: s.cache_weight_bytes, rssKiB: rss.status === 0 ? Number(rss.stdout) : null });
   }
   client = daemonClient(compiler, cwd, port);
-  const roundtrip = async () => {
+  const roundtrip = async (expected = true) => {
     const reply = await client.request([...targets, "-o", "d"]);
-    assert.ok(reply.ok, reply.error || reply.stderr);
+    assert.equal(reply.ok, expected, reply.error || reply.stderr);
     return reply;
   };
   const noop = [], edits = [];
@@ -113,9 +113,38 @@ try {
   assert.equal(before.size, after.size);
   assert.equal(replaced.length, 2);
   assert.ok(replaced.some(([f]) => f === "bpurs-manifest.bin"));
+  const imports = [], packages = [], errors = [], fixes = [], afterFix = [];
+  for (let i = 0; i < 12; i++) {
+    write("Leaf.purs", "module Leaf where\nz = " + i);
+    const removed = await roundtrip();
+    edit(20 + i);
+    const added = await roundtrip();
+    write(source, "module Probe where\nx = " + (i + 3));
+    const dependency = await roundtrip();
+    write("Leaf.purs", "module Leaf where\nimport Probe (x)\ny = x\nz :: Int\nz = true");
+    const error = await roundtrip(false);
+    edit(40 + i);
+    const fixed = await roundtrip();
+    const idle = await roundtrip();
+    assert.equal(removed.compiled, 1);
+    assert.equal(added.compiled, 1);
+    assert.equal(dependency.compiled, 2);
+    assert.equal(error.errors, 1);
+    assert.equal(fixed.compiled, 1);
+    assert.equal(idle.compiled, 0);
+    if (i >= 3) {
+      imports.push(added.ms, removed.ms);
+      packages.push(dependency.ms);
+      errors.push(error.ms);
+      fixes.push(fixed.ms);
+      afterFix.push(idle.ms);
+    }
+  }
   const status = JSON.parse(run(["daemon", "status", ...port]).stdout);
   console.log(JSON.stringify({ cold, publish, hit, changed, addedBytes, manifestBytes, editedBytes,
-    memory, watchedOutputs: status.watched_outputs,
+    memory, watchedOutputs: status.watched_outputs, watchedInputs: status.watched_inputs,
+    importMs: median(imports), packageMs: median(packages), errorMs: median(errors),
+    fixMs: median(fixes), afterFixMs: median(afterFix),
     noopMs: median(noop), editMs: median(edits) }, null, 2));
 } finally {
   const closed = client?.close().catch(error => error);

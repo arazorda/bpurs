@@ -45,10 +45,13 @@ priv struct DaemonScanResult {
     priv errors: Vec<CompileResolvedDiag>
 }
 
-/// A plan is reusable only with the same files, ordered imports, library
+/// A plan is reusable only with the same files, module names, library
 /// proofs, flags and validated outputs. Entries live in the manifest between
 /// requests and move into scheduler nodes only for the duration of a build.
 priv struct DaemonPlan {
+    priv graph: bpurs_resolve.ModuleGraph
+    priv edges_changed: bool = false
+    priv retry: Vec<u64> = []
     priv nodes: Vec<CompileModuleNode>
     priv bits: TransDepBits
     priv by_file: Vec<u64>
@@ -303,7 +306,7 @@ priv fn GlobTrace.settle(mut trace: GlobTrace, looked_at: i64) {
     }
 }
 
-priv fn GlobTrace.holds(trace: GlobTrace) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn GlobTrace.holds(trace: GlobTrace) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     trace.complete && std.tasks.par_map_dynamic(trace.dirs, 32u64, { dir => dir.holds() }).all({ ok => ok })
 }
 
@@ -319,6 +322,12 @@ priv fn DaemonCachedFile.is_current(cached: DaemonCachedFile, target_js: bool) -
             .Err(_) => !cached.foreign_present,
         },
         .None => true,
+    }
+}
+
+priv fn input_stamps_current(ws: DaemonWorkspace, target_js: bool) -> Vec<bool> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(ws.cached_files, 16u64) { path =>
+        if ws.files_by_path.get_view_str(path) is .Some(file) { file.is_current(target_js) } else { false }
     }
 }
 
@@ -408,9 +417,15 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         ws.output_dir = flags.output_dir.clone()
         ws.warm_ready = false
     }
-    let can_reuse_file_list = has_ws && ws.last_globs == flags.globs && ws.last_globs_files == flags.source_globs_files && ws.last_excludes == flags.exclude_files && ws.trace.holds()
+    let same_globs = has_ws && ws.last_globs == flags.globs && ws.last_globs_files == flags.source_globs_files && ws.last_excludes == flags.exclude_files
+    if state.watch.root == out_key && (!same_globs || ws.last_target_js != target_js) {
+        state.watch.rescan = true
+    }
+    let watched = state.watch.root == out_key && state.watch.inputs > 0 && !state.watch.rescan
+    let can_reuse_file_list = same_globs && (watched || ((state.watch.root != out_key || !state.watch.rescan) && ws.trace.holds()))
     let file_set_changed = false
     if !can_reuse_file_list {
+        if state.watch.root == out_key && state.watch.queue >= 0i32 { state.watch.rescan = true }
         let trace = GlobTrace.new()
         let looked_at = std.sys.Clock.wall().ns
         match try discover_source_files_traced(flags.globs, flags.source_globs_files, flags.exclude_files, mut trace) {
@@ -452,17 +467,20 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     let total_files = ws.cached_files.len()
     let flags_unchanged = has_ws && ws.warm_ready && !flags.no_cache && manifest_matches_disk && ws.last_source_base == source_base && ws.last_artifacts_fp == artifacts_fp && ws.last_frontend_flags == frontend_flags && ws.last_target_js == target_js
     let reusable = has_ws && ws.last_frontend_flags == frontend_flags && ws.last_target_js == target_js
-    let current = std.tasks.par_map_dynamic(ws.cached_files, 16u64) { path =>
-        if !reusable {
-            false
-        } else if ws.files_by_path.get_view(path) is .Some(cached) {
-            cached.is_current(target_js)
-        } else {
-            false
+    let current = if watched && reusable {
+        let valid = Vec.filled(total_files, true)
+        for i in state.watch.changed {
+            let assert .Some(file) = ws.files_by_path.get_view_str(ws.cached_files[i])
+            valid[i] = file.is_current(target_js)
         }
+        move valid
+    } else if reusable {
+        input_stamps_current(ws, target_js)
+    } else {
+        Vec.filled(total_files, false)
     }
     let trust_daemon_disk = has_ws && ws.warm_ready && manifest_matches_disk && watch_unchanged(state.watch, out_key, ws.outputs)
-    if trust_daemon_disk && flags_unchanged && !file_set_changed && total_files > 0 && current.all({ ok => ok }) {
+    if trust_daemon_disk && flags_unchanged && !file_set_changed && ws.manifest.modules.len() == total_files && total_files > 0 && current.all({ ok => ok }) {
         if bpurs_cache.has_stock_cache_db(flags.output_dir) ?? false {
             let _ = bpurs_cache.invalidate_stock_cache_db(flags.output_dir) ?? .NotPresent
         }
@@ -524,11 +542,15 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         let scan_results = std.tasks.par_map_dynamic(dirty_items, 8u64) { pair =>
             daemon_scan_single_file(pair.0, pair.1, target_js, frontend_flags)
         }
+        // Keep the previous source snapshots together if any header failed.
+        // Their old stamps cause every pending edit to be retried.
+        let failed = scan_results.any({ scan => !scan.errors.is_empty() })
         let di: u64 = 0
         for res in move scan_results {
             let fi = dirty_indices[di]
             di += 1
             early_errors.append_move(move res.errors)
+            if failed && reuse_plan { continue }
             if (move res.file) is .Some((cf, payload)) {
                 if reuse_plan { reuse_plan = same_plan_input(ws, ws.cached_files[fi], cf, flags.comments) }
                 cache_source(mut ws, mut state.warm_ifaces, move cf, move payload)
@@ -536,7 +558,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         }
     }
     if !early_errors.is_empty() {
-        ws.warm_ready = false
+        ws.warm_ready = reuse_plan
         retain_workspace(mut state, move out_key, move ws)
         let err_cnt = early_errors.len().to_u32()
         render_compile_diags_output(Vec.new(), diags_within(early_errors, source_base), flags, mut stdout, mut stderr)
@@ -570,9 +592,23 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     let removed_modules: Vec<str> = []
     let affected: Vec<bool> = []
     let cached = ws.plan.take()
+    if reuse_plan {
+        let assert .Some(previous) = move cached
+        reuse_plan = update_imports(mut previous, ws, dirty_indices)
+        cached = .Some(move previous)
+    }
     let plan = if reuse_plan {
         let assert .Some(plan) = move cached
         affected = refresh_plan(mut plan, ws, dirty_indices)
+        if plan.edges_changed { refresh_edges(mut plan, affected, flags, artifacts_fp, source_base, map_base) }
+        if dirty_indices.any({ fi => is_package_source(ws.cached_files[fi]) }) || plan.retry.any({ m => is_package_source(plan.nodes[m].abs_path) }) {
+            for pos in plan.graph.topo_order {
+                let i = pos.to_u64()
+                let node = plan.nodes[i]
+                add_package_source(mut packages, plan.graph, i, node.abs_path, node.build.artifacts, node.source_fp, node.foreign_fp, node.has_foreign)
+            }
+            package_paths(mut packages)
+        }
         for i in 0..affected.len() {
             if !affected[i] { continue }
             let dir = join_out_path(flags.output_dir, plan.nodes[i].module_name)
@@ -587,7 +623,11 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         prev_manifest.modules = Vec.with_capacity(plan.nodes.len())
         let index = 0u64
         for entry in move entries {
-            plan.nodes[plan.by_manifest[index]].prev_entry = .Some(move entry)
+            let m = if plan.retry.is_empty() { plan.by_manifest[index] } else {
+                let assert .Some(id) = plan.graph.find_node(entry.module_name)
+                id.to_u64()
+            }
+            plan.nodes[m].prev_entry = .Some(move entry)
             index += 1
         }
         move plan
@@ -806,7 +846,14 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
                 force_recheck: force_rechecks[ci],
             })
         }
-        DaemonPlan { nodes: move compile_nodes, bits: move trans_bits, by_file: move by_file }
+        // Only the indexed edges and module names are needed between builds.
+        for node in mut graph.nodes {
+            node.raw_imports = []
+            node.import_spans = []
+            node.depends = []
+            node.filename = ""
+        }
+        DaemonPlan { graph: move graph, nodes: move compile_nodes, bits: move trans_bits, by_file: move by_file }
     }
     let n = plan.nodes.len()
     let _ = bpurs_cache.prepare_output_dir(flags.output_dir) ?? .NotPresent
@@ -830,7 +877,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     let dag_out = run_compile_dag_scheduler_with_warm(mut plan.nodes, sched_cfg, mut state.warm_ifaces, true, packages.pending, plan.bits, affected)
     if reuse_plan {
         for i in plan.by_manifest {
-            let assert .Some(entry) = plan.nodes[i].prev_entry.take()
+            let entry = plan.nodes[i].prev_entry.take() ?? continue
             prev_manifest.modules.push(move entry)
         }
     }
@@ -846,7 +893,7 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
     for name in removed_modules { forget_warm_module(mut state.warm_ifaces, flags.output_dir, name) }
     let manifest_changed = restored || !entries_to_commit.is_empty() || !removed_modules.is_empty()
     let keep_plan = !dag_out.has_errors
-    if reuse_plan && keep_plan && removed_modules.is_empty() {
+    if reuse_plan && keep_plan && removed_modules.is_empty() && plan.retry.is_empty() {
         let changed: Vec<u64> = []
         for entry in move entries_to_commit {
             let assert .Some(index) = prev_by_mod.get_view_str(entry.module_name)
@@ -860,14 +907,16 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         if keep_plan {
             for mid in dag_out.compiled_order {
                 let assert .Some(index) = prev_by_mod.get_view_str(plan.nodes[mid].module_name)
-                if !refresh_output_stamps(mut ws, index, plan.output_starts[index]) { keep_plan = false }
+                if !refresh_output_stamps(mut ws, index, plan.output_starts, index) { keep_plan = false }
             }
         }
     } else {
+        let committed = true
         ws.manifest = if manifest_changed {
             match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, move entries_to_commit, removed_modules) {
                 .Ok(m) => move m,
                 .Err(_) => {
+                    committed = false
                     keep_plan = false
                     bpurs_cache.BuildManifest.empty()
                 },
@@ -875,12 +924,32 @@ pub fn daemon_execute_compile(mut state: DaemonState, flags: CommonFlags, map_ou
         } else {
             move prev_manifest
         }
-        let outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
-        if state.watch.root == out_key && (!trust_daemon_disk || !same_output_paths(ws.outputs, outputs)) {
-            clear_output_watch(mut state.watch)
+        if reuse_plan && committed {
+            // The on-disk manifest excludes failed and blocked modules.
+            // Keep their output slots and retry them even on unchanged input.
+            plan.retry.clear()
+            for name in dag_out.unfinished_modules {
+                let assert .Some(m) = plan.graph.find_node(name)
+                plan.retry.push(m.to_u64())
+            }
+            keep_plan = ws.manifest.modules.len() + plan.retry.len() == n && (!dag_out.has_errors || !plan.retry.is_empty())
+            if keep_plan {
+                let compiled = Vec.filled(n, false)
+                for mid in dag_out.compiled_order { compiled[mid] = true }
+                for i in 0..ws.manifest.modules.len() {
+                    let assert .Some(id) = plan.graph.find_node(ws.manifest.modules[i].module_name)
+                    let mid = id.to_u64()
+                    if compiled[mid] && !refresh_output_stamps(mut ws, i, plan.output_starts, plan.bits.lex_rank[mid]) { keep_plan = false }
+                }
+            }
+        } else {
+            let outputs = daemon_output_stamps(flags.output_dir, ws.manifest)
+            if state.watch.root == out_key && !same_output_paths(ws.outputs, outputs) {
+                clear_output_watch(mut state.watch)
+            }
+            ws.outputs = move outputs
+            keep_plan = keep_plan && index_plan(mut plan, ws.manifest)
         }
-        ws.outputs = move outputs
-        keep_plan = keep_plan && index_plan(mut plan, ws.manifest)
     }
     ws.manifest_stamp = if keep_plan { daemon_manifest_stat(flags.output_dir) } else { .None }
     keep_plan = keep_plan && ws.manifest_stamp is .Some(_)
@@ -957,6 +1026,8 @@ priv fn daemon_encode_status_json(state: DaemonState) -> std.bytes.Bytes needs {
     out.push_u64(state.warm_ifaces.source_slot.len())
     out.push_str(",\"cache_weight_bytes\":")
     out.push_u64(daemon_weight(state.workspaces))
+    out.push_str(",\"watched_inputs\":")
+    out.push_u64(state.watch.inputs)
     out.push_str(",\"watched_outputs\":")
     out.push_u64(if state.watch.queue >= 0i32 { state.watch.count } else { 0u64 })
     out.push_str("}\n")

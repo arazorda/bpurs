@@ -497,6 +497,10 @@ result = { a: snoc [1, 2, 3], b: append [4, 5], previous }
   Appends: `
 chain :: Array Int -> Array Int
 chain x = [ 1 ] <> ((([ 2 ] <> x) <> x) <> [ 3 ]) <> [ 4 ]
+many :: Array Int -> Array Int
+many xs = ((([ 1 ] <> xs) <> xs) <> xs) <> [ 3 ]
+fields :: { a :: Array Int } -> { a :: Array Int } -> Array Int
+fields r s = (r <> s).a
 pair :: Array Int -> Array Int -> Array Int
 pair xs ys = ([ 1 ] <> xs) <> ys
 custom :: Array Int -> Array Int
@@ -516,6 +520,7 @@ foreign import withGetter :: ({ foo :: Int } -> { foo :: Int }) -> Int
 read r = view (prop (Proxy :: _ "foo")) r
 nested r = over (prop (Proxy :: _ "foo") <<< prop (Proxy :: _ "odd key")) (add 1) r
 both r = r # over (prop (Proxy :: _ "x")) (add 1) # over (prop (Proxy :: _ "y")) (add 42)
+three r = r # over (prop (Proxy :: _ "x")) (add 1) # over (prop (Proxy :: _ "y")) (add 2) # over (prop (Proxy :: _ "x")) (add 3)
 original = { foo: { "odd key": 3, other: 7 }, x: 1, y: 2 }
 getter = withGetter (over (prop (Proxy :: _ "foo")) (add 1))
 result = { original, field: read original, nested: nested original, both: both original, getter }
@@ -788,7 +793,9 @@ function libraryGuards(tmp, deps) {
     return path.join(dest, "**/*.purs");
   });
   const ordering = path.join(tests, "compat/OrderingProbe.purs");
-  inputs.push(ordering, path.join(tests, "bench/OptimizerLoops.purs"));
+  const append = path.join(tmp, "AppendGuard.purs");
+  fs.writeFileSync(append, "module AppendGuard where\nimport Prelude\nf :: Array Int -> Array Int\nf a = (([1] <> a) <> a) <> a\n");
+  inputs.push(ordering, path.join(tests, "bench/OptimizerLoops.purs"), append);
   const build = (...extra) => run(tmp, compiler, ["compile", "--verify-ir", "-g", "js,sourcemaps", "-o", out, ...extra, ...inputs]);
   function checkActions(expected) {
     for (const runtime of ["node", "bun"]) {
@@ -803,6 +810,16 @@ function libraryGuards(tmp, deps) {
   assert.match(code("Parsing.String"), /input\.codePointAt/);
   assert.match(code("Parsing"), /more !== More\.create/);
   checkActions([3, 10, 10]);
+  assert.match(code("AppendGuard"), /function \$repeatAppend/);
+  const semigroup = path.join(tmp, "guard-inputs/prelude/Data/Semigroup.js");
+  const foreign = fs.readFileSync(semigroup, "utf8");
+  assert.ok(foreign.includes("return xs.concat(ys);"));
+  fs.writeFileSync(semigroup, foreign.replace("return xs.concat(ys);", "return [42];"));
+  build();
+  assert.doesNotMatch(code("AppendGuard"), /\$repeatAppend|\.concat\(/);
+  run(out, "node", ["--input-type=module", "-e",
+    'import {f} from "./AppendGuard/index.js"; if (String(f([2])) !== "42") throw Error("ignored local Semigroup.js");']);
+  fs.writeFileSync(semigroup, foreign);
   const ord = path.join(tmp, "guard-inputs/prelude/Data/Ord.js");
   const originalOrd = fs.readFileSync(ord, "utf8");
   const reverse = originalOrd.replace("ordIntImpl = unsafeCompareImpl;",
@@ -1091,6 +1108,8 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
           const proto = { extra: 123 };
           const unusual = { ["__proto__"]: proto, x: 1, y: 2 };
           const result = mod.both(unusual);
+          const triple = mod.three({ x: 1, y: 3, z: 5 });
+          if (triple.x !== 5 || triple.y !== 5 || triple.z !== 5) throw Error("lost a lens update");
           results[name] = [value, mod.both(input), reads, Object.getPrototypeOf(result) === Object.prototype, result.extra];
         }
         if (name === "Appends") {
@@ -1103,7 +1122,19 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
           const xs = [7];
           xs.concat = ys => [42, ...ys];
           reads.push(mod.custom(xs));
-          results[name] = [value, got, Object.keys(got), mod.left(sparse) === sparse, mod.right(sparse) === sparse, reads];
+          const varying = [2, 0, 2, 3, 1, 1];
+          const proxy = new Proxy([8,9,10], {
+            has(a, k) { reads.push("has " + k); return k in a; },
+            get(a, k) { reads.push("get " + String(k)); return k === "length" ? varying.shift() : a[k]; }
+          });
+          const opaque = [7,8];
+          opaque[Symbol.isConcatSpreadable] = false;
+          const changing = mod.many(proxy);
+          const holes = mod.many(sparse);
+          const field = a => ({ get a() { reads.push(a.length); return a; } });
+          results[name] = [value, got, Object.keys(got), mod.left(sparse) === sparse, mod.right(sparse) === sparse, reads,
+            changing, holes, Object.keys(holes), mod.many([]), mod.many(opaque), mod.many(watch("r")),
+            mod.fields(field(xs))(field([1])), mod.fields(field([]))(field(xs)) === xs];
         }
       }
       process.stdout.write(JSON.stringify(results));
@@ -1134,6 +1165,9 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.match(code("Parsing.String"), /input\.codePointAt/);
       assert.match(code("Parsing"), /more !== More\.create/);
       assert.match(code("Appends"), /\[1, 2\]\.concat\(/);
+      assert.match(code("Appends"), /function \$repeatAppend\(/);
+      assert.match(code("Appends"), /function \$appendPair\(/);
+      assert.match(code("Lenses"), /\$copy\.x = \$r\.x/);
       assert.match(code("Lenses"), /\$recordSet\([^;]*, true\)/);
       assert.equal(code("Lenses").match(/hasOwnProperty/g)?.length, 1);
       assert.doesNotMatch(code("PrimitiveComparisons"), /ordString|ordChar|ordBoolean/);
