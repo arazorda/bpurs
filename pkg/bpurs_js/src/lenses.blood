@@ -1,0 +1,133 @@
+namespace bpurs_js
+
+priv fn is_js_name(js: JsArena, id: u32, name: u32) -> bool {
+    if id == INVALID_JS_EXPR.raw { return false }
+    let n = js.exprs[id.to_u64()]
+    n.tag == E_IDENT && n.a == name
+}
+
+priv fn unary_return(js: JsArena, id: u32) -> Option<(u32, u32)> {
+    if id == INVALID_JS_EXPR.raw { return .None }
+    let n = js.exprs[id.to_u64()]
+    if n.tag != E_FUNCTION { return .None }
+    let d = js.fn_descs[n.a.to_u64()]
+    if d.params.len != 1u32 || d.body.len != 1u32 { return .None }
+    let ret = js.stmts[js.stmt_lists[d.body.start.to_u64()].raw.to_u64()]
+    if ret.tag != S_RETURN || ret.a == INVALID_JS_EXPR.raw { return .None }
+    .Some((js.text_lists[d.params.start.to_u64()].raw, ret.a))
+}
+
+/// Recognize the exact f => r => $recordSet(r, "p", f(r.p)) produced by
+/// record specialization. The printed helper and parameter names are immaterial.
+priv fn prop_key(js: JsArena, rhs: u32, setter: u32) -> Option<JsExprId> {
+    let (f, inner) = unary_return(js, rhs) ?? return .None
+    let (r, ret) = unary_return(js, inner) ?? return .None
+    let set = js.exprs[ret.to_u64()]
+    if set.tag != E_CALL || set.c != 3u32 || !is_js_name(js, set.a, setter) { return .None }
+    let start = set.b.to_u64()
+    if !is_js_name(js, js.expr_lists[start].raw, r) { return .None }
+    let key = js.expr_lists[start + 1]
+    let k = js.exprs[key.raw.to_u64()]
+    let apply = js.exprs[js.expr_lists[start + 2].raw.to_u64()]
+    if k.tag != E_STR_LIT || apply.tag != E_CALL || apply.c != 1u32 || !is_js_name(js, apply.a, f) { return .None }
+    let read = js.exprs[js.expr_lists[apply.b.to_u64()].raw.to_u64()]
+    if read.tag == E_MEMBER && read.b == k.a && is_js_name(js, read.a, r) { .Some(key) } else { .None }
+}
+
+priv fn int_add_literal(js: JsArena, f: JsExprId, semiring: u32) -> Option<JsExprId> {
+    let n = js.exprs[f.raw.to_u64()]
+    if n.tag != E_CALL || n.c != 1u32 { return .None }
+    let arg = js.expr_lists[n.b.to_u64()]
+    if js.exprs[arg.raw.to_u64()].tag != E_INT_LIT { return .None }
+    let add = js.exprs[n.a.to_u64()]
+    if add.tag != E_MEMBER || js.resolve_text(JsTextId { raw: add.b }) != "add" { return .None }
+    let dict = js.exprs[add.a.to_u64()]
+    if dict.tag != E_MEMBER || js.resolve_text(JsTextId { raw: dict.b }) != "semiringInt" || !is_js_name(js, dict.a, semiring) { return .None }
+    .Some(arg)
+}
+
+/// Inline only saturated, private prop helpers. An immutable name is safe to
+/// read twice. Never turn a detached member into a method call with a receiver.
+pub fn inline_lens_calls(mut js: JsArena, m: JsModule, body: Vec<JsStmtId>, exported: Vec<bool>, writes: Vec<u32>, setter: JsTextId) -> bool fails { bpurs_base.InternalError } {
+    let props: Map<u32, JsExprId> = Map.new()
+    for s in body {
+        let n = js.stmts[s.raw.to_u64()]
+        if n.tag != S_VAR_DECL || (n.flags & SFLAG_NO_INLINE) != 0u8 || exported[n.a.to_u64()] || writes[n.a.to_u64()] != 0u32 { continue }
+        if prop_key(js, n.b, setter.raw) is .Some(key) { props.insert(n.a, key) }
+    }
+    if props.is_empty() { return false }
+    let semiring = for imp in m.imports {
+        if imp is .NamespaceImport { alias, path } && js.resolve_text(path) == "../Data.Semiring/index.js" { break alias.raw }
+    } else { INVALID_JS_TEXT.raw }
+    let changed = false
+    for i in 0..js.exprs.len() {
+        let call = js.exprs[i]
+        if call.tag != E_CALL || call.c != 1u32 { continue }
+        let partial = js.exprs[call.a.to_u64()]
+        if partial.tag != E_CALL || partial.c != 1u32 { continue }
+        let head = js.exprs[partial.a.to_u64()]
+        if head.tag != E_IDENT { continue }
+        let key = props.get(head.a) ?? continue
+        let record = js.expr_lists[call.b.to_u64()]
+        let r = js.exprs[record.raw.to_u64()]
+        if r.tag != E_IDENT || writes[r.a.to_u64()] != 0u32 { continue }
+        let f = js.expr_lists[partial.b.to_u64()]
+        let tag = js.exprs[f.raw.to_u64()].tag
+        if tag != E_IDENT && tag != E_CALL && tag != E_FUNCTION { continue }
+        let field = JsTextId { raw: js.exprs[key.raw.to_u64()].a }
+        let read = js.expr_member_id(record, field, call.span)?
+        let next = if int_add_literal(js, f, semiring) is .Some(x) {
+            let sum = js.expr_binary(.BinAdd, x, read)?
+            js.expr_binary(.BinBitOr, sum, js.expr_int(0i32)?)?
+        } else {
+            js.expr_call(f, [read], false, call.span)?
+        }
+        let repl = js.expr_call(js.expr_ident_id(setter)?, [record, key, next], false, call.span)?
+        js.exprs[i] = js.exprs[repl.raw.to_u64()]
+        changed = true
+    }
+    changed
+}
+
+/// Only a direct field read may share the fresh temporary with the second
+/// update. Reject aliases, closures, other uses, and writes to the temporary.
+priv fn reads_focus(js: JsArena, value: JsExprId, temp: u32) -> bool {
+    let n = js.exprs[value.raw.to_u64()]
+    let arg = if n.tag == E_CALL && n.c == 1u32 {
+        js.expr_lists[n.b.to_u64()]
+    } else if n.tag == E_BINARY {
+        let sum = js.exprs[n.a.to_u64()]
+        if sum.tag != E_BINARY { return false }
+        JsExprId { raw: sum.b }
+    } else { return false }
+    let read = js.exprs[arg.raw.to_u64()]
+    read.tag == E_MEMBER && is_js_name(js, read.a, temp)
+}
+
+pub fn fuse_lens_updates(mut js: JsArena, uses: Vec<u32>, writes: Vec<u32>, setter: JsTextId) -> bool fails { bpurs_base.InternalError } {
+    let fused = false
+    for i in 0..js.fn_descs.len() {
+        let body = js.fn_descs[i].body
+        let start = body.start.to_u64()
+        for j in (start + 1)..(start + body.len.to_u64()) {
+            let decl = js.stmts[js.stmt_lists[j - 1].raw.to_u64()]
+            if decl.tag != S_VAR_DECL || decl.b == INVALID_JS_EXPR.raw || uses[decl.a.to_u64()] != 2u32 || writes[decl.a.to_u64()] != 0u32 { continue }
+            let first = js.exprs[decl.b.to_u64()]
+            if first.tag != E_CALL || first.c != 3u32 || !is_js_name(js, first.a, setter.raw) { continue }
+            let stmt = js.stmts[js.stmt_lists[j].raw.to_u64()]
+            let site = if stmt.tag == S_RETURN { stmt.a } else if stmt.tag == S_VAR_DECL { stmt.b } else { continue }
+            if site == INVALID_JS_EXPR.raw { continue }
+            let second = js.exprs[site.to_u64()]
+            if second.tag != E_CALL || second.c != 3u32 || !is_js_name(js, second.a, setter.raw) { continue }
+            let at = second.b.to_u64()
+            let r = js.expr_lists[at]
+            let key = js.expr_lists[at + 1]
+            let value = js.expr_lists[at + 2]
+            if !is_js_name(js, r.raw, decl.a) || !reads_focus(js, value, decl.a) { continue }
+            let repl = js.expr_call(JsExprId { raw: second.a }, [r, key, value, js.expr_bool(true)?], false, second.span)?
+            js.exprs[site.to_u64()] = js.exprs[repl.raw.to_u64()]
+            fused = true
+        }
+    }
+    fused
+}

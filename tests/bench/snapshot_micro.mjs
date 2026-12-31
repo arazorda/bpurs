@@ -46,6 +46,13 @@ const BENCHES = {
     const rows = ints(256).map(foo => ({ foo, bar: foo + 1 }));
     return i => M.test2(rows[i & 255]);
   }],
+  "Chained array appends": ["AssocArrayAppend", (M) => {
+    const arrays = ints(32).map(n => ints(16).map(i => "k" + (n + i)));
+    return i => {
+      const xs = M.test1(arrays[i & 31]);
+      return xs.length + xs[i & 63].length;
+    };
+  }],
   "Two lens updates": ["ProfunctorLenses01", (M) => {
     const rows = ints(256).map(foo => ({ foo, bar: foo + 1, other: foo * 2 }));
     return i => {

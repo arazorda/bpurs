@@ -390,16 +390,33 @@ result =
   }
 `,
   InlineProvider: `
+-- @inline export opaque never
+opaque :: Int -> Int
+opaque x = x
 same :: Int -> Int
 same x = x
 result = same 1
 `,
   InlineConsumer: `
-import InlineProvider (same)
+import InlineProvider (same, opaque)
 -- @inline InlineProvider.same never
+-- @inline InlineProvider.opaque always
 use :: Int -> Int
-use n = same n
+use n = same (opaque n)
 result = use 2
+`,
+  Appends: `
+chain :: Array Int -> Array Int
+chain x = [ 1 ] <> ((([ 2 ] <> x) <> x) <> [ 3 ]) <> [ 4 ]
+pair :: Array Int -> Array Int -> Array Int
+pair xs ys = ([ 1 ] <> xs) <> ys
+custom :: Array Int -> Array Int
+custom xs = [ 1 ] <> (xs <> [ 2 ])
+left :: Array Int -> Array Int
+left xs = [] <> xs
+right :: Array Int -> Array Int
+right xs = xs <> []
+result = [ chain [], chain [ 8, 9 ], [ 1 ] <> [ 2, 3 ] <> [ 4 ] ]
 `,
   Lenses: String.raw`
 import Data.Lens (over, view)
@@ -613,6 +630,28 @@ function differential(tmp, deps) {
         const value = name === "LongCode" ? mod.result() : mod.result;
         if (value === undefined) throw new Error(name + ": missing result");
         results[name] = value;
+        if (name === "Lenses") {
+          const reads = [];
+          const input = { get x() { reads.push("x"); return 1; }, get y() { reads.push("y"); return 2; }, z: 3 };
+          const proto = { extra: 123 };
+          const unusual = { ["__proto__"]: proto, x: 1, y: 2 };
+          const result = mod.both(unusual);
+          results[name] = [value, mod.both(input), reads, Object.getPrototypeOf(result) === Object.prototype, result.extra];
+        }
+        if (name === "Appends") {
+          const sparse = [5,,7];
+          const got = mod.chain(sparse);
+          const reads = [];
+          if (${!flags.includes("--fast-and-loose")}) {
+            const watch = label => new Proxy([1, 2], { get(a, k) { reads.push(label + String(k)); return a[k]; } });
+            mod.chain(watch("x"));
+            mod.pair(watch("a"))(watch("b"));
+            const xs = [7];
+            xs.concat = ys => [42, ...ys];
+            reads.push(mod.custom(xs));
+          }
+          results[name] = [value, got, Object.keys(got), mod.left(sparse) === sparse, mod.right(sparse) === sparse, reads];
+        }
       }
       process.stdout.write(JSON.stringify(results));
     `;
@@ -623,15 +662,22 @@ function differential(tmp, deps) {
       const actual = JSON.parse(run(tmp, runtime, [out + "/run.mjs"]).stdout);
       reference ??= actual;
       for (const name of names) {
-        assert.deepEqual(actual[name], reference[name],
+        const expected = name === "Appends" && flags.includes("--fast-and-loose")
+          ? [...reference[name].slice(0, -1), []] : reference[name];
+        assert.deepEqual(actual[name], expected,
           `${mode} / ${runtime} / ${name}: ${JSON.stringify(actual[name])} vs ${JSON.stringify(reference[name])}`);
       }
     }
     if (flags.includes("--release")) {
       const code = name => fs.readFileSync(path.join(tmp, out, name, "index.js"), "utf8");
-      assert.doesNotMatch(code("Lenses"), /Data_Lens_Record\.prop|strongForget|strongFn/);
+      assert.doesNotMatch(code("Lenses"), /Data\.Lens\.Record\/index|strongForget|strongFn/);
+      assert.match(code("Appends"), /\[1, 2\]\.concat\(/);
+      if (flags.includes("--fast-and-loose")) assert.match(code("Appends"), /\[1, 2\]\.concat\((\w+), \1, \[3, 4\]\)/);
+      assert.match(code("Lenses"), /\$recordSet\([^;]*, true\)/);
+      assert.equal(code("Lenses").match(/hasOwnProperty/g)?.length, 1);
       assert.doesNotMatch(code("PrimitiveComparisons"), /ordString|ordChar|ordBoolean/);
       assert.match(code("InlineConsumer"), /InlineProvider\.same/);
+      assert.match(code("InlineConsumer"), /InlineProvider\.opaque/);
       assert.doesNotMatch(code("Records"), /RowCons|RecordCons|FieldsCons/, `${mode}: a record instance was not specialized`);
       assert.doesNotMatch(code("Fusion"), /Effect_Ref\.|ST_Internal\.(for|foreach|modify)/, `${mode}: a loop or ref was not fused`);
     }
@@ -648,7 +694,9 @@ function differential(tmp, deps) {
     a: 22, k: 8, aFold: 5, aTrav: 70, bFold: [4, 6, 8], bText: "234", bTrav: 12, bSeq: "untouched[(Just 5)]",
   });
   assert.deepEqual(ref.Shared, { n: 3, h: 1, used: [[1, 2, 3], [1, 2, 3], [1, 2, 3], []] });
-  assert.equal(ref.Lenses.getter, 2);
+  assert.equal(ref.Lenses[0].getter, 2);
+  assert.deepEqual(ref.Lenses.slice(1), [{x: 2, y: 44, z: 3}, ["x", "x", "y"], true, null]);
+  assert.deepEqual(ref.Appends.slice(3, 5), [true, true]);
   assert.deepEqual(ref.MaybeCases.units, [false, true, false]);
   assert.equal(ref.SharedRecords.negativeZero, true);
   assert.deepEqual(ref.SharedRecords.same, [[true, false], [false, true], [true, false]]);
@@ -679,6 +727,42 @@ function diagnostics(tmp, deps) {
     return errors;
   }
   const errors = reject(compiler, "negative", "Mismatch.purs", "Missing.purs");
+  // A successful negative fixture alone says nothing about the secondary
+  // warnings emitted before its first error. Compare exact sites and duplicates.
+  const lintCases = {
+    Arity: "module Arity where\nf x y = true\nf = false",
+    Hidden: "module Hidden (B(..), a, b) where\ndata A = A\ndata B = B\na = A\nb = B",
+    Wrong: 'module Wrong where\noops :: Int\noops = "wrong"\nfoo = 1\nz = 2',
+    Roles: "module Roles where\ndata F a = F (G a)\ntype role F representational\ndata G a = G (F a)\ntype role G nominal",
+    Overlap: "module Overlap where\ndata A = A Int Int\ndata B = B A\nf b = case b of\n  B (A x) -> x\n  _ -> 1",
+  };
+  const lintFiles = Object.entries(lintCases).map(([name, source]) => {
+    fs.writeFileSync(path.join(tmp, name + ".purs"), source + "\n");
+    return name + ".purs";
+  });
+  function lintSites(bin, out) {
+    const { warnings } = JSON.parse(run(tmp, bin, ["compile", "--json-errors", "-o", out, ...lintFiles], 1).stdout);
+    return warnings.map(({ errorCode, filename, position: p }) => JSON.stringify([
+      errorCode, filename && path.basename(filename), p && [p.startLine, p.startColumn, p.endLine, p.endColumn],
+    ])).sort();
+  }
+  const expectedLint = lintSites("purs", "lint-stock");
+  assert(expectedLint.length >= 8);
+  assert.deepEqual(lintSites(compiler, "lint"), expectedLint);
+  const cycle = ["CycleA.purs", "CycleB.purs"];
+  fs.writeFileSync(path.join(tmp, cycle[0]), "module CycleA where\n\nimport CycleB (b)\na = b\n");
+  fs.writeFileSync(path.join(tmp, cycle[1]), "module CycleB where\n\nimport CycleA (a)\nb = a\n");
+  // Force the serial scan past its preparse budget before it reaches the cycle.
+  fs.writeFileSync(path.join(tmp, "Big.purs"), "module Big where\n--" + " ".repeat(6600000));
+  const [expected] = reject("purs", "cycle-stock", ...cycle);
+  assert.equal(expected.errorCode, "CycleInModules");
+  for (const jobs of ["1", "4"]) {
+    for (const files of [cycle, ["Big.purs", ...cycle]]) {
+      const [actual] = reject(compiler, "cycle", "--jobs", jobs, ...files);
+      assert.equal(actual.errorCode, expected.errorCode);
+      assert.deepEqual(actual.position, expected.position);
+    }
+  }
   for (const [name, code, words] of [
     ["Mismatch", "TypesDoNotUnify", ["Int", "String"]],
     ["Missing", "NoInstanceFound", ["Printable", "Int"]],

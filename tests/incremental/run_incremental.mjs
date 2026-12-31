@@ -840,7 +840,20 @@ async function main() {
       assertEq(rc.status, 0, "clean --release build failed");
       const nfiles = assertDirsByteEqual(outIncr, outClean, "xmod-absent-to-present");
       assertEq(await importExportVal(outIncr, "ModB", "answer"), 15, "step 2 answer");
-      return `Absent->Present re-optimized [ModA,ModB], inlined ModA.calc, ${nfiles} files byte-identical`;
+      // Change only the exported policy. Both transitions must invalidate the
+      // consumer, even when the producer's function body is byte-identical.
+      for (const policy of ["never", "always"]) {
+        writeFiles(proj, makeProj(`-- @inline export calc ${policy}`, 5));
+        const edited = runBpurs(proj, outIncr, ["src/**/*.purs"], ["--release", "--verify-ir"]);
+        assertEq(edited.status, 0, edited.stderr);
+        assertTrue(edited.compiledModules.includes("ModB"), `consumer skipped on export calc ${policy}`);
+        const js = fs.readFileSync(path.join(outIncr, "ModB", "index.js"), "utf8");
+        assertEq(js.includes("ModA.calc("), policy === "never", `wrong policy for ModB on ${policy}`);
+        const clean = runBpurs(proj, outClean, ["src/**/*.purs"], ["--release", "--verify-ir", "--no-cache"]);
+        assertEq(clean.status, 0, clean.stderr);
+        assertDirsByteEqual(outIncr, outClean, `export-calc-${policy}`);
+      }
+      return `ModB followed each inline policy change, ${nfiles} files byte-identical`;
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
