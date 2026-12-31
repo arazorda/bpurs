@@ -40,12 +40,50 @@ function libraries() {
   const { packages } = JSON.parse(fs.readFileSync(path.join(corpus, "spago.lock"), "utf8"));
   const dir = path.join(tests, "oracles/.vendor/corpus/.spago/p");
   assert(fs.existsSync(dir), "Run tests/oracles/setup.sh to install the pinned corpus.");
-  const deps = new Set(["parsing", "transformers", "profunctor-lenses", "integers", "arrays", "lists", "effect", "refs", "exceptions", "foreign-object", "unsafe-coerce"]);
+  const deps = new Set(["parsing", "ordered-collections", "transformers", "profunctor-lenses", "integers", "arrays", "lists", "effect", "refs", "exceptions", "foreign-object", "unsafe-coerce"]);
   for (const name of deps) for (const dep of packages[name].dependencies) deps.add(dep);
   return [...deps].map(name => path.join(dir, name + "-" + packages[name].version, "src/**/*.purs"));
 }
 
 const fixtures = {
+  StateActions: `
+import Control.Monad.State (StateT, execState, execStateT, modify_, lift)
+import Data.Array as Array
+import Data.Either (Either(..))
+import Data.Foldable (for_)
+digits a b = execState (for_ (Array.range a b) \\i -> modify_ (\\s -> s * 10 + i)) 0
+step :: Int -> StateT Int (Either Int) Unit
+step i = if i == 4 || i == 2 then lift (Left i) else modify_ (_ + i)
+loop :: Int -> StateT Int (Either Int) Unit
+loop 0 = pure unit
+loop i = step i *> loop (i - 1)
+result = { up: digits 1 5, down: digits 5 1, one: digits 7 7, failed: execStateT (loop 8) 0, ok: execStateT (loop 1) 0 }
+`,
+  OrderedTree: `
+import Data.Array as Array
+import Data.Map as Map
+import Data.Tuple (Tuple(..))
+newtype Desc = Desc Int
+derive newtype instance Eq Desc
+instance Ord Desc where
+  compare (Desc a) (Desc b) = compare b a
+
+build :: Int -> Map.Map String Int
+build n = Map.fromFoldable (map (\\i -> Tuple (show i) i) (Array.range 1 n))
+original = build 257
+edited = Map.delete "125" (Map.insert "17" 999 original)
+ints = Map.fromFoldable (map (\\i -> Tuple i (i * 2)) (Array.range 1 300))
+descending = Map.insert (Desc 3) 3 (Map.insert (Desc 2) 2 (Map.singleton (Desc 1) 1))
+result =
+  { valid: Map.checkValid edited && Map.checkValid original && Map.checkValid ints && Map.checkValid descending
+  , before: Map.lookup "17" original
+  , after: Map.lookup "17" edited
+  , removed: Map.lookup "125" edited
+  , unchanged: Map.lookup "125" original
+  , int: Map.lookup 122 (Map.delete 123 ints)
+  , custom: map _.value (Map.findMin (Map.delete (Desc 2) descending))
+  }
+`,
   Containers: `
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
@@ -764,11 +802,22 @@ function differential(tmp, deps) {
         results[name] = value;
         if (name === "CaptureAccumulator") results[name] = [value.a, value.b, value.previous()];
         if (name === "OptimizerLoops") {
-          const values = [1, 2, 17, 300].map(n => [mod.stateRec(n), mod.stateEither(n), mod.stateFor(n), mod.runApp(n)(), mod.runPoly(n)]);
+          const values = [0, 1, 2, 17, 300].map(n => [mod.stateRec(n), mod.stateEither(n), mod.stateFor(n), mod.runApp(n)(), mod.runPoly(n)]);
+          const descending = [-1, -5, -17].map(n => mod.stateFor(n));
+          const ref = { value: 3 };
+          const action = mod.appLoop(13)({ step: 2, ref });
+          const repeated = [ref.value];
+          action();
+          repeated.push(ref.value);
+          action();
+          repeated.push(ref.value);
           const builders = ["appendOne", "snocOne", "filteredAppend", "filteredSnoc"].map(k =>
             [[], [-7, 0, 1, 2147483647, -1, 4]].map(xs => mod[k](Object.freeze(xs))));
           if (${bin === compiler}) {
-            if (mod.stateRec(100000) !== (5000050000 | 0)) throw Error("deep State loop");
+            for (const k of ["stateRec", "stateFor", "runPoly"]) {
+              if (mod[k](100000) !== (5000050000 | 0)) throw Error("deep loop " + k);
+            }
+            if (mod.runApp(100000)() !== 100000) throw Error("deep ReaderT loop");
             if (mod.stateEither(100000) !== -1) throw Error("deep StateT/Either loop");
           }
           const Eq = await import("./Data.Eq/index.js");
@@ -807,7 +856,7 @@ function differential(tmp, deps) {
           const right = n => n ? bind(S.takeN(1))(() => right(n - 1)) : S.string("!");
           const many = "x".repeat(20000) + "!";
           parsers.push(run(many, left), run(many, right(20000)));
-          results[name] = [values, builders, eq, parsers];
+          results[name] = [values, descending, repeated, builders, eq, parsers];
         }
         if (name === "Getters") {
           const log = globalThis.LOG = [];
@@ -895,6 +944,8 @@ function differential(tmp, deps) {
       const code = name => fs.readFileSync(path.join(tmp, out, name, "index.js"), "utf8");
       assert.doesNotMatch(code("Lenses"), /Data\.Lens\.Record\/index|strongForget|strongFn/);
       assert.equal(code("OptimizerLoops").match(/\.push\(/g)?.length, 4);
+      assert.doesNotMatch(code("Data.Map.Internal"), /\$lazy_unsafeBalancedNode/);
+      assert.doesNotMatch(code("OrderedTree"), /\.fromFoldable\$2\(Data_Ord\.ordString/);
       assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
       assert.match(code("Parsing.String"), /input\.codePointAt/);
       assert.match(code("Parsing"), /more !== More\.create/);

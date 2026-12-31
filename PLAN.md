@@ -83,13 +83,13 @@ The versioned `.psmi` container allows independent access to semantic, runtime a
 | **3. Runtime ABI** | Exported JS names, constructor layout, worker signatures/arities, dict layout, calling conventions | Regenerate affected consumers |
 | **4. Optimization Facts** | Per-binding unfolding, arity, effect flags, representation summary, specialization facts (tracking private helper deps) | Re-optimize consumers whose recorded positive OR negative read changed |
 | **5. Foreign** | Complete foreign JS bytes + presence/absence + target selection (gated by JS target) | Revalidate & re-emit when JS target is active |
-| **6. Artifacts** | Compiler and schema versions, normalized targets, directives, verification, comments and prefix | Regenerate incompatible outputs |
+| **6. Artifacts** | Compiler and schema versions, normalized targets, directives, verification, comments, prefix and source-map paths | Regenerate incompatible outputs |
 
 Record both successful and unsuccessful lookups of exported symbols and unfolding facts. A newly available fact can invalidate a consumer. A changed export that the consumer did not use need not force a rebuild. When facts require reoptimization, recover the consumer's program from source. Never stamp invocation IDs into deterministic artifacts.
 
 Commit successful modules even when another branch fails. Remove stale entries for unfinished modules and validate on-disk content before reuse. Incremental builds must reproduce clean artifacts. Warning replay depends on which modules the invocation checked.
 
-For an empty manifest, the CLI and daemon can restore a closed set of dependencies from `.cache/bpurs/<digest>.bpkg`. Only `.spago/p/` and `.spago/g/` sources qualify. The key covers inputs, target configuration and output path when maps depend on it. Validate the complete archive before restoring files. Only publish a complete set with all dependencies inside it. Copy artifacts into independent outputs. `--no-cache` bypasses reuse.
+For an empty manifest, the CLI and daemon can restore a closed set of dependencies from `.cache/bpurs/<digest>.bpkg`. Only `.spago/p/` and `.spago/g/` sources qualify. The key covers inputs and target configuration. With source maps enabled, the artifact fingerprint includes the source base and the relative path back from the module directory. Preserve resolver order in cached interfaces and track that order for module re-exports. Check archive bounds and membership, then validate artifact checksums in parallel before restoring any files. Only publish a complete set with all dependencies inside it. Copy artifacts into independent outputs. `--no-cache` bypasses reuse.
 
 ### 4.6 Resource budgets
 
@@ -199,6 +199,8 @@ Alongside independent per-expression metadata: **provenance** (PureScript immuta
 The pass order lives in [pipeline.blood](pkg/bpurs_opt/src/pipeline.blood). Erase newtypes and coercions where legal, simplify records and evidence, partially evaluate expressions and specialize curried functions. Keep the public wrappers and preserve the behavior of intermediate applications. Honor `-- @inline` directives subject to legality and resource limits.
 
 Specialize dictionaries and parameterized instances using recorded dependency facts. Fuse Effect and ST computations only when order and aliasing permit it. Unbox references only if they cannot escape through closures or other aliases. Optimize array builders and loops without exposing mutable intermediates. Lower tail calls with simultaneous updates and fresh per-iteration values for captured variables. Recheck recursive initialization after hoisting and dead code elimination.
+
+Lower eligible State range traversals to the inclusive array loop. For recursive StateT actions, prove the sequenced update returns a successful unit result before moving it into a loop. Keep ReaderT effect loops inside the returned thunk so repeated execution starts from the original arguments. Lift non-escaping recursive ordered-collection workers before specializing the ordering dictionary. Keep the dispatch separate when inlining would introduce private references into exported unfoldings.
 
 ### 6.5 Representation and control flow
 

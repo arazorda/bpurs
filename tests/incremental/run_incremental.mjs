@@ -1120,8 +1120,8 @@ instance limitInt :: Limit Int where
       writeFiles(root, {
         [dir + "/Value.purs"]: "module Value where\nforeign import value :: Int\n",
         [dir + "/Value.js"]: "export const value = 41;\n",
-        [dir + "/Lib.purs"]: "module Lib where\nimport Value (value)\nx = value\n",
-        "App.purs": "module App where\nimport Lib (x)\nanswer = x\n",
+        [dir + "/Lib.purs"]: "module Lib where\nimport Value (value)\nz = value\nx = z\ninfixl 5 z as <+>\ninfixl 5 x as <!>\n",
+        "App.purs": "module App (module Lib, answer) where\nimport Lib\nanswer = x\n",
       });
       assertEq(build("first"), all, "initial compile");
       assertEq(build("second"), ["App"], "fresh output hit");
@@ -1138,10 +1138,31 @@ instance limitInt :: Limit Int where
       assertEq(build("short"), all, "reject truncated archive");
       assertEq(build("flags", ["--no-prefix"]), all, "prefix changed");
       assertEq(build("target", ["-g", "js,corefn"]), all, "different targets");
+      const maps = ["-g", "js,corefn,docs,sourcemaps"];
+      assertEq(build("mapped", maps), all, "first mapped build");
+      assertEq(build("renamed", [...maps, "-j", "1"]), ["App"], "same depth, one worker");
+      assertDirsByteEqual(path.join(root, "mapped"), path.join(root, "renamed"), "mapped restore");
+      // The relative spelling of an absolute output changes the map's sources.
+      const relative = runBpurs(root, "renamed", inputs, maps);
+      assertEq(relative.status, 0, "switch to relative output");
+      assertEq(relative.compiledModules.sort(), all, "map root changed");
+      const clean = runBpurs(root, "clean", inputs, [...maps, "--no-cache"]);
+      assertEq(clean.status, 0, "clean relative compile");
+      assertDirsByteEqual(path.join(root, "renamed"), path.join(root, "clean"), "relative map root");
+      const deep = runBpurs(root, "sub/deep", inputs, maps);
+      assertEq(deep.status, 0, "nested output");
+      assertEq(deep.compiledModules.sort(), all, "nested map root");
+      const sources = file => JSON.parse(fs.readFileSync(path.join(root, file, "App/index.js.map"), "utf8")).sources;
+      assertEq(sources("sub/deep"), sources("clean").map(s => "../" + s), "relative paths at different depths");
       writeFiles(root, { [dir + "/Value.js"]: "export const value = 42;\n" });
       assertEq(build("foreign"), all, "foreign edit");
       assertEq(build("changed"), ["App"], "after foreign edit");
       assertEq(await importExportVal(path.join(root, "changed"), "App", "answer"), 42, "changed value");
+      const libSource = fs.readFileSync(path.join(root, dir, "Lib.purs"), "utf8");
+      writeFiles(root, { [dir + "/Lib.purs"]: libSource.replace("z = value\nx = z", "x = z\nz = value") });
+      assertEq(build("changed"), ["App", "Lib"], "re-export order changed");
+      build("ordered", ["--no-cache"]);
+      assertDirsByteEqual(path.join(root, "changed"), path.join(root, "ordered"), "incremental export order");
       writeFiles(root, { [dir + "/Lib.purs"]: "module Lib where\nx = 43\n" });
       assertEq(build("source"), all, "package source edit");
       writeFiles(root, { "App.purs": "module App where\nimport Lib (x)\nanswer = [x]\n" });

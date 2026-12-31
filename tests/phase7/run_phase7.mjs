@@ -332,6 +332,23 @@ try {
         }
       }
 
+      // Source maps depend on the spelling of the destination, even when
+      // the daemon resolves both requests to the same workspace.
+      const mapInputs = path.join(dir, "maps.globs");
+      fs.writeFileSync(mapInputs, [...spagoPurs, ...localPurs.map(f => fs.realpathSync(f))].join("\n") + "\n");
+      const mapped = [...commonArgs.slice(0, 4), "-g", "js,sourcemaps", "--source-globs-file", mapInputs, "-o"];
+      const buildMap = (cmd, output, restored = false) => {
+        const r = runSync(compilerBin, [...cmd, output], { cwd: dir });
+        assert.strictEqual(r.status, 0, r.stderr);
+        if (restored) assert.strictEqual((r.stderr.match(/\] Compiling /g) ?? []).length, localPurs.length, r.stderr);
+        return fs.readFileSync(path.resolve(dir, output, "Main/index.js.map"), "utf8");
+      };
+      const firstMap = buildMap(mapped, "mapped");
+      assert.strictEqual(buildMap(["compile", ...mapped.slice(4)], "sibling", true), firstMap);
+      const absoluteMap = buildMap(mapped, path.join(dir, "mapped"));
+      assert.notStrictEqual(absoluteMap, firstMap);
+      assert.strictEqual(buildMap(mapped, "mapped"), firstMap);
+
       // 2. Warm no-op
       const noopWarm = runSync(compilerBin, commonArgs, { cwd: dir });
       assert.strictEqual(noopWarm.status, 0);
