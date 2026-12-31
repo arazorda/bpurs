@@ -3,7 +3,7 @@
  * Phase 4 Incremental-vs-Clean Equivalence & Fault-Injection Harness for `bpurs`.
  * Runnable on BOTH `node` and `bun` with zero external dependencies.
  *
- * Tests 14 incremental compilation scenarios:
+ * Tests 15 incremental compilation scenarios:
  *   1. No-op rebuild (0 modules compiled, fast fresh-process latency, byte-identical artifacts)
  *   2. Private / body-only edit (early cutoff: only edited module recompiles, byte-identical to clean)
  *   3. Exported type / interface edit (invalidates dependents, byte-identical to clean)
@@ -17,6 +17,7 @@
  *  10–12. Cross-module optimization dependencies, workerization and early cutoff
  *  13. Unchanged retry after an incompatible interface edit (also checked against stock purs)
  *  14. Recovery after an inlined value changes while an independent sibling fails
+ *  15. Invalidate a folded bound when only its foreign implementation changes
  *
  * Usage:
  *   node tests/incremental/run_incremental.mjs --compiler /tmp/bpurs-p4 [--seed 42] [--fuzz-steps 20] [--json]
@@ -1048,6 +1049,57 @@ async function main() {
         assertDirsByteEqual(out, clean, `${mode} sibling recovery`);
       }
       return "Main.answer changed from 1 to 2, both modes byte-identical to clean";
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  await runCase("15. Replace and restore foreign bounds used by a dependent", async () => {
+    const root = makeTempDir("bpurs_bounds_");
+    const standard = `export const topInt = 2147483647;
+export const bottomInt = -2147483648;
+export const topChar = String.fromCharCode(65535);
+export const bottomChar = String.fromCharCode(0);
+export const topNumber = Number.POSITIVE_INFINITY;
+export const bottomNumber = Number.NEGATIVE_INFINITY;
+`;
+    try {
+      writeFiles(root, {
+        "Bounded.purs": `module Data.Bounded where
+foreign import topInt :: Int
+foreign import bottomInt :: Int
+foreign import topChar :: Char
+foreign import bottomChar :: Char
+foreign import topNumber :: Number
+foreign import bottomNumber :: Number
+class Limit a where
+  minimum :: a
+instance limitInt :: Limit Int where
+  minimum = bottomInt
+`,
+        "Main.purs": "module Main where\nimport Data.Bounded (minimum)\nanswer :: Int\nanswer = minimum\n",
+      });
+      for (const mode of ["release", "tier2"]) {
+        const flags = ["--release", "--verify-ir"];
+        if (mode === "tier2") flags.push("--tier2");
+        const out = path.join(root, mode);
+        const build = dir => runBpurs(root, dir, ["*.purs"], flags);
+        for (const n of [-2147483648, -117, -2147483648]) {
+          writeFiles(root, { "Bounded.js": standard.replace("-2147483648", String(n)) });
+          assertEq(build(out).status, 0, `${mode} compile ${n}`);
+          assertEq(await importExportVal(out, "Main", "answer"), n, `${mode} value`);
+          const code = fs.readFileSync(path.join(out, "Main/index.js"), "utf8");
+          assertEq(code.includes("Data.Bounded/index.js"), n === -117, `${mode} foreign fallback`);
+          const clean = makeTempDir("bpurs_bounds_clean_");
+          try {
+            assertEq(build(clean).status, 0, `${mode} clean`);
+            assertDirsByteEqual(out, clean, `${mode} updated bound ${n}`);
+          } finally {
+            fs.rmSync(clean, { recursive: true, force: true });
+          }
+        }
+      }
+      return "Foreign-only edits invalidated the importer in both release modes";
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

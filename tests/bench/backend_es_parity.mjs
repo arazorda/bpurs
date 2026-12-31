@@ -48,9 +48,9 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const MANIFEST_PATH = path.join(REPO_ROOT, "tests", "oracles", "manifest.json");
 
-/** Release output for all snapshots was 106,803 bytes raw and 64,298 bundled. */
-const MAX_RELEASE_SNAPSHOT_BYTES = 108_000;
-const MAX_RELEASE_BUNDLE_BYTES = 66_000;
+/** Release output for all snapshots was 104,856 bytes raw and 63,557 bundled. */
+const MAX_RELEASE_SNAPSHOT_BYTES = 106_000;
+const MAX_RELEASE_BUNDLE_BYTES = 65_000;
 
 function parseArgs(argv) {
   const opts = {

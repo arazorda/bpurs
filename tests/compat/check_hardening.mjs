@@ -446,6 +446,33 @@ probe :: Int -> Array Int
 probe x = [ x, x + 0, 0 + x, x - 0, x * 1, 1 * x, x / 2, x / 1, x / 3, x / (-1) ]
 result = [ probe negativeZero, probe wide ]
 `,
+  RecordConstants: `
+foreign import observe :: Int -> Int
+foreign import calls :: Unit -> Int
+row = { nested: { inner: { value: 40 } }, other: observe 7, offset: 2 }
+inner = row.nested.inner
+answer = row.nested.inner.value + row.offset
+later :: Unit -> Int
+later _ = row.nested.inner.value
+type Fields = { a :: Int, b :: String, c :: Boolean }
+same :: Fields -> Fields -> Boolean
+same lhs rhs = lhs == rhs
+foreign import traceEq :: Int -> Int -> Boolean
+foreign import events :: Unit -> Array Int
+newtype Traced = Traced Int
+instance eqTraced :: Eq Traced where
+  eq (Traced a) (Traced b) = traceEq a b
+type Row = { a :: Traced, b :: Traced, c :: Traced }
+sameTraced :: Row -> Row -> Boolean
+sameTraced lhs rhs = lhs == rhs
+result = { answer, observed: row.other, lo: bottom :: Int, hi: top :: Int }
+`,
+  RecordClient: `
+import RecordConstants (Row, sameTraced, events)
+compareRows :: Row -> Row -> Boolean
+compareRows a b = sameTraced a b
+result = events
+`,
   LiteralCalls: `
 ints :: forall a. (Int -> Int -> a) -> Array a
 ints op = [ op 2 5, op 7 11, op 13 17, op 19 23, op 29 31 ]
@@ -649,6 +676,14 @@ function differential(tmp, deps) {
     };
   `);
   fs.writeFileSync(path.join(src, "SharedRecords.js"), "export const unsafeRefEq = a => b => a === b;\n");
+  fs.writeFileSync(path.join(src, "RecordConstants.js"), `
+    let count = 0;
+    export const observe = n => { count++; return n; };
+    export const calls = () => count;
+    const trace = [];
+    export const traceEq = a => b => { trace.push(a); return a === b; };
+    export const events = () => trace;
+  `);
   function execute(bin, flags, out, reference) {
     const longCode = !flags.includes("--fast-and-loose");
     const names = Object.keys(programs).filter(name => longCode || name !== "LongCode");
@@ -660,6 +695,29 @@ function differential(tmp, deps) {
         const value = name === "LongCode" ? mod.result() : mod.result;
         if (value === undefined) throw new Error(name + ": missing result");
         results[name] = value;
+        if (name === "RecordConstants") {
+          const reads = [];
+          const left = { get a() { reads.push("a"); return 1; }, get b() { reads.push("b"); return "b"; }, c: true };
+          const compare = mod.same(left);
+          const before = reads.length;
+          const different = compare({ a: 0, b: "b", c: true });
+          const equal = compare({ a: 1, b: "b", c: true });
+          mod.row.nested.inner.value = 50;
+          results[name] = [value, mod.calls(), mod.inner === mod.row.nested.inner, mod.later(), before, different, equal, reads];
+        }
+        if (name === "RecordClient") {
+          // Inlining the custom Eq across modules must keep left before right,
+          // even when the last field differs and all other comparisons still run.
+          const reads = [];
+          const row = (tag, c) => ({
+            get a() { reads.push(tag + "a"); return 1; },
+            get b() { reads.push(tag + "b"); return 2; },
+            get c() { reads.push(tag + "c"); return c; }
+          });
+          const partial = mod.compareRows(row("l", 3));
+          const before = reads.length;
+          results[name] = [before, partial(row("r", 0)), reads, mod.result()];
+        }
         if (name === "IntQuotients") {
           // JSON.stringify otherwise turns both signs of zero into 0.
           results[name] = value.map(row => row.map(x => Object.is(x, -0) ? "-0" : x));
@@ -714,6 +772,8 @@ function differential(tmp, deps) {
       assert.match(code("Lenses"), /\$recordSet\([^;]*, true\)/);
       assert.equal(code("Lenses").match(/hasOwnProperty/g)?.length, 1);
       assert.doesNotMatch(code("PrimitiveComparisons"), /ordString|ordChar|ordBoolean/);
+      assert.match(code("RecordConstants"), /answer = 42;/);
+      assert.doesNotMatch(code("RecordConstants"), /same\$2|Data\.Bounded\/index/);
       assert.match(code("LiteralCalls"), /sums = \[7, 18, 30, 42, 60\]/);
       assert.match(code("LiteralCalls"), /both = \[false, true, false\]/);
       assert.match(code("InlineConsumer"), /InlineProvider\.same/);

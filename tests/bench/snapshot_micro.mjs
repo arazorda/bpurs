@@ -42,6 +42,16 @@ const BENCHES = {
     const b = { ...a };
     return () => M.test2(a)(b);
   }],
+  "Record Eq (mixed)": ["DefaultRulesEq01", (M) => {
+    // Include equal pairs and a mismatch at each position in the row.
+    const left = ints(256).map(foo => ({ foo, bar: "x" + (foo % 3), baz: foo % 2 === 1 }));
+    const right = left.map(({ foo, bar, baz }) => ({
+      foo: foo % 5 === 1 ? foo + 1 : foo,
+      bar: foo % 5 === 2 ? "other" : bar,
+      baz: foo % 5 === 3 ? !baz : baz,
+    }));
+    return i => M.test1(left[i & 255])(right[i & 255]);
+  }],
   "Lens view": ["ProfunctorLenses01", (M) => {
     const rows = ints(256).map(foo => ({ foo, bar: foo + 1 }));
     return i => M.test2(rows[i & 255]);
