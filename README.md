@@ -16,7 +16,15 @@ This builds a stripped `./bpurs` with Blood optimization level 3 and ThinLTO. Fo
 
 ### Use with Spago
 
-Expose the binary as `purs` to Spago 1.0.6. Run the first two commands in this checkout and the last one in your PureScript project.
+Build or watch a Spago workspace directly from `spago.lock` with zero Node/Spago startup overhead (after running `spago fetch` once to populate `.spago/p/`):
+
+```sh
+./bpurs build
+./bpurs build -p my-package --test
+./bpurs watch
+```
+
+Or expose the binary as `purs` to Spago 1.0.6. Run the first two commands in this checkout and the last one in your PureScript project.
 
 ```sh
 mkdir -p "$HOME/.local/bpurs-bin"
@@ -48,7 +56,7 @@ The compiler publishes complete packages atomically, even if an independent appl
 
 Builds of up to 128 modules store the manifest in `bpurs-manifest.bin`. Larger builds place a directory in that file and store the entries in content-addressed `bpurs-page-*.bin` files beside it. An edit to one module replaces its page and the directory. Keep those files together when copying an output tree.
 
-The daemon keeps the module graph across edits to source bodies, imports and package files. After an error, it retries failed modules and their blocked dependents, even on an unchanged request. On macOS, kqueue watches the active workspace’s outputs, sources, foreign JavaScript, glob files and directories when the output has at least 128 artifacts and the process has enough file descriptors. The daemon checks changed paths directly and rescans when directory membership changes. It verifies file stamps for any set it cannot watch. `daemon status` reports source and artifact counts in `watched_inputs` and `watched_outputs`.
+The daemon keeps the module graph across edits to source bodies, imports and package files. After an error, it retries failed modules and their blocked dependents, even on an unchanged request. On macOS (`kqueue`) and Linux (`inotify`), the daemon and `bpurs watch` watch the active workspace’s outputs, sources, foreign JavaScript, glob files and directories when the output has at least 128 artifacts and the process/system watch limit permits. The daemon checks changed paths directly and rescans when directory membership changes. It verifies file stamps for any set it cannot watch. `daemon status` reports source and artifact counts in `watched_inputs` and `watched_outputs`.
 
 Workspaces can share immutable sources, interfaces and optimizer facts. The daemon evicts the least recently used workspaces above eight entries or 64 MiB of estimated cache weight. `daemon status` reports this estimate separately from the number of cached sources and workspaces. Active builds and allocator overhead also contribute to process memory.
 
@@ -81,7 +89,26 @@ The optimizer preserves observable behavior in foreign code, including these cas
 - Eligible `State` range traversals and recursive `StateT` and `ReaderT` actions compile to loops. A `ReaderT` loop runs inside its effect thunk, so each invocation starts a fresh loop.
 - The optimizer verifies the Prelude ordering implementation before specializing comparisons and sorting. Editing its foreign JavaScript invalidates dependent specializations.
 - `Map.fromFoldable` over an array of integer or string keys can build a tree in place when no intermediate map escapes. The resulting map preserves the library's tree shape and duplicate-key behavior. Updates to an existing map remain persistent.
+- Verified `Data.Argonaut` record encoders and decoders specialize `encodeRecord`/`decodeRecord` directly to single object/record literals and direct field validation while preserving field evaluation order, `DecodeJsonField` (`Maybe`) semantics, and `AtKey`/`MissingValue`/`TypeMismatch` errors.
 - Parser rewrites recognize the pinned `parsing` 11.0.0 implementations. Failures of `string` and `takeN` retain the library's error behavior. Custom runners retain their continuation semantics.
+
+## Benchmarks
+
+Measured on a 16-vCPU Linux x86_64 host (Intel Xeon Platinum 8581C, Node `v26.15.1`, Bun `1.5.0`) using a standard stripped `./bpurs` release build (`--opt 3 --lto thin`, no PGO) against stock `purs 0.15.17`, pinned `purs-backend-es 1.4.3`, and `iris 0.5.0-dev`. All pipelines verified 100% identical outputs and workload checksums on both Node and Bun.
+
+| Metric (360-module corpus, 47.8k LOC) | `bpurs` | `iris 0.5.0-dev` | `purs 0.15.17` | `purs` + `backend-es` |
+| --- | ---: | ---: | ---: | ---: |
+| Compiler binary size | **5.78 MiB** | 25.19 MiB | 88.15 MiB | 88.15 + 0.30 MiB (+Node) |
+| Cold build (`js,sourcemaps` / `js` for ES) | 143 ms (**33.9 ms** cache restore) | **132 ms** | 8,772 ms | 10,973 ms |
+| Cold build peak RSS | **83.8 MiB** | 460.0 MiB | 680.9 MiB | 710.6 MiB max |
+| No-op rebuild (CLI / daemon `inotify`) | **10.9 ms** / **0.32 ms** | 125.3 ms | 256.6 ms | 3,152 ms *(ES alone)* |
+| 1-module body edit (CLI / daemon `inotify`) | **14.0 ms** / **2.61 ms** | 121.7 ms | 324.8 ms | — |
+| Cold build, 589-module Halogen (`js,sourcemaps`) | **143 ms** (**78.5 MiB** RSS) | 163 ms (406.1 MiB) | 6,405 ms (462.8 MiB) | 8,677 ms (466.6 MiB) |
+| `RealAppBench` warm runtime, Node V8 (µs/iter) | **59.6 µs** (**3.73×**) | 216.4 µs | 222.2 µs | 192.6 µs (`--int-tags`) |
+| `RealAppBench` warm runtime, Bun JSC (µs/iter) | **74.4 µs** (**3.63×**) | 271.4 µs | 270.0 µs | 292.4 µs (`--int-tags`) |
+| `RealAppBench` / `Main` minified bundle | **20.8** / **10.0 KB** | 25.8 / 15.6 KB | 36.8 / 20.0 KB | 21.0 / 10.9 KB (`--int-tags`) |
+
+See [full benchmark results and methodology](tests/bench/BENCHMARKS.md) (including 1,032-module Spago 4-target builds, `OptimizerLoops` microbenchmarks, and `bpurs build` timings) and [benchmark harness instructions](tests/bench/README.md).
 
 ## Verification
 

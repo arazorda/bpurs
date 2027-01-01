@@ -1,5 +1,27 @@
 namespace bpurs_driver
 
+/// Linux inotify libc bindings (dead-stripped on non-Linux targets).
+pub shareable extern service InotifySys {
+    fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
+    fn inotify_add_watch(fd: i32, path: std.ffi.CStr, mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
+    fn inotify_rm_watch(fd: i32, wd: i32) -> i32 fails { std.os.Errno } = "inotify_rm_watch"
+    fn read_buf(fd: i32, @ptr mut buf: [u8], count: std.ffi.CSize) -> i64 fails { std.os.Errno } = "read"
+}
+
+priv const LINUX_IN_NONBLOCK_CLOEXEC: i32 = 0x80800i32
+priv const LINUX_IN_FILE_MASK: u32 = 0x02000C0Eu32
+priv const LINUX_IN_SELF_DIR_MASK: u32 = 0x02000C00u32
+priv const LINUX_IN_ENTRIES_DIR_MASK: u32 = 0x02000FC0u32
+priv const LINUX_IN_Q_OVERFLOW: u32 = 0x00004000u32
+priv const LINUX_IN_IGNORED: u32 = 0x00008000u32
+
+@derive(Copy, Eq)
+priv enum WatchKind {
+    File
+    SelfOnlyDir
+    EntriesDir
+}
+
 /// One active output tree. Keep owned descriptors until the workspace changes.
 /// Editors may replace files atomically, so after a notification the path joins
 /// the explicit verification set for the rest of this watch's lifetime.
@@ -14,25 +36,71 @@ priv linear struct OutputWatch {
     priv inputs: u64 = 0
     priv changed: Vec<u64> = []
     priv rescan: bool = false
+    /// Linux inotify watch descriptors mapped to logical `udata` indices.
+    priv linux_wds: Map<i32, u64> = Map.new()
+    priv linux_input_wds: Vec<i32> = []
 }
 
 priv fn clear_output_watch(mut watch: OutputWatch) needs { std.sys.Fs } {
     watch.input_start = 0
-    drop_inputs(mut watch)
+    while Vec.len_linear(watch.files) > 0 {
+        let fd = Vec.pop_linear(mut watch.files) ?? break
+        std.sys.Fs.close_quiet(move fd)
+    }
     watch.queue = -1i32
     watch.dirty.clear()
+    watch.changed.clear()
+    watch.inputs = 0
+    watch.rescan = false
+    watch.linux_wds.clear()
+    watch.linux_input_wds.clear()
     watch.root = ""
 }
 
-// EVFILT_VNODE with EV_CLEAR. For directories, membership changes are
-// covered by the individual files. Track moves, removal and revocation of
-// the directory itself. File events also include writes, links and metadata.
-priv fn watch_path(mut watch: OutputWatch, path: str, index: u64, directory: bool) -> bool needs { std.os.KqueueSys, std.sys.Fs } {
+priv fn linux_watch_limit() -> u64 needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("/proc/sys/fs/inotify/max_user_watches") ?? return 8192u64
+    let parsed = std.num.parse_u64(raw.trim()) ?? 8192u64
+    std.num.clamp(parsed, 1024u64, 32768u64)
+}
+
+priv fn linux_add_watch(mut watch: OutputWatch, path: str, index: u64, kind: WatchKind, is_input: bool) -> bool needs { InotifySys } {
+    let mask = match kind {
+        .File => LINUX_IN_FILE_MASK,
+        .SelfOnlyDir => LINUX_IN_SELF_DIR_MASK,
+        .EntriesDir => LINUX_IN_ENTRIES_DIR_MASK,
+    }
+    let wd: Option<i32> = provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(path) {
+            .Ok(cpath) => try InotifySys.inotify_add_watch(watch.queue, cpath, mask),
+            .Err(_) => .None,
+        }
+    }
+    let .Some(w) = wd else { return false }
+    if w < 0i32 { return false }
+    if watch.linux_wds.get_view(w) is .Some(existing) && existing != index {
+        // Hardlink/aliasing collision on the same inode: keep the broader invalidation index.
+        if existing > watch.count && index <= watch.count {
+            watch.linux_wds.insert(w, watch.count)
+        } else {
+            watch.linux_wds.insert(w, existing)
+        }
+        return true
+    }
+    watch.linux_wds.insert(w, index)
+    if is_input { watch.linux_input_wds.push(w) }
+    true
+}
+
+// EVFILT_VNODE with EV_CLEAR on macOS, or inotify_add_watch on Linux.
+priv fn watch_path(mut watch: OutputWatch, path: str, index: u64, kind: WatchKind, is_input: bool = false) -> bool needs { std.os.KqueueSys, InotifySys, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        return linux_add_watch(mut watch, path, index, kind, is_input)
+    }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
     let ev = std.os.Kevent64 {
         ident: fd.borrow().raw_fd().to_u64(), filter: -4i16,
         flags: std.os.EV_ADD | std.os.EV_CLEAR,
-        fflags: if directory { 0x61u32 } else { 0x7fu32 },
+        fflags: if kind is .SelfOnlyDir { 0x61u32 } else { 0x7fu32 },
         udata: index,
     }
     Vec.push_linear(mut watch.files, move fd)
@@ -42,22 +110,30 @@ priv fn watch_path(mut watch: OutputWatch, path: str, index: u64, directory: boo
 
 /// Arm before rechecking stamps to cover changes between compilation and
 /// registration. Any uncertainty requires a complete validation next time.
-priv fn arm_outputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs { std.os.KqueueSys, std.sys.Fs, std.tasks.Tasks } {
-    if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return false }
+priv fn arm_outputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs { std.os.KqueueSys, InotifySys, std.sys.Fs, std.tasks.Tasks } {
+    let is_mac = std.os.target() is .MacOs
+    let is_linux = std.os.target() is .Linux
+    if (!is_mac && !is_linux) || !std.sys.allows_native_watch() { return false }
     let count = ws.outputs.len()
     watch.count = count
     if count < 128 || count + ws.manifest.modules.len() > 8192 { return false }
-    // Leave room for the listener, open sources and concurrent writers.
-    let limit = provide { std.os.Libc } { std.os.nofile_soft_limit() }
-    if count + ws.manifest.modules.len() + 128 > limit { return false }
-    watch.queue = std.os.KqueueSys.kqueue() ?? return false
+    if is_mac {
+        // Leave room for the listener, open sources and concurrent writers.
+        let limit = provide { std.os.Libc } { std.os.nofile_soft_limit() }
+        if count + ws.manifest.modules.len() + 128 > limit { return false }
+        watch.queue = std.os.KqueueSys.kqueue() ?? return false
+    } else {
+        let limit = linux_watch_limit()
+        if count + ws.manifest.modules.len() + 128 > limit { return false }
+        watch.queue = InotifySys.inotify_init1(LINUX_IN_NONBLOCK_CLOEXEC) ?? return false
+    }
     Vec.push_linear(mut watch.files, provide { std.os.Libc } { std.os.from_raw(watch.queue) })
-    if !watch_path(mut watch, ws.output_dir, count, true) { return false }
+    if !watch_path(mut watch, ws.output_dir, count, .SelfOnlyDir) { return false }
     for m in ws.manifest.modules {
-        if !watch_path(mut watch, join_out_path(ws.output_dir, m.module_name), count, true) { return false }
+        if !watch_path(mut watch, join_out_path(ws.output_dir, m.module_name), count, .SelfOnlyDir) { return false }
     }
     for i in 0..count {
-        if !watch_path(mut watch, ws.outputs[i].path, i, false) { return false }
+        if !watch_path(mut watch, ws.outputs[i].path, i, .File) { return false }
     }
     stamps_hold(ws.outputs)
 }
@@ -66,30 +142,49 @@ priv fn arm_outputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs {
 // glob-list edit invalidates discovery and this suffix, leaving the much
 // larger set of emitted files registered. Missing foreign siblings are
 // covered by membership events on their source directory.
-priv fn drop_inputs(mut watch: OutputWatch) needs { std.sys.Fs } {
-    while Vec.len_linear(watch.files) > watch.input_start {
-        let fd = Vec.pop_linear(mut watch.files) ?? break
-        std.sys.Fs.close_quiet(move fd)
+priv fn drop_inputs(mut watch: OutputWatch) needs { InotifySys, std.sys.Fs } {
+    if std.os.target() is .Linux {
+        if watch.queue >= 0i32 {
+            for wd in watch.linux_input_wds {
+                let _ = watch.linux_wds.remove(wd)
+                let _ = InotifySys.inotify_rm_watch(watch.queue, wd) ?? 0i32
+            }
+        }
+        watch.linux_input_wds.clear()
+    } else {
+        while Vec.len_linear(watch.files) > watch.input_start {
+            let fd = Vec.pop_linear(mut watch.files) ?? break
+            std.sys.Fs.close_quiet(move fd)
+        }
     }
     watch.changed.clear()
     watch.inputs = 0
     watch.rescan = false
 }
 
-priv fn arm_inputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs { std.os.KqueueSys, std.sys.Fs, std.tasks.Tasks } {
-    if !(std.os.target() is .MacOs) || watch.queue < 0i32 || !ws.trace.complete { return false }
-    let limit = provide { std.os.Libc } { std.os.nofile_soft_limit() }
-    let cap = std.num.min(16384u64, limit)
+priv fn active_watch_count(watch: OutputWatch) -> u64 {
+    if std.os.target() is .Linux { watch.linux_wds.len() } else { Vec.len_linear(watch.files) }
+}
+
+priv fn arm_inputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs { std.os.KqueueSys, InotifySys, std.sys.Fs, std.tasks.Tasks } {
+    let is_mac = std.os.target() is .MacOs
+    let is_linux = std.os.target() is .Linux
+    if (!is_mac && !is_linux) || watch.queue < 0i32 || !ws.trace.complete { return false }
+    let cap = if is_mac {
+        std.num.min(16384u64, provide { std.os.Libc } { std.os.nofile_soft_limit() })
+    } else {
+        linux_watch_limit()
+    }
     let reset = watch.count + 1
     let ancestors: Set<str> = Set.new()
     for stamp in ws.trace.dirs {
-        if Vec.len_linear(watch.files) + 128 >= cap || !watch_path(mut watch, stamp.path, reset, false) { return false }
+        if active_watch_count(watch) + 128 >= cap || !watch_path(mut watch, stamp.path, reset, .EntriesDir, true) { return false }
         // A rename of an upstream directory also changes path resolution.
         let at = stamp.path.clone()
         while true {
             let dir = parent_dir(at) ?? break
             if ws.trace.covers(dir) || ancestors.contains_str(dir) { break }
-            if Vec.len_linear(watch.files) + 128 >= cap || !watch_path(mut watch, dir, reset, true) { return false }
+            if active_watch_count(watch) + 128 >= cap || !watch_path(mut watch, dir, reset, .SelfOnlyDir, true) { return false }
             let _ = ancestors.insert_str_view(dir)
             at = move dir
         }
@@ -97,9 +192,9 @@ priv fn arm_inputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs { 
     for i in 0..ws.cached_files.len() {
         let path = ws.cached_files[i]
         let dir = parent_dir(path) ?? return false
-        if !ws.trace.covers(dir) || Vec.len_linear(watch.files) + 130 >= cap { return false }
-        if !watch_path(mut watch, path, reset + 1 + i, false) { return false }
-        if ws.file(i).foreign_stat is .Some(js) && !watch_path(mut watch, js.path, reset + 1 + i, false) { return false }
+        if !ws.trace.covers(dir) || active_watch_count(watch) + 130 >= cap { return false }
+        if !watch_path(mut watch, path, reset + 1 + i, .File, true) { return false }
+        if ws.file(i).foreign_stat is .Some(js) && !watch_path(mut watch, js.path, reset + 1 + i, .File, true) { return false }
     }
     // Register first, then verify against the exact snapshot we compiled.
     if !ws.trace.holds() { watch.rescan = true }
@@ -112,7 +207,7 @@ priv fn arm_inputs(mut watch: OutputWatch, ws: DaemonWorkspace) -> bool needs { 
     true
 }
 
-priv fn install_output_watch(mut state: DaemonState) needs { std.os.KqueueSys, std.sys.Fs, std.tasks.Tasks } {
+priv fn install_output_watch(mut state: DaemonState) needs { std.os.KqueueSys, InotifySys, std.sys.Fs, std.tasks.Tasks } {
     if state.watch.pending.is_empty() { return }
     let key = std.mem.replace(mut state.watch.pending, "")
     let ws = state.workspaces.get_view_str(key) ?? return
@@ -143,28 +238,63 @@ priv fn watch_unchanged(watch: OutputWatch, root: str, outputs: Vec<PathStamp>) 
     watch.dirty.all({ i => outputs[i].holds() })
 }
 
-priv fn collect_output_events(mut watch: OutputWatch) -> bool needs { std.os.KqueueSys } {
-    if !(std.os.target() is .MacOs) || watch.queue < 0i32 { return true }
+priv fn record_watch_udata(mut watch: OutputWatch, udata: u64) -> bool {
+    if udata == watch.count { return false }
+    if udata > watch.count {
+        if udata == watch.count + 1 {
+            watch.rescan = true
+        } else {
+            let idx = udata - watch.count - 2
+            if idx >= watch.inputs { return false }
+            if !watch.changed.contains(idx) { watch.changed.push(idx) }
+            if watch.changed.len() > 128 { watch.rescan = true }
+        }
+    } else {
+        if !watch.dirty.contains(udata) { watch.dirty.push(udata) }
+        if watch.dirty.len() > 128 { return false }
+    }
+    true
+}
+
+priv fn collect_linux_events(mut watch: OutputWatch) -> bool needs { InotifySys } {
+    if watch.queue < 0i32 { return false }
+    let buf = [0u8; 4096]
+    loop {
+        let got = try InotifySys.read_buf(watch.queue, mut buf, std.ffi.CSize.from_u64(4096))
+        let n = match got {
+            .Ok(len) => if len <= 0i64 { return true } else { len.to_u64() },
+            .Err(err) => {
+                if err.code == std.os.EAGAIN { return true }
+                if err.code == std.os.EINTR { continue }
+                return false
+            },
+        }
+        let off: u64 = 0
+        while off + 16 <= n {
+            let wd = std.bytes.load_u32_le(buf, off).to_i32()
+            let mask = std.bytes.load_u32_le(buf, off + 4)
+            let name_len = std.bytes.load_u32_le(buf, off + 12).to_u64()
+            off += 16 + name_len
+            if (mask & LINUX_IN_Q_OVERFLOW) != 0u32 { return false }
+            let udata = watch.linux_wds.get_view(wd) ?? continue
+            if (mask & LINUX_IN_IGNORED) != 0u32 { let _ = watch.linux_wds.remove(wd) }
+            if !record_watch_udata(mut watch, udata) { return false }
+        }
+    }
+}
+
+priv fn collect_output_events(mut watch: OutputWatch) -> bool needs { std.os.KqueueSys, InotifySys } {
+    if watch.queue < 0i32 { return true }
+    if std.os.target() is .Linux { return collect_linux_events(mut watch) }
+    if !(std.os.target() is .MacOs) { return true }
     let events = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] }
     let now = std.os.Timespec { sec: 0i64, nsec: 0i64 }
     loop {
         let count = std.os.KqueueSys.kevent64_64(watch.queue, .None, 0i32, mut events, 64i32, 0u32, .Some(now)) ?? return false
         for i in 0..count.to_u64() {
             let e = events.items[i]
-            if e.flags & std.os.EV_ERROR != 0u16 || e.udata == watch.count { return false }
-            if e.udata > watch.count {
-                if e.udata == watch.count + 1 {
-                    watch.rescan = true
-                } else {
-                    let i = e.udata - watch.count - 2
-                    if i >= watch.inputs { return false }
-                    if !watch.changed.contains(i) { watch.changed.push(i) }
-                    if watch.changed.len() > 128 { watch.rescan = true }
-                }
-            } else {
-                if !watch.dirty.contains(e.udata) { watch.dirty.push(e.udata) }
-                if watch.dirty.len() > 128 { return false }
-            }
+            if e.flags & std.os.EV_ERROR != 0u16 { return false }
+            if !record_watch_udata(mut watch, e.udata) { return false }
         }
         if count < 64i32 { break }
     }

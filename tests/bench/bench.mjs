@@ -92,6 +92,19 @@ function round(n, digits = 3) {
   return Math.round(n * factor) / factor;
 }
 
+function resolveTool(name, fallbackPath) {
+  if (fallbackPath && fs.existsSync(fallbackPath)) return fallbackPath;
+  if (name === "node") return process.execPath;
+  const r = spawnSync("which", [name], { encoding: "utf8" });
+  const found = (r.stdout || "").trim().split(/\r?\n/)[0];
+  if (found && fs.existsSync(found)) return found;
+  throw new Error(`Required tool not found on PATH or manifest: ${name}`);
+}
+
+const PURS_BIN = resolveTool("purs", manifest.tools.purs.path);
+const NODE_BIN = resolveTool("node", manifest.tools.node.path);
+const BUN_BIN = resolveTool("bun", manifest.tools.bun.path);
+
 function parseMacTimeL(stderr) {
   const realMatch = stderr.match(/([\d.]+)\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys/);
   const rssMatch = stderr.match(/(\d+)\s+maximum resident set size/);
@@ -105,32 +118,57 @@ function parseMacTimeL(stderr) {
   };
 }
 
-function timedExec(cmd, args, cwd) {
-  const startNs = process.hrtime.bigint();
-  const res = spawnSync("/usr/bin/time", ["-l", cmd, ...args], {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  const endNs = process.hrtime.bigint();
-  const wallMs = Number(endNs - startNs) / 1e6;
-  if (res.status !== 0) {
-    throw new Error(
-      `Command failed (rc=${res.status}): ${cmd} ${args.slice(0, 6).join(" ")} ...\nstderr:\n${res.stderr}`
-    );
-  }
-  const parsed = parseMacTimeL(res.stderr || "");
+function parseGnuTimeV(text) {
+  const userMatch = text.match(/User time \(seconds\):\s*([\d.]+)/);
+  const sysMatch = text.match(/System time \(seconds\):\s*([\d.]+)/);
+  const rssMatch = text.match(/Maximum resident set size \(kbytes\):\s*(\d+)/);
   return {
-    wallMs: round(wallMs, 2),
-    wallSec: round(wallMs / 1000, 4),
-    userCpuSec: parsed.userCpuSec,
-    sysCpuSec: parsed.sysCpuSec,
-    peakRssBytes: parsed.peakRssBytes,
-    peakRssMiB: parsed.peakRssBytes != null ? round(parsed.peakRssBytes / (1024 * 1024), 2) : null,
-    peakFootprintBytes: parsed.peakFootprintBytes,
-    peakFootprintMiB:
-      parsed.peakFootprintBytes != null ? round(parsed.peakFootprintBytes / (1024 * 1024), 2) : null,
+    timeRealSec: null,
+    userCpuSec: userMatch ? parseFloat(userMatch[1]) : null,
+    sysCpuSec: sysMatch ? parseFloat(sysMatch[1]) : null,
+    peakRssBytes: rssMatch ? parseInt(rssMatch[1], 10) * 1024 : null,
+    peakFootprintBytes: null,
   };
+}
+
+function timedExec(cmd, args, cwd) {
+  const isMac = process.platform === "darwin";
+  const timeFile = isMac ? null : path.join(os.tmpdir(), `bpurs-time-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
+  try {
+    const startNs = process.hrtime.bigint();
+    const res = spawnSync(
+      "/usr/bin/time",
+      isMac ? ["-l", cmd, ...args] : ["-v", "-o", timeFile, cmd, ...args],
+      {
+        cwd,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+      }
+    );
+    const endNs = process.hrtime.bigint();
+    const wallMs = Number(endNs - startNs) / 1e6;
+    if (res.status !== 0) {
+      throw new Error(
+        `Command failed (rc=${res.status}): ${cmd} ${args.slice(0, 6).join(" ")} ...\nstderr:\n${res.stderr}`
+      );
+    }
+    const parsed = isMac
+      ? parseMacTimeL(res.stderr || "")
+      : parseGnuTimeV(fs.existsSync(timeFile) ? fs.readFileSync(timeFile, "utf8") : "");
+    return {
+      wallMs: round(wallMs, 2),
+      wallSec: round(wallMs / 1000, 4),
+      userCpuSec: parsed.userCpuSec,
+      sysCpuSec: parsed.sysCpuSec,
+      peakRssBytes: parsed.peakRssBytes,
+      peakRssMiB: parsed.peakRssBytes != null ? round(parsed.peakRssBytes / (1024 * 1024), 2) : null,
+      peakFootprintBytes: parsed.peakFootprintBytes,
+      peakFootprintMiB:
+        parsed.peakFootprintBytes != null ? round(parsed.peakFootprintBytes / (1024 * 1024), 2) : null,
+    };
+  } finally {
+    if (timeFile) fs.rmSync(timeFile, { force: true });
+  }
 }
 
 function summarizeSamples(samples) {
@@ -246,8 +284,8 @@ function measureBinarySizes(compilerPath) {
   const besPkgDir = path.join(vendorDir, "purs-backend-es", "package");
   const besFiles = findFiles(besPkgDir, () => true);
   const besBytes = besFiles.reduce((acc, f) => acc + fs.statSync(f).size, 0);
-  const nodeBytes = fs.statSync(fs.realpathSync(manifest.tools.node.path)).size;
-  const bunBytes = fs.statSync(fs.realpathSync(manifest.tools.bun.path)).size;
+  const nodeBytes = fs.statSync(fs.realpathSync(NODE_BIN)).size;
+  const bunBytes = fs.statSync(fs.realpathSync(BUN_BIN)).size;
   return {
     compilerPath: realCompiler,
     compilerBytes,
@@ -329,7 +367,7 @@ function runScenario(label, totalRuns, warmup, fn) {
 try {
   console.log(`==> Measuring corpus graph & binary sizes (${opts.label})`);
   // The snapshot cache spans output directories. A cold build must bypass it.
-  const cold = fs.realpathSync(opts.compiler) === fs.realpathSync(manifest.tools.purs.path) ? [] : ["--no-cache"];
+  const cold = fs.realpathSync(opts.compiler) === fs.realpathSync(PURS_BIN) ? [] : ["--no-cache"];
   const corpusStats = measureCorpusStats(opts.compiler, allPursFiles, workDir);
   const binarySizes = measureBinarySizes(opts.compiler);
   console.log(
@@ -353,8 +391,8 @@ try {
     );
   });
   const spagoOutputStats = measureOutputDir(outSpago);
-  const spagoNodeOut = verifyRuntimeOutput(path.join(outSpago, "Main", "index.js"), manifest.tools.node.path);
-  const spagoBunOut = verifyRuntimeOutput(path.join(outSpago, "Main", "index.js"), manifest.tools.bun.path);
+  const spagoNodeOut = verifyRuntimeOutput(path.join(outSpago, "Main", "index.js"), NODE_BIN);
+  const spagoBunOut = verifyRuntimeOutput(path.join(outSpago, "Main", "index.js"), BUN_BIN);
   if (spagoNodeOut !== spagoBunOut) {
     throw new Error(`Node vs Bun runtime mismatch on corpus: ${spagoNodeOut} != ${spagoBunOut}`);
   }
@@ -389,7 +427,7 @@ try {
   const pursCorefnClean = runScenario("purs_corefn_clean", opts.runs, opts.warmup, () => {
     fs.rmSync(outCorefn, { recursive: true, force: true });
     return timedExec(
-      manifest.tools.purs.path,
+      PURS_BIN,
       ["compile", "--codegen", "corefn", "--source-globs-file", globsFile, "-o", outCorefn],
       workDir
     );
@@ -399,7 +437,7 @@ try {
   const besDefaultClean = runScenario("purs_backend_es_default_clean", opts.runs, opts.warmup, () => {
     fs.rmSync(outEsDefault, { recursive: true, force: true });
     return timedExec(
-      manifest.tools.node.path,
+      NODE_BIN,
       [backendEsBin, "build", "--corefn-dir", outCorefn, "--output-dir", outEsDefault],
       workDir
     );
@@ -407,11 +445,11 @@ try {
   const esDefaultOutputStats = measureOutputDir(outEsDefault);
   const esDefaultNodeOut = verifyRuntimeOutput(
     path.join(outEsDefault, "Main", "index.js"),
-    manifest.tools.node.path
+    NODE_BIN
   );
   const esDefaultBunOut = verifyRuntimeOutput(
     path.join(outEsDefault, "Main", "index.js"),
-    manifest.tools.bun.path
+    BUN_BIN
   );
   if (esDefaultNodeOut !== spagoNodeOut || esDefaultBunOut !== spagoNodeOut) {
     throw new Error(`purs-backend-es default runtime output differed from stock purs!`);
@@ -420,7 +458,7 @@ try {
   const besIntTagsClean = runScenario("purs_backend_es_int_tags_clean", opts.runs, opts.warmup, () => {
     fs.rmSync(outEsIntTags, { recursive: true, force: true });
     return timedExec(
-      manifest.tools.node.path,
+      NODE_BIN,
       [backendEsBin, "build", "--int-tags", "--corefn-dir", outCorefn, "--output-dir", outEsIntTags],
       workDir
     );
@@ -428,7 +466,7 @@ try {
   const esIntTagsOutputStats = measureOutputDir(outEsIntTags);
   const esIntTagsNodeOut = verifyRuntimeOutput(
     path.join(outEsIntTags, "Main", "index.js"),
-    manifest.tools.node.path
+    NODE_BIN
   );
   if (esIntTagsNodeOut !== spagoNodeOut) {
     throw new Error(`purs-backend-es --int-tags runtime output differed from stock purs!`);
@@ -502,7 +540,7 @@ try {
     host: {
       platform: os.platform(),
       arch: os.arch(),
-      cpu: manifest.host.cpu,
+      cpu: os.cpus()[0]?.model || manifest.host.cpu,
       logicalCores: os.cpus().length,
       memoryBytes: os.totalmem(),
     },

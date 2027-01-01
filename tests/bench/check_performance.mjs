@@ -38,8 +38,17 @@ try {
     if ((limit === "unlimited" || Number(limit) >= 16384) && bench.watchedInputs !== 1032) {
       throw Error("Expected input watches for all 1032 sources, got " + bench.watchedInputs);
     }
-    budget("Peak restore RSS (MiB)", (hit.peakBytes || Infinity) / MiB, 210);
-    budget("Peak cold RSS (MiB)", Math.max(...cold.map(r => r.peakBytes || Infinity)) / MiB, 280);
+  } else if (process.platform === "linux" && fs.existsSync("/proc/sys/fs/inotify/max_user_watches")) {
+    const limit = Number(fs.readFileSync("/proc/sys/fs/inotify/max_user_watches", "utf8").trim());
+    if (limit >= 16384 && bench.watchedInputs !== 1032) {
+      throw Error("Expected input watches for all 1032 sources, got " + bench.watchedInputs);
+    }
+  }
+  if (hit.peakBytes != null) {
+    budget("Peak restore RSS (MiB)", hit.peakBytes / MiB, 210);
+  }
+  if (cold.every(r => r.peakBytes != null)) {
+    budget("Peak cold RSS (MiB)", Math.max(...cold.map(r => r.peakBytes)) / MiB, 280);
   }
   budget("Retained daemon RSS (MiB)", Math.max(...memory.map(r => r.rssKiB || Infinity)) / 1024, 400);
   budget("Daemon cache weight (MiB)", Math.max(...memory.map(r => r.cacheBytes)) / MiB, 64);

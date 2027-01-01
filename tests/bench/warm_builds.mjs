@@ -27,13 +27,27 @@ const archiveBytes = () => {
 
 function run(args, measure = false) {
   const start = performance.now();
-  const timed = measure && process.platform === "darwin";
-  const r = spawnSync(timed ? "/usr/bin/time" : compiler, timed ? ["-l", compiler, ...args] : args, { cwd, encoding: "utf8", maxBuffer: 64 << 20, timeout: 60000 });
-  const ms = +(performance.now() - start).toFixed(2);
-  if (r.error) throw r.error;
-  assert.equal(r.status, 0, r.stderr.slice(-1000));
-  const peakBytes = timed ? Number(r.stderr.match(/(\d+)\s+maximum resident set size/)?.[1]) : null;
-  return { ms, peakBytes, compiled: (r.stderr.match(/\] Compiling /g) ?? []).length, stdout: r.stdout };
+  const isMac = process.platform === "darwin";
+  const isLinux = process.platform === "linux" && fs.existsSync("/usr/bin/time");
+  const timed = measure && (isMac || isLinux);
+  const timeFile = timed && isLinux ? path.join(cwd, `time-${Math.random().toString(36).slice(2)}.txt`) : null;
+  try {
+    const timeArgs = isMac ? ["-l", compiler, ...args] : ["-v", "-o", timeFile, compiler, ...args];
+    const r = spawnSync(timed ? "/usr/bin/time" : compiler, timed ? timeArgs : args, { cwd, encoding: "utf8", maxBuffer: 64 << 20, timeout: 60000 });
+    const ms = +(performance.now() - start).toFixed(2);
+    if (r.error) throw r.error;
+    assert.equal(r.status, 0, r.stderr.slice(-1000));
+    let peakBytes = null;
+    if (timed && isMac) {
+      peakBytes = Number(r.stderr.match(/(\d+)\s+maximum resident set size/)?.[1]);
+    } else if (timed && timeFile && fs.existsSync(timeFile)) {
+      const kbytes = fs.readFileSync(timeFile, "utf8").match(/Maximum resident set size \(kbytes\):\s*(\d+)/)?.[1];
+      if (kbytes) peakBytes = Number(kbytes) * 1024;
+    }
+    return { ms, peakBytes, compiled: (r.stderr.match(/\] Compiling /g) ?? []).length, stdout: r.stdout };
+  } finally {
+    if (timeFile) fs.rmSync(timeFile, { force: true });
+  }
 }
 
 function build(command, output) {
@@ -63,7 +77,7 @@ try {
     fs.rmSync(path.join(cwd, output), { recursive: true });
   }
   const hit = { ms: median(restores.map(r => r.ms)), compiled: restores[0].compiled,
-    peakBytes: process.platform === "darwin" ? Math.max(...restores.map(r => r.peakBytes)) : null };
+    peakBytes: restores.every(r => r.peakBytes != null) ? Math.max(...restores.map(r => r.peakBytes)) : null };
   assert.ok(restores.every(r => r.compiled === hit.compiled));
   const bytes = archiveBytes();
   write(source, "module Probe where\nx = 2");
