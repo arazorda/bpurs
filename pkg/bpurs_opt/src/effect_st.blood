@@ -1613,7 +1613,7 @@ priv fn run_effect(mut arena: bpurs_core.CoreArena, e: bpurs_core.CoreExprId, la
         }
     }
     let val = rewrite_effect_st_expr(mut arena, e, mut px, mut fuel, depth)?
-    invoke_effect(mut arena, val, latent, node.region_id, sp)?
+    unwrap_thunk_tail(mut arena, val, latent)?
 }
 
 @inline(never)
@@ -1843,6 +1843,7 @@ priv fn body_returns_fused_thunk(arena: bpurs_core.CoreArena, eid: bpurs_core.Co
     match node.tag {
         bpurs_core.CE_FAIL => (!require_pure_prefix, false),
         bpurs_core.CE_JUMP => (true, false),
+        bpurs_core.CE_COERCE => body_returns_fused_thunk(arena, arena.coerce_descs[node.a.to_u64()].expr, require_pure_prefix, depth + 1u32),
         bpurs_core.CE_LET => {
             if require_pure_prefix {
                 let b = arena.binds[node.a.to_u64()]
@@ -1901,6 +1902,8 @@ priv fn unwrap_thunk_tail(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreE
             let nb = unwrap_thunk_tail(mut arena, bpurs_core.CoreExprId { raw: node.b }, latent, depth + 1u32)?
             arena.expr_let(b, nb, node.span)?
         },
+        bpurs_core.CE_COERCE => unwrap_thunk_tail(mut arena, arena.coerce_descs[node.a.to_u64()].expr, latent, depth + 1u32)?,
+        bpurs_core.CE_MATERIALIZE => unwrap_thunk_tail(mut arena, arena.mat_descs[node.a.to_u64()].expr, latent, depth + 1u32)?,
         bpurs_core.CE_LET_REC => {
             let bs = node.a.to_u64()
             let binds = arena.binds[bs..(bs + node.b.to_u64())].to_vec()
@@ -2204,10 +2207,13 @@ priv fn check_all_uses_invoked(arena: bpurs_core.CoreArena, eid: bpurs_core.Core
                 invoked_hits += 1u32
                 return true
             }
+            let check_body = if in_tail {
+                if unwrap_fused_thunk_body(arena, body) is .Some(tb) { tb } else { body }
+            } else { body }
             let hits = 0u32
-            if check_single_thunk_var_invoked(arena, body, b.var_id, mut hits) && hits == 1u32 {
+            if check_single_thunk_var_invoked(arena, check_body, b.var_id, mut hits) && hits == 1u32 {
                 invoked_hits += 1u32
-                return check_all_uses_invoked(arena, body, w, mut anf_env, mut partial_vars, mut invoked_hits, in_tail, depth + 1u32)
+                return check_all_uses_invoked(arena, check_body, w, mut anf_env, mut partial_vars, mut invoked_hits, in_tail, depth + 1u32)
             }
             return false
         }
@@ -2336,18 +2342,33 @@ priv fn unwrap_local_effect_fns(mut arena: bpurs_core.CoreArena, eid: bpurs_core
             if nrhs != b.expr { ch = true }
             binds.push(rebind(arena, b, nrhs))
         }
-        let done_flags: Vec<bool> = Vec.filled(binds.len(), false)
-        for _ in 0u32..4u32 {
-            let converted: Vec<DirectEffWorker> = []
+        let cand_flags: Vec<bool> = Vec.filled(binds.len(), false)
+        let cand_bodies = Vec.filled(binds.len(), bpurs_core.INVALID_CORE_EXPR)
+        let cand_arities = Vec.filled(binds.len(), 0u16)
+        let cand_regs = Vec.filled(binds.len(), bpurs_core.PUBLIC_REGION)
+        let cand_spans = Vec.filled(binds.len(), bpurs_core.NO_CORE_SPAN)
+        let cand_params: Vec<Vec<bpurs_core.CoreVarId>> = [[] for _ in 0..binds.len()]
+        for i in 0..binds.len() {
+            let b = binds[i]
+            if b.is_lazy || b.is_dict || b.directive == .Never { continue }
+            let .Some((ps, body_e, reg, sp)) = decompose_eff_fn(arena, b.expr) else { continue }
+            let (valid, saw_thunk) = body_returns_fused_thunk(arena, body_e)
+            if !valid || !saw_thunk { continue }
+            cand_flags[i] = true
+            cand_bodies[i] = body_e
+            cand_arities[i] = ps.len().to_u16()
+            cand_regs[i] = reg
+            cand_spans[i] = sp
+            cand_params[i] = move ps
+        }
+        // Mutual fixpoint: prune any candidate whose uses escape or are not invoked when
+        // sibling candidates' bodies are unwrapped together.
+        loop {
+            let dropped = false
             for i in 0..binds.len() {
-                if done_flags[i] { continue }
+                if !cand_flags[i] { continue }
                 let b = binds[i]
-                if b.is_lazy || b.is_dict || b.directive == .Never { continue }
-                let .Some((ps, body_e, reg, sp)) = decompose_eff_fn(arena, b.expr) else { continue }
-                let (valid, saw_thunk) = body_returns_fused_thunk(arena, body_e)
-                if !valid || !saw_thunk { continue }
-                let arity = ps.len().to_u16()
-                let w = DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity }
+                let w = DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity: cand_arities[i] }
                 let ok = true
                 let hits = 0u32
                 let anf0: Vec<VarExprMap> = []
@@ -2357,31 +2378,41 @@ priv fn unwrap_local_effect_fns(mut arena: bpurs_core.CoreArena, eid: bpurs_core
                     for j in 0..binds.len() {
                         let anfj: Vec<VarExprMap> = []
                         let pvarsj: Vec<bpurs_core.CoreVarId> = []
-                        let check_e = if j == i { body_e } else { binds[j].expr }
-                        if !check_all_uses_invoked(arena, check_e, w, mut anfj, mut pvarsj, mut hits, j == i) {
+                        let check_e = if cand_flags[j] { cand_bodies[j] } else { binds[j].expr }
+                        if !check_all_uses_invoked(arena, check_e, w, mut anfj, mut pvarsj, mut hits, cand_flags[j]) {
                             ok = false
                             break
                         }
                     }
                 }
-                if !ok || hits == 0u32 || !fuel.consume() { continue }
-                let unwrapped = unwrap_thunk_tail(mut arena, body_e, .StThunk)?
-                let new_fn = if arity >= 2u16 {
-                    arena.vars[b.var_id.raw.to_u64()].repr = .UncurriedFn { arity }
-                    arena.vars[b.var_id.raw.to_u64()].arity = arity
-                    arena.expr_uncurried_lam(ps.view_of(), unwrapped, arity, .PureValue, reg, sp)?
-                } else {
-                    arena.vars[b.var_id.raw.to_u64()].repr = .Canonical
-                    arena.vars[b.var_id.raw.to_u64()].arity = 1u16
-                    arena.expr_lam(ps[0], unwrapped, .PureValue, reg, sp)?
+                if !ok || hits == 0u32 {
+                    cand_flags[i] = false
+                    dropped = true
                 }
-                binds[i] = rebind(arena, b, new_fn)
-                done_flags[i] = true
-                converted.push(w)
-                ch = true
-                changed = true
             }
-            if converted.is_empty() { break }
+            if !dropped { break }
+        }
+        let converted: Vec<DirectEffWorker> = []
+        for i in 0..binds.len() {
+            if !cand_flags[i] || !fuel.consume() { continue }
+            let b = binds[i]
+            let arity = cand_arities[i]
+            let unwrapped = unwrap_thunk_tail(mut arena, cand_bodies[i], .StThunk)?
+            let new_fn = if arity >= 2u16 {
+                arena.vars[b.var_id.raw.to_u64()].repr = .UncurriedFn { arity }
+                arena.vars[b.var_id.raw.to_u64()].arity = arity
+                arena.expr_uncurried_lam(cand_params[i].view_of(), unwrapped, arity, .PureValue, cand_regs[i], cand_spans[i])?
+            } else {
+                arena.vars[b.var_id.raw.to_u64()].repr = .Canonical
+                arena.vars[b.var_id.raw.to_u64()].arity = 1u16
+                arena.expr_lam(cand_params[i][0], unwrapped, .PureValue, cand_regs[i], cand_spans[i])?
+            }
+            binds[i] = rebind(arena, b, new_fn)
+            converted.push(DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity })
+            ch = true
+            changed = true
+        }
+        if !converted.is_empty() {
             let dummy = false
             for i in 0..binds.len() {
                 let anf: Vec<VarExprMap> = []
