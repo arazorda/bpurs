@@ -1233,7 +1233,12 @@ priv fn check_nested_rec_uses(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreE
             }
             true
         },
-        bpurs_core.CE_LAM | bpurs_core.CE_UNCURRIED_LAM | bpurs_core.CE_LET_REC | bpurs_core.CE_JOIN => {
+        bpurs_core.CE_JOIN => {
+            let j = arena.joins[n.a.to_u64()]
+            check_nested_rec_uses(arena, j.body, shape, mut aliases, in_tail_exit, mut leaf_uses, mut exit_escapes, depth + 1u32)
+                && check_nested_rec_uses(arena, bpurs_core.CoreExprId { raw: n.b }, shape, mut aliases, in_tail_exit, mut leaf_uses, mut exit_escapes, depth + 1u32)
+        },
+        bpurs_core.CE_LAM | bpurs_core.CE_UNCURRIED_LAM | bpurs_core.CE_LET_REC => {
             for al in aliases {
                 if expr_references_var(arena, eid, al.var_id) { return false }
             }
@@ -1437,8 +1442,23 @@ priv fn rewrite_nested_rec_expr(mut arena: bpurs_core.CoreArena, eid: bpurs_core
             }
             finish_children(mut arena, eid, 0, ch, mut kids)?
         },
+        bpurs_core.CE_JOIN => {
+            let inner_jid = bpurs_core.CoreJoinId { raw: node.a }
+            let j = arena.joins[inner_jid.raw.to_u64()]
+            let njb = rewrite_nested_rec_expr(mut arena, j.body, target_join, pi, orig_param, shape, leaf_vars, dirty_var, orig_var, is_backedge, mut aliases, mut let_map, depth + 1u32)?
+            let ncont = rewrite_nested_rec_expr(mut arena, bpurs_core.CoreExprId { raw: node.b }, target_join, pi, orig_param, shape, leaf_vars, dirty_var, orig_var, is_backedge, mut aliases, mut let_map, depth + 1u32)?
+            if njb == j.body && ncont.raw == node.b { return eid }
+            if njb != j.body { arena.set_join_body(inner_jid, njb) }
+            arena.expr_join(inner_jid, ncont, sp)?
+        },
+        bpurs_core.CE_LET_REC => {
+            let nbody = rewrite_nested_rec_expr(mut arena, bpurs_core.CoreExprId { raw: node.c }, target_join, pi, orig_param, shape, leaf_vars, dirty_var, orig_var, is_backedge, mut aliases, mut let_map, depth + 1u32)?
+            if nbody.raw == node.c { return eid }
+            let bs = arena.binds[node.a.to_u64()..(node.a + node.b).to_u64()].to_vec()
+            arena.expr_let_rec(bs.view_of(), nbody, sp)?
+        },
         _ => {
-            if node.tag <= bpurs_core.CE_VAR || node.tag == bpurs_core.CE_FAIL || node.tag == bpurs_core.CE_LAZY_FORCE || node.tag == bpurs_core.CE_LAM || node.tag == bpurs_core.CE_UNCURRIED_LAM || node.tag == bpurs_core.CE_LET_REC || node.tag == bpurs_core.CE_JOIN {
+            if node.tag <= bpurs_core.CE_VAR || node.tag == bpurs_core.CE_FAIL || node.tag == bpurs_core.CE_LAZY_FORCE || node.tag == bpurs_core.CE_LAM || node.tag == bpurs_core.CE_UNCURRIED_LAM {
                 return eid
             }
             let kids: Vec<bpurs_core.CoreExprId> = []
@@ -1508,6 +1528,514 @@ priv fn try_scalarize_nested_loop_record(mut arena: bpurs_core.CoreArena, jid: b
         let ba: Vec<AliasNodeEntry> = [AliasNodeEntry { var_id: orig_params[pi], node_idx: 0u32 }]
         let lm_rb = outer_let_map.clone()
         let rjb = rewrite_nested_rec_expr(mut arena, njb, jid, pi, orig_params[pi], sh, leaf_vars.view_of(), dirty_var, orig_var, true, mut ba, mut lm_rb, 0u32)?
+        arena.set_join_body(jid, rjb)
+        sync_join_param_reprs_from_jumps(mut arena, jid, rcont, rjb)
+        stats.loop_tuples_scalarized += 1u32
+        return .Some(arena.expr_join(jid, rcont, sp)?)
+    }
+    .None
+}
+
+/// A single flat field tracked by `try_scalarize_record_update_loop` (a loop-carried
+/// record whose back-edges use `CE_RECORD_UPDATE_CLOSED` with `copy_fields`).
+@derive(Copy, Eq)
+priv struct RecUpdField {
+    priv key_text: bpurs_core.CoreTextId
+    priv key_ps: bpurs_base.PsStrId
+    priv use_ps: bool
+}
+
+priv fn find_upd_field(fields: [RecUpdField], kt: bpurs_core.CoreTextId, kp: bpurs_base.PsStrId, use_ps: bool) -> Option<u64> {
+    for i in 0..fields.len {
+        let f = fields[i]
+        if rec_field_key_eq(f.key_text, f.key_ps, f.use_ps, kt, kp, use_ps) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn label_key_eq(a: bpurs_core.CoreLabel, kt: bpurs_core.CoreTextId, kp: bpurs_base.PsStrId, use_ps: bool) -> bool {
+    rec_field_key_eq(a.key_text, a.key_ps, a.use_ps, kt, kp, use_ps)
+}
+
+/// Resolve a chain of `CE_RECORD_UPDATE_CLOSED` expressions (optionally through `let_map`)
+/// rooted at `orig_param`, collecting updated field overrides `(field, expr)` and verifying
+/// that every update preserves the exact same record schema.
+priv fn resolve_update_chain(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, orig_param: bpurs_core.CoreVarId, let_map: Vec<VarExprMap>, mut updates_out: Vec<bpurs_core.CoreFieldEntry>, mut all_labels: Vec<bpurs_core.CoreLabel>, depth: u32) -> bool {
+    if depth > 16u32 { return false }
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag == bpurs_core.CE_VAR {
+        let vid = bpurs_core.CoreVarId { raw: n.a }
+        if vid == orig_param { return true }
+        let .Some(rhs) = lookup_var_expr(let_map, vid) else { return false }
+        return resolve_update_chain(arena, rhs, orig_param, let_map, mut updates_out, mut all_labels, depth + 1u32)
+    }
+    if n.tag != bpurs_core.CE_RECORD_UPDATE_CLOSED { return false }
+    let d = arena.update_descs[n.a.to_u64()]
+    if d.copy_fields.is_empty() || d.updates.is_empty() { return false }
+    if !resolve_update_chain(arena, d.target, orig_param, let_map, mut updates_out, mut all_labels, depth + 1u32) { return false }
+    if all_labels.is_empty() {
+        for ci in d.copy_fields.start.to_u64()..(d.copy_fields.start + d.copy_fields.len).to_u64() {
+            all_labels.push(arena.label_lists[ci])
+        }
+        for ui in d.updates.start.to_u64()..(d.updates.start + d.updates.len).to_u64() {
+            let f = arena.field_lists[ui]
+            all_labels.push(bpurs_core.CoreLabel { key_text: f.key_text, key_ps: f.key_ps, use_ps: f.use_ps })
+        }
+    }
+    for ui in d.updates.start.to_u64()..(d.updates.start + d.updates.len).to_u64() {
+        let f = arena.field_lists[ui]
+        if arena.exprs[f.value.raw.to_u64()].repr != .Canonical { return false }
+        let replaced = for ei in 0..updates_out.len() {
+            let e = updates_out[ei]
+            if rec_field_key_eq(e.key_text, e.key_ps, e.use_ps, f.key_text, f.key_ps, f.use_ps) {
+                updates_out[ei] = f
+                break true
+            }
+        } else { false }
+        if !replaced { updates_out.push(f) }
+    }
+    true
+}
+
+priv fn collect_rec_upd_backedges(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target_join: bpurs_core.CoreJoinId, pi: u64, orig_param: bpurs_core.CoreVarId, mut let_map: Vec<VarExprMap>, mut touched: Vec<RecUpdField>, mut all_labels: Vec<bpurs_core.CoreLabel>, mut ok: bool, mut jumps: u32, depth: u32) {
+    if !ok || eid == bpurs_core.INVALID_CORE_EXPR { return }
+    if depth > MAX_OPT_RECURSION { ok = false; return }
+    let n = arena.exprs[eid.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_LET => {
+            let b = arena.binds[n.a.to_u64()]
+            collect_rec_upd_backedges(arena, b.expr, target_join, pi, orig_param, mut let_map, mut touched, mut all_labels, mut ok, mut jumps, depth + 1u32)
+            let mark = let_map.len()
+            if arena.exprs[b.expr.raw.to_u64()].tag == bpurs_core.CE_RECORD_UPDATE_CLOSED {
+                let_map.push(VarExprMap { var_id: b.var_id, expr: b.expr })
+            }
+            collect_rec_upd_backedges(arena, bpurs_core.CoreExprId { raw: n.b }, target_join, pi, orig_param, mut let_map, mut touched, mut all_labels, mut ok, mut jumps, depth + 1u32)
+            let_map.truncate(mark)
+        },
+        bpurs_core.CE_LET_REC => collect_rec_upd_backedges(arena, bpurs_core.CoreExprId { raw: n.c }, target_join, pi, orig_param, mut let_map, mut touched, mut all_labels, mut ok, mut jumps, depth + 1u32),
+        bpurs_core.CE_JOIN => {
+            let j = arena.joins[n.a.to_u64()]
+            collect_rec_upd_backedges(arena, bpurs_core.CoreExprId { raw: n.b }, target_join, pi, orig_param, mut let_map, mut touched, mut all_labels, mut ok, mut jumps, depth + 1u32)
+            collect_rec_upd_backedges(arena, j.body, target_join, pi, orig_param, mut let_map, mut touched, mut all_labels, mut ok, mut jumps, depth + 1u32)
+        },
+        bpurs_core.CE_JUMP => {
+            if n.a == target_join.raw {
+                jumps += 1u32
+                if pi >= n.c.to_u64() { ok = false; return }
+                let ae = arena.expr_lists[n.b.to_u64() + pi]
+                let upds: Vec<bpurs_core.CoreFieldEntry> = []
+                let lbls: Vec<bpurs_core.CoreLabel> = []
+                if !resolve_update_chain(arena, ae, orig_param, let_map, mut upds, mut lbls, 0u32) { ok = false; return }
+                if !lbls.is_empty() {
+                    if all_labels.is_empty() {
+                        for l in lbls { all_labels.push(l) }
+                    } else if all_labels.len() != lbls.len() {
+                        ok = false
+                        return
+                    }
+                }
+                for u in upds {
+                    if find_upd_field(touched.view_of(), u.key_text, u.key_ps, u.use_ps) is .None {
+                        if touched.len() >= 16 { ok = false; return }
+                        touched.push(RecUpdField { key_text: u.key_text, key_ps: u.key_ps, use_ps: u.use_ps })
+                    }
+                }
+            }
+        },
+        bpurs_core.CE_CASE => {
+            let d = arena.case_descs[n.a.to_u64()]
+            for i in 0..d.alts.len.to_u64() {
+                collect_rec_upd_backedges(arena, arena.alts[d.alts.start.to_u64() + i].branch.body, target_join, pi, orig_param, mut let_map, mut touched, mut all_labels, mut ok, mut jumps, depth + 1u32)
+            }
+            if d.default_branch != bpurs_core.INVALID_CORE_EXPR {
+                collect_rec_upd_backedges(arena, d.default_branch, target_join, pi, orig_param, mut let_map, mut touched, mut all_labels, mut ok, mut jumps, depth + 1u32)
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn check_rec_upd_entries(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target_join: bpurs_core.CoreJoinId, pi: u64, mut ok: bool, mut jumps: u32, depth: u32) {
+    if !ok || eid == bpurs_core.INVALID_CORE_EXPR { return }
+    if depth > MAX_OPT_RECURSION { ok = false; return }
+    let n = arena.exprs[eid.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_LET => {
+            check_rec_upd_entries(arena, arena.binds[n.a.to_u64()].expr, target_join, pi, mut ok, mut jumps, depth + 1u32)
+            check_rec_upd_entries(arena, bpurs_core.CoreExprId { raw: n.b }, target_join, pi, mut ok, mut jumps, depth + 1u32)
+        },
+        bpurs_core.CE_LET_REC => check_rec_upd_entries(arena, bpurs_core.CoreExprId { raw: n.c }, target_join, pi, mut ok, mut jumps, depth + 1u32),
+        bpurs_core.CE_JOIN => {
+            let j = arena.joins[n.a.to_u64()]
+            check_rec_upd_entries(arena, bpurs_core.CoreExprId { raw: n.b }, target_join, pi, mut ok, mut jumps, depth + 1u32)
+            check_rec_upd_entries(arena, j.body, target_join, pi, mut ok, mut jumps, depth + 1u32)
+        },
+        bpurs_core.CE_JUMP => {
+            if n.a == target_join.raw {
+                jumps += 1u32
+                if pi >= n.c.to_u64() { ok = false; return }
+                let ae = arena.expr_lists[n.b.to_u64() + pi]
+                let an = arena.exprs[ae.raw.to_u64()]
+                if an.tag != bpurs_core.CE_VAR || !bpurs_core.reprs_agree(.Canonical, an.repr) { ok = false }
+            }
+        },
+        bpurs_core.CE_CASE => {
+            let d = arena.case_descs[n.a.to_u64()]
+            for i in 0..d.alts.len.to_u64() {
+                check_rec_upd_entries(arena, arena.alts[d.alts.start.to_u64() + i].branch.body, target_join, pi, mut ok, mut jumps, depth + 1u32)
+            }
+            if d.default_branch != bpurs_core.INVALID_CORE_EXPR {
+                check_rec_upd_entries(arena, d.default_branch, target_join, pi, mut ok, mut jumps, depth + 1u32)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Check that every use of `orig_param` (and any `let`-bound update chain rooted at it)
+/// is either a `CE_RECORD_PROJ` on a known field, a `CE_RECORD_UPDATE_CLOSED` feeding a
+/// back-edge jump, or a tail exit return of `orig_param`.
+priv fn check_rec_upd_uses(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target_join: bpurs_core.CoreJoinId, pi: u64, orig_param: bpurs_core.CoreVarId, mut chain_vars: Vec<bpurs_core.CoreVarId>, mut touched: Vec<RecUpdField>, all_labels: [bpurs_core.CoreLabel], in_tail_exit: bool, depth: u32) -> bool {
+    if depth > MAX_OPT_RECURSION { return false }
+    if eid == bpurs_core.INVALID_CORE_EXPR { return true }
+    let n = arena.exprs[eid.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_VAR => {
+            let vid = bpurs_core.CoreVarId { raw: n.a }
+            if vid == orig_param { return in_tail_exit }
+            !chain_vars.contains(vid)
+        },
+        bpurs_core.CE_RECORD_PROJ => {
+            let base = arena.exprs[n.a.to_u64()]
+            if base.tag == bpurs_core.CE_VAR && base.a == orig_param.raw {
+                let use_ps = (n.flags & bpurs_core.CEFLAG_PS_KEY) != 0u8
+                let kt = bpurs_core.CoreTextId { raw: n.b }
+                let kp = bpurs_base.PsStrId { raw: n.b }
+                let in_schema = for l in all_labels {
+                    if label_key_eq(l, kt, kp, use_ps) { break true }
+                } else { false }
+                if !in_schema { return false }
+                if find_upd_field(touched.view_of(), kt, kp, use_ps) is .None {
+                    if touched.len() >= 16 { return false }
+                    touched.push(RecUpdField { key_text: kt, key_ps: kp, use_ps })
+                }
+                return true
+            }
+            check_rec_upd_uses(arena, bpurs_core.CoreExprId { raw: n.a }, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, false, depth + 1u32)
+        },
+        bpurs_core.CE_LET => {
+            let b = arena.binds[n.a.to_u64()]
+            let rn = arena.exprs[b.expr.raw.to_u64()]
+            let mark = chain_vars.len()
+            if rn.tag == bpurs_core.CE_RECORD_UPDATE_CLOSED && !b.is_lazy && !b.is_exported {
+                let d = arena.update_descs[rn.a.to_u64()]
+                let tn = arena.exprs[d.target.raw.to_u64()]
+                let is_chain = tn.tag == bpurs_core.CE_VAR && (tn.a == orig_param.raw || chain_vars.contains(bpurs_core.CoreVarId { raw: tn.a }))
+                if is_chain {
+                    for ui in d.updates.start.to_u64()..(d.updates.start + d.updates.len).to_u64() {
+                        if !check_rec_upd_uses(arena, arena.field_lists[ui].value, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, false, depth + 1u32) { return false }
+                    }
+                    chain_vars.push(b.var_id)
+                    let ok = check_rec_upd_uses(arena, bpurs_core.CoreExprId { raw: n.b }, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, in_tail_exit, depth + 1u32)
+                    chain_vars.truncate(mark)
+                    return ok
+                }
+            }
+            if !check_rec_upd_uses(arena, b.expr, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, false, depth + 1u32) { return false }
+            check_rec_upd_uses(arena, bpurs_core.CoreExprId { raw: n.b }, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, in_tail_exit, depth + 1u32)
+        },
+        bpurs_core.CE_JUMP => {
+            for ai in 0..n.c.to_u64() {
+                if n.a == target_join.raw && ai == pi { continue }
+                if !check_rec_upd_uses(arena, arena.expr_lists[n.b.to_u64() + ai], target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, false, depth + 1u32) { return false }
+            }
+            true
+        },
+        bpurs_core.CE_CASE => {
+            let d = arena.case_descs[n.a.to_u64()]
+            if !check_rec_upd_uses(arena, d.scrutinee, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, false, depth + 1u32) { return false }
+            for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+                if !check_rec_upd_uses(arena, arena.alts[i].branch.body, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, in_tail_exit, depth + 1u32) { return false }
+            }
+            d.default_branch == bpurs_core.INVALID_CORE_EXPR || check_rec_upd_uses(arena, d.default_branch, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, in_tail_exit, depth + 1u32)
+        },
+        bpurs_core.CE_JOIN => {
+            let j = arena.joins[n.a.to_u64()]
+            check_rec_upd_uses(arena, j.body, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, in_tail_exit, depth + 1u32)
+                && check_rec_upd_uses(arena, bpurs_core.CoreExprId { raw: n.b }, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, in_tail_exit, depth + 1u32)
+        },
+        bpurs_core.CE_LAM | bpurs_core.CE_UNCURRIED_LAM | bpurs_core.CE_LET_REC => {
+            if expr_references_var(arena, eid, orig_param) { return false }
+            for cv in chain_vars {
+                if expr_references_var(arena, eid, cv) { return false }
+            }
+            true
+        },
+        _ => {
+            if n.tag <= bpurs_core.CE_VAR || n.tag == bpurs_core.CE_FAIL || n.tag == bpurs_core.CE_LAZY_FORCE { return true }
+            let kids: Vec<bpurs_core.CoreExprId> = []
+            push_opt_children(arena, n, mut kids)
+            for k in kids {
+                if !check_rec_upd_uses(arena, k, target_join, pi, orig_param, mut chain_vars, mut touched, all_labels, false, depth + 1u32) { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn rewrite_rec_upd_expr(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target_join: bpurs_core.CoreJoinId, pi: u64, orig_param: bpurs_core.CoreVarId, touched: [RecUpdField], untouched_labels: [bpurs_core.CoreLabel], leaf_vars: [bpurs_core.CoreVarId], dirty_var: bpurs_core.CoreVarId, orig_var: bpurs_core.CoreVarId, is_backedge: bool, mut chain_vars: Vec<bpurs_core.CoreVarId>, mut let_map: Vec<VarExprMap>, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    if depth > MAX_OPT_RECURSION || eid == bpurs_core.INVALID_CORE_EXPR { return eid }
+    let node = arena.exprs[eid.raw.to_u64()]
+    let sp = node.span
+    match node.tag {
+        bpurs_core.CE_VAR => {
+            if is_backedge && node.a == orig_param.raw {
+                let upd_entries: Vec<bpurs_core.CoreFieldEntry> = Vec.with_capacity(touched.len)
+                for ti in 0..touched.len {
+                    let tf = touched[ti]
+                    upd_entries.push(bpurs_core.CoreFieldEntry { key_text: tf.key_text, key_ps: tf.key_ps, use_ps: tf.use_ps, value: arena.expr_var(leaf_vars[ti], sp)? })
+                }
+                let rebuilt = if untouched_labels.is_empty() {
+                    arena.expr_record_lit(upd_entries.view_of(), .Canonical, node.region_id, sp)?
+                } else {
+                    arena.expr_record_update_closed(arena.expr_var(orig_var, sp)?, untouched_labels, upd_entries.view_of(), .Canonical, node.region_id, sp)?
+                }
+                let alt_t = bpurs_core.CoreAlt {
+                    pat: .PatLitBool(true),
+                    branch: bpurs_core.CoreBranch { body: rebuilt, repr: .Canonical, effect: arena.exprs[rebuilt.raw.to_u64()].effect, span: sp },
+                }
+                let alt_f = bpurs_core.CoreAlt {
+                    pat: .PatLitBool(false),
+                    branch: bpurs_core.CoreBranch { body: arena.expr_var(orig_var, sp)?, repr: .Canonical, effect: bpurs_core.EffectSummary.pure(), span: sp },
+                }
+                return arena.expr_case(arena.expr_var(dirty_var, sp)?, [alt_t, alt_f], bpurs_core.INVALID_CORE_EXPR, false, .Canonical, node.region_id, sp)?
+            }
+            eid
+        },
+        bpurs_core.CE_RECORD_PROJ => {
+            if is_backedge {
+                let base = arena.exprs[node.a.to_u64()]
+                if base.tag == bpurs_core.CE_VAR && base.a == orig_param.raw {
+                    let use_ps = (node.flags & bpurs_core.CEFLAG_PS_KEY) != 0u8
+                    if find_upd_field(touched, bpurs_core.CoreTextId { raw: node.b }, bpurs_base.PsStrId { raw: node.b }, use_ps) is .Some(ti) {
+                        return arena.expr_var(leaf_vars[ti], sp)?
+                    }
+                }
+            }
+            let na = rewrite_rec_upd_expr(mut arena, bpurs_core.CoreExprId { raw: node.a }, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+            if na.raw == node.a { eid } else { arena.retarget_projection(node, na)? }
+        },
+        bpurs_core.CE_LET => {
+            let b = arena.binds[node.a.to_u64()]
+            let obody = bpurs_core.CoreExprId { raw: node.b }
+            if is_backedge {
+                let rn = arena.exprs[b.expr.raw.to_u64()]
+                if rn.tag == bpurs_core.CE_RECORD_UPDATE_CLOSED && !b.is_lazy && !b.is_exported {
+                    let d = arena.update_descs[rn.a.to_u64()]
+                    let tn = arena.exprs[d.target.raw.to_u64()]
+                    let is_chain = tn.tag == bpurs_core.CE_VAR && (tn.a == orig_param.raw || chain_vars.contains(bpurs_core.CoreVarId { raw: tn.a }))
+                    if is_chain {
+                        let new_upds: Vec<bpurs_core.CoreFieldEntry> = Vec.with_capacity(d.updates.len.to_u64())
+                        let pending: Vec<bpurs_core.CoreBind> = []
+                        for ui in d.updates.start.to_u64()..(d.updates.start + d.updates.len).to_u64() {
+                            let f = arena.field_lists[ui]
+                            let nv = rewrite_rec_upd_expr(mut arena, f.value, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+                            let nvn = arena.exprs[nv.raw.to_u64()]
+                            if nvn.tag > bpurs_core.CE_VAR {
+                                let tv = arena.alloc_local_var(r"$rupd", nvn.repr, node.region_id, sp)?
+                                pending.push(local_bind(arena, tv, nv, sp))
+                                new_upds.push(bpurs_core.CoreFieldEntry { value: arena.expr_var(tv, sp)?, ..f })
+                            } else {
+                                new_upds.push(bpurs_core.CoreFieldEntry { value: nv, ..f })
+                            }
+                        }
+                        let copy_lbls = arena.label_lists[d.copy_fields.start.to_u64()..(d.copy_fields.start + d.copy_fields.len).to_u64()].to_vec()
+                        let synth_upd = arena.expr_record_update_closed(d.target, copy_lbls.view_of(), new_upds.view_of(), .Canonical, node.region_id, sp)?
+                        let cmark = chain_vars.len()
+                        let lmark = let_map.len()
+                        chain_vars.push(b.var_id)
+                        let_map.push(VarExprMap { var_id: b.var_id, expr: synth_upd })
+                        let nbody = rewrite_rec_upd_expr(mut arena, obody, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+                        chain_vars.truncate(cmark)
+                        let_map.truncate(lmark)
+                        return wrap_binds(mut arena, pending, nbody, sp)?
+                    }
+                }
+            }
+            let nrhs = rewrite_rec_upd_expr(mut arena, b.expr, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+            let nbody = rewrite_rec_upd_expr(mut arena, obody, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+            if nrhs == b.expr && nbody == obody { return eid }
+            arena.expr_let(rebind(arena, b, nrhs), nbody, sp)?
+        },
+        bpurs_core.CE_JUMP => {
+            let astart = node.b.to_u64()
+            let alen = node.c.to_u64()
+            if node.a != target_join.raw {
+                let nargs: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(alen)
+                let ch = false
+                for ai in 0..alen {
+                    let oa = arena.expr_lists[astart + ai]
+                    let na = rewrite_rec_upd_expr(mut arena, oa, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+                    if na != oa { ch = true }
+                    nargs.push(na)
+                }
+                if !ch { return eid }
+                return arena.expr_jump(bpurs_core.CoreJoinId { raw: node.a }, nargs.view_of(), node.repr, node.region_id, sp)?
+            }
+            let pending: Vec<bpurs_core.CoreBind> = []
+            let nargs: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(alen + touched.len + 2)
+            for ai in 0..alen {
+                let oa = arena.expr_lists[astart + ai]
+                if ai != pi {
+                    nargs.push(rewrite_rec_upd_expr(mut arena, oa, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?)
+                    continue
+                }
+                if is_backedge {
+                    nargs.push(arena.expr_bool(true, node.region_id, sp)?)
+                    nargs.push(arena.expr_var(orig_var, sp)?)
+                    let upds: Vec<bpurs_core.CoreFieldEntry> = []
+                    let lbls: Vec<bpurs_core.CoreLabel> = []
+                    let _ = resolve_update_chain(arena, oa, orig_param, let_map, mut upds, mut lbls, 0u32)
+                    for ti in 0..touched.len {
+                        let tf = touched[ti]
+                        let hit: Option<bpurs_core.CoreExprId> = for u in upds {
+                            if rec_field_key_eq(u.key_text, u.key_ps, u.use_ps, tf.key_text, tf.key_ps, tf.use_ps) { break .Some(u.value) }
+                        } else { .None }
+                        match hit {
+                            .Some(ve) => nargs.push(ve),
+                            .None => nargs.push(arena.expr_var(leaf_vars[ti], sp)?),
+                        }
+                    }
+                } else {
+                    let base_v = bpurs_core.CoreVarId { raw: arena.exprs[oa.raw.to_u64()].a }
+                    nargs.push(arena.expr_bool(false, node.region_id, sp)?)
+                    nargs.push(oa)
+                    for ti in 0..touched.len {
+                        let tf = touched[ti]
+                        let base_e = arena.expr_var(base_v, sp)?
+                        let proj = if tf.use_ps {
+                            arena.expr_record_proj_ps(base_e, tf.key_ps, .Canonical, node.region_id, sp)?
+                        } else {
+                            arena.expr_record_proj_utf8(base_e, tf.key_text, .Canonical, node.region_id, sp)?
+                        }
+                        let tv = arena.alloc_local_var(r"$rinit", .Canonical, node.region_id, sp)?
+                        pending.push(local_bind(arena, tv, proj, sp))
+                        nargs.push(arena.expr_var(tv, sp)?)
+                    }
+                }
+            }
+            let jmp = arena.expr_jump(target_join, nargs.view_of(), node.repr, node.region_id, sp)?
+            wrap_binds(mut arena, pending, jmp, sp)?
+        },
+        bpurs_core.CE_CASE => {
+            let d = arena.case_descs[node.a.to_u64()]
+            let nscrut = rewrite_rec_upd_expr(mut arena, d.scrutinee, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+            let ch = nscrut != d.scrutinee
+            let nalts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(d.alts.len.to_u64())
+            for i in 0..d.alts.len.to_u64() {
+                let alt = arena.alts[d.alts.start.to_u64() + i]
+                let nb = rewrite_rec_upd_expr(mut arena, alt.branch.body, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+                if nb != alt.branch.body { ch = true }
+                let bn = arena.exprs[nb.raw.to_u64()]
+                nalts.push(bpurs_core.CoreAlt { branch: bpurs_core.CoreBranch { body: nb, repr: bn.repr, effect: bn.effect, ..alt.branch }, ..alt })
+            }
+            let ndef = if d.default_branch != bpurs_core.INVALID_CORE_EXPR {
+                let dd = rewrite_rec_upd_expr(mut arena, d.default_branch, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+                if dd != d.default_branch { ch = true }
+                dd
+            } else {
+                bpurs_core.INVALID_CORE_EXPR
+            }
+            if !ch { return eid }
+            arena.expr_case(nscrut, nalts.view_of(), ndef, d.is_partial, node.repr, node.region_id, sp)?
+        },
+        bpurs_core.CE_JOIN => {
+            let inner_jid = bpurs_core.CoreJoinId { raw: node.a }
+            let j = arena.joins[inner_jid.raw.to_u64()]
+            let njb = rewrite_rec_upd_expr(mut arena, j.body, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+            let ncont = rewrite_rec_upd_expr(mut arena, bpurs_core.CoreExprId { raw: node.b }, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+            if njb == j.body && ncont.raw == node.b { return eid }
+            if njb != j.body { arena.set_join_body(inner_jid, njb) }
+            arena.expr_join(inner_jid, ncont, sp)?
+        },
+        bpurs_core.CE_LET_REC => {
+            let nbody = rewrite_rec_upd_expr(mut arena, bpurs_core.CoreExprId { raw: node.c }, target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+            if nbody.raw == node.c { return eid }
+            let bs = arena.binds[node.a.to_u64()..(node.a + node.b).to_u64()].to_vec()
+            arena.expr_let_rec(bs.view_of(), nbody, sp)?
+        },
+        _ => {
+            if node.tag <= bpurs_core.CE_VAR || node.tag == bpurs_core.CE_FAIL || node.tag == bpurs_core.CE_LAZY_FORCE || node.tag == bpurs_core.CE_LAM || node.tag == bpurs_core.CE_UNCURRIED_LAM {
+                return eid
+            }
+            let kids: Vec<bpurs_core.CoreExprId> = []
+            push_opt_children(arena, node, mut kids)
+            let ch = false
+            for i in 0..kids.len() {
+                let nk = rewrite_rec_upd_expr(mut arena, kids[i], target_join, pi, orig_param, touched, untouched_labels, leaf_vars, dirty_var, orig_var, is_backedge, mut chain_vars, mut let_map, depth + 1u32)?
+                if nk != kids[i] {
+                    ch = true
+                    kids[i] = nk
+                }
+            }
+            finish_children(mut arena, eid, 0, ch, mut kids)?
+        },
+    }
+}
+
+/// Scalarize a loop-carried record parameter updated via `CE_RECORD_UPDATE_CLOSED` with
+/// `copy_fields` (supporting records of any total width with up to 16 touched fields):
+/// scalarizes only touched fields into loop registers and rebuilds via `dirty ? upd : orig`
+/// on exit, preserving exact 0-iteration object identity with zero per-iteration allocations.
+@inline(never)
+priv fn try_scalarize_record_update_loop(mut arena: bpurs_core.CoreArena, jid: bpurs_core.CoreJoinId, jinfo: bpurs_core.CoreJoinInfo, orig_params: Vec<bpurs_core.CoreVarId>, ncont: bpurs_core.CoreExprId, njb: bpurs_core.CoreExprId, mut fuel: OptFuel, mut stats: CprSroaStats, sp: bpurs_base.Span) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if !jinfo.is_recursive || orig_params.len() > 8 { return .None }
+    for pi in 0..orig_params.len() {
+        let orig_param = orig_params[pi]
+        let touched: Vec<RecUpdField> = []
+        let all_labels: Vec<bpurs_core.CoreLabel> = []
+        let back_ok = true
+        let back_jumps = 0u32
+        let lm_b: Vec<VarExprMap> = []
+        collect_rec_upd_backedges(arena, njb, jid, pi, orig_param, mut lm_b, mut touched, mut all_labels, mut back_ok, mut back_jumps, 0u32)
+        if !back_ok || back_jumps == 0u32 || touched.is_empty() || all_labels.is_empty() { continue }
+        let entry_ok = true
+        let entry_jumps = 0u32
+        check_rec_upd_entries(arena, ncont, jid, pi, mut entry_ok, mut entry_jumps, 0u32)
+        if !entry_ok || entry_jumps == 0u32 { continue }
+        let chain_vars: Vec<bpurs_core.CoreVarId> = []
+        if !check_rec_upd_uses(arena, njb, jid, pi, orig_param, mut chain_vars, mut touched, all_labels.view_of(), true, 0u32) { continue }
+        if !fuel.consume(4u32) { continue }
+        let untouched: Vec<bpurs_core.CoreLabel> = []
+        for l in all_labels {
+            if find_upd_field(touched.view_of(), l.key_text, l.key_ps, l.use_ps) is .None {
+                untouched.push(l)
+            }
+        }
+        let dirty_var = arena.alloc_join_param_var("jp_${jid.raw}_${pi}_rdirty", .Canonical, jinfo.region_id, jinfo.span)?
+        let orig_var = arena.alloc_join_param_var("jp_${jid.raw}_${pi}_rorig", .Canonical, jinfo.region_id, jinfo.span)?
+        let leaf_vars: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(touched.len())
+        for ti in 0..touched.len() {
+            leaf_vars.push(arena.alloc_join_param_var("jp_${jid.raw}_${pi}_ru${ti}", .Canonical, jinfo.region_id, jinfo.span)?)
+        }
+        let new_params: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(orig_params.len() + touched.len() + 2)
+        for pk in 0..orig_params.len() {
+            if pk != pi {
+                new_params.push(orig_params[pk])
+            } else {
+                new_params.push(dirty_var)
+                new_params.push(orig_var)
+                for lv in leaf_vars { new_params.push(lv) }
+            }
+        }
+        let pr = arena.push_var_list(new_params.view_of())?
+        arena.joins[jid.raw.to_u64()].params = pr
+        let c1: Vec<bpurs_core.CoreVarId> = []
+        let l1: Vec<VarExprMap> = []
+        let rcont = rewrite_rec_upd_expr(mut arena, ncont, jid, pi, orig_param, touched.view_of(), untouched.view_of(), leaf_vars.view_of(), dirty_var, orig_var, false, mut c1, mut l1, 0u32)?
+        let c2: Vec<bpurs_core.CoreVarId> = []
+        let l2: Vec<VarExprMap> = []
+        let rjb = rewrite_rec_upd_expr(mut arena, njb, jid, pi, orig_param, touched.view_of(), untouched.view_of(), leaf_vars.view_of(), dirty_var, orig_var, true, mut c2, mut l2, 0u32)?
         arena.set_join_body(jid, rjb)
         sync_join_param_reprs_from_jumps(mut arena, jid, rcont, rjb)
         stats.loop_tuples_scalarized += 1u32
@@ -1620,6 +2148,9 @@ priv fn scalarize_joins_in_expr(mut arena: bpurs_core.CoreArena, eid: bpurs_core
             }
             if try_scalarize_nested_loop_record(mut arena, jid, jinfo, orig_params, ncont, njb, outer_let_map, mut fuel, mut stats, sp)? is .Some(nested_e) {
                 return nested_e
+            }
+            if try_scalarize_record_update_loop(mut arena, jid, jinfo, orig_params, ncont, njb, mut fuel, mut stats, sp)? is .Some(upd_e) {
+                return upd_e
             }
             if ncont == ocont { return eid }
             arena.expr_join(jid, ncont, sp)?

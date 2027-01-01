@@ -170,8 +170,12 @@ verify_dynamic_linkage() {
 
 cd "$ROOT_DIR"
 
-echo "==> [bpurs] Building bpurs_cli.main (--release --opt ${OPT} --lto ${BLOOD_LTO})..."
-"$BLOOD" build --release --opt "$OPT" --lto "$BLOOD_LTO" bpurs_cli.main -o "$OUT_PATH"
+BUILD_FLAGS=(--release --opt "$OPT" --lto "$BLOOD_LTO")
+if [[ "$DO_STRIP" -eq 0 ]]; then
+  BUILD_FLAGS+=(--symbols)
+fi
+echo "==> [bpurs] Building bpurs_cli.main (${BUILD_FLAGS[*]})..."
+"$BLOOD" build "${BUILD_FLAGS[@]}" bpurs_cli.main -o "$OUT_PATH"
 
 UNSTRIPPED_BYTES="$(file_size_bytes "$OUT_PATH")"
 UNSTRIPPED_MIB="$(format_mib "$UNSTRIPPED_BYTES")"

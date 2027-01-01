@@ -728,6 +728,60 @@ result =
 import Data.List as List
 result = List.length (List.range 1 100000)
 `,
+  SoundnessRegressions: `
+import Effect (Effect)
+import Effect.Ref as Ref
+import Partial.Unsafe (unsafeCrashWith)
+
+-- P0-1: nested loop-record SROA with guard fallthrough CE_JOIN
+loopGuard :: Int -> { a :: Int, b :: Int } -> { a :: Int, b :: Int }
+loopGuard 0 s = s
+loopGuard n s =
+  let x = s.a + n
+      y = s.b + 1
+  in case n, x of
+    k, z | k > 50, z > 10 -> loopGuard (n - 1) { a: y, b: x }
+    7, _ -> loopGuard (n - 1) { a: x + 7, b: y - 7 }
+    _, _ -> loopGuard (n - 1) { a: x - 1, b: y + x }
+
+-- P0-2: throwing action constructor must not be treated as inert thunk worker
+chk :: Int -> Int
+chk n = if n > 5 then unsafeCrashWith "chk" else n
+
+pick :: Ref.Ref (Array String) -> Int -> Effect Unit
+pick r n = case chk n of
+  1 -> do
+    void (Ref.modify (_ <> [ "one" ]) r)
+    void (Ref.modify (_ <> [ "uno" ]) r)
+  _ -> do
+    void (Ref.modify (_ <> [ "other" ]) r)
+    void (Ref.modify (_ <> [ "otro" ]) r)
+
+testPick :: Ref.Ref (Array String) -> Int -> Boolean -> Effect Unit
+testPick r n b = do
+  void (Ref.modify (_ <> [ "before" ]) r)
+  let p = pick r n
+  void (Ref.modify (_ <> [ "after let" ]) r)
+  when b p
+
+mkRef :: Effect (Ref.Ref (Array String))
+mkRef = Ref.new []
+
+readRef :: Ref.Ref (Array String) -> Effect (Array String)
+readRef = Ref.read
+
+-- P0-4: closed-form induction must use exact wrapping Int32 arithmetic
+addMany :: Int -> Int -> Int -> Int
+addMany r = go
+  where
+  go 0 acc = acc
+  go n acc = go (n - 1) (acc + r)
+
+result =
+  { guard: loopGuard 100 { a: 1, b: 2 }
+  , imul: addMany 1999999999 5000001 0
+  }
+`,
 };
 
 // Each index has its own deterministic stream. Increasing --fuzz-count preserves every prefix.
@@ -1111,6 +1165,12 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
           const triple = mod.three({ x: 1, y: 3, z: 5 });
           if (triple.x !== 5 || triple.y !== 5 || triple.z !== 5) throw Error("lost a lens update");
           results[name] = [value, mod.both(input), reads, Object.getPrototypeOf(result) === Object.prototype, result.extra];
+        }
+        if (name === "SoundnessRegressions") {
+          const r = mod.mkRef();
+          let threw = false;
+          try { mod.testPick(r)(7)(false)(); } catch (e) { threw = String(e).includes("chk"); }
+          results[name] = [value, threw, mod.readRef(r)()];
         }
         if (name === "Appends") {
           const sparse = [5,,7];

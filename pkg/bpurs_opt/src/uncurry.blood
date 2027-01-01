@@ -245,8 +245,9 @@ priv fn partial_app_of(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreMo
         let peff = bpurs_core.EffectSummary.pure()
         for ui in app.b.to_u64()..(app.b + app.c).to_u64() {
             let ua = arena.expr_lists[ui]
-            if !arena.is_atom(ua) { return .None }
-            peff = bpurs_core.EffectSummary.seq(peff, arena.exprs[ua.raw.to_u64()].effect)
+            let ueff = arena.exprs[ua.raw.to_u64()].effect
+            if !arena.is_atom(ua) && !(bpurs_core.can_dce(ueff) && ueff.flags.raw == 0u16) { return .None }
+            peff = bpurs_core.EffectSummary.seq(peff, ueff)
             uargs.push(ua)
         }
         return .Some(PartialApp { var_id: v, callee: .Worker(w), arity: w.arity, args: move uargs, effect: partial_app_effect(app.effect, peff) })
@@ -1228,4 +1229,596 @@ priv fn rewrite_worker_calls(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.
         }
     }
     cx.called_import
+}
+
+@derive(Copy)
+priv struct SatWorkerEntry {
+    priv orig_var: bpurs_core.CoreVarId
+    priv worker_var: bpurs_core.CoreVarId
+    priv base_arity: u16
+    priv extra_arity: u16
+    priv is_base_uncurried: bool
+}
+
+priv fn is_strictly_pure_sat_arg(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId) -> bool {
+    let eff = arena.exprs[eid.raw.to_u64()].effect
+    bpurs_core.can_dce(eff) && eff.flags.raw == 0u16
+}
+
+/// Inspect every non-`CE_FAIL` tail leaf of `e` (walking through ANY non-lazy, non-exported
+/// `CE_LET` and `CE_CASE`, even with impure prefix work!) and verify that every leaf is a
+/// lambda (or small top-level lambda alias) taking at least `extra` (`1` or `2`) `.Canonical`
+/// arguments. Returns `false` if any non-failing leaf is not a lambda of arity >= `extra`.
+priv fn sat_check_leaves(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, e: bpurs_core.CoreExprId, extra: u16, mut lats: Vec<bpurs_core.LatentEffect>, mut reprs: Vec<bpurs_core.ReprKind>, depth: u32) -> bool {
+    if depth > 24u32 || e == bpurs_core.INVALID_CORE_EXPR { return false }
+    let n = arena.exprs[e.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_FAIL => true,
+        bpurs_core.CE_LAM => {
+            if arena.vars[n.a.to_u64()].repr != .Canonical { return false }
+            let ib = bpurs_core.CoreExprId { raw: n.b }
+            if extra == 1u16 {
+                let ir = arena.exprs[ib.raw.to_u64()].repr
+                if !(ir == .Canonical || ir == .UncurriedFn { arity: 0u16 }) || !can_clone_expr(arena, ib, 192u32) { return false }
+                lats.push(n.effect.latent)
+                reprs.push(ir)
+                return true
+            }
+            if n.effect.latent != .PureValue { return false }
+            let inn = arena.exprs[ib.raw.to_u64()]
+            if inn.tag != bpurs_core.CE_LAM || arena.vars[inn.a.to_u64()].repr != .Canonical { return false }
+            let ib2 = bpurs_core.CoreExprId { raw: inn.b }
+            let ir2 = arena.exprs[ib2.raw.to_u64()].repr
+            if !(ir2 == .Canonical || ir2 == .UncurriedFn { arity: 0u16 }) || !can_clone_expr(arena, ib2, 192u32) { return false }
+            lats.push(inn.effect.latent)
+            reprs.push(ir2)
+            true
+        },
+        bpurs_core.CE_VAR => {
+            let vid = bpurs_core.CoreVarId { raw: n.a }
+            if lookup_small_top_lam(arena, m, vid) is .Some((_, ib, lat)) {
+                if extra == 1u16 {
+                    let ir = arena.exprs[ib.raw.to_u64()].repr
+                    if !(ir == .Canonical || ir == .UncurriedFn { arity: 0u16 }) { return false }
+                    lats.push(lat)
+                    reprs.push(ir)
+                    return true
+                }
+                if lat != .PureValue { return false }
+                let inn = arena.exprs[ib.raw.to_u64()]
+                if inn.tag != bpurs_core.CE_LAM || arena.vars[inn.a.to_u64()].repr != .Canonical { return false }
+                let ib2 = bpurs_core.CoreExprId { raw: inn.b }
+                let ir2 = arena.exprs[ib2.raw.to_u64()].repr
+                if !(ir2 == .Canonical || ir2 == .UncurriedFn { arity: 0u16 }) || !can_clone_expr(arena, ib2, 192u32) { return false }
+                lats.push(inn.effect.latent)
+                reprs.push(ir2)
+                return true
+            }
+            // Also accept a top-level `CE_MATERIALIZE(worker)` of arity == `extra` (e.g. `zeroC` in `fromInt`).
+            let vi = arena.vars[vid.raw.to_u64()]
+            if vi.kind == .VarTopLevel && vi.arity == extra && vi.repr == .Canonical && !vi.is_lazy {
+                for g in m.bind_groups {
+                    if g.is_rec { continue }
+                    let bs = g.binds.start.to_u64()
+                    for bi in bs..(bs + g.binds.len.to_u64()) {
+                        let tb = arena.binds[bi]
+                        if tb.var_id == vid {
+                            let tbn = arena.exprs[tb.expr.raw.to_u64()]
+                            if tbn.tag == bpurs_core.CE_MATERIALIZE {
+                                let md = arena.mat_descs[tbn.a.to_u64()]
+                                let inn = arena.exprs[md.expr.raw.to_u64()]
+                                if inn.tag == bpurs_core.CE_VAR && arena.vars[inn.a.to_u64()].repr == (bpurs_core.ReprKind.UncurriedFn { arity: extra }) {
+                                    lats.push(arena.vars[inn.a.to_u64()].effect.latent)
+                                    reprs.push(.Canonical)
+                                    return true
+                                }
+                            }
+                            return false
+                        }
+                    }
+                }
+            }
+            false
+        },
+        bpurs_core.CE_MATERIALIZE => {
+            let md = arena.mat_descs[n.a.to_u64()]
+            let inn = arena.exprs[md.expr.raw.to_u64()]
+            if inn.tag == bpurs_core.CE_VAR && arena.vars[inn.a.to_u64()].repr == (bpurs_core.ReprKind.UncurriedFn { arity: extra }) {
+                lats.push(arena.vars[inn.a.to_u64()].effect.latent)
+                reprs.push(.Canonical)
+                return true
+            }
+            false
+        },
+        bpurs_core.CE_LET => {
+            let b = arena.binds[n.a.to_u64()]
+            if b.is_lazy || b.is_exported || b.directive == .Never { return false }
+            sat_check_leaves(arena, m, bpurs_core.CoreExprId { raw: n.b }, extra, mut lats, mut reprs, depth + 1u32)
+        },
+        bpurs_core.CE_CASE => {
+            if n.repr != .Canonical { return false }
+            let d = arena.case_descs[n.a.to_u64()]
+            for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+                if !sat_check_leaves(arena, m, arena.alts[i].branch.body, extra, mut lats, mut reprs, depth + 1u32) { return false }
+            }
+            d.default_branch == bpurs_core.INVALID_CORE_EXPR || sat_check_leaves(arena, m, d.default_branch, extra, mut lats, mut reprs, depth + 1u32)
+        },
+        _ => false,
+    }
+}
+
+/// Match an exact `base_arity`-argument call to `orig_var` (either curried `CE_APP` spine or
+/// `CE_UNCURRIED_APP` when `is_base_uncurried` is true), returning its base arguments.
+priv fn match_sat_base_call(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, w: SatWorkerEntry) -> Option<Vec<bpurs_core.CoreExprId>> {
+    let n = arena.exprs[eid.raw.to_u64()]
+    if w.is_base_uncurried {
+        if n.tag == bpurs_core.CE_UNCURRIED_APP && n.c == w.base_arity.to_u32() && is_ref(arena, bpurs_core.CoreExprId { raw: n.a }, w.orig_var) {
+            return .Some(arena.expr_lists[n.b.to_u64()..(n.b + n.c).to_u64()].to_vec())
+        }
+        return .None
+    }
+    if n.tag != bpurs_core.CE_APP { return .None }
+    let (h, args, _) = collect_core_app_spine(arena, eid)
+    if args.len() == w.base_arity.to_u64() && is_ref(arena, h, w.orig_var) {
+        return .Some(move args)
+    }
+    .None
+}
+
+/// Match a direct saturated call `f(a0..a_{k-1})(b0..b_{m-1})` with strictly pure `b_j`,
+/// returning `(entry, all_args, trailing_apps)`.
+priv fn match_direct_sat_call(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, entries: [SatWorkerEntry]) -> Option<(SatWorkerEntry, Vec<bpurs_core.CoreExprId>, Vec<bpurs_core.CoreExprId>, u64)> {
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag != bpurs_core.CE_APP { return .None }
+    let (h, args, apps) = collect_core_app_spine(arena, eid)
+    let hn = arena.exprs[h.raw.to_u64()]
+    if hn.tag == bpurs_core.CE_UNCURRIED_APP && arena.exprs[hn.a.to_u64()].tag == bpurs_core.CE_VAR {
+        let hv = bpurs_core.CoreVarId { raw: arena.exprs[hn.a.to_u64()].a }
+        for w in entries {
+            if w.orig_var == hv && w.is_base_uncurried && hn.c == w.base_arity.to_u32() && args.len() >= w.extra_arity.to_u64() {
+                let extra = w.extra_arity.to_u64()
+                let pure_ok = for i in 0..extra {
+                    if !is_strictly_pure_sat_arg(arena, args[i]) { break false }
+                } else { true }
+                if pure_ok {
+                    let all_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(hn.c.to_u64() + extra)
+                    for ui in hn.b.to_u64()..(hn.b + hn.c).to_u64() { all_args.push(arena.expr_lists[ui]) }
+                    for i in 0..extra { all_args.push(args[i]) }
+                    return .Some((w, move all_args, move apps, extra))
+                }
+            }
+        }
+    } else if hn.tag == bpurs_core.CE_VAR {
+        let hv = bpurs_core.CoreVarId { raw: hn.a }
+        for w in entries {
+            if w.orig_var == hv && !w.is_base_uncurried {
+                let base = w.base_arity.to_u64()
+                let extra = w.extra_arity.to_u64()
+                let total = base + extra
+                if args.len() >= total {
+                    let pure_ok = for i in base..total {
+                        if !is_strictly_pure_sat_arg(arena, args[i]) { break false }
+                    } else { true }
+                    if pure_ok {
+                        let all_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(total)
+                        for i in 0..total { all_args.push(args[i]) }
+                        return .Some((w, move all_args, move apps, total))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Rewrite a single-use ANF partial application `let v = f(a...) in cont` when `v(b0..b_{m-1})`
+/// sits in strict first-evaluation position of `cont` with strictly pure extra args `b_j`.
+priv fn rewrite_strict_first_sat_use(mut arena: bpurs_core.CoreArena, cont: bpurs_core.CoreExprId, v: bpurs_core.CoreVarId, w: SatWorkerEntry, base_args: [bpurs_core.CoreExprId], sp: bpurs_base.Span, depth: u32 = 0u32) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if depth > 24u32 || cont == bpurs_core.INVALID_CORE_EXPR { return .None }
+    let n = arena.exprs[cont.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_APP => {
+            let (h, args, apps) = collect_core_app_spine(arena, cont)
+            if is_ref(arena, h, v) {
+                let extra = w.extra_arity.to_u64()
+                if args.len() < extra { return .None }
+                for i in 0..extra {
+                    if !is_strictly_pure_sat_arg(arena, args[i]) || expr_references_var(arena, args[i], v) { return .None }
+                }
+                for i in extra..args.len() {
+                    if expr_references_var(arena, args[i], v) { return .None }
+                }
+                let all_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(base_args.len + extra)
+                for ba in base_args { all_args.push(ba) }
+                for i in 0..extra { all_args.push(args[i]) }
+                let wref = arena.expr_var(w.worker_var, sp)?
+                let call = native_call(mut arena, wref, all_args.view_of(), arena.exprs[apps[extra - 1].raw.to_u64()], sp)?
+                return .Some(reapply_spine(mut arena, call, args, apps, extra))
+            }
+            let fn_e = bpurs_core.CoreExprId { raw: n.a }
+            let arg_e = bpurs_core.CoreExprId { raw: n.b }
+            if expr_references_var(arena, fn_e, v) {
+                if expr_references_var(arena, arg_e, v) { return .None }
+                let nf = rewrite_strict_first_sat_use(mut arena, fn_e, v, w, base_args, sp, depth + 1u32)? ?? return .None
+                return .Some(arena.expr_app(nf, arg_e, n.effect, n.repr, n.region_id, (n.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, n.span)?)
+            }
+            if is_strictly_pure_sat_arg(arena, fn_e) && expr_references_var(arena, arg_e, v) {
+                let na = rewrite_strict_first_sat_use(mut arena, arg_e, v, w, base_args, sp, depth + 1u32)? ?? return .None
+                return .Some(arena.expr_app(fn_e, na, n.effect, n.repr, n.region_id, (n.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, n.span)?)
+            }
+            .None
+        },
+        bpurs_core.CE_UNCURRIED_APP => {
+            let fn_e = bpurs_core.CoreExprId { raw: n.a }
+            let start = n.b.to_u64()
+            let alen = n.c.to_u64()
+            if expr_references_var(arena, fn_e, v) {
+                for i in 0..alen {
+                    if expr_references_var(arena, arena.expr_lists[start + i], v) { return .None }
+                }
+                let nf = rewrite_strict_first_sat_use(mut arena, fn_e, v, w, base_args, sp, depth + 1u32)? ?? return .None
+                let old_args = arena.expr_lists[start..(start + alen)].to_vec()
+                return .Some(arena.expr_uncurried_app(nf, old_args.view_of(), n.aux, n.effect, n.repr, n.region_id, (n.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, n.span)?)
+            }
+            if !is_strictly_pure_sat_arg(arena, fn_e) { return .None }
+            let hit = alen
+            for i in 0..alen {
+                let ai = arena.expr_lists[start + i]
+                if expr_references_var(arena, ai, v) {
+                    if hit != alen { return .None }
+                    hit = i
+                } else if hit == alen && !is_strictly_pure_sat_arg(arena, ai) {
+                    return .None
+                }
+            }
+            if hit == alen { return .None }
+            let na = rewrite_strict_first_sat_use(mut arena, arena.expr_lists[start + hit], v, w, base_args, sp, depth + 1u32)? ?? return .None
+            let new_args = arena.expr_lists[start..(start + alen)].to_vec()
+            new_args[hit] = na
+            .Some(arena.expr_uncurried_app(fn_e, new_args.view_of(), n.aux, n.effect, n.repr, n.region_id, (n.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, n.span)?)
+        },
+        bpurs_core.CE_LET => {
+            let lb = arena.binds[n.a.to_u64()]
+            if lb.is_lazy || lb.is_exported { return .None }
+            let lrest = bpurs_core.CoreExprId { raw: n.b }
+            if expr_references_var(arena, lb.expr, v) {
+                if expr_references_var(arena, lrest, v) { return .None }
+                let nrhs = rewrite_strict_first_sat_use(mut arena, lb.expr, v, w, base_args, sp, depth + 1u32)? ?? return .None
+                return .Some(arena.expr_let(rebind(arena, lb, nrhs), lrest, n.span)?)
+            }
+            if is_strictly_pure_sat_arg(arena, lb.expr) && expr_references_var(arena, lrest, v) {
+                let nrest = rewrite_strict_first_sat_use(mut arena, lrest, v, w, base_args, sp, depth + 1u32)? ?? return .None
+                return .Some(arena.expr_let(lb, nrest, n.span)?)
+            }
+            .None
+        },
+        bpurs_core.CE_CASE => {
+            let d = arena.case_descs[n.a.to_u64()]
+            if !expr_references_var(arena, d.scrutinee, v) { return .None }
+            for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+                if expr_references_var(arena, arena.alts[i].branch.body, v) { return .None }
+            }
+            if d.default_branch != bpurs_core.INVALID_CORE_EXPR && expr_references_var(arena, d.default_branch, v) { return .None }
+            let nscrut = rewrite_strict_first_sat_use(mut arena, d.scrutinee, v, w, base_args, sp, depth + 1u32)? ?? return .None
+            let alts = arena.alts[d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64()].to_vec()
+            .Some(arena.expr_case(nscrut, alts.view_of(), d.default_branch, d.is_partial, n.repr, n.region_id, n.span)?)
+        },
+        _ => .None,
+    }
+}
+
+priv fn has_strict_first_sat_use(arena: bpurs_core.CoreArena, cont: bpurs_core.CoreExprId, v: bpurs_core.CoreVarId, w: SatWorkerEntry, depth: u32 = 0u32) -> bool {
+    if depth > 24u32 || cont == bpurs_core.INVALID_CORE_EXPR { return false }
+    let n = arena.exprs[cont.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_APP => {
+            let (h, args, _) = collect_core_app_spine(arena, cont)
+            if is_ref(arena, h, v) {
+                let extra = w.extra_arity.to_u64()
+                if args.len() < extra { return false }
+                for i in 0..extra {
+                    if !is_strictly_pure_sat_arg(arena, args[i]) || expr_references_var(arena, args[i], v) { return false }
+                }
+                for i in extra..args.len() {
+                    if expr_references_var(arena, args[i], v) { return false }
+                }
+                return true
+            }
+            let fn_e = bpurs_core.CoreExprId { raw: n.a }
+            let arg_e = bpurs_core.CoreExprId { raw: n.b }
+            if expr_references_var(arena, fn_e, v) {
+                !expr_references_var(arena, arg_e, v) && has_strict_first_sat_use(arena, fn_e, v, w, depth + 1u32)
+            } else {
+                is_strictly_pure_sat_arg(arena, fn_e) && expr_references_var(arena, arg_e, v) && has_strict_first_sat_use(arena, arg_e, v, w, depth + 1u32)
+            }
+        },
+        bpurs_core.CE_UNCURRIED_APP => {
+            let fn_e = bpurs_core.CoreExprId { raw: n.a }
+            let start = n.b.to_u64()
+            let alen = n.c.to_u64()
+            if expr_references_var(arena, fn_e, v) {
+                for i in 0..alen {
+                    if expr_references_var(arena, arena.expr_lists[start + i], v) { return false }
+                }
+                return has_strict_first_sat_use(arena, fn_e, v, w, depth + 1u32)
+            }
+            if !is_strictly_pure_sat_arg(arena, fn_e) { return false }
+            let hit = alen
+            for i in 0..alen {
+                let ai = arena.expr_lists[start + i]
+                if expr_references_var(arena, ai, v) {
+                    if hit != alen { return false }
+                    hit = i
+                } else if hit == alen && !is_strictly_pure_sat_arg(arena, ai) {
+                    return false
+                }
+            }
+            hit != alen && has_strict_first_sat_use(arena, arena.expr_lists[start + hit], v, w, depth + 1u32)
+        },
+        bpurs_core.CE_LET => {
+            let lb = arena.binds[n.a.to_u64()]
+            if lb.is_lazy || lb.is_exported { return false }
+            let lrest = bpurs_core.CoreExprId { raw: n.b }
+            if expr_references_var(arena, lb.expr, v) {
+                !expr_references_var(arena, lrest, v) && has_strict_first_sat_use(arena, lb.expr, v, w, depth + 1u32)
+            } else {
+                is_strictly_pure_sat_arg(arena, lb.expr) && expr_references_var(arena, lrest, v) && has_strict_first_sat_use(arena, lrest, v, w, depth + 1u32)
+            }
+        },
+        bpurs_core.CE_CASE => {
+            let d = arena.case_descs[n.a.to_u64()]
+            if !expr_references_var(arena, d.scrutinee, v) { return false }
+            for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+                if expr_references_var(arena, arena.alts[i].branch.body, v) { return false }
+            }
+            (d.default_branch == bpurs_core.INVALID_CORE_EXPR || !expr_references_var(arena, d.default_branch, v)) && has_strict_first_sat_use(arena, d.scrutinee, v, w, depth + 1u32)
+        },
+        _ => false,
+    }
+}
+
+priv fn scan_sat_call_hits(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, entries: [SatWorkerEntry], uses: VarUseStats, mut hits: Vec<bool>, mut kids: Vec<bpurs_core.CoreExprId>, depth: u32 = 0u32) {
+    if depth > MAX_OPT_RECURSION || eid == bpurs_core.INVALID_CORE_EXPR { return }
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag <= bpurs_core.CE_VAR || n.tag == bpurs_core.CE_FAIL || n.tag == bpurs_core.CE_LAZY_FORCE { return }
+    if n.tag == bpurs_core.CE_APP {
+        if match_direct_sat_call(arena, eid, entries) is .Some((w, _, _, _)) {
+            for i in 0..entries.len {
+                if entries[i].orig_var == w.orig_var { hits[i] = true }
+            }
+        }
+    } else if n.tag == bpurs_core.CE_LET {
+        let lb = arena.binds[n.a.to_u64()]
+        let v = lb.var_id.raw.to_u64()
+        if !lb.is_lazy && !lb.is_exported && v < uses.counts.len() && uses.counts[v] == 1u32 && !uses.under_lambda[v] {
+            let cont = bpurs_core.CoreExprId { raw: n.b }
+            for i in 0..entries.len {
+                if !hits[i] && match_sat_base_call(arena, lb.expr, entries[i]) is .Some(_) && has_strict_first_sat_use(arena, cont, lb.var_id, entries[i]) {
+                    hits[i] = true
+                }
+            }
+        }
+    }
+    let mark = kids.len()
+    push_opt_children(arena, n, mut kids)
+    let end = kids.len()
+    for i in mark..end { scan_sat_call_hits(arena, kids[i], entries, uses, mut hits, mut kids, depth + 1u32) }
+    kids.truncate(mark)
+}
+
+priv fn rewrite_sat_calls_expr(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, entries: [SatWorkerEntry], uses: VarUseStats, mut fuel: OptFuel, mut changed: bool, depth: u32 = 0u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    if depth > MAX_OPT_RECURSION || fuel.exhausted || eid == bpurs_core.INVALID_CORE_EXPR { return eid }
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag <= bpurs_core.CE_VAR || n.tag == bpurs_core.CE_FAIL || n.tag == bpurs_core.CE_LAZY_FORCE { return eid }
+    if n.tag == bpurs_core.CE_LET {
+        let lb = arena.binds[n.a.to_u64()]
+        let v = lb.var_id.raw.to_u64()
+        let obody = bpurs_core.CoreExprId { raw: n.b }
+        let nrhs = rewrite_sat_calls_expr(mut arena, lb.expr, entries, uses, mut fuel, mut changed, depth + 1u32)?
+        let nbody = rewrite_sat_calls_expr(mut arena, obody, entries, uses, mut fuel, mut changed, depth + 1u32)?
+        if !lb.is_lazy && !lb.is_exported && v < uses.counts.len() && uses.counts[v] == 1u32 && !uses.under_lambda[v] {
+            for w in entries {
+                if match_sat_base_call(arena, nrhs, w) is .Some(base_args) {
+                    if rewrite_strict_first_sat_use(mut arena, nbody, lb.var_id, w, base_args.view_of(), n.span)? is .Some(fused) && fuel.consume() {
+                        changed = true
+                        return fused
+                    }
+                }
+            }
+        }
+        if nrhs == lb.expr && nbody == obody { return eid }
+        return arena.expr_let(rebind(arena, lb, nrhs), nbody, n.span)?
+    }
+    let mark = fuel.kids.len()
+    push_opt_children(arena, n, mut fuel.kids)
+    let ch = false
+    for i in mark..fuel.kids.len() {
+        let nk = rewrite_sat_calls_expr(mut arena, fuel.kids[i], entries, uses, mut fuel, mut changed, depth + 1u32)?
+        if nk != fuel.kids[i] {
+            ch = true
+            fuel.kids[i] = nk
+        }
+    }
+    let rebuilt = finish_children(mut arena, eid, mark, ch, mut fuel.kids)?
+    if arena.exprs[rebuilt.raw.to_u64()].tag == bpurs_core.CE_APP {
+        if match_direct_sat_call(arena, rebuilt, entries) is .Some((w, all_args, apps, consumed)) && fuel.consume() {
+            let (_, spine_args, _) = collect_core_app_spine(arena, rebuilt)
+            let wref = arena.expr_var(w.worker_var, n.span)?
+            let call = native_call(mut arena, wref, all_args.view_of(), arena.exprs[apps[consumed - 1].raw.to_u64()], n.span)?
+            changed = true
+            return reapply_spine(mut arena, call, spine_args, apps, consumed)
+        }
+    }
+    rebuilt
+}
+
+/// Synthesize private saturated-call workers (`f$sat<N>`) for top-level functions whose prefix
+/// work prevents unconditional eta-lifting (e.g. `runProgram$3`, `fromInt`, `rewrite`), keeping
+/// the original binding untouched for partial applications and rewriting only saturated call
+/// sites whose extra arguments are strictly pure.
+pub fn run_saturated_worker_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel) -> bool fails { bpurs_base.InternalError } {
+    if fuel.exhausted || fuel.growth_capped { return false }
+    let existing_names: Set<str> = Set.new()
+    for grp in m.bind_groups {
+        let bs = grp.binds.start.to_u64()
+        for bi in bs..(bs + grp.binds.len.to_u64()) {
+            let _ = existing_names.insert_str_view(arena.resolve_text(arena.vars[arena.binds[bi].var_id.raw.to_u64()].name))
+        }
+    }
+    let candidates: Vec<(u64, u64, SatWorkerEntry, bpurs_core.LatentEffect, bpurs_core.ReprKind)> = []
+    let probe_entries: Vec<SatWorkerEntry> = []
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
+        let bs = grp.binds.start.to_u64()
+        for bi in 0..grp.binds.len.to_u64() {
+            let b = arena.binds[bs + bi]
+            if b.is_lazy || b.is_dict || b.directive == .Never || b.partial_recursion { continue }
+            let orig_name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name)
+            if orig_name.contains(r"$sat") { continue }
+            let (uparams, cparams, body, latent, _) = peel_mixed_lam_spine(arena, b.expr)
+            // Require pure-uncurried OR pure-curried outer params so direct call matching is exact.
+            if !uparams.is_empty() && !cparams.is_empty() { continue }
+            let k = uparams.len() + cparams.len()
+            if k == 0 || k > 6 || latent != .PureValue { continue }
+            let btag = arena.exprs[body.raw.to_u64()].tag
+            if btag != bpurs_core.CE_LET && btag != bpurs_core.CE_CASE { continue }
+            if !uparams.all({ p => arena.vars[p.raw.to_u64()].repr == .Canonical }) || !cparams.all({ p => arena.vars[p.raw.to_u64()].repr == .Canonical }) { continue }
+            if bpurs_core.compute_expr_cost(arena, body, 481u16) > 480u16 || !can_clone_expr(arena, body, 512u32) { continue }
+            let chosen_extra = 0u16
+            let chosen_lat: bpurs_core.LatentEffect = .PureValue
+            let chosen_repr: bpurs_core.ReprKind = .Canonical
+            let max_extra: u16 = if k + 2 <= 8 { 2u16 } else if k + 1 <= 8 { 1u16 } else { 0u16 }
+            let try_e = max_extra
+            while try_e >= 1u16 {
+                let lats: Vec<bpurs_core.LatentEffect> = []
+                let reprs: Vec<bpurs_core.ReprKind> = []
+                if sat_check_leaves(arena, m, body, try_e, mut lats, mut reprs, 0u32) && !lats.is_empty() && reprs.all({ r => r == reprs[0] }) {
+                    if join_eta_latents(lats.view_of()) is .Some(jlat) {
+                        chosen_extra = try_e
+                        chosen_lat = jlat
+                        chosen_repr = reprs[0]
+                        break
+                    }
+                }
+                try_e -= 1u16
+            }
+            if chosen_extra == 0u16 { continue }
+            let total = (k.to_u16() + chosen_extra)
+            let dollar_sat = r"$sat"
+            let wname = "${orig_name}${dollar_sat}${total}"
+            if existing_names.contains_str(wname) { continue }
+            let entry = SatWorkerEntry {
+                orig_var: b.var_id,
+                worker_var: bpurs_core.INVALID_CORE_VAR,
+                base_arity: k.to_u16(),
+                extra_arity: chosen_extra,
+                is_base_uncurried: !uparams.is_empty(),
+            }
+            candidates.push((gi, bi, entry, chosen_lat, chosen_repr))
+            probe_entries.push(entry)
+        }
+    }
+    if candidates.is_empty() { return false }
+    let uses = count_module_uses(arena, m)
+    let hits = Vec.filled(candidates.len(), false)
+    let scan_kids: Vec<bpurs_core.CoreExprId> = []
+    for grp in m.bind_groups {
+        let bs = grp.binds.start.to_u64()
+        for bi in bs..(bs + grp.binds.len.to_u64()) {
+            scan_sat_call_hits(arena, arena.binds[bi].expr, probe_entries.view_of(), uses, mut hits, mut scan_kids)
+        }
+    }
+    let active: Vec<SatWorkerEntry> = []
+    let grp_workers: Vec<(u64, bpurs_core.CoreBind)> = []
+    for ci in 0..candidates.len() {
+        let (gi, bi, entry, chosen_lat, chosen_repr) = candidates[ci]
+        // Also synthesize for self-recursive candidates whose cloned worker body exposes a
+        // strict-first ANF self-call once the extra params are pushed (e.g. `fromInt`).
+        let grp = m.bind_groups[gi]
+        let b = arena.binds[grp.binds.start.to_u64() + bi]
+        let self_rec_candidate = grp.is_rec && expr_references_var(arena, b.expr, b.var_id)
+        if !hits[ci] && !self_rec_candidate { continue }
+        let (uparams, cparams, body, _, ureg) = peel_mixed_lam_spine(arena, b.expr)
+        let cost = bpurs_core.compute_expr_cost(arena, body, 481u16).to_u32()
+        if !fuel.has_growth(cost) || !fuel.consume(cost) { continue }
+        let orig_name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
+        let total = entry.base_arity + entry.extra_arity
+        let dollar_sat = r"$sat"
+        let wname = "${orig_name}${dollar_sat}${total}"
+        let wtid = arena.intern_text(wname)?
+        let wreg = if ureg != bpurs_core.PUBLIC_REGION { ureg } else { m.alloc_closed_region() }
+        let wrepr: bpurs_core.ReprKind = .UncurriedFn { arity: total }
+        let wvid = arena.alloc_var(wtid, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, wrepr, wreg, bpurs_core.EffectSummary.pure(), total, bpurs_core.CoreVarFlags.default(), b.span)?
+        let all_ps: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(total.to_u64())
+        let remaps: Vec<VarRemap> = Vec.with_capacity(entry.base_arity.to_u64())
+        for p in uparams {
+            let fp = clone_fresh_var(mut arena, p)?
+            all_ps.push(fp)
+            remaps.push(VarRemap { from: p, to: fp })
+        }
+        for p in cparams {
+            let fp = clone_fresh_var(mut arena, p)?
+            all_ps.push(fp)
+            remaps.push(VarRemap { from: p, to: fp })
+        }
+        let cloned = clone_expr_alpha(mut arena, body, remaps, [])?
+        let pushed = cloned
+        for ei in 0u16..entry.extra_arity {
+            let ep = arena.alloc_param_var(r"$sat", .Canonical, bpurs_core.PUBLIC_REGION, b.span)?
+            all_ps.push(ep)
+            let arg_e = arena.expr_var(ep, b.span)?
+            let target_repr: bpurs_core.ReprKind = if ei + 1u16 == entry.extra_arity { chosen_repr } else { .Canonical }
+            let pn0 = arena.exprs[pushed.raw.to_u64()]
+            pushed = push_atom_arg_top(mut arena, m, pushed, arg_e, bpurs_core.CoreExprNode { repr: target_repr, ..pn0 }, 0u32)?
+        }
+        // If only tentatively added for self-recursion, verify the pushed worker actually contains a call!
+        let final_entry = SatWorkerEntry { worker_var: wvid, ..entry }
+        if !hits[ci] {
+            let tmp_uses = VarUseStats {
+                counts: Vec.filled(arena.vars.len(), 0u32),
+                under_lambda: Vec.filled(arena.vars.len(), false),
+                def_depth: Vec.filled(arena.vars.len(), 0u32),
+            }
+            count_expr_uses(arena, pushed, false, mut tmp_uses)
+            let tmp_hits: Vec<bool> = [false]
+            let tmp_kids: Vec<bpurs_core.CoreExprId> = []
+            scan_sat_call_hits(arena, pushed, [final_entry], tmp_uses, mut tmp_hits, mut tmp_kids)
+            if !tmp_hits[0] { continue }
+        }
+        fuel.commit_growth(cost.to_i64())
+        let ulam = arena.expr_uncurried_lam(all_ps.view_of(), pushed, total, chosen_lat, wreg, b.span)?
+        let wbind = bpurs_core.CoreBind { directive: b.directive, ..local_bind(arena, wvid, ulam, b.span) }
+        grp_workers.push((gi, wbind))
+        active.push(final_entry)
+    }
+    if active.is_empty() { return false }
+    let new_groups: Vec<bpurs_core.CoreBindGroup> = Vec.with_capacity(m.bind_groups.len())
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
+        let added: Vec<bpurs_core.CoreBind> = []
+        for (wgi, wb) in grp_workers {
+            if wgi == gi { added.push(wb) }
+        }
+        if added.is_empty() {
+            new_groups.push(grp)
+        } else {
+            let bs = grp.binds.start.to_u64()
+            let blen = grp.binds.len.to_u64()
+            let combined: Vec<bpurs_core.CoreBind> = Vec.with_capacity(added.len() + blen)
+            combined.append_copy(added)
+            for bi in bs..(bs + blen) { combined.push(arena.binds[bi]) }
+            new_groups.push(bpurs_core.CoreBindGroup { is_rec: grp.is_rec, binds: arena.push_binds(combined.view_of())? })
+        }
+    }
+    m.bind_groups = move new_groups
+    let uses2 = count_module_uses(arena, m)
+    let any_rewritten = false
+    for grp in m.bind_groups {
+        let bs = grp.binds.start.to_u64()
+        for bi in bs..(bs + grp.binds.len.to_u64()) {
+            let nrhs = rewrite_sat_calls_expr(mut arena, arena.binds[bi].expr, active.view_of(), uses2, mut fuel, mut any_rewritten)?
+            if nrhs != arena.binds[bi].expr { arena.binds[bi] = rebind(arena, arena.binds[bi], nrhs) }
+        }
+    }
+    any_rewritten
 }
