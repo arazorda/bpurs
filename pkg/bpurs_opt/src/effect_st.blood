@@ -111,6 +111,7 @@ priv struct EffPass {
     priv env: Vec<VarExprMap>
     priv uses: Vec<u32>
     priv stats: EffectStStats
+    priv thunk_workers: Set<u32> = Set.new()
     priv needs_maybe_import: bool = false
     priv needs_rec_class_import: bool = false
     priv primitive_ord: bool = false
@@ -422,8 +423,13 @@ priv fn is_effect_creation(arena: bpurs_core.CoreArena, e: bpurs_core.CoreExprId
         bpurs_core.CE_APP | bpurs_core.CE_UNCURRIED_APP => {
             if node.tag == bpurs_core.CE_UNCURRIED_APP && node.aux == 0u16 { return false }
             let sp = effect_spine(arena, e, px)
+            let hn = arena.exprs[sp.head.raw.to_u64()]
             let limit = if expr_is_var_named(arena, sp.head, "Data.Function", "const") {
                 1u64
+            } else if hn.tag == bpurs_core.CE_VAR && px.thunk_workers.contains(hn.a) {
+                let ar = arena.vars[hn.a.to_u64()].arity.to_u64()
+                if ar == 0 { return false }
+                ar
             } else {
                 let h = effect_head(arena, sp.head, sp.args, px.env, px.primitive_ord) ?? return false
                 if h.op == .EffRunST || h.op == .EffRunNow { h.arity - 1 } else { h.arity }
@@ -441,6 +447,11 @@ priv fn is_effect_creation(arena: bpurs_core.CoreArena, e: bpurs_core.CoreExprId
 priv fn is_known_action(arena: bpurs_core.CoreArena, e: bpurs_core.CoreExprId, px: EffPass) -> bool {
     if unwrap_fused_thunk_body(arena, e) is .Some(_) { return true }
     let sp = effect_spine(arena, e, px)
+    let hn = arena.exprs[sp.head.raw.to_u64()]
+    if hn.tag == bpurs_core.CE_VAR && px.thunk_workers.contains(hn.a) {
+        let ar = arena.vars[hn.a.to_u64()].arity.to_u64()
+        if ar > 0 && sp.args.len() == ar { return true }
+    }
     let h = effect_head(arena, sp.head, sp.args, px.env, px.primitive_ord) ?? return false
     sp.args.len() == h.arity
 }
@@ -1478,6 +1489,44 @@ priv fn perform_effect(mut arena: bpurs_core.CoreArena, h: EffHead, args: Vec<bp
     wrap_binds(mut arena, out, res, sp)?
 }
 
+/// True when `rhs` is a `CE_CASE` (possibly preceded by pure `CE_LET`s or non-recursive `CE_JOIN`).
+priv fn is_case_choice_root(arena: bpurs_core.CoreArena, e: bpurs_core.CoreExprId, depth: u32 = 0u32) -> bool {
+    if depth > 8u32 { return false }
+    let n = arena.exprs[e.raw.to_u64()]
+    if n.repr != .Canonical { return false }
+    match n.tag {
+        bpurs_core.CE_CASE => true,
+        bpurs_core.CE_LET => {
+            let b = arena.binds[n.a.to_u64()]
+            !b.is_lazy && bpurs_core.can_dce(arena.exprs[b.expr.raw.to_u64()].effect) && is_case_choice_root(arena, bpurs_core.CoreExprId { raw: n.b }, depth + 1u32)
+        },
+        bpurs_core.CE_JOIN => !arena.joins[n.a.to_u64()].is_recursive && is_case_choice_root(arena, bpurs_core.CoreExprId { raw: n.b }, depth + 1u32),
+        _ => false,
+    }
+}
+
+/// True iff `eid` immediately invokes `target()` (walking only through `CE_LET`s with pure RHS
+/// that do not reference `target`, so pushing `rhs` into `target()` preserves evaluation order
+/// unconditionally even when `rhs` branches contain unknown thunk-returning calls).
+priv fn is_immediate_single_thunk_invoke(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target: bpurs_core.CoreVarId, depth: u32 = 0u32) -> bool {
+    if depth > 32u32 || eid == bpurs_core.INVALID_CORE_EXPR { return false }
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag == bpurs_core.CE_UNCURRIED_APP && n.aux == 0u16 {
+        let cn = arena.exprs[n.a.to_u64()]
+        return cn.tag == bpurs_core.CE_VAR && cn.a == target.raw
+    }
+    if n.tag == bpurs_core.CE_LET {
+        let b = arena.binds[n.a.to_u64()]
+        let body = bpurs_core.CoreExprId { raw: n.b }
+        if expr_references_var(arena, b.expr, target) {
+            return is_immediate_single_thunk_invoke(arena, b.expr, target, depth + 1u32) && !expr_references_var(arena, body, target)
+        }
+        if !bpurs_core.can_dce(arena.exprs[b.expr.raw.to_u64()].effect) { return false }
+        return is_immediate_single_thunk_invoke(arena, body, target, depth + 1u32)
+    }
+    false
+}
+
 /// Rewrite a `Let`. With `run`, its value is an action to perform right away.
 priv fn rewrite_effect_let(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, run: Option<bpurs_core.LatentEffect>, mut px: EffPass, mut fuel: OptFuel, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
     let node = arena.exprs[eid.raw.to_u64()]
@@ -1487,8 +1536,9 @@ priv fn rewrite_effect_let(mut arena: bpurs_core.CoreArena, eid: bpurs_core.Core
     let at = b.var_id.raw.to_u64()
     let count: u32 = if at < px.uses.len() { px.uses[at] } else { 2u32 }
     let rhs = b.expr
+    let immediate_choice = count == 1u32 && is_case_choice_root(arena, rhs) && is_immediate_single_thunk_invoke(arena, obody, b.var_id)
     // A definition with one use waits until that use decides whether it takes it over.
-    let waits = count == 1u32 && is_effect_alias(arena, rhs, px)
+    let waits = immediate_choice || (count == 1u32 && is_effect_alias(arena, rhs, px))
     if !waits {
         rhs = rewrite_effect_st_expr(mut arena, rhs, mut px, mut fuel, depth + 1u32)?
         if count == 0u32 && is_effect_alias(arena, rhs, px) {
@@ -1726,12 +1776,16 @@ pub fn run_effect_st_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.Cor
     if fuel.exhausted || !may_have_effects(arena) { return EffectStStats {} }
     let px = EffPass { env: [], uses: count_module_uses(arena, m).counts, stats: EffectStStats {}, primitive_ord: fuel.libraries.primitive_ord }
     for grp in m.bind_groups {
-        if !grp.is_rec {
-            let bs0 = grp.binds.start.to_u64()
-            for bi0 in bs0..(bs0 + grp.binds.len.to_u64()) {
-                let b0 = arena.binds[bi0]
-                if reusable_effect_alias(arena, b0.expr) {
-                    px.env.push(VarExprMap { var_id: b0.var_id, expr: b0.expr })
+        let bs0 = grp.binds.start.to_u64()
+        for bi0 in bs0..(bs0 + grp.binds.len.to_u64()) {
+            let b0 = arena.binds[bi0]
+            if !grp.is_rec && reusable_effect_alias(arena, b0.expr) {
+                px.env.push(VarExprMap { var_id: b0.var_id, expr: b0.expr })
+            }
+            if !b0.is_lazy && !b0.is_dict && b0.directive != .Never {
+                if decompose_eff_fn(arena, b0.expr) is .Some((_, body_e, _, _)) {
+                    let (valid, saw_thunk) = body_returns_fused_thunk(arena, body_e)
+                    if valid && saw_thunk { let _ = px.thunk_workers.insert(b0.var_id.raw) }
                 }
             }
         }
@@ -1742,8 +1796,15 @@ pub fn run_effect_st_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.Cor
         let blen = grp.binds.len.to_u64()
         for bi in 0..blen {
             if fuel.exhausted { break }
-            let nrhs = rewrite_effect_st_expr(mut arena, arena.binds[bs + bi].expr, mut px, mut fuel, 0u32)?
+            let b = arena.binds[bs + bi]
+            let nrhs = rewrite_effect_st_expr(mut arena, b.expr, mut px, mut fuel, 0u32)?
             set_top_rhs(mut arena, bs + bi, nrhs)
+            if !b.is_lazy && !b.is_dict && b.directive != .Never {
+                if decompose_eff_fn(arena, nrhs) is .Some((_, body_e, _, _)) {
+                    let (valid, saw_thunk) = body_returns_fused_thunk(arena, body_e)
+                    if valid && saw_thunk { let _ = px.thunk_workers.insert(b.var_id.raw) }
+                }
+            }
         }
     }
     if px.needs_maybe_import {
@@ -2325,6 +2386,23 @@ priv fn unwrap_local_effect_fns(mut arena: bpurs_core.CoreArena, eid: bpurs_core
     finish_children(mut arena, eid, mark, ch, mut fuel.kids)?
 }
 
+/// If `eid` is a trivial curried wrapper `p0 => ... => p(k-1) => target(p0, ..., p(k-1))`
+/// around an uncurried worker `target` of arity `arity`, return `true`.
+priv fn is_curried_wrapper_for(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target: bpurs_core.CoreVarId, arity: u16) -> bool {
+    let (ps, body, _) = collect_core_lam_spine(arena, eid)
+    if ps.len() != arity.to_u64() { return false }
+    let bn = arena.exprs[body.raw.to_u64()]
+    if bn.tag != bpurs_core.CE_UNCURRIED_APP || bn.aux != arity { return false }
+    let hn = arena.exprs[bn.a.to_u64()]
+    if hn.tag != bpurs_core.CE_VAR || hn.a != target.raw { return false }
+    let s = bn.b.to_u64()
+    for i in 0..ps.len() {
+        let an = arena.exprs[arena.expr_lists[s + i].raw.to_u64()]
+        if an.tag != bpurs_core.CE_VAR || an.a != ps[i].raw { return false }
+    }
+    true
+}
+
 /// Split top-level and local effect-returning functions into direct unboxed `$e` workers
 /// and rewrite invoked call sites `f(a1..ak)()` -> `f$e(a1..ak)`.
 pub fn run_direct_effect_workers_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel) -> bool fails { bpurs_base.InternalError } {
@@ -2441,6 +2519,23 @@ pub fn run_direct_effect_workers_pass(mut arena: bpurs_core.CoreArena, mut m: bp
         }
         m.bind_groups = move new_groups
         if top_workers.is_empty() { break }
+        // Also match trivial curried wrappers `f = a => b => f$2(a, b)` so curried invoked
+        // call sites `f(a)(b)()` (e.g. `findRoot(x)(parent)()`) directly call `f$2$e(a, b)`.
+        let base_len = top_workers.len()
+        for grp in m.bind_groups {
+            let bs = grp.binds.start.to_u64()
+            for bi in bs..(bs + grp.binds.len.to_u64()) {
+                let b = arena.binds[bi]
+                if b.is_lazy || b.is_dict || b.directive == .Never { continue }
+                for wi in 0..base_len {
+                    let w = top_workers[wi]
+                    if b.var_id != w.orig_var && b.var_id != w.worker_var && is_curried_wrapper_for(arena, b.expr, w.orig_var, w.arity) {
+                        top_workers.push(DirectEffWorker { orig_var: b.var_id, worker_var: w.worker_var, arity: w.arity })
+                        break
+                    }
+                }
+            }
+        }
         for grp in m.bind_groups {
             let bs = grp.binds.start.to_u64()
             for bi in bs..(bs + grp.binds.len.to_u64()) {

@@ -93,6 +93,83 @@ priv fn alts_exhaustively_cover_sum(alts: Vec<bpurs_core.CoreAlt>) -> bool {
     count >= sib0
 }
 
+priv fn pat_binds_used_in(arena: bpurs_core.CoreArena, pat: bpurs_core.CoreAltPat, body: bpurs_core.CoreExprId) -> bool {
+    match pat {
+        .PatCtor { fields, .. } => {
+            for fi in fields.start.to_u64()..(fields.start + fields.len).to_u64() {
+                if expr_references_var(arena, body, arena.var_lists[fi]) { return true }
+            }
+            false
+        },
+        .PatArray { elems, .. } => {
+            for ei in elems.start.to_u64()..(elems.start + elems.len).to_u64() {
+                if expr_references_var(arena, body, arena.var_lists[ei]) { return true }
+            }
+            false
+        },
+        .PatRecord { fields } => {
+            for fi in fields.start.to_u64()..(fields.start + fields.len).to_u64() {
+                if expr_references_var(arena, body, arena.record_pat_fields[fi].var_id) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Collapse exhaustive `CE_CASE` arms that share the same small binder-free result into
+/// `default_branch`, keeping generic Eq/Ord/Show case trees O(N) instead of O(N^2).
+pub fn collapse_equal_case_arms(arena: bpurs_core.CoreArena, mut merged: Vec<bpurs_core.CoreAlt>, mut cur_def: bpurs_core.CoreExprId, is_partial: bool) -> bool {
+    if is_partial || merged.len() < 3 { return false }
+    if cur_def != bpurs_core.INVALID_CORE_EXPR {
+        if arena.exprs[cur_def.raw.to_u64()].tag == bpurs_core.CE_FAIL { return false }
+        let kept: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(merged.len())
+        let dropped = false
+        for alt in merged {
+            if !pat_binds_used_in(arena, alt.pat, alt.branch.body) && exprs_alpha_equal(arena, alt.branch.body, cur_def) {
+                dropped = true
+            } else {
+                kept.push(alt)
+            }
+        }
+        if dropped { merged = move kept }
+        return dropped
+    }
+    let best_idx: u64 = merged.len()
+    let best_count: u32 = 1u32
+    let eligible: Vec<bool> = Vec.with_capacity(merged.len())
+    for alt in merged {
+        let ok = !pat_binds_used_in(arena, alt.pat, alt.branch.body)
+            && bpurs_core.compute_expr_cost(arena, alt.branch.body, 13u16) <= 12u16
+        eligible.push(ok)
+    }
+    for i in 0..merged.len() {
+        if !eligible[i] { continue }
+        let cnt = 1u32
+        for j in (i + 1)..merged.len() {
+            if eligible[j] && exprs_alpha_equal(arena, merged[i].branch.body, merged[j].branch.body) {
+                cnt += 1u32
+            }
+        }
+        if cnt > best_count {
+            best_count = cnt
+            best_idx = i
+        }
+    }
+    if best_idx >= merged.len() { return false }
+    let def_body = merged[best_idx].branch.body
+    let kept: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(merged.len())
+    for i in 0..merged.len() {
+        if eligible[i] && exprs_alpha_equal(arena, merged[i].branch.body, def_body) {
+            continue
+        }
+        kept.push(merged[i])
+    }
+    merged = move kept
+    cur_def = def_body
+    true
+}
+
 /// Merge `case x of alts1; default -> (case x of alts2; default -> def2)` into a single
 /// clean multi-arm `CE_CASE` whenever the scrutinees are the same `CE_VAR`.
 priv fn merge_case_fallthrough(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, mut stats: CaseNormStats) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
@@ -158,6 +235,13 @@ priv fn merge_case_fallthrough(mut arena: bpurs_core.CoreArena, eid: bpurs_core.
         cur_def = bpurs_core.INVALID_CORE_EXPR
         is_partial = false
         changed = true
+    }
+    if collapse_equal_case_arms(arena, mut merged, mut cur_def, is_partial) {
+        changed = true
+        stats.cases_merged += 1u32
+    }
+    if merged.is_empty() && cur_def != bpurs_core.INVALID_CORE_EXPR {
+        return cur_def
     }
     if !changed { return eid }
     arena.expr_case(desc.scrutinee, merged.view_of(), cur_def, is_partial, node.repr, node.region_id, node.span)?
@@ -458,6 +542,141 @@ priv fn try_fold_case_of_case(mut arena: bpurs_core.CoreArena, v: bpurs_core.Cor
     .Some(fused)
 }
 
+/// Resolve a module-local top-level variable to its small `CE_LAM` definition if safe to inline.
+pub fn lookup_small_top_lam(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, vid: bpurs_core.CoreVarId) -> Option<(bpurs_core.CoreVarId, bpurs_core.CoreExprId, bpurs_core.LatentEffect)> {
+    if arena.vars[vid.raw.to_u64()].kind != .VarTopLevel { return .None }
+    for grp in m.bind_groups {
+        let bs = grp.binds.start.to_u64()
+        for bi in bs..(bs + grp.binds.len.to_u64()) {
+            let tb = arena.binds[bi]
+            if tb.var_id == vid {
+                if !tb.is_lazy && !tb.is_dict && tb.directive != .Never {
+                    let tbn = arena.exprs[tb.expr.raw.to_u64()]
+                    if tbn.tag == bpurs_core.CE_LAM && bpurs_core.compute_expr_cost(arena, tb.expr, 49u16) <= 48u16 && can_clone_expr(arena, tb.expr) {
+                        let pv = bpurs_core.CoreVarId { raw: tbn.a }
+                        let ib = bpurs_core.CoreExprId { raw: tbn.b }
+                        let ir = arena.exprs[ib.raw.to_u64()].repr
+                        if arena.vars[pv.raw.to_u64()].repr == .Canonical && (ir == .Canonical || ir == .UncurriedFn { arity: 0u16 }) {
+                            return .Some((pv, ib, tbn.effect.latent))
+                        }
+                    }
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Whether evaluating `e` ends in a lambda on some path (through `let`/`case` structure).
+priv fn yields_lam(arena: bpurs_core.CoreArena, e: bpurs_core.CoreExprId, depth: u32 = 0u32) -> bool {
+    if depth > 24u32 || e == bpurs_core.INVALID_CORE_EXPR { return false }
+    let n = arena.exprs[e.raw.to_u64()]
+    if n.tag == bpurs_core.CE_LAM { return true }
+    if n.tag == bpurs_core.CE_LET { return yields_lam(arena, bpurs_core.CoreExprId { raw: n.b }, depth + 1u32) }
+    if n.tag != bpurs_core.CE_CASE || n.repr != .Canonical { return false }
+    let d = arena.case_descs[n.a.to_u64()]
+    for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+        if yields_lam(arena, arena.alts[i].branch.body, depth + 1u32) { return true }
+    }
+    yields_lam(arena, d.default_branch, depth + 1u32)
+}
+
+/// Apply `e` to the atom `arg` at every leaf of its `let`/`case` structure.
+pub fn push_atom_arg(mut arena: bpurs_core.CoreArena, e: bpurs_core.CoreExprId, arg: bpurs_core.CoreExprId, app: bpurs_core.CoreExprNode, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let n = arena.exprs[e.raw.to_u64()]
+    if n.tag == bpurs_core.CE_FAIL { return e }
+    if depth < 24u32 && n.tag == bpurs_core.CE_LET && yields_lam(arena, e) {
+        let b = arena.binds[n.a.to_u64()]
+        if !b.is_exported {
+            let nb = push_atom_arg(mut arena, bpurs_core.CoreExprId { raw: n.b }, arg, app, depth + 1u32)?
+            return arena.expr_let(b, nb, n.span)?
+        }
+    }
+    if depth < 24u32 && n.tag == bpurs_core.CE_CASE && n.repr == .Canonical && yields_lam(arena, e) {
+        let d = arena.case_descs[n.a.to_u64()]
+        let alts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(d.alts.len.to_u64())
+        for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+            let alt = arena.alts[i]
+            let body = push_atom_arg(mut arena, alt.branch.body, arg, app, depth + 1u32)?
+            alts.push(with_alt_body(arena, alt, body))
+        }
+        let ndef = if d.default_branch == bpurs_core.INVALID_CORE_EXPR { d.default_branch } else { push_atom_arg(mut arena, d.default_branch, arg, app, depth + 1u32)? }
+        return arena.expr_case(d.scrutinee, alts.view_of(), ndef, d.is_partial, app.repr, app.region_id, app.span)?
+    }
+    if n.tag == bpurs_core.CE_LAM {
+        let p = bpurs_core.CoreVarId { raw: n.a }
+        let body = bpurs_core.CoreExprId { raw: n.b }
+        if arena.exprs[arg.raw.to_u64()].tag == bpurs_core.CE_VAR && arena.vars[p.raw.to_u64()].repr == .Canonical && can_clone_expr(arena, body) {
+            return clone_expr_alpha(mut arena, body, [VarRemap { from: p, to: bpurs_core.CoreVarId { raw: arena.exprs[arg.raw.to_u64()].a } }], [])?
+        }
+    }
+    let eff = bpurs_core.EffectSummary.seq(n.effect, app.effect)
+    arena.expr_app(e, arg, eff, app.repr, app.region_id, (app.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, app.span)?
+}
+
+/// Apply `e` to atom `arg` at every leaf of its `let`/`case` tree, also beta-reducing
+/// small top-level lambda variables (e.g. hoisted `hoist_20`) in `m`.
+pub fn push_atom_arg_top(mut arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, e: bpurs_core.CoreExprId, arg: bpurs_core.CoreExprId, app: bpurs_core.CoreExprNode, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let n = arena.exprs[e.raw.to_u64()]
+    if n.tag == bpurs_core.CE_FAIL { return e }
+    if depth < 24u32 && n.tag == bpurs_core.CE_LET {
+        let b = arena.binds[n.a.to_u64()]
+        if !b.is_exported {
+            let nb = push_atom_arg_top(mut arena, m, bpurs_core.CoreExprId { raw: n.b }, arg, app, depth + 1u32)?
+            return arena.expr_let(b, nb, n.span)?
+        }
+    }
+    if depth < 24u32 && n.tag == bpurs_core.CE_CASE && n.repr == .Canonical {
+        let d = arena.case_descs[n.a.to_u64()]
+        let alts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(d.alts.len.to_u64())
+        for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+            let alt = arena.alts[i]
+            let body = push_atom_arg_top(mut arena, m, alt.branch.body, arg, app, depth + 1u32)?
+            alts.push(with_alt_body(arena, alt, body))
+        }
+        let ndef = if d.default_branch == bpurs_core.INVALID_CORE_EXPR { d.default_branch } else { push_atom_arg_top(mut arena, m, d.default_branch, arg, app, depth + 1u32)? }
+        return arena.expr_case(d.scrutinee, alts.view_of(), ndef, d.is_partial, app.repr, app.region_id, app.span)?
+    }
+    if n.tag == bpurs_core.CE_LAM {
+        let p = bpurs_core.CoreVarId { raw: n.a }
+        let body = bpurs_core.CoreExprId { raw: n.b }
+        if arena.exprs[arg.raw.to_u64()].tag == bpurs_core.CE_VAR && arena.vars[p.raw.to_u64()].repr == .Canonical && can_clone_expr(arena, body) {
+            return clone_expr_alpha(mut arena, body, [VarRemap { from: p, to: bpurs_core.CoreVarId { raw: arena.exprs[arg.raw.to_u64()].a } }], [])?
+        }
+    }
+    if n.tag == bpurs_core.CE_VAR && arena.exprs[arg.raw.to_u64()].tag == bpurs_core.CE_VAR {
+        if lookup_small_top_lam(arena, m, bpurs_core.CoreVarId { raw: n.a }) is .Some((pv, ib, _)) {
+            return clone_expr_alpha(mut arena, ib, [VarRemap { from: pv, to: bpurs_core.CoreVarId { raw: arena.exprs[arg.raw.to_u64()].a } }], [])?
+        }
+    }
+    let eff = bpurs_core.EffectSummary.seq(n.effect, app.effect)
+    arena.expr_app(e, arg, eff, app.repr, app.region_id, (app.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, app.span)?
+}
+
+/// `let v = <case tree> in v a1 .. an` with atom arguments, any `n` (including ANF partial-app chains).
+priv fn try_push_spine(mut arena: bpurs_core.CoreArena, v: bpurs_core.CoreVarId, nrhs: bpurs_core.CoreExprId, nbody: bpurs_core.CoreExprId, mut stats: CaseNormStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if !yields_lam(arena, nrhs) { return .None }
+    let ln = arena.exprs[nbody.raw.to_u64()]
+    if ln.tag == bpurs_core.CE_LET {
+        let tb = arena.binds[ln.a.to_u64()]
+        let rest = bpurs_core.CoreExprId { raw: ln.b }
+        if tb.is_lazy || tb.is_exported || expr_references_var(arena, rest, v) { return .None }
+        let t_rhs = try_push_spine(mut arena, v, nrhs, tb.expr, mut stats)? ?? return .None
+        return .Some(try_push_spine(mut arena, tb.var_id, t_rhs, rest, mut stats)? ?? arena.expr_let(rebind(arena, tb, t_rhs), rest, ln.span)?)
+    }
+    let (h, args, _) = collect_core_app_spine(arena, nbody)
+    let hn = arena.exprs[h.raw.to_u64()]
+    if args.is_empty() || hn.tag != bpurs_core.CE_VAR || hn.a != v.raw { return .None }
+    for a in args { if !arena.is_atom(a) || expr_references_var(arena, a, v) { return .None } }
+    let app = arena.exprs[nbody.raw.to_u64()]
+    if app.repr != .Canonical { return .None }
+    let out = nrhs
+    for a in args { out = push_atom_arg(mut arena, out, a, app, 0u32)? }
+    stats.case_of_case_folded += 1u32
+    .Some(out)
+}
+
 priv fn try_push_case_of_app(mut arena: bpurs_core.CoreArena, nf: bpurs_core.CoreExprId, na: bpurs_core.CoreExprId, app_node: bpurs_core.CoreExprNode, mut stats: CaseNormStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
     let fn_n = arena.exprs[nf.raw.to_u64()]
     if fn_n.tag != bpurs_core.CE_CASE || fn_n.repr != .Canonical || app_node.repr != .Canonical { return .None }
@@ -533,6 +752,7 @@ priv fn try_push_case_of_app(mut arena: bpurs_core.CoreArena, nf: bpurs_core.Cor
 
 priv fn try_push_let_case_of_app(mut arena: bpurs_core.CoreArena, v: bpurs_core.CoreVarId, nrhs: bpurs_core.CoreExprId, nbody: bpurs_core.CoreExprId, mut stats: CaseNormStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
     if arena.exprs[nrhs.raw.to_u64()].tag != bpurs_core.CE_CASE { return .None }
+    if try_push_spine(mut arena, v, nrhs, nbody, mut stats)? is .Some(pushed) { return .Some(pushed) }
     let bn = arena.exprs[nbody.raw.to_u64()]
     // Form 1: `let v = (case ...) in v arg`
     if bn.tag == bpurs_core.CE_APP {

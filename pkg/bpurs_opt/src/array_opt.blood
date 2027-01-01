@@ -327,19 +327,16 @@ priv fn peek_dict_member_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core
         let hn = arena.exprs[head.raw.to_u64()]
         if hn.tag != bpurs_core.CE_VAR || arena.vars[hn.a.to_u64()].kind != .VarImported { return .None }
         let at = imported_fact(arena, mut m, dep_facts, bpurs_core.CoreVarId { raw: hn.a }) ?? return .None
-        let fact = dep_facts.facts[at]
+        let fact = dep_facts.meta(at)
         if !fact.is_dict { return .None }
-        if head == body_cur {
-            for field in dep_facts.dict_fields_slice(fact.dict_fields_range) {
-                if field.field_name == member && field.value_expr_range.len > 0u32 {
-                    let stored = bpurs_core.materialize_unfolding_expr(mut arena, mut m, dep_facts.blob_slice(field.value_expr_range), sp)? ?? return .None
-                    let sn = arena.exprs[stored.raw.to_u64()]
-                    return .Some(if strip_superclass && sn.tag == bpurs_core.CE_LAM { bpurs_core.CoreExprId { raw: sn.b } } else { stored })
-                }
+        if head == body_cur && fact.has_dict_fields {
+            if dep_facts.materialize_dict_field(at, member, mut arena, mut m, sp)? is .Some(stored) {
+                let sn = arena.exprs[stored.raw.to_u64()]
+                return .Some(if strip_superclass && sn.tag == bpurs_core.CE_LAM { bpurs_core.CoreExprId { raw: sn.b } } else { stored })
             }
         }
-        if fact.unfolding_range.len == 0u32 { return .None }
-        bpurs_core.materialize_unfolding_expr(mut arena, mut m, dep_facts.blob_slice(fact.unfolding_range), sp)?
+        if !fact.has_unfolding || fact.is_rec_template { return .None }
+        dep_facts.materialize_unfolding(at, mut arena, mut m, sp)?
     }
     let lit = lit_opt ?? return .None
     let ln = arena.exprs[lit.raw.to_u64()]
@@ -1050,7 +1047,8 @@ priv fn try_lower_foldm_call(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.
 /// Recognize `Data.Array.mapMaybe` / `foldM` definitions INSIDE `Data.Array` itself and lower them directly!
 priv fn lower_data_array_own_defs(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel, mut stats: ArrayOptStats) fails { bpurs_base.InternalError } {
     if arena.resolve_text(m.name) != "Data.Array" { return }
-    for grp in m.bind_groups {
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
         let bs = grp.binds.start.to_u64()
         for bi in bs..(bs + grp.binds.len.to_u64()) {
             let b = arena.binds[bi]
@@ -1973,7 +1971,8 @@ priv fn try_fuse_snoc_fold(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.Co
 
 priv fn is_top_two_arg_lam(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, vid: bpurs_core.CoreVarId) -> bool {
     if arena.vars[vid.raw.to_u64()].kind != .VarTopLevel { return false }
-    for grp in m.bind_groups {
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
         let bs = grp.binds.start.to_u64()
         for bi in bs..(bs + grp.binds.len.to_u64()) {
             let b = arena.binds[bi]
@@ -2006,13 +2005,24 @@ priv fn mark_stream_consumed(mut stream_env: Vec<StreamBinding>, mut anf_env: Ve
     for aidx in used_anf { anf_env[aidx].consumed = true }
 }
 
-priv fn plan_is_profitable_builder(plan: StreamPlan) -> bool {
+priv fn is_small_known_callback(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, cb: bpurs_core.CoreExprId) -> bool {
+    let resolved = resolve_action_def(arena, m, [], cb)
+    let rn = arena.exprs[resolved.raw.to_u64()]
+    if !(rn.tag == bpurs_core.CE_LAM || rn.tag == bpurs_core.CE_UNCURRIED_LAM) { return false }
+    bpurs_core.compute_expr_cost(arena, resolved, 33u16) <= 32u16
+}
+
+priv fn plan_is_profitable_builder(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, plan: StreamPlan) -> bool {
     if plan.stages.len() >= 2 { return true }
     if plan.has_range && !plan.stages.is_empty() { return true }
     if plan.source is .SrcZip && !plan.stages.is_empty() { return true }
     if plan.source is .SrcReverse && !plan.stages.is_empty() { return true }
     for st in plan.stages {
-        if st is .StageMapMaybe { return true }
+        match st {
+            .StageMapMaybe { .. } => return true,
+            .StageMap { fn_expr } | .StageMapWithIndex { fn_expr } => if is_small_known_callback(arena, m, fn_expr) { return true },
+            .StageFilter { pred_expr } => if is_small_known_callback(arena, m, pred_expr) { return true },
+        }
     }
     false
 }
@@ -2241,6 +2251,99 @@ priv fn try_lower_unfoldr_call(mut arena: bpurs_core.CoreArena, m: bpurs_core.Co
     .Some(wrap_hoisted_lets(mut arena, hoisted, out, sp)?)
 }
 
+/// Lower `Data.Array.partition pred xs` (when `pred` is a small known lambda) into a single
+/// O(N) `while` loop returning `{ yes, no }`, eliminating callback dispatch overhead.
+@inline(never)
+priv fn try_lower_partition_call(mut arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, head: bpurs_core.CoreExprId, args: Vec<bpurs_core.CoreExprId>, mut anf_env: Vec<AnfBinding>, used_anf: Vec<u64>, reg: bpurs_core.RegionId, sp: bpurs_base.Span, mut fuel: OptFuel, mut stats: ArrayOptStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if args.len() != 2 || !is_sym_any_name(arena, m, head, "Data.Array", "partition", r"partition$2") { return .None }
+    let ua = used_anf.clone()
+    let pred_e = resolve_anf_value(arena, args[0], anf_env, mut ua)
+    if !is_pure_stream_arg(arena, pred_e) || !is_small_known_callback(arena, m, pred_e) { return .None }
+    if !fuel.has_growth(28u32) || !fuel.consume() { return .None }
+    let hoisted: Vec<(bpurs_core.CoreVarId, bpurs_core.CoreExprId)> = []
+    let hpred = hoist_callback_if_needed(mut arena, pred_e, mut hoisted, reg, sp)? ?? return .None
+    let xs_v = arena.alloc_local_var(r"$pxs", .Canonical, reg, sp)?
+    let len_v = arena.alloc_local_var(r"$plen", .Canonical, reg, sp)?
+    let yes_v = arena.alloc_local_var(r"$pyes", .Canonical, reg, sp)?
+    let no_v = arena.alloc_local_var(r"$pno", .Canonical, reg, sp)?
+    let i_v = arena.alloc_join_param_var(r"$pi", .Canonical, reg, sp)?
+    let jid = arena.reserve_join(arena.intern_text("partloop")?, [i_v], .Canonical, reg, true, sp)?
+    let el_v = arena.alloc_local_var(r"$pel", .Canonical, reg, sp)?
+    let ok_v = arena.alloc_local_var(r"$pok", .Canonical, reg, sp)?
+    let i_ref = arena.expr_var(i_v, sp)?
+    let next_i = make_inc_int(mut arena, i_ref, 1i32, reg, sp)?
+    let jump_next = arena.expr_jump(jid, [next_i], .Canonical, reg, sp)?
+    let push_yes = bind_discard(mut arena, make_array_push(mut arena, arena.expr_var(yes_v, sp)?, arena.expr_var(el_v, sp)?, reg, sp)?, clone_expr_alpha(mut arena, jump_next, [], [])?, reg, sp)?
+    let push_no = bind_discard(mut arena, make_array_push(mut arena, arena.expr_var(no_v, sp)?, arena.expr_var(el_v, sp)?, reg, sp)?, jump_next, reg, sp)?
+    let branch = bool_choice(mut arena, arena.expr_var(ok_v, sp)?, push_yes, push_no, .Canonical, reg, sp)?
+    let iter_body = bind_local(mut arena, el_v, make_array_index(mut arena, arena.expr_var(xs_v, sp)?, i_ref, reg, sp)?, bind_local(mut arena, ok_v, apply_fn1(mut arena, hpred, arena.expr_var(el_v, sp)?, reg, sp)?, branch, sp)?, sp)?
+    let no_k = arena.intern_text("no")?
+    let yes_k = arena.intern_text("yes")?
+    let done_rec = arena.expr_record_lit([
+        bpurs_core.CoreFieldEntry { key_text: no_k, key_ps: bpurs_base.PsStrId { raw: 0u32 }, use_ps: false, value: arena.expr_var(no_v, sp)? },
+        bpurs_core.CoreFieldEntry { key_text: yes_k, key_ps: bpurs_base.PsStrId { raw: 0u32 }, use_ps: false, value: arena.expr_var(yes_v, sp)? },
+    ], .Canonical, reg, sp)?
+    let cond = arena.expr_prim_op(.IntLt, [i_ref, arena.expr_var(len_v, sp)?], bpurs_core.EffectSummary.pure(), .Canonical, reg, sp)?
+    arena.set_join_body(jid, bool_choice(mut arena, cond, iter_body, done_rec, .Canonical, reg, sp)?)
+    let loop_e = arena.expr_join(jid, arena.expr_jump(jid, [arena.expr_int(0i32, reg, sp)?], .Canonical, reg, sp)?, sp)?
+    let res = bind_local(mut arena, xs_v, args[1], bind_local(mut arena, len_v, make_array_len(mut arena, arena.expr_var(xs_v, sp)?, reg, sp)?, bind_local(mut arena, yes_v, make_array_new(mut arena, reg, sp)?, bind_local(mut arena, no_v, make_array_new(mut arena, reg, sp)?, loop_e, sp)?, sp)?, sp)?, sp)?
+    for aidx in ua { anf_env[aidx].consumed = true }
+    fuel.commit_growth(22i64)
+    stats.builders_fused += 1u32
+    .Some(wrap_hoisted_lets(mut arena, hoisted, res, sp)?)
+}
+
+/// Lower `Data.Array.span pred xs` (when `pred` is a small known lambda) into a single
+/// O(N) scan loop + `slice` without `Maybe`/`Just`/`Nothing` allocation.
+@inline(never)
+priv fn try_lower_span_call(mut arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, head: bpurs_core.CoreExprId, args: Vec<bpurs_core.CoreExprId>, mut anf_env: Vec<AnfBinding>, used_anf: Vec<u64>, reg: bpurs_core.RegionId, sp: bpurs_base.Span, mut fuel: OptFuel, mut stats: ArrayOptStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if args.len() != 2 || !is_sym_any_name(arena, m, head, "Data.Array", "span", r"span$2") { return .None }
+    let ua = used_anf.clone()
+    let pred_e = resolve_anf_value(arena, args[0], anf_env, mut ua)
+    if !is_pure_stream_arg(arena, pred_e) || !is_small_known_callback(arena, m, pred_e) { return .None }
+    if !fuel.has_growth(28u32) || !fuel.consume() { return .None }
+    let hoisted: Vec<(bpurs_core.CoreVarId, bpurs_core.CoreExprId)> = []
+    let hpred = hoist_callback_if_needed(mut arena, pred_e, mut hoisted, reg, sp)? ?? return .None
+    let xs_v = arena.alloc_local_var(r"$spxs", .Canonical, reg, sp)?
+    let len_v = arena.alloc_local_var(r"$splen", .Canonical, reg, sp)?
+    let i_v = arena.alloc_join_param_var(r"$spi", .Canonical, reg, sp)?
+    let jid = arena.reserve_join(arena.intern_text("spanloop")?, [i_v], .Canonical, reg, true, sp)?
+    let el_v = arena.alloc_local_var(r"$spel", .Canonical, reg, sp)?
+    let ok_v = arena.alloc_local_var(r"$spok", .Canonical, reg, sp)?
+    let i_ref = arena.expr_var(i_v, sp)?
+    let next_i = make_inc_int(mut arena, i_ref, 1i32, reg, sp)?
+    let iter_body = bind_local(mut arena, el_v, make_array_index(mut arena, arena.expr_var(xs_v, sp)?, i_ref, reg, sp)?, bind_local(mut arena, ok_v, apply_fn1(mut arena, hpred, arena.expr_var(el_v, sp)?, reg, sp)?, bool_choice(mut arena, arena.expr_var(ok_v, sp)?, arena.expr_jump(jid, [next_i], .Canonical, reg, sp)?, i_ref, .Canonical, reg, sp)?, sp)?, sp)?
+    let cond = arena.expr_prim_op(.IntLt, [i_ref, arena.expr_var(len_v, sp)?], bpurs_core.EffectSummary.pure(), .Canonical, reg, sp)?
+    arena.set_join_body(jid, bool_choice(mut arena, cond, iter_body, i_ref, .Canonical, reg, sp)?)
+    let brk_v = arena.alloc_local_var(r"$spbrk", .Canonical, reg, sp)?
+    let brk_ref = arena.expr_var(brk_v, sp)?
+    let init_k = arena.intern_text("init")?
+    let rest_k = arena.intern_text("rest")?
+    let rec_zero = arena.expr_record_lit([
+        bpurs_core.CoreFieldEntry { key_text: init_k, key_ps: bpurs_base.PsStrId { raw: 0u32 }, use_ps: false, value: make_array_new(mut arena, reg, sp)? },
+        bpurs_core.CoreFieldEntry { key_text: rest_k, key_ps: bpurs_base.PsStrId { raw: 0u32 }, use_ps: false, value: arena.expr_var(xs_v, sp)? },
+    ], .Canonical, reg, sp)?
+    let rec_all = arena.expr_record_lit([
+        bpurs_core.CoreFieldEntry { key_text: init_k, key_ps: bpurs_base.PsStrId { raw: 0u32 }, use_ps: false, value: arena.expr_var(xs_v, sp)? },
+        bpurs_core.CoreFieldEntry { key_text: rest_k, key_ps: bpurs_base.PsStrId { raw: 0u32 }, use_ps: false, value: make_array_new(mut arena, reg, sp)? },
+    ], .Canonical, reg, sp)?
+    let slice_init = make_intrinsic_call(mut arena, "arraySlice2", [arena.expr_var(xs_v, sp)?, arena.expr_int(0i32, reg, sp)?, brk_ref], bpurs_core.EffectSummary.pure(), reg, sp)?
+    let slice_rest = make_intrinsic_call(mut arena, "arraySlice2", [arena.expr_var(xs_v, sp)?, brk_ref, arena.expr_var(len_v, sp)?], bpurs_core.EffectSummary.pure(), reg, sp)?
+    let rec_mid = arena.expr_record_lit([
+        bpurs_core.CoreFieldEntry { key_text: init_k, key_ps: bpurs_base.PsStrId { raw: 0u32 }, use_ps: false, value: slice_init },
+        bpurs_core.CoreFieldEntry { key_text: rest_k, key_ps: bpurs_base.PsStrId { raw: 0u32 }, use_ps: false, value: slice_rest },
+    ], .Canonical, reg, sp)?
+    let is_zero = arena.expr_prim_op(.IntEq, [brk_ref, arena.expr_int(0i32, reg, sp)?], bpurs_core.EffectSummary.pure(), .Canonical, reg, sp)?
+    let is_all = arena.expr_prim_op(.IntEq, [brk_ref, arena.expr_var(len_v, sp)?], bpurs_core.EffectSummary.pure(), .Canonical, reg, sp)?
+    let choose_rec = bool_choice(mut arena, is_zero, rec_zero, bool_choice(mut arena, is_all, rec_all, rec_mid, .Canonical, reg, sp)?, .Canonical, reg, sp)?
+    let loop_e = arena.expr_join(jid, arena.expr_jump(jid, [arena.expr_int(0i32, reg, sp)?], .Canonical, reg, sp)?, sp)?
+    let res = bind_local(mut arena, xs_v, args[1], bind_local(mut arena, len_v, make_array_len(mut arena, arena.expr_var(xs_v, sp)?, reg, sp)?, bind_local(mut arena, brk_v, loop_e, choose_rec, sp)?, sp)?, sp)?
+    for aidx in ua { anf_env[aidx].consumed = true }
+    fuel.commit_growth(24i64)
+    stats.builders_fused += 1u32
+    .Some(wrap_hoisted_lets(mut arena, hoisted, res, sp)?)
+}
+
 priv fn try_fuse_array_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, mut stream_env: Vec<StreamBinding>, mut anf_env: Vec<AnfBinding>, top_aliases: Vec<bpurs_core.CoreExprId>, top_dict_defs: Vec<bpurs_core.CoreExprId>, dep_facts: bpurs_core.DepOptFacts, mut fuel: OptFuel, mut stats: ArrayOptStats) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
     if fuel.exhausted { return .None }
     let n = arena.exprs[eid.raw.to_u64()]
@@ -2273,6 +2376,13 @@ priv fn try_fuse_array_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.C
     if try_lower_unfoldr_call(mut arena, m, head, args, mut anf_env, used_anf, reg, sp, mut fuel, mut stats)? is .Some(uf) {
         return .Some(uf)
     }
+    // 2f. Data.Array.partition / Data.Array.span with small known predicate lambda
+    if try_lower_partition_call(mut arena, m, head, args, mut anf_env, used_anf, reg, sp, mut fuel, mut stats)? is .Some(pt) {
+        return .Some(pt)
+    }
+    if try_lower_span_call(mut arena, m, head, args, mut anf_env, used_anf, reg, sp, mut fuel, mut stats)? is .Some(spn) {
+        return .Some(spn)
+    }
     // 3. Fast native sort (`sort ordInt/ordNumber <arr>`): single-owner fused stream or copy + in-place sort
     if m.primitive_ord && args.len() == 2 && is_sym_any_name(arena, m, head, "Data.Array", "sort", r"sort$2") {
         let d0 = resolve_anf_value(arena, args[0], anf_env, mut used_anf)
@@ -2281,7 +2391,7 @@ priv fn try_fuse_array_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.C
         if is_int || is_num {
             let used_idxs: Vec<u64> = []
             if recognize_stream_producer(arena, m, args[1], stream_env, anf_env, top_aliases, mut used_idxs, mut used_anf, 0u32) is .Some(plan) {
-                if plan_is_profitable_builder(plan) && fuel.has_growth(28u32) && fuel.consume() {
+                if plan_is_profitable_builder(arena, m, plan) && fuel.has_growth(28u32) && fuel.consume() {
                     if emit_stream_builder(mut arena, mut m, plan, reg, sp)? is .Some(built) {
                         mark_stream_consumed(mut stream_env, mut anf_env, used_idxs, used_anf)
                         let bv = arena.alloc_local_var(r"$fsort", .Canonical, reg, sp)?
@@ -2315,7 +2425,7 @@ priv fn try_fuse_array_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.C
                 let sname = if is_int { "arraySortWithInt" } else { "arraySortWithNum" }
                 let used_idxs: Vec<u64> = []
                 if recognize_stream_producer(arena, m, args[2], stream_env, anf_env, top_aliases, mut used_idxs, mut used_anf, 0u32) is .Some(plan) {
-                    if plan_is_profitable_builder(plan) && fuel.has_growth(28u32) && fuel.consume() {
+                    if plan_is_profitable_builder(arena, m, plan) && fuel.has_growth(28u32) && fuel.consume() {
                         if emit_stream_builder(mut arena, mut m, plan, reg, sp)? is .Some(built) {
                             mark_stream_consumed(mut stream_env, mut anf_env, used_idxs, used_anf)
                             let bv = arena.alloc_local_var(r"$fsort", .Canonical, reg, sp)?
@@ -2334,6 +2444,63 @@ priv fn try_fuse_array_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.C
                     let sorted = make_intrinsic_call(mut arena, sname, [arena.expr_var(bv, sp)?, hf], bpurs_core.EffectSummary.foreign_call(), reg, sp)?
                     stats.in_place_sorts += 1u32
                     return .Some(wrap_hoisted_lets(mut arena, hoisted_f, bind_local(mut arena, bv, copied, sorted, sp)?, sp)?)
+                }
+            }
+        }
+    }
+    // 3a2. Semantics-preserving `Data.Array.sortBy comp xs` -> stock merge sort with uncurried
+    // `-1 | 0 | 1` comparator (eliminates curried calls & `Ordering` tags via `peval_post_array`).
+    if args.len() == 2 && is_sym_any_name(arena, m, head, "Data.Array", "sortBy", r"sortBy$2") {
+        let comp_raw = resolve_anf_value(arena, args[0], anf_env, mut used_anf)
+        if is_pure_stream_arg(arena, comp_raw) && fuel.has_growth(24u32) {
+            let hoisted_c: Vec<(bpurs_core.CoreVarId, bpurs_core.CoreExprId)> = []
+            if hoist_callback_if_needed(mut arena, comp_raw, mut hoisted_c, reg, sp)? is .Some(hcomp) {
+                let pa = arena.alloc_param_var(r"$sa", .Canonical, reg, sp)?
+                let pb = arena.alloc_param_var(r"$sb", .Canonical, reg, sp)?
+                let ov = arena.alloc_local_var(r"$so", .Canonical, reg, sp)?
+                let cmp_res = apply_fn2(mut arena, hcomp, arena.expr_var(pa, sp)?, arena.expr_var(pb, sp)?, reg, sp)?
+                let ord_mod = arena.intern_text("Data.Ordering")?
+                let ord_ty = arena.intern_text("Ordering")?
+                bpurs_core.ensure_core_module_import(mut m, arena, ord_mod)
+                let lt_e = arena.expr_int(-1i32, reg, sp)?
+                let gt_e = arena.expr_int(1i32, reg, sp)?
+                let eq_e = arena.expr_int(0i32, reg, sp)?
+                let alt_lt = bpurs_core.CoreAlt {
+                    pat: .PatCtor { module_name: ord_mod, type_name: ord_ty, ctor_name: arena.intern_text("LT")?, tag: 0u32, arity: 0u32, is_newtype: false, siblings: 3u32, fields: bpurs_base.SliceRange.empty() },
+                    branch: bpurs_core.CoreBranch { body: lt_e, repr: .Canonical, effect: bpurs_core.EffectSummary.pure(), span: sp },
+                }
+                let alt_gt = bpurs_core.CoreAlt {
+                    pat: .PatCtor { module_name: ord_mod, type_name: ord_ty, ctor_name: arena.intern_text("GT")?, tag: 1u32, arity: 0u32, is_newtype: false, siblings: 3u32, fields: bpurs_base.SliceRange.empty() },
+                    branch: bpurs_core.CoreBranch { body: gt_e, repr: .Canonical, effect: bpurs_core.EffectSummary.pure(), span: sp },
+                }
+                let alt_eq = bpurs_core.CoreAlt {
+                    pat: .PatCtor { module_name: ord_mod, type_name: ord_ty, ctor_name: arena.intern_text("EQ")?, tag: 2u32, arity: 0u32, is_newtype: false, siblings: 3u32, fields: bpurs_base.SliceRange.empty() },
+                    branch: bpurs_core.CoreBranch { body: eq_e, repr: .Canonical, effect: bpurs_core.EffectSummary.pure(), span: sp },
+                }
+                let ord_case = arena.expr_case(arena.expr_var(ov, sp)?, [alt_lt, alt_gt, alt_eq], bpurs_core.INVALID_CORE_EXPR, false, .Canonical, reg, sp)?
+                let cmp_fn = arena.expr_uncurried_lam([pa, pb], bind_local(mut arena, ov, cmp_res, ord_case, sp)?, 2u16, .PureValue, reg, sp)?
+                let used_idxs: Vec<u64> = []
+                if recognize_stream_producer(arena, m, args[1], stream_env, anf_env, top_aliases, mut used_idxs, mut used_anf, 0u32) is .Some(plan) {
+                    if plan_is_profitable_builder(arena, m, plan) && fuel.has_growth(32u32) && fuel.consume() {
+                        if emit_stream_builder(mut arena, mut m, plan, reg, sp)? is .Some(built) {
+                            mark_stream_consumed(mut stream_env, mut anf_env, used_idxs, used_anf)
+                            let bv = arena.alloc_local_var(r"$fsort", .Canonical, reg, sp)?
+                            let sorted = make_intrinsic_call(mut arena, "arraySortByInt", [arena.expr_var(bv, sp)?, cmp_fn], bpurs_core.EffectSummary.foreign_call(), reg, sp)?
+                            fuel.commit_growth(22i64)
+                            stats.builders_fused += 1u32
+                            stats.in_place_sorts += 1u32
+                            return .Some(wrap_hoisted_lets(mut arena, hoisted_c, bind_local(mut arena, bv, built, sorted, sp)?, sp)?)
+                        }
+                    }
+                }
+                if fuel.consume() {
+                    for aidx in used_anf { anf_env[aidx].consumed = true }
+                    let bv = arena.alloc_local_var(r"$csort", .Canonical, reg, sp)?
+                    let copied = make_array_slice0(mut arena, args[1], reg, sp)?
+                    let sorted = make_intrinsic_call(mut arena, "arraySortByInt", [arena.expr_var(bv, sp)?, cmp_fn], bpurs_core.EffectSummary.foreign_call(), reg, sp)?
+                    fuel.commit_growth(16i64)
+                    stats.in_place_sorts += 1u32
+                    return .Some(wrap_hoisted_lets(mut arena, hoisted_c, bind_local(mut arena, bv, copied, sorted, sp)?, sp)?)
                 }
             }
         }
@@ -2462,7 +2629,7 @@ priv fn try_fuse_array_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.C
     let used_idxs: Vec<u64> = []
     let used_anf2: Vec<u64> = []
     if recognize_stream_producer(arena, m, eid, stream_env, anf_env, top_aliases, mut used_idxs, mut used_anf2, 0u32) is .Some(plan) {
-        if plan_is_profitable_builder(plan) && fuel.has_growth(28u32) && fuel.consume() {
+        if plan_is_profitable_builder(arena, m, plan) && fuel.has_growth(28u32) && fuel.consume() {
             if emit_stream_builder(mut arena, mut m, plan, reg, sp)? is .Some(built) {
                 mark_stream_consumed(mut stream_env, mut anf_env, used_idxs, used_anf2)
                 fuel.commit_growth(18i64)
@@ -2690,7 +2857,7 @@ priv fn array_opt_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreMo
                     mark_stream_consumed(mut stream_env, mut anf_env, used_idxs, used_anf)
                     return nbody
                 }
-                if plan_is_profitable_builder(plan) && fuel.has_growth(28u32) && fuel.consume() {
+                if plan_is_profitable_builder(arena, m, plan) && fuel.has_growth(28u32) && fuel.consume() {
                     if emit_stream_builder(mut arena, mut m, plan, b.region_id, b.span)? is .Some(built) {
                         mark_stream_consumed(mut stream_env, mut anf_env, used_idxs, used_anf)
                         fuel.commit_growth(18i64)
@@ -2894,13 +3061,14 @@ priv fn is_array_op_module(name: view str) -> bool {
 /// Array deforestation, single-owner mutable builder fusion (`map`/`filter`/`mapMaybe`/`zipWith`
 /// -> `foldl`/`foldr`, `foldl snoc []`, `foldM`), and `traverseArray` specialization on
 /// `Either` / `Maybe` / `Effect`.
-pub fn run_array_opt_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel, dep_facts: bpurs_core.DepOptFacts = bpurs_core.DepOptFacts.empty()) -> ArrayOptStats fails { bpurs_base.InternalError } {
+pub fn run_array_opt_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel, dep_facts: bpurs_core.DepOptFacts) -> ArrayOptStats fails { bpurs_base.InternalError } {
     let stats = ArrayOptStats {}
     if fuel.exhausted || !may_have_array_ops(arena, m) { return stats }
     lower_data_array_own_defs(mut arena, mut m, mut fuel, mut stats)?
     // Flatten nested `let x = (let y = ... in ...) in ...` & `(let y = ... in f) a`
     // so multi-stage array chains and ANF partial apps sit in straight-line `let` scopes!
-    for grp in m.bind_groups {
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
         let bs = grp.binds.start.to_u64()
         for bi in bs..(bs + grp.binds.len.to_u64()) {
             let b = arena.binds[bi]
@@ -2917,7 +3085,8 @@ pub fn run_array_opt_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.Cor
     let top_aliases: Vec<bpurs_core.CoreExprId> = Vec.filled(arena.vars.len(), bpurs_core.INVALID_CORE_EXPR)
     let top_dict_defs: Vec<bpurs_core.CoreExprId> = Vec.filled(arena.vars.len(), bpurs_core.INVALID_CORE_EXPR)
     let use_stats = VarUseStats.new(arena.vars.len())
-    for grp in m.bind_groups {
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
         let bs = grp.binds.start.to_u64()
         for bi in bs..(bs + grp.binds.len.to_u64()) {
             let b = arena.binds[bi]
@@ -2936,7 +3105,8 @@ pub fn run_array_opt_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.Cor
             }
         }
     }
-    for grp in m.bind_groups {
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
         if fuel.exhausted { break }
         let bs = grp.binds.start.to_u64()
         for bi in bs..(bs + grp.binds.len.to_u64()) {

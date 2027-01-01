@@ -101,7 +101,7 @@ Measured on a 16-vCPU Linux x86_64 host (Intel Xeon Platinum 8581C, Node `v26.15
 
 | Metric (360-module corpus, 47.8k LOC) | `bpurs` | `iris 0.5.0-dev` | `purs 0.15.17` | `purs` + `backend-es` |
 | --- | ---: | ---: | ---: | ---: |
-| Compiler binary size | **6.25 MiB** | 25.19 MiB | 88.15 MiB | 88.15 + 0.30 MiB (+Node) |
+| Compiler binary size | **6.40 MiB** | 25.19 MiB | 88.15 MiB | 88.15 + 0.30 MiB (+Node) |
 | Cold build (`js,sourcemaps` / `js` for ES) | 143 ms (**33.9 ms** cache restore) | **132 ms** | 8,772 ms | 10,973 ms |
 | Cold build peak RSS | **83.8 MiB** | 460.0 MiB | 680.9 MiB | 710.6 MiB max |
 | No-op rebuild (CLI / daemon `inotify`) | **10.9 ms** / **0.32 ms** | 125.3 ms | 256.6 ms | 3,152 ms *(ES alone)* |
@@ -115,9 +115,9 @@ Measured on a 16-vCPU Linux x86_64 host (Intel Xeon Platinum 8581C, Node `v26.15
 
 Against `purjs 1.1.1` on the 2,721-module `b8x` monorepo and the 148-case `polypurs` JS Core (`AppStable`) suite (100% oracle-validated):
 
-- **`b8x` cold `--dev` (`--main Test.Main`, 1,302 reachable modules)**: `bpurs` **515.8 ms** vs `purjs --dev` 1,201.6 ms (**2.33× faster**); all 2,721 modules: **993.9 ms** (**1.21× faster** than `purjs --dev` on half as many modules).
-- **`b8x` cold `--release`**: `bpurs --main Test.Main` **640.2 ms** (all 2,721 modules: **1,831.8 ms**) vs `purjs --release` 7,964 ms (**4.35×–12.4× faster**); incremental body/shared edits: **95–110 ms** CLI / **12.6–17.3 ms** daemon (`inotify`) vs `purjs` 353–8,153 ms CLI / 66.5–115.5 ms daemon.
-- **`polypurs` 148-case JS Core (`AppStable`)**: `bpurs --bundle` (closed-world plain-object ADTs, `32.8 ms` bundle step, 148/148 exact matches) reaches **1.015×–1.047×** of `purjs 1.1.1` total (RBT **0.91×–1.01×**), while default per-module ESM stays **100% stock PureScript `0.15.17` JS ABI** and compiles **10.7× faster** than `purjs --release` (**121 ms** vs 1,298 ms).
+- **`b8x` cold `--dev` (`--main Test.Main`, 1,302 reachable modules)**: `bpurs` **450 ms** (127 MiB RSS) vs `purjs --dev` 1,201.6 ms (**2.67× faster**); all 2,721 modules: **993.9 ms** (**1.21× faster** than `purjs --dev` on half as many modules).
+- **`b8x` `--release` (`--main Test.Main`, 1,302 modules)**: `bpurs daemon` cold **600–682 ms** (`--main` reachability pruning + zero-copy shared `DepOptFacts`, vs `purjs --release` 7,964 ms = **11.7×–13.3× faster**); `inotify` daemon no-op **0.40 ms** (**15.5× faster** than `purjs` daemon `6.2 ms`) and 1-module `--release` leaf edit **14.3 ms** (vs `purjs` 66.5–115.5 ms).
+- **`polypurs` 148-case JS Core (`AppStable`, 303 modules, 3 interleaved rounds)**: `bpurs --release --bundle` (closed-world tagless plain-object ADTs, zero-copy `DepOptFacts`, transactional generics, cross-module recursive dict templates, nested loop-record SROA, `$sortByInt`, 148/148 exact matches) compiles + bundles in **171 ms** (**11.1× faster** than `purjs 1.1.1 --release --bundle`'s 1,898 ms) into a **smaller** bundle (**641.2 KB** vs 649.0 KB), winning **64/148 cases** outright (including `array/map`, `array/filter`, `array/sort-descending`, `traverseWithIndex`, `cache/lfu`, `variant/open-dispatch`, `sudoku-solver`, `kruskal-uf`, `map/ordered-ops`, and cutting `Deep Record Updates` 9.2× to `23 µs` and `generic-eq-ord-show` 3.3× to `171 µs`), while default per-module ESM compiles in **149 ms** and preserves **100% stock PureScript `0.15.17` JS ABI**.
 
 See [full benchmark results and methodology](tests/bench/BENCHMARKS.md) (including 1,032-module Spago 4-target builds, `OptimizerLoops` microbenchmarks, `polypurs` 148-case suite, and `b8x` 2,721-module builds) and [benchmark harness instructions](tests/bench/README.md).
 

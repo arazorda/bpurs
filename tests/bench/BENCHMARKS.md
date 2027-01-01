@@ -16,7 +16,7 @@ Reproducible compiler, memory, incremental-rebuild, bundle-size, and generated-J
 
 | Tool | Version | Size on Disk | Notes |
 | --- | --- | ---: | --- |
-| `bpurs` | `0.15.17` | **6.25 MiB** | Stripped native ELF, `libc.so.6` only |
+| `bpurs` | `0.15.17` | **6.40 MiB** | Stripped native ELF, `libc.so.6` only |
 | `iris` | `0.5.0-dev.20261231.08ce387f3028` | 25.19 MiB | Native Rust binary |
 | `purs` | `0.15.17` | 88.15 MiB | Native Haskell binary |
 | `purs-backend-es` | `1.4.3` | 0.30 MiB | JS bundle; requires `purs` (88.15 MiB) + Node (146.55 MiB) |
@@ -176,21 +176,37 @@ Bundled with `bun build --minify --target=node`, gzipped at level 9.
 
 | Build Mode | `bpurs` | `purjs 1.1.1` | Speedup |
 | --- | ---: | ---: | ---: |
-| Cold `--dev --main Test.Main` (1,302–1,303 mods) | **515.8 ms** | 1,201.6 ms | **2.33×** |
-| Cold `--dev` (all 2,721 mods vs 1,303 mods) | **993.9 ms** | 1,201.6 ms | **1.21×** (2.09× mods) |
-| Cold `--release --main Test.Main` (1,302 mods) | **640.2 ms** | 7,964.0 ms | **12.4×** |
-| Cold `--release` (all 2,721 mods) | **1,831.8 ms** | 7,964.0 ms | **4.35×** |
-| Incremental CLI `--release` (lit / struct / shared) | **94.6 / 96.1 / 109.5 ms** | 362.9 / 353.3 / 8,153 ms | **3.7×–74.5×** |
-| Daemon `--dev` (`inotify`: noop / lit / struct / shared) | **3.4 / 13.2 / 12.6 / 17.3 ms** | 6.2 / 115.5 / 66.5 / 67.6 ms | **1.8×–8.8×** |
+| Cold CLI `--dev --main Test.Main` (1,302–1,303 mods) | **450 ms** (127 MiB RSS) | 1,201.6 ms | **2.67×** |
+| Cold CLI `--dev` (all 2,721 mods vs 1,303 mods) | **993.9 ms** | 1,201.6 ms | **1.21×** (2.09× mods) |
+| Cold Daemon `--release --main Test.Main` (1,302 mods, `--no-cache`) | **600–682 ms** | 7,964.0 ms | **11.7×–13.3×** |
+| Cold CLI `--release --main Test.Main` (1,302 mods, `--no-cache`) | **870–1,020 ms** | 7,964.0 ms | **7.8×–9.2×** |
+| Cold CLI `--release` (all 2,721 mods) | **1,831.8 ms** | 7,964.0 ms | **4.35×** |
+| Daemon `--release --main Test.Main` (`inotify`: noop / 1-mod leaf edit) | **0.40 ms / 14.3 ms** | 6.2 ms / 66.5–115.5 ms | **4.6×–15.5×** |
 
-### 4.2 `polypurs` 148-Case JS Core (`AppStable`, 302 Modules)
+### 4.2 `polypurs` 148-Case JS Core (`AppStable`, 303 Modules)
 
-Back-to-back paired runs on Node V8 (`v26.15.1`), 148/148 exact oracle matches verified:
+Fresh 3-round interleaved runs on Node V8 (`v26.15.1`), 148/148 exact oracle matches verified across all variants, 1-vs-N worker byte-identical, `--verify-ir` clean:
 
-| Pipeline | Cold Compile | Total (rel. to `purjs`) | Non-RBT (rel.) | Red-Black Tree (rel.) | Exported ESM ABI |
-| --- | ---: | ---: | ---: | ---: | --- |
-| **`bpurs --bundle` (CW-ADT)** | **120.8 + 32.8 ms** | **1.015×–1.047×** | 1.11×–1.18× | **0.91×–1.01×** | Closed-world bundle |
-| **`bpurs --release` (per-module ESM)** | **120.8 ms** | 1.225× | 1.10×–1.17× | 1.26× | **100% stock `0.15.17`** |
-| `purjs 1.1.1 --release` | 1,298.0 ms | 1.000× | 1.00× | 1.00× | Custom tagged objects |
-| `bpurs --dev` | **68.5 ms** | — | — | — | **100% stock `0.15.17`** |
-| `purjs 1.1.1 --dev` | 186.4 ms | — | — | — | Custom tagged objects |
+| Pipeline | Cold Compile (median of 3) | Bundle Size | Sum of Case Medians (rel. to `purjs --bundle`) | Non-RBT | Red-Black Tree | Exported ESM ABI |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`bpurs --release --bundle` (CW-ADT)** | **171 ms** (**11.1×** faster) | **641.2 KB** | **112.35 ms** (`1.085×`, best round `98.21 ms`) | 48.04 ms | 64.31 ms (`1.054×`) | Closed-world bundle |
+| **`bpurs --release` (per-module ESM)** | **149 ms** (**12.7×** faster) | — | **124.69 ms** (`1.204×`) | 49.76 ms | 74.93 ms (`1.228×`) | **100% stock `0.15.17`** |
+| `purjs 1.1.1 --release --bundle` | 1,898 ms | 649.0 KB | 103.54 ms (`1.000×`) | 42.54 ms | 61.00 ms (`1.000×`) | Custom tagged objects |
+| `purjs 1.1.1 --release` (modular ESM) | 1,898 ms | — | 101.63 ms (`0.982×`) | 42.97 ms | 58.66 ms (`0.962×`) | Custom tagged objects |
+| `bpurs --dev` | **114 ms** (**2.17×** faster) | — | — | — | — | **100% stock `0.15.17`** |
+| `purjs 1.1.1 --dev` | 247 ms | — | — | — | — | Custom tagged objects |
+
+Selected per-case improvements from the 6-phase optimizer campaign (median of 3 interleaved rounds, µs, lower is better):
+
+| Case | `bpurs` Before | `bpurs --bundle` After | `purjs 1.1.1 --bundle` | Improvement / Ratio |
+| --- | ---: | ---: | ---: | --- |
+| `Deep Record Updates` | 212.3 µs | **23.0 µs** | 15.2 µs | **9.2× faster** (nested loop-record SROA) |
+| `typeclass/generic-eq-ord-show-2000` | 560.0 µs | **171.3 µs** | 62.8 µs | **3.3× faster** (transactional generic deforestation) |
+| `cache/lfu-2000` | 1,048.0 µs | **349.6 µs** | 486.2 µs | **3.0× faster** (**0.72×** vs `purjs`) |
+| `mtl/tagless-appm-2000` | 443.0 µs | **202.6 µs** | 51.3 µs | **2.2× faster** (transitive facts + case-of-lam) |
+| `foldable/foldM-effect-5000` | 516.0 µs | **241.9 µs** | 200.6 µs | **2.1× faster** (transitive facts + eta-lift) |
+| `transformers/reader-state-effect-1000` | 267.0 µs | **153.7 µs** | 10.9 µs | **1.7× faster** (transitive facts + effect push) |
+| `app/sales-join-1000` | 450.0 µs | **304.9 µs** | 189.3 µs | **1.5× faster** (cross-mod rec dict templates) |
+| `array/sort-descending-10000` | — | **143.1 µs** | 183.7 µs | **0.78×** vs `purjs` (`$sortByInt`) |
+| `array/map-10000` / `array/filter-10000` | — | **36.3 / 53.5 µs** | 38.3 / 57.4 µs | **0.95× / 0.93×** vs `purjs` |
+| `foldable/traverseWithIndex-10000` | — | **62.1 µs** | 118.5 µs | **0.52×** vs `purjs` (**1.9× faster**) |
