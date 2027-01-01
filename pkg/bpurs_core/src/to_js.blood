@@ -7,6 +7,9 @@ priv struct JoinEmitTarget {
     priv slots: Vec<bpurs_js.JsTextId>
 }
 
+priv const TAGGED_NONE: u32 = 0xFFFFFFFFu32
+priv const TAGGED_SINGLE: u32 = 0xFFFFFFFEu32
+
 priv struct CoreJsCtx {
     /// Stack of the properties of the object literals being emitted.
     priv record_props: Vec<bpurs_js.JsPropEntry> = []
@@ -14,6 +17,7 @@ priv struct CoreJsCtx {
     // Selected top-level lambdas and immutable local primitive bindings.
     priv known_rhs: Vec<CoreExprId>
     priv uses: Vec<u32>
+    priv tagged_ctor_tags: Vec<u32>
     priv needs_fail: bool = false
     priv needs_obj_insert: bool = false
     priv needs_map_builder: bool = false
@@ -418,6 +422,79 @@ priv fn emit_nullary_ctor(core: CoreArena, mut js: bpurs_js.JsArena, mod_tid: Co
     js.expr_member(emit_ctor_base(core, mut js, mod_tid, name, ctx, sp)?, "value", sp)?
 }
 
+priv fn CoreJsCtx.private_tagged_tag(ctx: CoreJsCtx, mod_tid: CoreTextId, ctor_name: CoreTextId) -> u32 {
+    if mod_tid != INVALID_CORE_TEXT && mod_tid != ctx.current_mod { return TAGGED_NONE }
+    let at = ctor_name.raw.to_u64()
+    if at >= ctx.tagged_ctor_tags.len() { return TAGGED_NONE }
+    ctx.tagged_ctor_tags[at]
+}
+
+priv fn has_unsafe_or_foreign_import(core: CoreArena, m: CoreModule) -> bool {
+    for imp in m.imports {
+        let name = core.resolve_text(imp.module_name)
+        if name == "Unsafe.Coerce" || name == "Foreign" || name.starts_with("Foreign.") || name == "Debug" || name.starts_with("Debug.") {
+            return true
+        }
+    }
+    false
+}
+
+/// For module-private ADTs (no constructors exported, no FFI/unsafe imports),
+/// select a plain tagged-object representation `{ $: tag, value0, ... }` (or
+/// untagged `{ value0, ... }` for single-constructor products). Preserves
+/// 100% of PureScript's exported JS ABI while giving V8 uniform object shapes
+/// and integer tag checks instead of constructor prototypes and `instanceof`.
+priv fn compute_private_tagged_ctors(core: CoreArena, m: CoreModule) -> Vec<u32> {
+    let tags = Vec.filled(core.text_count(), TAGGED_NONE)
+    if !m.foreigns.is_empty() || has_unsafe_or_foreign_import(core, m) { return tags }
+    for dt in m.data_types {
+        if dt.ctors.is_empty() { continue }
+        let any_exported = dt.ctors.any({ c =>
+            m.exports.any({ ex => ex.name == c.name }) || m.re_exports.any({ re => re.name == c.name })
+        })
+        if any_exported { continue }
+        let non_nullary = 0u32
+        let max_arity = 0u32
+        for c in dt.ctors {
+            if c.arity > 0u32 { non_nullary += 1u32 }
+            if c.arity > max_arity { max_arity = c.arity }
+        }
+        // Exclude EnumSmi (non_nullary == 0) and NullableUnboxed (2 ctors with arities {0, 1}).
+        if dt.ctors.len() == 1 {
+            if max_arity == 0u32 { continue }
+            tags[dt.ctors[0].name.raw.to_u64()] = TAGGED_SINGLE
+        } else if non_nullary >= 2u32 || (dt.ctors.len() == 2 && non_nullary == 1u32 && max_arity >= 2u32) {
+            for c in dt.ctors {
+                tags[c.name.raw.to_u64()] = c.tag
+            }
+        }
+    }
+    tags
+}
+
+priv fn build_private_tagged_ctor_stmt(mut js: bpurs_js.JsArena, ps_ctor_name: view str, arity: u32, tagged: u32, sp: bpurs_base.Span) -> bpurs_js.JsStmtId fails { bpurs_base.InternalError } {
+    let js_name = bpurs_js.ident_to_js(ps_ctor_name)
+    if arity == 0u32 {
+        let props = [js.prop_utf8(r"$", js.expr_int(tagged.to_i32(), sp)?)?]
+        let obj = js.expr_object(props, sp)?
+        return js.stmt_var(js_name, obj, sp)?
+    }
+    let params: Vec<bpurs_js.JsTextId> = Vec.with_capacity(arity.to_u64())
+    let props: Vec<bpurs_js.JsPropEntry> = Vec.with_capacity(arity.to_u64() + 1)
+    if tagged != TAGGED_SINGLE {
+        props.push(js.prop_utf8(r"$", js.expr_int(tagged.to_i32(), sp)?)?)
+    }
+    for i in 0u32..arity {
+        let field = "value${i}"
+        let pid = js.intern_text(field)?
+        params.push(pid)
+        props.push(js.prop_utf8(field, js.expr_ident_id(pid, sp)?)?)
+    }
+    let body = js.expr_object(props.view_of(), sp)?
+    let fn_e = curried_fn(mut js, params.view_of(), body, sp)?
+    js.stmt_var(js_name, fn_e, sp)?
+}
+
 priv fn emit_core_var_expr(core: CoreArena, mut js: bpurs_js.JsArena, vid: CoreVarId, mut ctx: CoreJsCtx, sp: bpurs_base.Span) -> bpurs_js.JsExprId fails { bpurs_base.InternalError } {
     let v = core.vars[vid.raw.to_u64()]
     let name = core.resolve_text(v.name)
@@ -435,8 +512,16 @@ priv fn emit_core_var_expr(core: CoreArena, mut js: bpurs_js.JsArena, vid: CoreV
                 _ => emit_import_member(core, mut js, v.module_name, name, ctx, sp)?,
             }
         },
-        .VarAdtCtor if v.arity == 0u16 => emit_nullary_ctor(core, mut js, v.module_name, name, ctx, sp)?,
-        .VarAdtCtor => js.expr_member(emit_ctor_base(core, mut js, v.module_name, name, ctx, sp)?, "create", sp)?,
+        .VarAdtCtor => {
+            let base = emit_ctor_base(core, mut js, v.module_name, name, ctx, sp)?
+            if ctx.private_tagged_tag(v.module_name, v.name) != TAGGED_NONE {
+                base
+            } else if v.arity == 0u16 {
+                js.expr_member(base, "value", sp)?
+            } else {
+                js.expr_member(base, "create", sp)?
+            }
+        },
         .VarNewtypeCtor => emit_ctor_base(core, mut js, v.module_name, name, ctx, sp)?,
         _ => js.expr_ident(ctx.var_js_names[vid.raw.to_u64()], sp)?,
     }
@@ -604,10 +689,11 @@ priv fn try_emit_stdlib_intrinsic_call(core: CoreArena, m: CoreModule, mut js: b
     let name = core.resolve_text(hv.name)
     let skipped = match (core.resolve_text(hv.module_name), name, args.len) {
         ("__bpurs.intrinsic", "arrayNew" | "objectNew", 0) => 0,
-        ("__bpurs.intrinsic", "arrayNewSized" | "arrayLen" | "refNew" | "refGet" | "arraySortInt" | "arraySortNum", 1) => 0,
-        ("__bpurs.intrinsic", "arrayPush" | "arrayIndex" | "refSet", 2) => 0,
+        ("__bpurs.intrinsic", "arrayNewSized" | "arrayLen" | "arraySlice0" | "arrayPop" | "arrayShift" | "recordCopy" | "refNew" | "refGet" | "arraySortInt" | "arraySortNum" | "strLen", 1) => 0,
+        ("__bpurs.intrinsic", "arrayPush" | "arrayUnshift" | "arrayIndex" | "recordDelete" | "recordMerge" | "refSet" | "strCharAt" | "strCodePointAt" | "arraySortWithInt" | "arraySortWithNum", 2) => 0,
+        ("__bpurs.intrinsic", "arraySet" | "arraySlice2", 3) => 0,
         ("__bpurs.intrinsic", "mapBuildInsert", 5) | ("__bpurs.intrinsic", "mapFold", 4) => 0,
-        ("Unsafe.Coerce", "unsafeCoerce", 1) | ("Data.Array" | "Data.String.CodeUnits", "length", 1) => 0,
+        ("Unsafe.Coerce", "unsafeCoerce", 1) | ("Data.Array" | "Data.String.CodeUnits", "length", 1) | ("Data.String.CodeUnits", "singleton" | r"singleton$f", 1) | ("Data.Enum", "toCharCode" | r"toCharCode$f" | "fromCharCode" | r"fromCharCode$f", 1) => 0,
         ("Foreign.Object", "member", 2) | ("Foreign.Object.Unsafe", "unsafeIndex", 2) => 0,
         ("Foreign.Object", "insert" | r"insert$3", 3) => 0,
         ("Data.Array", "unsafeIndex" | r"unsafeIndex$3", 3) if can_dce(core.exprs[args[0].raw.to_u64()].effect) => 1,
@@ -626,10 +712,50 @@ priv fn try_emit_stdlib_intrinsic_call(core: CoreArena, m: CoreModule, mut js: b
         "arrayNew" => js.expr_array([], sp)?,
         "arrayNewSized" => js.expr_new(js.expr_ident("Array", sp)?, a, false, sp)?,
         "arrayPush" => js.expr_call(js.expr_member(a[0], "push", sp)?, [a[1]], false, sp)?,
-        "arrayIndex" | "unsafeIndex" | r"unsafeIndex$3" => js.expr_index(a[0], a[1], sp)?,
-        "arrayLen" | "length" => js.expr_member(a[0], "length", sp)?,
+        "arrayUnshift" => js.expr_call(js.expr_member(a[0], "unshift", sp)?, [a[1]], false, sp)?,
+        "arraySlice0" => js.expr_call(js.expr_member(a[0], "slice", sp)?, [], false, sp)?,
+        "arraySlice2" => js.expr_call(js.expr_member(a[0], "slice", sp)?, [a[1], a[2]], false, sp)?,
+        "arrayPop" => js.expr_call(js.expr_member(a[0], "pop", sp)?, [], false, sp)?,
+        "arrayShift" => js.expr_call(js.expr_member(a[0], "shift", sp)?, [], false, sp)?,
+        "recordCopy" => js.expr_object([bpurs_js.prop_spread(a[0])], sp)?,
+        "recordMerge" => js.expr_call(js.expr_member(js.expr_ident("Object", sp)?, "assign", sp)?, [a[0], a[1]], false, sp)?,
+        "recordDelete" => js.expr_unary(.UnaryDelete, js.expr_index(a[0], a[1], sp)?, sp)?,
+        "strLen" => js.expr_member(a[0], "length", sp)?,
+        "strCharAt" => js.expr_call(js.expr_member(a[0], "charAt", sp)?, [a[1]], false, sp)?,
+        "strCodePointAt" => js.expr_call(js.expr_member(a[0], "codePointAt", sp)?, [a[1]], false, sp)?,
+        "toCharCode" | r"toCharCode$f" => js.expr_call(js.expr_member(a[0], "charCodeAt", sp)?, [js.expr_int(0i32, sp)?], false, sp)?,
+        "fromCharCode" | r"fromCharCode$f" => js.expr_call(js.expr_member(js.expr_ident("String", sp)?, "fromCharCode", sp)?, [a[0]], false, sp)?,
+        "singleton" | r"singleton$f" => a[0],
+        "arraySet" => js.expr_assign(js.expr_index(a[0], a[1], sp)?, a[2], sp)?,
+        "arrayIndex" => js.expr_mutable_index(a[0], a[1], sp)?,
+        "unsafeIndex" | r"unsafeIndex$3" => js.expr_index(a[0], a[1], sp)?,
+        "arrayLen" => js.expr_mutable_member(a[0], "length", sp)?,
+        "length" => js.expr_member(a[0], "length", sp)?,
         "arraySortInt" => emit_sort(mut js, a[0], true, mut ctx, sp)?,
         "arraySortNum" => emit_sort(mut js, a[0], false, mut ctx, sp)?,
+        "arraySortWithInt" => {
+            let pa = js.intern_text("a")?
+            let pb = js.intern_text("b")?
+            let fa = js.expr_call(a[1], [js.expr_ident_id(pa, sp)?], false, sp)?
+            let fb = js.expr_call(a[1], [js.expr_ident_id(pb, sp)?], false, sp)?
+            let diff = js.expr_binary(.BinSub, fa, fb, sp)?
+            let cmp = js.expr_fn(.None, [pa, pb], [js.stmt_return(diff, sp)?], sp)?
+            js.expr_call(js.expr_member(a[0], "sort", sp)?, [cmp], false, sp)?
+        },
+        "arraySortWithNum" => {
+            let pa = js.intern_text("a")?
+            let pb = js.intern_text("b")?
+            let px = js.intern_text("x")?
+            let py = js.intern_text("y")?
+            let dx = js.stmt_var_decl(.Const, px, .Some(js.expr_call(a[1], [js.expr_ident_id(pa, sp)?], false, sp)?), sp)?
+            let dy = js.stmt_var_decl(.Const, py, .Some(js.expr_call(a[1], [js.expr_ident_id(pb, sp)?], false, sp)?), sp)?
+            let ix = js.expr_ident_id(px, sp)?
+            let iy = js.expr_ident_id(py, sp)?
+            let gt = js.expr_ternary(js.expr_binary(.BinGt, ix, iy, sp)?, js.expr_int(1i32, sp)?, js.expr_int(0i32, sp)?, sp)?
+            let lt = js.expr_ternary(js.expr_binary(.BinLt, ix, iy, sp)?, js.expr_int(-1i32, sp)?, gt, sp)?
+            let cmp = js.expr_fn(.None, [pa, pb], [dx, dy, js.stmt_return(lt, sp)?], sp)?
+            js.expr_call(js.expr_member(a[0], "sort", sp)?, [cmp], false, sp)?
+        },
         "refNew" => js.expr_object([js.prop_utf8("value", a[0])?], sp)?,
         "refGet" => js.expr_mutable_member(a[0], "value", sp)?,
         "refSet" => js.expr_assign(js.expr_member(a[0], "value", sp)?, a[1], sp)?,
@@ -1046,6 +1172,25 @@ priv fn emit_ctor_app(core: CoreArena, m: CoreModule, mut js: bpurs_js.JsArena, 
     if desc.arity == 0u32 && node.repr == .EnumSmi { return js.expr_int(desc.tag.to_i32(), sp)? }
     if desc.arity == 0u32 && node.repr == .NullableUnboxed { return js.expr_null(sp)? }
     if jargs.len() == 1 && (desc.is_newtype || (desc.arity == 1u32 && node.repr == .NullableUnboxed)) { return jargs[0] }
+    let tagged = ctx.private_tagged_tag(desc.module_name, desc.ctor_name)
+    if tagged != TAGGED_NONE {
+        if desc.arity == 0u32 {
+            return emit_ctor_base(core, mut js, desc.module_name, core.resolve_text(desc.ctor_name), ctx, sp)?
+        }
+        if jargs.len().to_u32() == desc.arity {
+            let props: Vec<bpurs_js.JsPropEntry> = Vec.with_capacity(jargs.len() + 1)
+            if tagged != TAGGED_SINGLE {
+                props.push(js.prop_utf8(r"$", js.expr_int(tagged.to_i32(), sp)?)?)
+            }
+            for i in 0..jargs.len() {
+                props.push(js.prop_utf8("value${i}", jargs[i])?)
+            }
+            return js.expr_object(props.view_of(), sp)?
+        }
+        let cur = emit_ctor_base(core, mut js, desc.module_name, core.resolve_text(desc.ctor_name), ctx, sp)?
+        for arg in jargs { cur = js.expr_call(cur, [arg], false, sp)? }
+        return cur
+    }
     let base = emit_ctor_base(core, mut js, desc.module_name, core.resolve_text(desc.ctor_name), ctx, sp)?
     if desc.is_newtype { return base }
     if desc.arity == 0u32 { return js.expr_member(base, "value", sp)? }
@@ -1168,6 +1313,25 @@ priv fn emit_core_let_rhs(core: CoreArena, m: CoreModule, mut js: bpurs_js.JsAre
     let sp = core_span_to_js(node.span)
     if node.tag == CE_COERCE {
         return emit_core_let_rhs(core, m, mut js, core.coerce_descs[node.a.to_u64()].expr, mut ctx, mut out)?
+    }
+    if node.tag == CE_PRIM_OP {
+        let desc = core.prim_descs[node.a.to_u64()]
+        if desc.op == .IntMod {
+            let args = bpurs_elab.slice_of(core.expr_lists, desc.args)
+            let by_n = core.exprs[args[1].raw.to_u64()]
+            if by_n.tag == CE_LIT_INT && by_n.a != 0u32 {
+                let by = by_n.a.to_i32()
+                let mag = if by < 0 { (0i64 - by.to_i64()).to_u32() } else { by.to_u32() }
+                if (mag & (mag - 1u32)) != 0u32 && mag <= 2147483647u32 && core.known_int32(ctx.definition(core, args[0])) {
+                    let j0 = emit_core_let_rhs(core, m, mut js, args[0], mut ctx, mut out)?
+                    let d = js.expr_int(mag.to_i32(), sp)?
+                    let rem0 = js.expr_binary(.BinBitOr, js.expr_binary(.BinMod, j0, d, sp)?, js.expr_int(0i32, sp)?, sp)?
+                    let r = bind_temp(mut js, rem0, mut ctx, mut out, sp)?
+                    let mask = js.expr_binary(.BinBitAnd, js.expr_binary(.BinShr, r, js.expr_int(31i32, sp)?, sp)?, d, sp)?
+                    return js.expr_binary(.BinAdd, r, mask, sp)?
+                }
+            }
+        }
     }
     if node.tag == CE_APP {
         if try_emit_fn_call(core, m, mut js, cur, mut ctx, mut out)? is .Some(value) { return value }
@@ -1380,6 +1544,26 @@ priv fn emit_let_chain(core: CoreArena, m: CoreModule, mut js: bpurs_js.JsArena,
                 continue
             }
         }
+        if rhs_n.tag == CE_CASE && unused {
+            let cd = core.case_descs[rhs_n.a.to_u64()]
+            if cd.alts.len == 1u32 && cd.default_branch != INVALID_CORE_EXPR && can_dce(core.exprs[cd.default_branch.raw.to_u64()].effect) {
+                let alt = core.alts[cd.alts.start.to_u64()]
+                if alt.pat is .PatLitBool(want) {
+                    let scrut = emit_core_let_rhs(core, m, mut js, cd.scrutinee, mut ctx, mut out)?
+                    let cond = if want { scrut } else { js.expr_unary(.UnaryNot, scrut, sp)? }
+                    let then_stmts: Vec<bpurs_js.JsStmtId> = []
+                    let (tcur, tres) = emit_let_chain(core, m, mut js, alt.branch.body, mut ctx, mut then_stmts)?
+                    if tres.is_none() && !can_dce(core.exprs[tcur.raw.to_u64()].effect) {
+                        let tv = emit_core_let_rhs(core, m, mut js, tcur, mut ctx, mut then_stmts)?
+                        if js.exprs[tv.raw.to_u64()].tag != bpurs_js.E_IDENT { then_stmts.push(js.stmt_expr(tv, sp)?) }
+                    }
+                    if !then_stmts.is_empty() {
+                        out.push(js.stmt_if(cond, then_stmts, [], sp)?)
+                    }
+                    continue
+                }
+            }
+        }
         let rhs = emit_core_let_rhs(core, m, mut js, b.expr, mut ctx, mut out)?
         if unused {
             if js.exprs[rhs.raw.to_u64()].tag != bpurs_js.E_IDENT { out.push(js.stmt_expr(rhs, sp)?) }
@@ -1521,8 +1705,35 @@ priv fn emit_alt_binders(core: CoreArena, mut js: bpurs_js.JsArena, scrut: bpurs
     }
 }
 
+/// For a 2-constructor ADT where the other constructor is nullary (`arity == 0`), return
+/// the nullary constructor's name so `scrut instanceof NonNullary` can be emitted as the
+/// much faster pointer comparison `scrut !== Nullary.value` (100% ABI-preserving).
+priv fn find_nullary_sibling_ctor(core: CoreArena, m: CoreModule, module_name: CoreTextId, ctor_name: CoreTextId) -> Option<str> {
+    if module_name == INVALID_CORE_TEXT || module_name == m.name {
+        for dt in m.data_types {
+            if dt.ctors.len() != 2 { continue }
+            let c0 = dt.ctors[0]
+            let c1 = dt.ctors[1]
+            if c0.name == ctor_name && c1.arity == 0u16 {
+                return .Some(core.resolve_text(c1.name).to_owned())
+            }
+            if c1.name == ctor_name && c0.arity == 0u16 {
+                return .Some(core.resolve_text(c0.name).to_owned())
+            }
+        }
+        return .None
+    }
+    let mod_s = core.resolve_text(module_name)
+    let ctor_s = core.resolve_text(ctor_name)
+    if mod_s == "Data.Maybe" && ctor_s == "Just" { return .Some("Nothing") }
+    if mod_s == "Data.List.Types" && ctor_s == "Cons" { return .Some("Nil") }
+    if mod_s == "Data.Map.Internal" && ctor_s == "Node" { return .Some("Leaf") }
+    if mod_s == "Data.List.Lazy.Types" && ctor_s == "Cons" { return .Some("Nil") }
+    .None
+}
+
 /// The test for `pat`, or `.None` when it always matches.
-priv fn emit_alt_condition(core: CoreArena, mut js: bpurs_js.JsArena, scrut: bpurs_js.JsExprId, repr: ReprKind, pat: CoreAltPat, ctx: CoreJsCtx, sp: bpurs_base.Span) -> Option<bpurs_js.JsExprId> fails { bpurs_base.InternalError } {
+priv fn emit_alt_condition(core: CoreArena, m: CoreModule, mut js: bpurs_js.JsArena, scrut: bpurs_js.JsExprId, repr: ReprKind, pat: CoreAltPat, ctx: CoreJsCtx, sp: bpurs_base.Span) -> Option<bpurs_js.JsExprId> fails { bpurs_base.InternalError } {
     let expected = match pat {
         .PatDefault | .PatRecord => return .None,
         .PatLitInt(v) => js.expr_int(v, sp)?,
@@ -1544,6 +1755,17 @@ priv fn emit_alt_condition(core: CoreArena, mut js: bpurs_js.JsArena, scrut: bpu
                 js.expr_null(sp)?
             } else {
                 if siblings == 1u32 { return .None }
+                let tagged = ctx.private_tagged_tag(module_name, ctor_name)
+                if tagged != TAGGED_NONE && tagged != TAGGED_SINGLE {
+                    let tag_prop = js.expr_member(scrut, r"$", sp)?
+                    return .Some(js.expr_binary(.BinStrictEq, tag_prop, js.expr_int(tagged.to_i32(), sp)?, sp)?)
+                }
+                if arity != 0u32 {
+                    if find_nullary_sibling_ctor(core, m, module_name, ctor_name) is .Some(nullary_name) {
+                        let null_e = emit_ctor_base(core, mut js, module_name, nullary_name, ctx, sp)?
+                        return .Some(js.expr_binary(.BinStrictNotEq, scrut, js.expr_member(null_e, "value", sp)?, sp)?)
+                    }
+                }
                 let ctor_e = emit_ctor_base(core, mut js, module_name, core.resolve_text(ctor_name), ctx, sp)?
                 if arity != 0u32 { return .Some(js.expr_binary(.BinInstanceOf, scrut, ctor_e, sp)?) }
                 js.expr_member(ctor_e, "value", sp)?
@@ -1555,7 +1777,7 @@ priv fn emit_alt_condition(core: CoreArena, mut js: bpurs_js.JsArena, scrut: bpu
 
 priv fn emit_case_alt(core: CoreArena, m: CoreModule, mut js: bpurs_js.JsArena, scrut: bpurs_js.JsExprId, repr: ReprKind, alt: CoreAlt, mut ctx: CoreJsCtx, mut out: Vec<bpurs_js.JsStmtId>, dest: Option<(bpurs_js.JsExprId, bpurs_js.JsTextId)>, covered: bool) fails { bpurs_base.InternalError } {
     let sp = core_span_to_js(alt.branch.span)
-    let cond: Option<bpurs_js.JsExprId> = if covered { .None } else { emit_alt_condition(core, mut js, scrut, repr, alt.pat, ctx, sp)? }
+    let cond: Option<bpurs_js.JsExprId> = if covered { .None } else { emit_alt_condition(core, m, mut js, scrut, repr, alt.pat, ctx, sp)? }
     let .Some(matches) = cond else {
         emit_alt_binders(core, mut js, scrut, repr, alt.pat, ctx, mut out, sp)?
         return emit_core_return_stmts(core, m, mut js, alt.branch.body, mut ctx, mut out, dest)?
@@ -1753,8 +1975,16 @@ priv fn emit_library_value(core: CoreArena, m: CoreModule, mut js: bpurs_js.JsAr
     value
 }
 
+/// Emit mode for Core-to-JS lowering.
+@derive(Copy, Eq)
+pub enum CoreEmitMode {
+    Release
+    Dev
+}
+
 /// Lower a verified `CoreModule` directly into `bpurs_js.JsArena` + `JsModule`.
-priv fn lower_core_to_js_module(core: CoreArena, m: CoreModule, library: LibraryImplementation, array_append: bool) -> (bpurs_js.JsArena, bpurs_js.JsModule) fails { bpurs_base.InternalError } {
+priv fn lower_core_to_js_module(core: CoreArena, m: CoreModule, library: LibraryImplementation, array_append: bool, mode: CoreEmitMode = .Release) -> (bpurs_js.JsArena, bpurs_js.JsModule) fails { bpurs_base.InternalError } {
+    let dev_mode = mode == .Dev
     let js = bpurs_js.JsArena.with_capacity(core.exprs.len() * 2 + 64, core.binds.len() * 4 + 64)
     js.prop_lists.reserve(core.field_lists.len())
     let jmod = bpurs_js.JsModule.new(js.intern_text(core.resolve_text(m.name))?)
@@ -1762,8 +1992,9 @@ priv fn lower_core_to_js_module(core: CoreArena, m: CoreModule, library: Library
     let ctx = CoreJsCtx {
         direct_lazy: Vec.filled(core.vars.len(), false),
         known_rhs: Vec.filled(core.vars.len(), INVALID_CORE_EXPR),
-        share_record_copies: open_updates > 1u32,
+        share_record_copies: !dev_mode && open_updates > 1u32,
         uses: move uses,
+        tagged_ctor_tags: if dev_mode { Vec.filled(core.text_count(), TAGGED_NONE) } else { compute_private_tagged_ctors(core, m) },
         current_mod: m.name,
         current_mod_str: core.resolve_text(m.name).to_owned(),
         var_js_names: build_var_js_names(core),
@@ -1783,7 +2014,12 @@ priv fn lower_core_to_js_module(core: CoreArena, m: CoreModule, library: Library
     }
     for dt in m.data_types {
         for c in dt.ctors {
-            jmod.add_stmt(bpurs_js.build_adt_ctor_stmt(mut js, core.resolve_text(c.name), c.arity, core_span_to_js(c.span))?)
+            let tagged = ctx.private_tagged_tag(m.name, c.name)
+            if tagged != TAGGED_NONE {
+                jmod.add_stmt(build_private_tagged_ctor_stmt(mut js, core.resolve_text(c.name), c.arity, tagged, core_span_to_js(c.span))?)
+            } else {
+                jmod.add_stmt(bpurs_js.build_adt_ctor_stmt(mut js, core.resolve_text(c.name), c.arity, core_span_to_js(c.span))?)
+            }
         }
     }
     for nt in m.newtypes {
@@ -1843,19 +2079,21 @@ priv fn lower_core_to_js_module(core: CoreArena, m: CoreModule, library: Library
         jmod.add_namespace_import(js.intern_text(ctx.euclidean_ring_alias)?, js.intern_text(bpurs_js.module_import_path("Data.EuclideanRing"))?)
     }
     emit_module_exports(core, m, ctx, mut js, mut jmod)?
-    let setter = if ctx.needs_record_set { js.intern_text(r"$recordSet")? } else { bpurs_js.INVALID_JS_TEXT }
-    bpurs_js.simplify_module(mut js, mut jmod, setter, ctx.record_copy, array_append)?
-    shorten_js_local_names(core, mut js, jmod)?
+    if !dev_mode {
+        let setter = if ctx.needs_record_set { js.intern_text(r"$recordSet")? } else { bpurs_js.INVALID_JS_TEXT }
+        bpurs_js.simplify_module(mut js, mut jmod, setter, ctx.record_copy, array_append)?
+        shorten_js_local_names(core, mut js, jmod)?
+    }
     (move js, move jmod)
 }
 
-pub fn emit_core_to_js(core_arena: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStrInterner, options: bpurs_js.JsEmitOptions = bpurs_js.JsEmitOptions.default(), library: LibraryImplementation = .Ordinary, array_append: bool = false) -> std.bytes.Bytes fails { bpurs_base.InternalError } {
-    let (js_arena, js_mod) = lower_core_to_js_module(core_arena, core_mod, library, array_append)?
+pub fn emit_core_to_js(core_arena: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStrInterner, options: bpurs_js.JsEmitOptions = bpurs_js.JsEmitOptions.default(), library: LibraryImplementation = .Ordinary, array_append: bool = false, mode: CoreEmitMode = .Release) -> std.bytes.Bytes fails { bpurs_base.InternalError } {
+    let (js_arena, js_mod) = lower_core_to_js_module(core_arena, core_mod, library, array_append, mode)?
     bpurs_js.emit_module_bytes(js_arena, ps, js_mod, options)
 }
 
 /// Lower a verified `CoreModule` directly to ESM JavaScript + VLQ v3 SourceMap.
-pub fn emit_core_to_js_with_sourcemap(core_arena: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStrInterner, file_name: str, source_name: str, line_index: bpurs_base.LineIndex, source_text: view str, options: bpurs_js.JsEmitOptions = bpurs_js.JsEmitOptions.default(), library: LibraryImplementation = .Ordinary, array_append: bool = false) -> bpurs_js.EmittedJs fails { bpurs_base.InternalError } {
-    let (js_arena, js_mod) = lower_core_to_js_module(core_arena, core_mod, library, array_append)?
+pub fn emit_core_to_js_with_sourcemap(core_arena: CoreArena, core_mod: CoreModule, ps: bpurs_base.PsStrInterner, file_name: str, source_name: str, line_index: bpurs_base.LineIndex, source_text: view str, options: bpurs_js.JsEmitOptions = bpurs_js.JsEmitOptions.default(), library: LibraryImplementation = .Ordinary, array_append: bool = false, mode: CoreEmitMode = .Release) -> bpurs_js.EmittedJs fails { bpurs_base.InternalError } {
+    let (js_arena, js_mod) = lower_core_to_js_module(core_arena, core_mod, library, array_append, mode)?
     bpurs_js.emit_module_with_sourcemap(js_arena, ps, js_mod, file_name, source_name, line_index, source_text, options)
 }

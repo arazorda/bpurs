@@ -149,7 +149,8 @@ priv fn class_of(js: JsArena, cx: Simplifier, e: JsExprId) -> u8 {
     let n = js.exprs[e.raw.to_u64()]
     let c = match n.tag {
         E_IDENT => if cx.is_written(n.a) { CLASS_READ } else { CLASS_STABLE },
-        E_MEMBER | E_PS_MEMBER => member_class(n),
+        E_MEMBER | E_PS_MEMBER | E_INDEX => member_class(n),
+        E_UNARY if n.unary == .UnaryDelete => CLASS_EFFECT,
         E_ASSIGN | E_CALL | E_IIFE | E_RAW => CLASS_EFFECT,
         _ => CLASS_STABLE,
     }
@@ -705,12 +706,148 @@ priv fn is_boolean(js: JsArena, e: JsExprId) -> bool {
 }
 
 /// `c ? d : false` is `c && d`, and `c ? true : d` is `c || d`.
+priv fn js_exprs_equal(js: JsArena, a: JsExprId, b: JsExprId, depth: u32 = 0u32) -> bool {
+    if a == b { return true }
+    if depth > 16u32 || a == INVALID_JS_EXPR || b == INVALID_JS_EXPR { return false }
+    let na = js.exprs[a.raw.to_u64()]
+    let nb = js.exprs[b.raw.to_u64()]
+    if na.tag != nb.tag { return false }
+    match na.tag {
+        E_IDENT | E_INT_LIT | E_BOOL_LIT | E_STR_LIT | E_PS_STR_LIT => na.a == nb.a,
+        E_NULL_LIT | E_UNDEFINED_LIT => true,
+        E_MEMBER | E_PS_MEMBER => na.b == nb.b && js_exprs_equal(js, JsExprId { raw: na.a }, JsExprId { raw: nb.a }, depth + 1u32),
+        E_UNARY => na.unary == nb.unary && js_exprs_equal(js, JsExprId { raw: na.a }, JsExprId { raw: nb.a }, depth + 1u32),
+        E_BINARY => na.binary == nb.binary && js_exprs_equal(js, JsExprId { raw: na.a }, JsExprId { raw: nb.a }, depth + 1u32) && js_exprs_equal(js, JsExprId { raw: na.b }, JsExprId { raw: nb.b }, depth + 1u32),
+        _ => false,
+    }
+}
+
+priv fn js_expr_mentions(js: JsArena, e: JsExprId, name: u32, depth: u32 = 0u32) -> bool {
+    if e == INVALID_JS_EXPR || depth > 24u32 { return true }
+    let n = js.exprs[e.raw.to_u64()]
+    if n.tag == E_IDENT { return n.a == name }
+    for i in 0..n.operand_count() {
+        if js_expr_mentions(js, js.operand(n, i), name, depth + 1u32) { return true }
+    }
+    false
+}
+
+priv fn split_and_head(js: JsArena, cond: JsExprId) -> (JsExprId, Option<JsExprId>) {
+    let n = js.exprs[cond.raw.to_u64()]
+    if n.tag == E_BINARY && n.binary == .BinAnd {
+        return (JsExprId { raw: n.a }, .Some(JsExprId { raw: n.b }))
+    }
+    (cond, .None)
+}
+
+/// Normalize a 2-statement guard body `[const x = stable_rhs; if (p && q) { ... }]` where
+/// `p` is `CLASS_STABLE` and does not mention `x`, sinking `const x = stable_rhs` inside `if (p)`
+/// so adjacent branches sharing `p` can factor `p` out cleanly (e.g. RBTree `balance$4`).
+priv fn lift_guard_past_const(mut js: JsArena, cx: Simplifier, move stmts: Vec<JsStmtId>) -> Vec<JsStmtId> fails { bpurs_base.InternalError } {
+    if stmts.len() != 2 { return stmts }
+    let s0 = js.stmts[stmts[0].raw.to_u64()]
+    let s1 = js.stmts[stmts[1].raw.to_u64()]
+    if s0.tag != S_VAR_DECL || s0.b == INVALID_JS_EXPR.raw || cx.is_written(s0.a) { return stmts }
+    if s1.tag != S_IF || s1.d != 0u32 { return stmts }
+    if class_of(js, cx, JsExprId { raw: s0.b }) != CLASS_STABLE { return stmts }
+    let (head, tail_opt) = split_and_head(js, JsExprId { raw: s1.a })
+    if class_of(js, cx, head) != CLASS_STABLE || js_expr_mentions(js, head, s0.a) { return stmts }
+    let inner_body: Vec<JsStmtId> = match tail_opt {
+        .Some(tail) => {
+            let inner_if = js.stmt_if(tail, list_ids(js, if_then_range(s1)).view_of(), [], s1.span)?
+            [stmts[0], inner_if]
+        },
+        .None => {
+            let out: Vec<JsStmtId> = [stmts[0]]
+            for t in slice_of(js.stmt_lists, if_then_range(s1)) { out.push(t) }
+            out
+        },
+    }
+    [js.stmt_if(head, inner_body.view_of(), [], s1.span)?]
+}
+
+/// Factor shared `CLASS_STABLE` leftmost `&&` guard prefixes across consecutive else-less `if`
+/// statements (`if (p && q1) { b1 } if (p && q2) { b2 }` -> `if (p) { if (q1) { b1 } if (q2) { b2 } }`).
+/// Preserves exact evaluation order and eliminates redundant tag/constructor tests with zero code growth.
+priv fn factor_guard_prefixes(mut js: JsArena, mut cx: Simplifier, move stmts: Vec<JsStmtId>, depth: u32 = 0u32) -> Vec<JsStmtId> fails { bpurs_base.InternalError } {
+    if depth > 8u32 || stmts.len() < 2 { return stmts }
+    let out: Vec<JsStmtId> = Vec.with_capacity(stmts.len())
+    let i = 0
+    while i < stmts.len() {
+        let s = js.stmts[stmts[i].raw.to_u64()]
+        if s.tag != S_IF || s.d != 0u32 {
+            out.push(stmts[i])
+            i += 1
+            continue
+        }
+        let (head, _) = split_and_head(js, JsExprId { raw: s.a })
+        let hclass = class_of(js, cx, head)
+        if hclass == CLASS_EFFECT {
+            out.push(stmts[i])
+            i += 1
+            continue
+        }
+        let need_ends = hclass == CLASS_READ
+        if need_ends && !list_ends(js, cx, if_then_range(s)) {
+            out.push(stmts[i])
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < stmts.len() {
+            let sj = js.stmts[stmts[j].raw.to_u64()]
+            if sj.tag != S_IF || sj.d != 0u32 { break }
+            let (hj, _) = split_and_head(js, JsExprId { raw: sj.a })
+            if !js_exprs_equal(js, head, hj) { break }
+            j += 1
+            if need_ends && !list_ends(js, cx, if_then_range(sj)) { break }
+        }
+        if j - i < 2 {
+            out.push(stmts[i])
+            i += 1
+            continue
+        }
+        let inner: Vec<JsStmtId> = []
+        for k in i..j {
+            let sk = js.stmts[stmts[k].raw.to_u64()]
+            let (hk, tail_opt) = split_and_head(js, JsExprId { raw: sk.a })
+            if k > i { count_expr(js, mut cx, hk, false) }
+            let then_stmts = lift_guard_past_const(mut js, cx, move list_ids(js, if_then_range(sk)))?
+            match tail_opt {
+                .Some(tail) => inner.push(js.stmt_if(tail, then_stmts.view_of(), [], sk.span)?),
+                .None => {
+                    for t in then_stmts { inner.push(t) }
+                },
+            }
+        }
+        let factored = factor_guard_prefixes(mut js, mut cx, move inner, depth + 1u32)?
+        // Merge `if (p) { if (q) { ... } }` back into `if (p && q) { ... }`.
+        if factored.len() == 1 {
+            let only = js.stmts[factored[0].raw.to_u64()]
+            if only.tag == S_IF && only.d == 0u32 {
+                let merged_cond = js.expr_binary(.BinAnd, head, JsExprId { raw: only.a }, s.span)?
+                out.push(js.stmt_if(merged_cond, list_ids(js, if_then_range(only)).view_of(), [], s.span)?)
+                i = j
+                continue
+            }
+        }
+        out.push(js.stmt_if(head, factored.view_of(), [], s.span)?)
+        i = j
+    }
+    out
+}
+
 priv fn fold_ternary(mut js: JsArena, at: u64) fails { bpurs_base.InternalError } {
     let n = js.exprs[at]
     let cond = JsExprId { raw: n.a }
     if !is_boolean(js, cond) { return }
     let t = js.exprs[n.b.to_u64()]
     let f = js.exprs[n.c.to_u64()]
+    let cn = js.exprs[cond.raw.to_u64()]
+    if cn.tag == E_UNARY && cn.unary == .UnaryNot && f.tag == E_TERNARY && js.exprs[cn.a.to_u64()].tag == E_IDENT && js_exprs_equal(js, JsExprId { raw: cn.a }, JsExprId { raw: f.a }) {
+        js.exprs[at] = JsExprNode { a: cn.a, b: f.b, c: n.b, ..n }
+        return
+    }
     if t.tag == E_BOOL_LIT && f.tag == E_BOOL_LIT && t.a != f.a {
         if t.a != 0u32 {
             js.exprs[at] = js.exprs[cond.raw.to_u64()]
@@ -742,6 +879,337 @@ priv fn beta_reduce(mut js: JsArena, mut cx: Simplifier, at: u64) fails { bpurs_
     let r = js.push_stmt_list(stmts.view_of())?
     js.exprs[at] = JsExprNode { tag: E_IIFE, flags: (n.flags & EFLAG_PURE) | EFLAG_ARROW, a: r.start, b: r.len, span: n.span }
     simplify_expr(mut js, mut cx, JsExprId { raw: at.to_u32() })?
+}
+
+priv fn Simplifier.ensure_text(mut cx: Simplifier, raw: u32) {
+    let need = raw.to_u64() + 1
+    while cx.uses.len() < need {
+        cx.uses.push(0u32)
+        cx.writes.push(0u32)
+        cx.aliases.push(INVALID_JS_EXPR.raw)
+        cx.is_import_alias.push(false)
+        cx.top_level.push(false)
+    }
+    if !cx.stable_sites.is_empty() && cx.stable_sites.len() < need {
+        cx.stable_sites.reserve(need - cx.stable_sites.len())
+        while cx.stable_sites.len() < need {
+            cx.stable_sites.push(StableUseSite { gen: 0u32, stmt_idx: 0, site: INVALID_JS_EXPR, called: false })
+        }
+    }
+}
+
+/// Whether `e` is a tree of `E_TERNARY` whose leaves are all 0-arg `E_FUNCTION`s.
+priv fn is_zero_arg_thunk_tree(js: JsArena, e: JsExprId, depth: u32 = 0u32) -> bool {
+    if depth > 8u32 || e == INVALID_JS_EXPR { return false }
+    let n = js.exprs[e.raw.to_u64()]
+    if n.tag == E_FUNCTION { return js.fn_descs[n.a.to_u64()].params.len == 0u32 }
+    if n.tag == E_TERNARY {
+        return is_zero_arg_thunk_tree(js, JsExprId { raw: n.b }, depth + 1u32)
+            && is_zero_arg_thunk_tree(js, JsExprId { raw: n.c }, depth + 1u32)
+    }
+    false
+}
+
+/// Push a 0-arg call `(c ? () => a : () => b)()` down to the leaves so `beta_reduce` eliminates every thunk.
+priv fn push_zero_arg_call_into_ternary(mut js: JsArena, e: JsExprId, span: bpurs_base.Span, depth: u32 = 0u32) -> JsExprId fails { bpurs_base.InternalError } {
+    let n = js.exprs[e.raw.to_u64()]
+    if n.tag == E_TERNARY && depth < 8u32 {
+        let nb = push_zero_arg_call_into_ternary(mut js, JsExprId { raw: n.b }, span, depth + 1u32)?
+        let nc = push_zero_arg_call_into_ternary(mut js, JsExprId { raw: n.c }, span, depth + 1u32)?
+        return js.expr_ternary(JsExprId { raw: n.a }, nb, nc, n.span)?
+    }
+    js.expr_call(e, [], false, span)?
+}
+
+priv fn sroa_static_key(js: JsArena, e: JsExprId, target: u32) -> Option<str> {
+    if e == INVALID_JS_EXPR { return .None }
+    let n = js.exprs[e.raw.to_u64()]
+    if n.tag == E_MEMBER {
+        let obj = js.exprs[n.a.to_u64()]
+        if obj.tag == E_IDENT && obj.a == target {
+            return .Some(js.resolve_text(JsTextId { raw: n.b }).to_owned())
+        }
+    } else if n.tag == E_INDEX {
+        let obj = js.exprs[n.a.to_u64()]
+        let key = js.exprs[n.b.to_u64()]
+        if obj.tag == E_IDENT && obj.a == target && key.tag == E_STR_LIT {
+            return .Some(js.resolve_text(JsTextId { raw: key.a }).to_owned())
+        }
+    }
+    .None
+}
+
+priv fn sroa_check_expr(js: JsArena, e: JsExprId, target: u32, src: u32, deleted: Vec<str>, depth: u32 = 0u32) -> bool {
+    if e == INVALID_JS_EXPR { return true }
+    if depth > 64u32 { return false }
+    let n = js.exprs[e.raw.to_u64()]
+    if n.tag == E_IDENT { return n.a != target }
+    if n.tag == E_MEMBER || n.tag == E_INDEX {
+        if sroa_static_key(js, e, target) is .Some(key) {
+            return !deleted.any({ d => d == key })
+        }
+    }
+    if n.tag == E_FUNCTION {
+        let body = js.fn_descs[n.a.to_u64()].body
+        for s in slice_of(js.stmt_lists, body) {
+            if !sroa_forbid_stmt(js, s, target, depth + 1u32) { return false }
+        }
+        return true
+    }
+    if n.tag == E_IIFE {
+        for s in slice_of(js.stmt_lists, range_of(n.a, n.b)) {
+            if !sroa_check_stmt(js, s, target, src, deleted, depth + 1u32) { return false }
+        }
+        return true
+    }
+    if n.tag == E_ASSIGN {
+        let lhs = js.exprs[n.a.to_u64()]
+        if lhs.tag == E_IDENT && (lhs.a == target || lhs.a == src) { return false }
+        if !sroa_forbid_expr(js, JsExprId { raw: n.a }, target, depth + 1u32) { return false }
+        return sroa_check_expr(js, JsExprId { raw: n.b }, target, src, deleted, depth + 1u32)
+    }
+    if n.tag == E_UNARY && n.unary == .UnaryDelete {
+        if !sroa_forbid_expr(js, JsExprId { raw: n.a }, target, depth + 1u32) { return false }
+        return true
+    }
+    for i in 0..n.operand_count() {
+        if !sroa_check_expr(js, js.operand(n, i), target, src, deleted, depth + 1u32) { return false }
+    }
+    true
+}
+
+priv fn sroa_forbid_expr(js: JsArena, e: JsExprId, target: u32, depth: u32 = 0u32) -> bool {
+    if e == INVALID_JS_EXPR { return true }
+    if depth > 64u32 { return false }
+    let n = js.exprs[e.raw.to_u64()]
+    if n.tag == E_IDENT { return n.a != target }
+    if n.tag == E_FUNCTION {
+        for s in slice_of(js.stmt_lists, js.fn_descs[n.a.to_u64()].body) {
+            if !sroa_forbid_stmt(js, s, target, depth + 1u32) { return false }
+        }
+        return true
+    }
+    if n.tag == E_IIFE {
+        for s in slice_of(js.stmt_lists, range_of(n.a, n.b)) {
+            if !sroa_forbid_stmt(js, s, target, depth + 1u32) { return false }
+        }
+        return true
+    }
+    for i in 0..n.operand_count() {
+        if !sroa_forbid_expr(js, js.operand(n, i), target, depth + 1u32) { return false }
+    }
+    true
+}
+
+priv fn sroa_forbid_stmt(js: JsArena, s: JsStmtId, target: u32, depth: u32 = 0u32) -> bool {
+    if s == INVALID_JS_STMT { return true }
+    if depth > 64u32 { return false }
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_ASSIGN {
+        if !sroa_forbid_expr(js, JsExprId { raw: n.a }, target, depth + 1u32) { return false }
+        if !sroa_forbid_expr(js, JsExprId { raw: n.b }, target, depth + 1u32) { return false }
+    } else if stmt_value(n) != INVALID_JS_EXPR {
+        if !sroa_forbid_expr(js, stmt_value(n), target, depth + 1u32) { return false }
+    }
+    for kid in slice_of(js.stmt_lists, n.nested()) {
+        if !sroa_forbid_stmt(js, kid, target, depth + 1u32) { return false }
+    }
+    true
+}
+
+priv fn sroa_check_stmt(js: JsArena, s: JsStmtId, target: u32, src: u32, deleted: Vec<str>, depth: u32 = 0u32) -> bool {
+    if s == INVALID_JS_STMT { return true }
+    if depth > 64u32 { return false }
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_ASSIGN {
+        let lhs = js.exprs[n.a.to_u64()]
+        if lhs.tag == E_IDENT && lhs.a == src { return false }
+        if !sroa_forbid_expr(js, JsExprId { raw: n.a }, target, depth + 1u32) { return false }
+        if !sroa_check_expr(js, JsExprId { raw: n.b }, target, src, deleted, depth + 1u32) { return false }
+    } else if stmt_value(n) != INVALID_JS_EXPR {
+        if !sroa_check_expr(js, stmt_value(n), target, src, deleted, depth + 1u32) { return false }
+    }
+    for kid in slice_of(js.stmt_lists, n.nested()) {
+        if !sroa_check_stmt(js, kid, target, src, deleted, depth + 1u32) { return false }
+    }
+    true
+}
+
+priv fn sroa_lookup_field(fields: Vec<(str, JsExprId)>, key: view str) -> Option<JsExprId> {
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        if fields[i].0 == key { return .Some(fields[i].1) }
+    }
+    .None
+}
+
+priv fn sroa_rewrite_expr(mut js: JsArena, mut cx: Simplifier, e: JsExprId, target: u32, src: u32, fields: Vec<(str, JsExprId)>, depth: u32 = 0u32) {
+    if e == INVALID_JS_EXPR || depth > 64u32 { return }
+    let at = e.raw.to_u64()
+    let n = js.exprs[at]
+    if n.tag == E_MEMBER || n.tag == E_INDEX {
+        if sroa_static_key(js, e, target) is .Some(key) {
+            if sroa_lookup_field(fields, key) is .Some(val_e) {
+                let vn = js.exprs[val_e.raw.to_u64()]
+                js.exprs[at] = JsExprNode { span: n.span, ..vn }
+                if vn.tag == E_IDENT {
+                    cx.ensure_text(vn.a)
+                    cx.uses[vn.a.to_u64()] += 1u32
+                }
+            } else {
+                let obj_at = n.a.to_u64()
+                js.exprs[obj_at].a = src
+                cx.uses[src.to_u64()] += 1u32
+            }
+            return
+        }
+    }
+    if n.tag == E_IIFE {
+        for s in slice_of(js.stmt_lists, range_of(n.a, n.b)) {
+            sroa_rewrite_stmt(mut js, mut cx, s, target, src, fields, depth + 1u32)
+        }
+        return
+    }
+    if n.tag == E_FUNCTION { return }
+    for i in 0..n.operand_count() {
+        sroa_rewrite_expr(mut js, mut cx, js.operand(n, i), target, src, fields, depth + 1u32)
+    }
+}
+
+priv fn sroa_rewrite_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, target: u32, src: u32, fields: Vec<(str, JsExprId)>, depth: u32 = 0u32) {
+    if s == INVALID_JS_STMT || depth > 64u32 { return }
+    let n = js.stmts[s.raw.to_u64()]
+    if n.tag == S_ASSIGN {
+        sroa_rewrite_expr(mut js, mut cx, JsExprId { raw: n.b }, target, src, fields, depth + 1u32)
+    } else if stmt_value(n) != INVALID_JS_EXPR {
+        sroa_rewrite_expr(mut js, mut cx, stmt_value(n), target, src, fields, depth + 1u32)
+    }
+    let nested = n.nested()
+    for i in nested.start.to_u64()..(nested.start + nested.len).to_u64() {
+        sroa_rewrite_stmt(mut js, mut cx, js.stmt_lists[i], target, src, fields, depth + 1u32)
+    }
+}
+
+/// Scalar replacement of local non-escaping `{ ...$src }` record builders that only undergo
+/// straight-line static property stores/deletes and static property reads. Eliminates object
+/// spread copies and `delete` dictionary-mode deopts in V8.
+priv fn sroa_local_record_builders(mut js: JsArena, mut cx: Simplifier, mut stmts: Vec<JsStmtId>) fails { bpurs_base.InternalError } {
+    let i = 0
+    while i < stmts.len() {
+        let sid = stmts[i]
+        if sid == INVALID_JS_STMT {
+            i += 1
+            continue
+        }
+        let d = js.stmts[sid.raw.to_u64()]
+        if d.tag != S_VAR_DECL || d.kind != .Const || d.b == INVALID_JS_EXPR.raw || cx.is_written(d.a) {
+            i += 1
+            continue
+        }
+        let init = js.exprs[d.b.to_u64()]
+        if init.tag != E_OBJECT_LIT || init.b != 1u32 {
+            i += 1
+            continue
+        }
+        let prop = js.prop_lists[init.a.to_u64()]
+        if prop.key != .Spread {
+            i += 1
+            continue
+        }
+        let src_n = js.exprs[prop.value.raw.to_u64()]
+        if src_n.tag != E_IDENT || src_n.a == d.a {
+            i += 1
+            continue
+        }
+        let target = d.a
+        let src = src_n.a
+        let in_setup = true
+        let wrote_or_deleted = false
+        let deleted: Vec<str> = []
+        let ok = for k in (i + 1)..stmts.len() {
+            let sk_id = stmts[k]
+            if sk_id == INVALID_JS_STMT { continue }
+            let sk = js.stmts[sk_id.raw.to_u64()]
+            // Never allow `src` to be reassigned inside this block while `$r` is live.
+            if sk.tag == S_ASSIGN && js.exprs[sk.a.to_u64()].tag == E_IDENT && js.exprs[sk.a.to_u64()].a == src {
+                break false
+            }
+            if in_setup && sk.tag == S_ASSIGN {
+                if sroa_static_key(js, JsExprId { raw: sk.a }, target) is .Some(key) {
+                    if !sroa_check_expr(js, JsExprId { raw: sk.b }, target, src, deleted) { break false }
+                    deleted.retain({ x => x != key })
+                    wrote_or_deleted = true
+                    continue
+                }
+            }
+            if in_setup && sk.tag == S_EXPR {
+                let ex = js.exprs[sk.a.to_u64()]
+                if ex.tag == E_UNARY && ex.unary == .UnaryDelete {
+                    if sroa_static_key(js, JsExprId { raw: ex.a }, target) is .Some(key) {
+                        if !deleted.any({ x => x == key }) { deleted.push(key) }
+                        wrote_or_deleted = true
+                        continue
+                    }
+                }
+            }
+            if in_setup && sk.tag == S_VAR_DECL && sk.kind == .Const && sk.a != target && sk.a != src && !cx.is_written(sk.a) {
+                if !sroa_check_expr(js, JsExprId { raw: sk.b }, target, src, deleted) { break false }
+                continue
+            }
+            in_setup = false
+            if !sroa_check_stmt(js, sk_id, target, src, deleted) { break false }
+        } else { true }
+        if !ok || !wrote_or_deleted {
+            i += 1
+            continue
+        }
+        let fields: Vec<(str, JsExprId)> = []
+        stmts[i] = INVALID_JS_STMT
+        if cx.uses[src.to_u64()] > 0u32 { cx.uses[src.to_u64()] -= 1u32 }
+        cx.uses[target.to_u64()] = 0u32
+        let setup_phase = true
+        for k in (i + 1)..stmts.len() {
+            let sk_id = stmts[k]
+            if sk_id == INVALID_JS_STMT { continue }
+            let sk = js.stmts[sk_id.raw.to_u64()]
+            if setup_phase && sk.tag == S_ASSIGN {
+                if sroa_static_key(js, JsExprId { raw: sk.a }, target) is .Some(key) {
+                    let rhs_e = JsExprId { raw: sk.b }
+                    sroa_rewrite_expr(mut js, mut cx, rhs_e, target, src, fields)
+                    let rn = js.exprs[rhs_e.raw.to_u64()]
+                    let is_simple_lit = rn.tag is E_INT_LIT | E_NUM_LIT | E_STR_LIT | E_BOOL_LIT | E_NULL_LIT | E_UNDEFINED_LIT
+                    let is_const_ident = rn.tag == E_IDENT && !cx.is_written(rn.a) && rn.a != src && rn.a != target
+                    if is_simple_lit || is_const_ident {
+                        if is_const_ident && cx.uses[rn.a.to_u64()] > 0u32 { cx.uses[rn.a.to_u64()] -= 1u32 }
+                        fields.push((key, rhs_e))
+                        stmts[k] = INVALID_JS_STMT
+                    } else {
+                        let tmp = js.intern_text("$$sr_${cx.uses.len()}")?
+                        cx.ensure_text(tmp.raw)
+                        stmts[k] = js.stmt_var_decl(.Const, tmp, .Some(rhs_e), sk.span)?
+                        fields.push((key, js.expr_ident_id(tmp, sk.span)?))
+                    }
+                    continue
+                }
+            }
+            if setup_phase && sk.tag == S_EXPR {
+                let ex = js.exprs[sk.a.to_u64()]
+                if ex.tag == E_UNARY && ex.unary == .UnaryDelete && sroa_static_key(js, JsExprId { raw: ex.a }, target) is .Some(_) {
+                    stmts[k] = INVALID_JS_STMT
+                    continue
+                }
+            }
+            if setup_phase && sk.tag == S_VAR_DECL && sk.kind == .Const && sk.a != target && sk.a != src && !cx.is_written(sk.a) {
+                sroa_rewrite_expr(mut js, mut cx, JsExprId { raw: sk.b }, target, src, fields)
+                continue
+            }
+            setup_phase = false
+            sroa_rewrite_stmt(mut js, mut cx, sk_id, target, src, fields)
+        }
+        i += 1
+    }
+    stmts.retain({ s => s != INVALID_JS_STMT })
 }
 
 /// Whether `n` calls a function literal with exactly the arguments it names.
@@ -796,9 +1264,19 @@ priv fn simplify_expr(mut js: JsArena, mut cx: Simplifier, e: JsExprId) fails { 
         },
         _ => {
             if n.tag == E_CALL && applies_literal(js, n) { return beta_reduce(mut js, mut cx, at)? }
+            if n.tag == E_CALL && n.c == 0u32 && js.exprs[n.a.to_u64()].tag == E_TERNARY && is_zero_arg_thunk_tree(js, JsExprId { raw: n.a }) {
+                let pushed = push_zero_arg_call_into_ternary(mut js, JsExprId { raw: n.a }, n.span)?
+                js.exprs[at] = js.exprs[pushed.raw.to_u64()]
+                return simplify_expr(mut js, mut cx, JsExprId { raw: at.to_u32() })?
+            }
             for i in 0..n.operand_count() {
                 simplify_expr(mut js, mut cx, js.operand(n, i))?
                 if i == 0 && n.tag == E_CALL && applies_literal(js, n) { return beta_reduce(mut js, mut cx, at)? }
+                if i == 0 && n.tag == E_CALL && n.c == 0u32 && js.exprs[n.a.to_u64()].tag == E_TERNARY && is_zero_arg_thunk_tree(js, JsExprId { raw: n.a }) {
+                    let pushed = push_zero_arg_call_into_ternary(mut js, JsExprId { raw: n.a }, n.span)?
+                    js.exprs[at] = js.exprs[pushed.raw.to_u64()]
+                    return simplify_expr(mut js, mut cx, JsExprId { raw: at.to_u32() })?
+                }
             }
             if n.tag == E_TERNARY { fold_ternary(mut js, at)? }
         },
@@ -823,7 +1301,9 @@ priv fn simplify_list(mut js: JsArena, mut cx: Simplifier, r: bpurs_base.SliceRa
         dead = !out.is_empty() && ends_control(js, cx, out[out.len() - 1])
     }
     out.retain({ s => s != INVALID_JS_STMT })
+    sroa_local_record_builders(mut js, mut cx, mut out)?
     let placed = place_consts(mut js, mut cx, out)?
+    placed = factor_guard_prefixes(mut js, mut cx, move placed)?
     if !placed.is_empty() {
         let last = placed[placed.len() - 1]
         let n = js.stmts[last.raw.to_u64()]
@@ -845,12 +1325,38 @@ priv fn returning_body(js: JsArena, cx: Simplifier, e: JsExprId) -> Option<bpurs
     .Some(r)
 }
 
+/// Turn `return (() => { before; return p => { fbody }; })()(arg)` into `before; const p = arg; fbody`.
+priv fn push_beta_iife_return(mut js: JsArena, cx: Simplifier, e: JsExprId, mut out: Vec<JsStmtId>, sp: bpurs_base.Span) -> bool fails { bpurs_base.InternalError } {
+    let en = js.exprs[e.raw.to_u64()]
+    if en.tag != E_CALL || en.c != 1u32 { return false }
+    let callee = JsExprId { raw: en.a }
+    let body = returning_body(js, cx, callee) ?? return false
+    if body.len == 0u32 { return false }
+    let before = range_of(body.start, body.len - 1u32)
+    let last = js.stmts[js.stmt_lists[(before.start + before.len).to_u64()].raw.to_u64()]
+    if last.tag != S_RETURN || may_return(js, before) { return false }
+    let ret_e = js.exprs[last.a.to_u64()]
+    if ret_e.tag != E_FUNCTION { return false }
+    let fdesc = js.fn_descs[ret_e.a.to_u64()]
+    if fdesc.params.len != 1u32 || !list_ends(js, cx, fdesc.body) { return false }
+    let param_tid = js.text_lists[fdesc.params.start.to_u64()]
+    if declares_name(js, before, param_tid.raw) { return false }
+    let arg_e = js.expr_lists[en.b.to_u64()]
+    for t in slice_of(js.stmt_lists, before) { out.push(t) }
+    out.push(js.stmt_var_decl(.Const, param_tid, .Some(arg_e), sp)?)
+    for t in slice_of(js.stmt_lists, fdesc.body) { out.push(t) }
+    true
+}
+
 /// Push `return e`, unwrapping blocks in tail position: `return c ? (() => { a })() : b`
 /// becomes `if (c) { a } return b`.
 priv fn push_return(mut js: JsArena, cx: Simplifier, s: JsStmtId, mut out: Vec<JsStmtId>) fails { bpurs_base.InternalError } {
     let n = js.stmts[s.raw.to_u64()]
     if returning_body(js, cx, JsExprId { raw: n.a }) is .Some(body) {
         for t in slice_of(js.stmt_lists, body) { out.push(t) }
+        return
+    }
+    if push_beta_iife_return(mut js, cx, JsExprId { raw: n.a }, mut out, n.span)? {
         return
     }
     let e = js.exprs[n.a.to_u64()]
@@ -886,12 +1392,23 @@ priv fn may_return(js: JsArena, r: bpurs_base.SliceRange) -> bool {
     false
 }
 
+/// Whether any top-level statement in `r` declares `name`.
+priv fn declares_name(js: JsArena, r: bpurs_base.SliceRange, name: u32) -> bool {
+    for s in slice_of(js.stmt_lists, r) {
+        let n = js.stmts[s.raw.to_u64()]
+        if n.tag == S_VAR_DECL && n.a == name { return true }
+        if n.tag == S_FN_DECL && js.fn_descs[n.a.to_u64()].name.raw == name { return true }
+    }
+    false
+}
+
 /// Turn `(() => { a; return b; })()` into the statements `a` and the value `b`.
-priv fn split_block_value(js: JsArena, cx: Simplifier, e: JsExprId, mut out: Vec<JsStmtId>) -> Option<JsExprId> {
+priv fn split_block_value(js: JsArena, cx: Simplifier, e: JsExprId, mut out: Vec<JsStmtId>, avoid_name: u32 = 0xFFFFFFFFu32) -> Option<JsExprId> {
     let body = returning_body(js, cx, e) ?? return .None
     let before = range_of(body.start, body.len - 1u32)
     let last = js.stmts[js.stmt_lists[(before.start + before.len).to_u64()].raw.to_u64()]
     if last.tag != S_RETURN || may_return(js, before) { return .None }
+    if avoid_name != 0xFFFFFFFFu32 && declares_name(js, before, avoid_name) { return .None }
     for s in slice_of(js.stmt_lists, before) { out.push(s) }
     .Some(JsExprId { raw: last.a })
 }
@@ -932,6 +1449,10 @@ priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out:
             simplify_expr(mut js, mut cx, JsExprId { raw: n.a })?
             simplify_expr(mut js, mut cx, JsExprId { raw: n.b })?
             let lhs = js.exprs[n.a.to_u64()]
+            if lhs.tag == E_IDENT && split_block_value(js, cx, JsExprId { raw: n.b }, mut out, lhs.a) is .Some(value) {
+                n.b = value.raw
+                js.stmts[at].b = value.raw
+            }
             if lhs.tag == E_IDENT && cx.unread.contains(lhs.a) {
                 cx.writes[lhs.a.to_u64()] -= 1u32
                 let value = js.stmt_expr(JsExprId { raw: n.b }, n.span)?
@@ -958,6 +1479,13 @@ priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out:
             let chosen = simplify_list(mut js, mut cx, if_then_range(n))?
             let rest = simplify_list(mut js, mut cx, if_else_range(n))?
             push_if(mut js, mut cx, n, move chosen, move rest, mut out)?
+        },
+        S_WHILE => {
+            simplify_expr(mut js, mut cx, JsExprId { raw: n.a })?
+            let r = simplify_range(mut js, mut cx, n.nested())?
+            js.stmts[at].b = r.start
+            js.stmts[at].c = r.len
+            out.push(s)
         },
         S_WHILE_TRUE => {
             let _ = merge_loop_copies(mut js, mut cx, n.nested())
@@ -1327,8 +1855,9 @@ pub fn simplify_module(mut js: JsArena, mut m: JsModule, setter: JsTextId = INVA
     let arrays = array_append && fuse_array_appends(mut js, m, cx.writes, repeat, pair)?
     let lenses = record_set && inline_lens_calls(mut js, m, body, exported, cx.writes, setter)?
     if arrays || lenses {
-        cx.uses = Vec.filled(n_texts, 0u32)
-        cx.writes = Vec.filled(n_texts, 0u32)
+        let cur_texts = js.text_count()
+        cx.uses = Vec.filled(cur_texts, 0u32)
+        cx.writes = Vec.filled(cur_texts, 0u32)
         for s in body { count_stmt(js, mut cx, s, true) }
     }
     body = drop_unused(js, mut cx, exported, body)
@@ -1348,7 +1877,37 @@ pub fn simplify_module(mut js: JsArena, mut m: JsModule, setter: JsTextId = INVA
     if record_set && cx.uses[setter.raw.to_u64()] > 0u32 {
         // Finish the lens scan before allocating helper locals outside cx.uses.
         focus = fuse_lens_updates(mut js, cx.uses, cx.writes, setter)?
-        body.push(build_record_set_helper(mut js, focus.view_of(), if share_copy { copier } else { INVALID_JS_TEXT })?)
+        let remaining_sets = 0u32
+        if focus.is_empty() {
+            // Rewrite standalone 3-arg `$recordSet($r, "staticKey", val)` calls into
+            // inline `{ ...$r, staticKey: val }` so V8 uses a monomorphic CloneObjectIC
+            // and static property store instead of one megamorphic `$recordSet` helper.
+            for at in 0u64..js.exprs.len() {
+                let en = js.exprs[at]
+                if en.tag != E_CALL { continue }
+                let fn_n = js.exprs[en.a.to_u64()]
+                if fn_n.tag != E_IDENT || fn_n.a != setter.raw { continue }
+                if en.c == 3u32 {
+                    let tgt_e = js.expr_lists[en.b.to_u64()]
+                    let key_e = js.expr_lists[en.b.to_u64() + 1]
+                    let val_e = js.expr_lists[en.b.to_u64() + 2]
+                    let kn = js.exprs[key_e.raw.to_u64()]
+                    if kn.tag == E_STR_LIT && js.resolve_text(JsTextId { raw: kn.a }) != "__proto__" {
+                        let spread = prop_spread(tgt_e)
+                        let field = JsPropEntry { key: .Text(JsTextId { raw: kn.a }), value: val_e }
+                        let obj = js.expr_object([spread, field], en.span)?
+                        js.exprs[at] = js.exprs[obj.raw.to_u64()]
+                        continue
+                    }
+                }
+                remaining_sets += 1u32
+            }
+        } else {
+            remaining_sets = 1u32
+        }
+        if remaining_sets > 0u32 {
+            body.push(build_record_set_helper(mut js, focus.view_of(), if share_copy { copier } else { INVALID_JS_TEXT })?)
+        }
     }
     if share_copy {
         let arg = js.intern_text(r"$r")?

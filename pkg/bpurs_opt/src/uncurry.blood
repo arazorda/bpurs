@@ -607,8 +607,32 @@ pub fn run_uncurry_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreM
                 group_origs.push(bpurs_core.CoreBind { expr: mat, effect: mnode.effect, repr: .Canonical, region_id: bpurs_core.PUBLIC_REGION, ..b })
                 workers.push(WorkerEntry { orig_var: b.var_id, worker_var: worker_vid, arity, is_cross_mod: false })
             } else if !grp.is_rec && !fuel.exhausted {
+                // Re-register already-split `f = Materialize(f$N)` workers on follow-up uncurry passes
+                // so newly exposed call sites (e.g. after effect_st / peval) saturate into `f$N`!
+                let rn = arena.exprs[b.expr.raw.to_u64()]
+                if rn.tag == bpurs_core.CE_MATERIALIZE {
+                    let md = arena.mat_descs[rn.a.to_u64()]
+                    let inn = arena.exprs[md.expr.raw.to_u64()]
+                    if inn.tag == bpurs_core.CE_VAR {
+                        let wv = bpurs_core.CoreVarId { raw: inn.a }
+                        if arena.vars[wv.raw.to_u64()].repr is .UncurriedFn { arity: war } && war >= 2u16 {
+                            workers.push(WorkerEntry { orig_var: b.var_id, worker_var: wv, arity: war, is_cross_mod: false })
+                        }
+                    }
+                }
                 group_origs.push(split_bind_member(mut arena, mut m, b, mut group_workers, mut fuel)?)
             } else {
+                let rn = arena.exprs[b.expr.raw.to_u64()]
+                if rn.tag == bpurs_core.CE_MATERIALIZE {
+                    let md = arena.mat_descs[rn.a.to_u64()]
+                    let inn = arena.exprs[md.expr.raw.to_u64()]
+                    if inn.tag == bpurs_core.CE_VAR {
+                        let wv = bpurs_core.CoreVarId { raw: inn.a }
+                        if arena.vars[wv.raw.to_u64()].repr is .UncurriedFn { arity: war } && war >= 2u16 {
+                            workers.push(WorkerEntry { orig_var: b.var_id, worker_var: wv, arity: war, is_cross_mod: false })
+                        }
+                    }
+                }
                 group_origs.push(b)
             }
         }
@@ -652,6 +676,159 @@ priv fn uncurry_projected_workers(mut arena: bpurs_core.CoreArena, mut m: bpurs_
         }
     }
     !workers.is_empty() && rewrite_worker_calls(mut arena, mut m, move workers, bpurs_core.DepOptFacts.empty(), mut fuel)?
+}
+
+/// Peel pure (or self-recursive) `CE_LET`s from a branch body to reach a terminal `CE_LAM`
+/// (either inline or via a small non-recursive top-level `CE_VAR` alias).
+priv fn peel_branch_to_lam(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, br: bpurs_core.CoreExprId, rec_self: bpurs_core.CoreVarId) -> Option<(Vec<bpurs_core.CoreBind>, bpurs_core.CoreVarId, bpurs_core.CoreExprId, bpurs_core.LatentEffect, bool)> {
+    let lets: Vec<bpurs_core.CoreBind> = []
+    let cur = br
+    while arena.exprs[cur.raw.to_u64()].tag == bpurs_core.CE_LET && lets.len() < 4 {
+        let ln = arena.exprs[cur.raw.to_u64()]
+        let lb = arena.binds[ln.a.to_u64()]
+        if lb.is_lazy || lb.is_exported || lb.directive == .Never { return .None }
+        let rn = arena.exprs[lb.expr.raw.to_u64()]
+        let ok = bpurs_core.can_dce(rn.effect) || (rec_self != bpurs_core.INVALID_CORE_VAR && rn.tag == bpurs_core.CE_APP && {
+            let (h, args, _) = collect_core_app_spine(arena, lb.expr)
+            is_ref(arena, h, rec_self) && args.view_of().all({ a => bpurs_core.can_dce(arena.exprs[a.raw.to_u64()].effect) })
+        })
+        if !ok { return .None }
+        lets.push(lb)
+        cur = bpurs_core.CoreExprId { raw: ln.b }
+    }
+    let tn = arena.exprs[cur.raw.to_u64()]
+    if tn.tag == bpurs_core.CE_LAM {
+        let pv = bpurs_core.CoreVarId { raw: tn.a }
+        let ib = bpurs_core.CoreExprId { raw: tn.b }
+        if arena.vars[pv.raw.to_u64()].repr == .Canonical && arena.exprs[ib.raw.to_u64()].repr == .Canonical {
+            return .Some((move lets, pv, ib, tn.effect.latent, false))
+        }
+        return .None
+    }
+    if tn.tag == bpurs_core.CE_VAR && arena.vars[tn.a.to_u64()].kind == .VarTopLevel {
+        let tv = bpurs_core.CoreVarId { raw: tn.a }
+        for g in m.bind_groups {
+            if g.is_rec { continue }
+            let bs = g.binds.start.to_u64()
+            for bi in bs..(bs + g.binds.len.to_u64()) {
+                let tb = arena.binds[bi]
+                if tb.var_id == tv && !tb.is_lazy && !tb.is_dict && tb.directive != .Never {
+                    let tbn = arena.exprs[tb.expr.raw.to_u64()]
+                    if tbn.tag == bpurs_core.CE_LAM && bpurs_core.compute_expr_cost(arena, tb.expr, 49u16) <= 48u16 && can_clone_expr(arena, tb.expr) {
+                        let pv = bpurs_core.CoreVarId { raw: tbn.a }
+                        let ib = bpurs_core.CoreExprId { raw: tbn.b }
+                        if arena.vars[pv.raw.to_u64()].repr == .Canonical && arena.exprs[ib.raw.to_u64()].repr == .Canonical {
+                            return .Some((move lets, pv, ib, tbn.effect.latent, true))
+                        }
+                    }
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Lift trailing lambdas common to every non-failing arm of a top-level function's `CE_CASE`
+/// body (e.g. Church `fromInt`, `StateT`/`ReaderT` functions, `rewrite`) so `uncurry` can
+/// build multi-argument workers and `loopify` can eliminate closures and recursion.
+pub fn run_eta_lift_pass(mut arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, mut fuel: OptFuel) -> bool fails { bpurs_base.InternalError } {
+    if fuel.exhausted || fuel.growth_capped { return false }
+    let any = false
+    for grp in m.bind_groups {
+        let bs = grp.binds.start.to_u64()
+        let blen = grp.binds.len.to_u64()
+        for bi in bs..(bs + blen) {
+            if fuel.exhausted || fuel.growth_capped { break }
+            let b = arena.binds[bi]
+            if b.is_lazy || b.is_dict || b.directive == .Never || b.repr != .Canonical { continue }
+            let rec_self = if grp.is_rec && blen == 1 { b.var_id } else { bpurs_core.INVALID_CORE_VAR }
+            let lifted_this = false
+            for _ in 0u32..3u32 {
+                let (params, body, latent) = collect_core_lam_spine(arena, arena.binds[bi].expr)
+                if params.is_empty() || params.len() > 5 || latent != .PureValue { break }
+                let bn = arena.exprs[body.raw.to_u64()]
+                if bn.tag != bpurs_core.CE_CASE { break }
+                let desc = arena.case_descs[bn.a.to_u64()]
+                if desc.alts.len == 0u32 || !bpurs_core.can_dce(arena.exprs[desc.scrutinee.raw.to_u64()].effect) { break }
+                let astart = desc.alts.start.to_u64()
+                let alen = desc.alts.len.to_u64()
+                let peeled_alts: Vec<Option<(Vec<bpurs_core.CoreBind>, bpurs_core.CoreVarId, bpurs_core.CoreExprId, bpurs_core.LatentEffect, bool)>> = Vec.with_capacity(alen)
+                let live_arms = 0u32
+                let common_lat: Option<bpurs_core.LatentEffect> = .None
+                let all_ok = for ai in astart..(astart + alen) {
+                    let ab = arena.alts[ai].branch.body
+                    if arena.exprs[ab.raw.to_u64()].tag == bpurs_core.CE_FAIL {
+                        peeled_alts.push(.None)
+                        continue
+                    }
+                    let .Some(p) = peel_branch_to_lam(arena, m, ab, rec_self) else { break false }
+                    if !can_clone_expr(arena, p.2) { break false }
+                    match common_lat {
+                        .None => { common_lat = .Some(p.3) },
+                        .Some(cl) => if cl != p.3 { break false },
+                    }
+                    live_arms += 1u32
+                    peeled_alts.push(.Some(move p))
+                } else { true }
+                if !all_ok { break }
+                let peeled_def: Option<(Vec<bpurs_core.CoreBind>, bpurs_core.CoreVarId, bpurs_core.CoreExprId, bpurs_core.LatentEffect, bool)> = .None
+                if desc.default_branch != bpurs_core.INVALID_CORE_EXPR && arena.exprs[desc.default_branch.raw.to_u64()].tag != bpurs_core.CE_FAIL {
+                    let .Some(dp) = peel_branch_to_lam(arena, m, desc.default_branch, rec_self) else { break }
+                    if !can_clone_expr(arena, dp.2) { break }
+                    match common_lat {
+                        .None => { common_lat = .Some(dp.3) },
+                        .Some(cl) => if cl != dp.3 { break },
+                    }
+                    live_arms += 1u32
+                    peeled_def = .Some(move dp)
+                }
+                let .Some(new_lat) = common_lat else { break }
+                if live_arms < 2u32 || !fuel.consume(4u32) { break }
+                let new_p = arena.alloc_param_var(r"$eta", .Canonical, bpurs_core.PUBLIC_REGION, b.span)?
+                let nalts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(alen)
+                for i in 0..alen {
+                    let alt = arena.alts[astart + i]
+                    match peeled_alts[i] {
+                        .Some((ref_lets, pv, ib, _, _)) => {
+                            let renamed = clone_expr_alpha(mut arena, ib, [VarRemap { from: pv, to: new_p }], [])?
+                            let wrapped = wrap_binds(mut arena, ref_lets, renamed, alt.branch.span)?
+                            let wn = arena.exprs[wrapped.raw.to_u64()]
+                            nalts.push(bpurs_core.CoreAlt {
+                                pat: alt.pat,
+                                branch: bpurs_core.CoreBranch { body: wrapped, repr: wn.repr, effect: wn.effect, span: alt.branch.span },
+                            })
+                        },
+                        .None => nalts.push(alt),
+                    }
+                }
+                let ndef = match peeled_def {
+                    .Some((ref_lets, pv, ib, _, _)) => {
+                        let renamed = clone_expr_alpha(mut arena, ib, [VarRemap { from: pv, to: new_p }], [])?
+                        wrap_binds(mut arena, ref_lets, renamed, bn.span)?
+                    },
+                    .None => desc.default_branch,
+                }
+                let new_case = arena.expr_case(desc.scrutinee, nalts.view_of(), ndef, desc.is_partial, .Canonical, bn.region_id, bn.span)?
+                let rebuilt = arena.expr_lam(new_p, new_case, new_lat, bn.region_id, b.span)?
+                let pi = params.len()
+                while pi > 0 {
+                    pi -= 1
+                    rebuilt = arena.expr_lam(params[pi], rebuilt, .PureValue, bn.region_id, b.span)?
+                }
+                let rn = arena.exprs[rebuilt.raw.to_u64()]
+                arena.binds[bi].expr = rebuilt
+                arena.binds[bi].effect = rn.effect
+                arena.binds[bi].repr = rn.repr
+                lifted_this = true
+                any = true
+            }
+            if lifted_this {
+                arena.vars[b.var_id.raw.to_u64()].arity = bpurs_core.core_expr_arity(arena, arena.binds[bi].expr)
+            }
+        }
+    }
+    any
 }
 
 /// Returns whether a call to an imported function became native.

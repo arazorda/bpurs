@@ -1,8 +1,8 @@
 namespace bpurs_opt
 
-priv const MAX_DICT_SPECS_PER_MODULE: u64 = 32
+priv const MAX_DICT_SPECS_PER_MODULE: u64 = 128
 
-priv const MAX_FACTORY_PROJECTIONS: u32 = 48u32
+priv const MAX_FACTORY_PROJECTIONS: u32 = 256u32
 
 /// What a run of the pass changed, for the passes that follow it.
 @derive(Copy)
@@ -33,12 +33,10 @@ priv struct TopFn {
     priv is_rec: bool
 }
 
-/// A copy of `orig_fn` for the instance `dict` in place of its parameter `at`.
-@derive(Copy)
+/// A copy of `orig_fn` for one or more concrete instances in place of its parameters.
 priv struct SpecFn {
     priv orig_fn: bpurs_core.CoreVarId
-    priv dict: bpurs_core.CoreVarId
-    priv at: u64
+    priv dicts: Vec<(u64, bpurs_core.CoreVarId)>
     priv bind: bpurs_core.CoreBind
     priv is_rec: bool
 }
@@ -48,6 +46,8 @@ priv struct DictSpec {
     priv dicts: Vec<KnownDict> = []
     priv top_fns: Vec<TopFn> = []
     priv specs: Vec<SpecFn> = []
+    priv extra_dicts: Vec<bpurs_core.CoreBind> = []
+    priv emitted_order: Vec<(bool, u64)> = []
     priv changes: DictSpecChanges = DictSpecChanges {}
 }
 
@@ -68,8 +68,16 @@ priv fn find_top_fn(fns: Vec<TopFn>, vid: bpurs_core.CoreVarId) -> Option<TopFn>
 }
 
 /// Copy the member that `proj` names out of the literal `lit` of the instance `name`.
+/// Also supports a `CE_LET` prefix wrapping a `CE_DICT_LIT` (binding the prefix around the projected member).
 priv fn project_known_dict(mut arena: bpurs_core.CoreArena, lit: bpurs_core.CoreExprId, name: bpurs_core.CoreTextId, params: Vec<VarRemap>, proj: bpurs_core.CoreExprNode, mod_name: view str, directives: DirectiveTable, mut fuel: OptFuel) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
-    let node = arena.exprs[lit.raw.to_u64()]
+    let prefix: Vec<bpurs_core.CoreBind> = []
+    let cur = lit
+    while arena.exprs[cur.raw.to_u64()].tag == bpurs_core.CE_LET && prefix.len() < 8 {
+        let ln = arena.exprs[cur.raw.to_u64()]
+        prefix.push(arena.binds[ln.a.to_u64()])
+        cur = bpurs_core.CoreExprId { raw: ln.b }
+    }
+    let node = arena.exprs[cur.raw.to_u64()]
     if node.tag != bpurs_core.CE_DICT_LIT { return .None }
     let desc = arena.dict_descs[node.a.to_u64()]
     let member = bpurs_core.CoreTextId { raw: proj.b }
@@ -78,20 +86,37 @@ priv fn project_known_dict(mut arena: bpurs_core.CoreArena, lit: bpurs_core.Core
     for i in desc.members.start.to_u64()..(desc.members.start + desc.members.len).to_u64() {
         let field = arena.field_lists[i]
         if field.use_ps || field.key_text != member { continue }
-        let cost = bpurs_core.compute_expr_cost(arena, field.value, 256u16)
-        if cost == 256u16 || (cost > 60u16 && !fuel.can_grow(cost.to_u32())) || !fuel.consume(cost.to_u32()) { return .None }
-        return .Some(projected_value(arena, clone_expr_alpha(mut arena, field.value, params, [])?, proj))
+        let cost = bpurs_core.compute_expr_cost(arena, field.value, 384u16)
+        if cost == 384u16 || !fuel.has_growth(cost.to_u32()) || fuel.remaining < cost.to_u32() { return .None }
+        let body = projected_value(mut arena, field.value, proj)?
+        let wrapped = wrap_binds(mut arena, prefix, body, proj.span)?
+        if !can_clone_expr(arena, wrapped) { return .None }
+        let _ = fuel.can_grow(cost.to_u32())
+        let _ = fuel.consume(cost.to_u32())
+        return .Some(clone_expr_alpha(mut arena, wrapped, params, [])?)
     }
     .None
 }
 
-/// A superclass is stored as a thunk.
-priv fn projected_value(arena: bpurs_core.CoreArena, member: bpurs_core.CoreExprId, proj: bpurs_core.CoreExprNode) -> bpurs_core.CoreExprId {
+/// A superclass is stored as a thunk. If the thunk body forwards its unit parameter
+/// (e.g. `\$arg -> super($arg)`), bind the parameter to unit so it stays in scope.
+priv fn projected_value(mut arena: bpurs_core.CoreArena, member: bpurs_core.CoreExprId, proj: bpurs_core.CoreExprNode) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
     let n = arena.exprs[member.raw.to_u64()]
-    if (proj.flags & bpurs_core.CEFLAG_SUPERCLASS_THUNK) != 0u8 && n.tag == bpurs_core.CE_LAM { bpurs_core.CoreExprId { raw: n.b } } else { member }
+    if (proj.flags & bpurs_core.CEFLAG_SUPERCLASS_THUNK) != 0u8 && n.tag == bpurs_core.CE_LAM {
+        let param = bpurs_core.CoreVarId { raw: n.a }
+        let body = bpurs_core.CoreExprId { raw: n.b }
+        if expr_references_var(arena, body, param) {
+            let unit_e = arena.expr_unit(bpurs_core.PUBLIC_REGION, proj.span)?
+            return bind_local(mut arena, param, unit_e, body, proj.span)?
+        }
+        return body
+    }
+    member
 }
 
-/// Specializing a function pays off only if it projects from its dictionary parameter.
+/// Specializing a function pays off if it projects from its dictionary parameter
+/// or forwards it to another function call (e.g., `prop$5` forwarding `dict3` to `lens$3`,
+/// or `runLedger$5` forwarding `dict`/`dict1`/`dict2` to `stepTx$4`).
 priv fn projects_from(arena: bpurs_core.CoreArena, root: bpurs_core.CoreExprId, dict: bpurs_core.CoreVarId) -> bool {
     let work: Vec<bpurs_core.CoreExprId> = [root]
     for _ in 0u32..1024u32 {
@@ -100,6 +125,14 @@ priv fn projects_from(arena: bpurs_core.CoreArena, root: bpurs_core.CoreExprId, 
         match node.tag {
             bpurs_core.CE_DICT_PROJ | bpurs_core.CE_RECORD_PROJ => {
                 if is_ref(arena, bpurs_core.CoreExprId { raw: node.a }, dict) { return true }
+            },
+            bpurs_core.CE_APP => {
+                if is_ref(arena, bpurs_core.CoreExprId { raw: node.b }, dict) { return true }
+            },
+            bpurs_core.CE_UNCURRIED_APP => {
+                for i in node.b.to_u64()..(node.b + node.c).to_u64() {
+                    if is_ref(arena, arena.expr_lists[i], dict) { return true }
+                }
             },
             bpurs_core.CE_ARRAY_LIT | bpurs_core.CE_RECORD_LIT | bpurs_core.CE_RECORD_UPDATE_OPEN | bpurs_core.CE_RECORD_UPDATE_CLOSED | bpurs_core.CE_DICT_LIT | bpurs_core.CE_MATERIALIZE | bpurs_core.CE_LAZY_THUNK => continue,
             _ => (),
@@ -122,10 +155,25 @@ priv fn rebuild_dict_join(mut arena: bpurs_core.CoreArena, node: bpurs_core.Core
     .Some(arena.expr_join(fresh, clone_expr_alpha(mut arena, cont, [], joins)?, node.span)?)
 }
 
-/// Call the specialized function with the arguments `kids[mark + 1..]` other than its instance.
+priv fn spec_drops_at(dicts: Vec<(u64, bpurs_core.CoreVarId)>, idx: u64) -> bool {
+    for (at, _) in dicts {
+        if at == idx { return true }
+    }
+    false
+}
+
+priv fn spec_dicts_match(a: Vec<(u64, bpurs_core.CoreVarId)>, b: Vec<(u64, bpurs_core.CoreVarId)>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false }
+    }
+    true
+}
+
+/// Call the specialized function with the arguments `kids[mark + 1..]` other than its specialized instances.
 priv fn call_spec(mut arena: bpurs_core.CoreArena, spec: SpecFn, app: bpurs_core.CoreExprNode, kids: Vec<bpurs_core.CoreExprId>, mark: u64) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
     let callee = arena.expr_var(spec.bind.var_id, app.span)?
-    let args = [kids[i] for i in (mark + 1)..kids.len() if i != mark + 1 + spec.at]
+    let args = [kids[i] for i in (mark + 1)..kids.len() if !spec_drops_at(spec.dicts, i - (mark + 1))]
     if args.is_empty() { callee } else { native_call(mut arena, callee, args.view_of(), app, app.span)? }
 }
 
@@ -134,7 +182,7 @@ priv fn redirect_recursion(mut arena: bpurs_core.CoreArena, eid: bpurs_core.Core
     let node = arena.exprs[eid.raw.to_u64()]
     if depth > MAX_OPT_RECURSION { return eid }
     match node.tag {
-        bpurs_core.CE_APP | bpurs_core.CE_UNCURRIED_APP | bpurs_core.CE_LAM | bpurs_core.CE_UNCURRIED_LAM | bpurs_core.CE_LET | bpurs_core.CE_LET_REC | bpurs_core.CE_JOIN | bpurs_core.CE_JUMP | bpurs_core.CE_CASE => (),
+        bpurs_core.CE_APP | bpurs_core.CE_UNCURRIED_APP | bpurs_core.CE_LAM | bpurs_core.CE_UNCURRIED_LAM | bpurs_core.CE_LET | bpurs_core.CE_LET_REC | bpurs_core.CE_JOIN | bpurs_core.CE_JUMP | bpurs_core.CE_CASE | bpurs_core.CE_MATERIALIZE => (),
         _ => return eid,
     }
     let mark = kids.len()
@@ -146,10 +194,15 @@ priv fn redirect_recursion(mut arena: bpurs_core.CoreArena, eid: bpurs_core.Core
         kids[i] = kid
     }
     let is_call = node.tag == bpurs_core.CE_APP || node.tag == bpurs_core.CE_UNCURRIED_APP
-    if is_call && is_ref(arena, kids[mark], spec.orig_fn) && is_ref(arena, kids[mark + 1 + spec.at], spec.dict) {
-        let call = call_spec(mut arena, spec, node, kids, mark)?
-        kids.truncate(mark)
-        return call
+    if is_call && is_ref(arena, kids[mark], spec.orig_fn) {
+        let all_match = for (at, dict) in spec.dicts {
+            if mark + 1 + at >= kids.len() || !is_ref(arena, kids[mark + 1 + at], dict) { break false }
+        } else { true }
+        if all_match {
+            let call = call_spec(mut arena, spec, node, kids, mark)?
+            kids.truncate(mark)
+            return call
+        }
     }
     if node.tag == bpurs_core.CE_JOIN && changed {
         let copy = rebuild_dict_join(mut arena, node, kids[mark], kids[mark + 1])? ?? eid
@@ -176,7 +229,191 @@ priv fn concrete_dict(arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule,
     if concrete { .Some(vid) } else { .None }
 }
 
-/// Call a copy of a top-level function made for the instance it gets.
+/// Whether `eid` is closed with respect to local variables (all free variables are
+/// module-scoped top-level or imported bindings).
+priv fn is_closed_expr(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, mut bound: Vec<bpurs_core.CoreVarId>, depth: u32 = 0u32) -> bool {
+    if depth > 32u32 { return false }
+    let n = arena.exprs[eid.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_LIT_INT | bpurs_core.CE_LIT_NUM | bpurs_core.CE_LIT_STR | bpurs_core.CE_LIT_CHAR | bpurs_core.CE_LIT_BOOL | bpurs_core.CE_LIT_UNIT => true,
+        bpurs_core.CE_VAR => {
+            let vid = bpurs_core.CoreVarId { raw: n.a }
+            !arena.vars[vid.raw.to_u64()].kind.is_lexical_binder() || bound.contains(vid)
+        },
+        bpurs_core.CE_LAM => {
+            bound.push(bpurs_core.CoreVarId { raw: n.a })
+            let ok = is_closed_expr(arena, bpurs_core.CoreExprId { raw: n.b }, mut bound, depth + 1u32)
+            let _ = bound.try_pop()
+            ok
+        },
+        bpurs_core.CE_UNCURRIED_LAM => {
+            let mark = bound.len()
+            for i in n.a.to_u64()..(n.a + n.b).to_u64() { bound.push(arena.var_lists[i]) }
+            let ok = is_closed_expr(arena, bpurs_core.CoreExprId { raw: n.c }, mut bound, depth + 1u32)
+            bound.truncate(mark)
+            ok
+        },
+        bpurs_core.CE_LET => {
+            let b = arena.binds[n.a.to_u64()]
+            if !is_closed_expr(arena, b.expr, mut bound, depth + 1u32) { return false }
+            bound.push(b.var_id)
+            let ok = is_closed_expr(arena, bpurs_core.CoreExprId { raw: n.b }, mut bound, depth + 1u32)
+            let _ = bound.try_pop()
+            ok
+        },
+        bpurs_core.CE_DICT_LIT => {
+            let desc = arena.dict_descs[n.a.to_u64()]
+            let mark = bound.len()
+            for i in desc.dict_params.start.to_u64()..(desc.dict_params.start + desc.dict_params.len).to_u64() {
+                bound.push(arena.var_lists[i])
+            }
+            let ok = for i in desc.members.start.to_u64()..(desc.members.start + desc.members.len).to_u64() {
+                if !is_closed_expr(arena, arena.field_lists[i].value, mut bound, depth + 1u32) {
+                    break false
+                }
+            } else { true }
+            bound.truncate(mark)
+            ok
+        },
+        bpurs_core.CE_APP => {
+            is_closed_expr(arena, bpurs_core.CoreExprId { raw: n.a }, mut bound, depth + 1u32)
+                && is_closed_expr(arena, bpurs_core.CoreExprId { raw: n.b }, mut bound, depth + 1u32)
+        },
+        bpurs_core.CE_UNCURRIED_APP => {
+            if !is_closed_expr(arena, bpurs_core.CoreExprId { raw: n.a }, mut bound, depth + 1u32) { return false }
+            for i in n.b.to_u64()..(n.b + n.c).to_u64() {
+                if !is_closed_expr(arena, arena.expr_lists[i], mut bound, depth + 1u32) { return false }
+            }
+            true
+        },
+        bpurs_core.CE_DICT_PROJ | bpurs_core.CE_RECORD_PROJ => {
+            is_closed_expr(arena, bpurs_core.CoreExprId { raw: n.a }, mut bound, depth + 1u32)
+        },
+        bpurs_core.CE_MATERIALIZE => {
+            is_closed_expr(arena, arena.mat_descs[n.a.to_u64()].expr, mut bound, depth + 1u32)
+        },
+        bpurs_core.CE_CTOR_APP => {
+            let desc = arena.ctor_descs[n.a.to_u64()]
+            for i in desc.args.start.to_u64()..(desc.args.start + desc.args.len).to_u64() {
+                if !is_closed_expr(arena, arena.expr_lists[i], mut bound, depth + 1u32) { return false }
+            }
+            true
+        },
+        bpurs_core.CE_RECORD_LIT => {
+            for i in n.a.to_u64()..(n.a + n.b).to_u64() {
+                if !is_closed_expr(arena, arena.field_lists[i].value, mut bound, depth + 1u32) { return false }
+            }
+            true
+        },
+        bpurs_core.CE_ARRAY_LIT => {
+            for i in n.a.to_u64()..(n.a + n.b).to_u64() {
+                if !is_closed_expr(arena, arena.expr_lists[i], mut bound, depth + 1u32) { return false }
+            }
+            true
+        },
+        bpurs_core.CE_PRIM_OP => {
+            let desc = arena.prim_descs[n.a.to_u64()]
+            for i in desc.args.start.to_u64()..(desc.args.start + desc.args.len).to_u64() {
+                if !is_closed_expr(arena, arena.expr_lists[i], mut bound, depth + 1u32) { return false }
+            }
+            true
+        },
+        bpurs_core.CE_COERCE => is_closed_expr(arena, arena.coerce_descs[n.a.to_u64()].expr, mut bound, depth + 1u32),
+        bpurs_core.CE_RECORD_UPDATE_CLOSED | bpurs_core.CE_RECORD_UPDATE_OPEN => {
+            let desc = arena.update_descs[n.a.to_u64()]
+            if !is_closed_expr(arena, desc.target, mut bound, depth + 1u32) { return false }
+            for i in desc.updates.start.to_u64()..(desc.updates.start + desc.updates.len).to_u64() {
+                if !is_closed_expr(arena, arena.field_lists[i].value, mut bound, depth + 1u32) { return false }
+            }
+            true
+        },
+        bpurs_core.CE_CASE => {
+            let desc = arena.case_descs[n.a.to_u64()]
+            if !is_closed_expr(arena, desc.scrutinee, mut bound, depth + 1u32) { return false }
+            for i in desc.alts.start.to_u64()..(desc.alts.start + desc.alts.len).to_u64() {
+                let alt = arena.alts[i]
+                let mark = bound.len()
+                match alt.pat {
+                    .PatCtor { fields, .. } => {
+                        for fi in fields.start.to_u64()..(fields.start + fields.len).to_u64() { bound.push(arena.var_lists[fi]) }
+                    },
+                    .PatArray { elems, .. } => {
+                        for fi in elems.start.to_u64()..(elems.start + elems.len).to_u64() { bound.push(arena.var_lists[fi]) }
+                    },
+                    .PatRecord { fields } => {
+                        for fi in fields.start.to_u64()..(fields.start + fields.len).to_u64() { bound.push(arena.record_pat_fields[fi].var_id) }
+                    },
+                    _ => (),
+                }
+                let ok = is_closed_expr(arena, alt.branch.body, mut bound, depth + 1u32)
+                bound.truncate(mark)
+                if !ok { return false }
+            }
+            desc.default_branch == bpurs_core.INVALID_CORE_EXPR || is_closed_expr(arena, desc.default_branch, mut bound, depth + 1u32)
+        },
+        bpurs_core.CE_FAIL => true,
+        _ => false,
+    }
+}
+
+/// Whether an inline (non-var) expression `eid` is a closed concrete dictionary literal or
+/// dictionary factory application (e.g. `wanderForget(monoidAdditiveInt)`, `stepRecordCons1(...)(...)`).
+priv fn is_inline_concrete_dict(arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, dicts: Vec<KnownDict>, dep_facts: bpurs_core.DepOptFacts, eid: bpurs_core.CoreExprId) -> bool {
+    let node = arena.exprs[eid.raw.to_u64()]
+    if node.tag == bpurs_core.CE_DICT_LIT {
+        let desc = arena.dict_descs[node.a.to_u64()]
+        let bound: Vec<bpurs_core.CoreVarId> = []
+        return desc.dict_params.is_empty() && bpurs_core.can_dce(node.effect) && is_closed_expr(arena, eid, mut bound) && bpurs_core.compute_expr_cost(arena, eid, 160u16) < 160u16
+    }
+    if node.tag != bpurs_core.CE_APP { return false }
+    let bound: Vec<bpurs_core.CoreVarId> = []
+    if !is_closed_expr(arena, eid, mut bound) { return false }
+    let (head, args, _, prefix_binds) = collect_factory_spine(arena, eid, dicts)
+    if !prefix_binds.is_empty() { return false }
+    let hn = arena.exprs[head.raw.to_u64()]
+    if hn.tag != bpurs_core.CE_VAR || args.is_empty() || args.len() > 8 { return false }
+    let hvid = bpurs_core.CoreVarId { raw: hn.a }
+    if !module_scoped_var(arena, hvid) { return false }
+    let hv = arena.vars[hn.a.to_u64()]
+    let is_factory = if hv.kind == .VarImported {
+        imported_fact(arena, mut m, dep_facts, hvid) is .Some(at) && dep_facts.facts[at].is_dict && dep_facts.facts[at].unfolding_range.len > 0u32
+    } else {
+        find_dict(dicts, hvid) is .Some(at) && arena.exprs[dicts[at].expr.raw.to_u64()].tag == bpurs_core.CE_DICT_LIT
+    }
+    is_factory && args.view_of().all({ a => is_concrete_factory_arg(arena, a) }) && can_clone_expr(arena, eid)
+}
+
+/// Resolve `eid` to a concrete top-level dictionary variable, hoisting an inline concrete
+/// dictionary expression to `cx.extra_dicts` (deduplicating structurally equal ones).
+priv fn resolve_or_hoist_concrete_dict(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut cx: DictSpec, dep_facts: bpurs_core.DepOptFacts, eid: bpurs_core.CoreExprId, sp: bpurs_base.Span) -> Option<bpurs_core.CoreVarId> fails { bpurs_base.InternalError } {
+    if concrete_dict(arena, mut m, cx.dicts, dep_facts, eid) is .Some(vid) { return .Some(vid) }
+    let cand = eid
+    let cn0 = arena.exprs[eid.raw.to_u64()]
+    if cn0.tag == bpurs_core.CE_VAR {
+        if find_dict(cx.dicts, bpurs_core.CoreVarId { raw: cn0.a }) is .Some(at) {
+            cand = cx.dicts[at].expr
+        }
+    }
+    if !is_inline_concrete_dict(arena, mut m, cx.dicts, dep_facts, cand) { return .None }
+    for d in cx.dicts {
+        if d.is_concrete && module_scoped_var(arena, d.var_id) && exprs_alpha_equal(arena, d.expr, cand) { return .Some(d.var_id) }
+    }
+    for ed in cx.extra_dicts {
+        if exprs_alpha_equal(arena, ed.expr, cand) { return .Some(ed.var_id) }
+    }
+    let cloned = clone_expr_alpha(mut arena, cand, [], [])?
+    let name = arena.intern_text("spec_dict_${cx.extra_dicts.len()}")?
+    let cn = arena.exprs[cloned.raw.to_u64()]
+    let vid = arena.alloc_var(name, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, cn.repr, bpurs_core.PUBLIC_REGION, cn.effect, 0u16, bpurs_core.CoreVarFlags.default(), sp)?
+    let b = bpurs_core.CoreBind { is_dict: true, ..local_bind(arena, vid, cloned, sp) }
+    let ed_idx = cx.extra_dicts.len()
+    cx.extra_dicts.push(b)
+    cx.emitted_order.push((false, ed_idx))
+    register_dict(arena, vid, cloned, mut cx.dicts)
+    .Some(vid)
+}
+
+/// Call a copy of a top-level function made for all concrete instances it gets.
 /// `fuel.kids[mark..]` are the function and the arguments of `app`.
 @inline(never)
 priv fn specialize_call(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, app: bpurs_core.CoreExprNode, mark: u64, mut cx: DictSpec, directives: DirectiveTable, dep_facts: bpurs_core.DepOptFacts, mut fuel: OptFuel, depth: u32) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
@@ -184,7 +421,7 @@ priv fn specialize_call(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreM
     if callee.tag != bpurs_core.CE_VAR { return .None }
     let curried = app.tag == bpurs_core.CE_APP
     // Ask for the instance first: its module's facts are a logged dependency.
-    if curried && concrete_dict(arena, mut m, cx.dicts, dep_facts, fuel.kids[mark + 1]) is .None { return .None }
+    if curried && concrete_dict(arena, mut m, cx.dicts, dep_facts, fuel.kids[mark + 1]) is .None && !is_inline_concrete_dict(arena, mut m, cx.dicts, dep_facts, fuel.kids[mark + 1]) { return .None }
     let f = find_top_fn(cx.top_fns, bpurs_core.CoreVarId { raw: callee.a }) ?? return .None
     let fun = arena.exprs[f.expr.raw.to_u64()]
     let nargs = fuel.kids.len() - mark - 1
@@ -194,46 +431,177 @@ priv fn specialize_call(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreM
     } else if !curried && fun.tag == bpurs_core.CE_UNCURRIED_LAM && fun.b.to_u64() == nargs {
         params = arena.var_lists[fun.a.to_u64()..(fun.a + fun.b).to_u64()].to_vec()
     }
+    if params.is_empty() { return .None }
     let body = bpurs_core.CoreExprId { raw: if curried { fun.b } else { fun.c } }
+    let chosen: Vec<(u64, bpurs_core.CoreVarId)> = []
     for at in 0..params.len() {
-        let dict = concrete_dict(arena, mut m, cx.dicts, dep_facts, fuel.kids[mark + 1 + at]) ?? continue
-        for s in cx.specs {
-            if s.orig_fn == f.var_id && s.dict == dict && s.at == at { return .Some(call_spec(mut arena, s, app, fuel.kids, mark)?) }
-        }
-        if cx.specs.len() >= MAX_DICT_SPECS_PER_MODULE { break }
+        let arg_e = fuel.kids[mark + 1 + at]
         if !projects_from(arena, body, params[at]) { continue }
-        let cost = bpurs_core.compute_expr_cost(arena, body, 256u16)
-        if cost >= 256u16 || !fuel.can_grow(cost.to_u32()) || !fuel.consume(cost.to_u32()) { continue }
-        let arity = (nargs - 1).to_u16()
-        let name = arena.intern_text("${arena.resolve_text(arena.vars[f.var_id.raw.to_u64()].name)}_spec_${cx.specs.len()}")?
-        let repr: bpurs_core.ReprKind = if arity >= 2u16 { .UncurriedFn { arity } } else { .Canonical }
-        let reg = if arity >= 2u16 { fun.region_id } else { bpurs_core.PUBLIC_REGION }
-        let spec_var = arena.alloc_var(name, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, repr, reg, bpurs_core.EffectSummary.pure(), arity, bpurs_core.CoreVarFlags.default(), app.span)?
-        let renames: Vec<VarRemap> = [VarRemap { from: params[at], to: dict }]
-        let rest: Vec<bpurs_core.CoreVarId> = []
-        for i in 0..params.len() {
-            if i == at { continue }
+        let dict = resolve_or_hoist_concrete_dict(mut arena, mut m, mut cx, dep_facts, arg_e, app.span)? ?? continue
+        chosen.push((at, dict))
+    }
+    if chosen.is_empty() { return .None }
+    for si in 0..cx.specs.len() {
+        if cx.specs[si].orig_fn == f.var_id && spec_dicts_match(cx.specs[si].dicts, chosen) {
+            return .Some(call_spec(mut arena, cx.specs[si], app, fuel.kids, mark)?)
+        }
+    }
+    if cx.specs.len() >= MAX_DICT_SPECS_PER_MODULE { return .None }
+    let cost = bpurs_core.compute_expr_cost(arena, body, 400u16)
+    if cost >= 400u16 || !fuel.can_grow(cost.to_u32()) || !fuel.consume(cost.to_u32()) { return .None }
+    let arity = (nargs - chosen.len()).to_u16()
+    let name = arena.intern_text("${arena.resolve_text(arena.vars[f.var_id.raw.to_u64()].name)}_spec_${cx.specs.len()}")?
+    let repr: bpurs_core.ReprKind = if arity >= 2u16 { .UncurriedFn { arity } } else { .Canonical }
+    let reg = if arity >= 2u16 { fun.region_id } else { bpurs_core.PUBLIC_REGION }
+    let spec_var = arena.alloc_var(name, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, repr, reg, bpurs_core.EffectSummary.pure(), arity, bpurs_core.CoreVarFlags.default(), app.span)?
+    let renames: Vec<VarRemap> = []
+    let rest: Vec<bpurs_core.CoreVarId> = []
+    for i in 0..params.len() {
+        let matched_dict: Option<bpurs_core.CoreVarId> = for (at, dict) in chosen {
+            if at == i { break .Some(dict) }
+        } else { .None }
+        if matched_dict is .Some(dict) {
+            renames.push(VarRemap { from: params[i], to: dict })
+        } else {
             let fresh = clone_fresh_var(mut arena, params[i])?
             rest.push(fresh)
             renames.push(VarRemap { from: params[i], to: fresh })
         }
-        let copy = clone_expr_alpha(mut arena, body, renames, [])?
-        let spec = SpecFn { orig_fn: f.var_id, dict, at, bind: local_bind(arena, spec_var, copy, app.span), is_rec: f.is_rec }
-        if f.is_rec { copy = redirect_recursion(mut arena, copy, spec, mut fuel.kids, 0u32)? }
-        copy = rewrite_dict_spec_expr(mut arena, mut m, copy, mut cx, directives, dep_facts, mut fuel, depth + 1u32)?
-        if arity >= 2u16 {
-            copy = arena.expr_uncurried_lam(rest.view_of(), copy, arity, fun.effect.latent, reg, app.span)?
-        } else if arity == 1u16 {
-            copy = arena.expr_lam(rest[0], copy, fun.effect.latent, reg, app.span)?
-        }
-        spec.bind = local_bind(arena, spec_var, copy, app.span)
-        arena.vars[spec_var.raw.to_u64()].repr = spec.bind.repr
-        arena.vars[spec_var.raw.to_u64()].effect = spec.bind.effect
-        cx.specs.push(spec)
-        cx.changes.reducible = true
-        return .Some(call_spec(mut arena, spec, app, fuel.kids, mark)?)
     }
-    .None
+    let copy = clone_expr_alpha(mut arena, body, renames, [])?
+    let spec = SpecFn { orig_fn: f.var_id, dicts: chosen.clone(), bind: local_bind(arena, spec_var, copy, app.span), is_rec: f.is_rec }
+    if f.is_rec { copy = redirect_recursion(mut arena, copy, spec, mut fuel.kids, 0u32)? }
+    copy = rewrite_dict_spec_expr(mut arena, mut m, copy, mut cx, directives, dep_facts, mut fuel, depth + 1u32)?
+    if arity >= 2u16 {
+        copy = arena.expr_uncurried_lam(rest.view_of(), copy, arity, fun.effect.latent, reg, app.span)?
+    } else if arity == 1u16 {
+        copy = arena.expr_lam(rest[0], copy, fun.effect.latent, reg, app.span)?
+    }
+    spec.bind = local_bind(arena, spec_var, copy, app.span)
+    arena.vars[spec_var.raw.to_u64()].repr = spec.bind.repr
+    arena.vars[spec_var.raw.to_u64()].effect = spec.bind.effect
+    let call_out = call_spec(mut arena, spec, app, fuel.kids, mark)?
+    cx.top_fns.push(TopFn { var_id: spec_var, expr: copy, is_rec: f.is_rec })
+    let sp_idx = cx.specs.len()
+    cx.specs.push(move spec)
+    cx.emitted_order.push((true, sp_idx))
+    cx.changes.reducible = true
+    .Some(call_out)
+}
+
+/// Specialize a curried prefix application `f(a0)...(ak-1)` where `f = Materialize(worker$N)`
+/// and at least one of `a0..ak-1` is a concrete dictionary used by `worker$N` (e.g.
+/// `runLedger(monadConfigAppM)(monadAccountAppM)(monadFailAppM)`).
+@inline(never)
+priv fn specialize_curried_worker_spine(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, mut cx: DictSpec, directives: DirectiveTable, dep_facts: bpurs_core.DepOptFacts, mut fuel: OptFuel, depth: u32) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    let (head, args, expanded, prefix_binds) = collect_factory_spine(arena, eid, cx.dicts)
+    if !prefix_binds.is_empty() { return .None }
+    let hn = arena.exprs[head.raw.to_u64()]
+    if hn.tag != bpurs_core.CE_VAR || args.is_empty() { return .None }
+    let fwrap = find_top_fn(cx.top_fns, bpurs_core.CoreVarId { raw: hn.a }) ?? return .None
+    let wn = arena.exprs[fwrap.expr.raw.to_u64()]
+    if wn.tag != bpurs_core.CE_MATERIALIZE { return .None }
+    let md = arena.mat_descs[wn.a.to_u64()]
+    let inner = arena.exprs[md.expr.raw.to_u64()]
+    if inner.tag != bpurs_core.CE_VAR { return .None }
+    let f = find_top_fn(cx.top_fns, bpurs_core.CoreVarId { raw: inner.a }) ?? return .None
+    let fun = arena.exprs[f.expr.raw.to_u64()]
+    if fun.tag != bpurs_core.CE_UNCURRIED_LAM { return .None }
+    let total_arity = fun.b.to_u64()
+    if args.len() > total_arity { return .None }
+    if expanded {
+        for a in args {
+            if !can_clone_expr(arena, a) { return .None }
+        }
+    }
+    let params = arena.var_lists[fun.a.to_u64()..(fun.a + fun.b).to_u64()].to_vec()
+    let body = bpurs_core.CoreExprId { raw: fun.c }
+    let sp = arena.exprs[eid.raw.to_u64()].span
+    // Rewrite args first so any nested projections/specializations settle.
+    let nargs: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(args.len())
+    for a in args {
+        let src = if expanded && arena.exprs[a.raw.to_u64()].tag > bpurs_core.CE_VAR {
+            clone_expr_alpha(mut arena, a, [], [])?
+        } else {
+            a
+        }
+        nargs.push(rewrite_dict_spec_expr(mut arena, mut m, src, mut cx, directives, dep_facts, mut fuel, depth + 1u32)?)
+    }
+    let chosen: Vec<(u64, bpurs_core.CoreVarId)> = []
+    for at in 0..nargs.len() {
+        if !projects_from(arena, body, params[at]) { continue }
+        let dict = resolve_or_hoist_concrete_dict(mut arena, mut m, mut cx, dep_facts, nargs[at], sp)? ?? continue
+        chosen.push((at, dict))
+    }
+    if chosen.is_empty() { return .None }
+    let spec_var_opt: Option<(bpurs_core.CoreVarId, u16)> = for si in 0..cx.specs.len() {
+        if cx.specs[si].orig_fn == f.var_id && spec_dicts_match(cx.specs[si].dicts, chosen) {
+            break .Some((cx.specs[si].bind.var_id, (total_arity - chosen.len()).to_u16()))
+        }
+    } else { .None }
+    let (spec_var, rem_arity) = match spec_var_opt {
+        .Some(pair) => pair,
+        .None => {
+            if cx.specs.len() >= MAX_DICT_SPECS_PER_MODULE { return .None }
+            let cost = bpurs_core.compute_expr_cost(arena, body, 400u16)
+            if cost >= 400u16 || !fuel.can_grow(cost.to_u32()) || !fuel.consume(cost.to_u32()) { return .None }
+            let arity = (total_arity - chosen.len()).to_u16()
+            let name = arena.intern_text("${arena.resolve_text(arena.vars[f.var_id.raw.to_u64()].name)}_spec_${cx.specs.len()}")?
+            let repr: bpurs_core.ReprKind = if arity >= 2u16 { .UncurriedFn { arity } } else { .Canonical }
+            let reg = if arity >= 2u16 { fun.region_id } else { bpurs_core.PUBLIC_REGION }
+            let sv = arena.alloc_var(name, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, repr, reg, bpurs_core.EffectSummary.pure(), arity, bpurs_core.CoreVarFlags.default(), sp)?
+            let renames: Vec<VarRemap> = []
+            let rest: Vec<bpurs_core.CoreVarId> = []
+            for i in 0..params.len() {
+                let matched_dict: Option<bpurs_core.CoreVarId> = for (at, dict) in chosen {
+                    if at == i { break .Some(dict) }
+                } else { .None }
+                if matched_dict is .Some(dict) {
+                    renames.push(VarRemap { from: params[i], to: dict })
+                } else {
+                    let fresh = clone_fresh_var(mut arena, params[i])?
+                    rest.push(fresh)
+                    renames.push(VarRemap { from: params[i], to: fresh })
+                }
+            }
+            let copy = clone_expr_alpha(mut arena, body, renames, [])?
+            let spec = SpecFn { orig_fn: f.var_id, dicts: chosen.clone(), bind: local_bind(arena, sv, copy, sp), is_rec: f.is_rec }
+            if f.is_rec { copy = redirect_recursion(mut arena, copy, spec, mut fuel.kids, 0u32)? }
+            copy = rewrite_dict_spec_expr(mut arena, mut m, copy, mut cx, directives, dep_facts, mut fuel, depth + 1u32)?
+            if arity >= 2u16 {
+                copy = arena.expr_uncurried_lam(rest.view_of(), copy, arity, fun.effect.latent, reg, sp)?
+            } else if arity == 1u16 {
+                copy = arena.expr_lam(rest[0], copy, fun.effect.latent, reg, sp)?
+            }
+            spec.bind = local_bind(arena, sv, copy, sp)
+            arena.vars[sv.raw.to_u64()].repr = spec.bind.repr
+            arena.vars[sv.raw.to_u64()].effect = spec.bind.effect
+            cx.top_fns.push(TopFn { var_id: sv, expr: copy, is_rec: f.is_rec })
+            let sp_idx = cx.specs.len()
+            cx.specs.push(move spec)
+            cx.emitted_order.push((true, sp_idx))
+            cx.changes.reducible = true
+            (sv, arity)
+        },
+    }
+    let rem_args: Vec<bpurs_core.CoreExprId> = []
+    for i in 0..nargs.len() {
+        if !spec_drops_at(chosen, i) { rem_args.push(nargs[i]) }
+    }
+    let callee = arena.expr_var(spec_var, sp)?
+    if rem_arity >= 2u16 && rem_args.len() == rem_arity.to_u64() {
+        return .Some(arena.expr_uncurried_app(callee, rem_args.view_of(), rem_arity, bpurs_core.EffectSummary.unknown(), .Canonical, bpurs_core.PUBLIC_REGION, false, sp)?)
+    }
+    let base = if rem_arity >= 2u16 {
+        arena.expr_materialize(callee, .UncurriedFn { arity: rem_arity }, .Canonical, .PublicExport, bpurs_core.PUBLIC_REGION, sp)?
+    } else {
+        callee
+    }
+    let out = base
+    for a in rem_args {
+        out = arena.expr_app(out, a, bpurs_core.EffectSummary.unknown(), .Canonical, bpurs_core.PUBLIC_REGION, false, sp)?
+    }
+    .Some(out)
 }
 
 priv fn rewrite_dict_spec_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, mut cx: DictSpec, directives: DirectiveTable, dep_facts: bpurs_core.DepOptFacts, mut fuel: OptFuel, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
@@ -253,13 +621,14 @@ priv fn rewrite_dict_spec_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_cor
         return if nrhs == b.expr && nbody.raw == node.b { eid } else { arena.expr_let(rebind(arena, b, nrhs), nbody, node.span)? }
     }
     if node.tag == bpurs_core.CE_APP {
+        if specialize_curried_worker_spine(mut arena, mut m, eid, mut cx, directives, dep_facts, mut fuel, depth)? is .Some(out) { return out }
         let nf = rewrite_dict_spec_expr(mut arena, mut m, bpurs_core.CoreExprId { raw: node.a }, mut cx, directives, dep_facts, mut fuel, depth + 1u32)?
         let na = rewrite_dict_spec_expr(mut arena, mut m, bpurs_core.CoreExprId { raw: node.b }, mut cx, directives, dep_facts, mut fuel, depth + 1u32)?
         let f = arena.exprs[nf.raw.to_u64()]
         if f.tag == bpurs_core.CE_LAM && fuel.consume() && arena.vars[f.a.to_u64()].repr == arena.exprs[na.raw.to_u64()].repr && arena.exprs[f.b.to_u64()].repr == node.repr {
             return bind_local(mut arena, bpurs_core.CoreVarId { raw: f.a }, na, bpurs_core.CoreExprId { raw: f.b }, node.span)?
         }
-        if f.tag == bpurs_core.CE_VAR && arena.exprs[na.raw.to_u64()].tag == bpurs_core.CE_VAR {
+        if f.tag == bpurs_core.CE_VAR && (arena.exprs[na.raw.to_u64()].tag is bpurs_core.CE_VAR | bpurs_core.CE_APP | bpurs_core.CE_DICT_LIT) {
             let mark = fuel.kids.len()
             fuel.kids.push(nf)
             fuel.kids.push(na)
@@ -267,7 +636,15 @@ priv fn rewrite_dict_spec_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_cor
             fuel.kids.truncate(mark)
             if spec is .Some(out) { return out }
         }
-        return if nf.raw == node.a && na.raw == node.b { eid } else { push_node(mut arena, bpurs_core.CoreExprNode { a: nf.raw, b: na.raw, ..node }) }
+        let res_app = if nf.raw == node.a && na.raw == node.b { eid } else { push_node(mut arena, bpurs_core.CoreExprNode { a: nf.raw, b: na.raw, ..node }) }
+        if !cx.specs.is_empty() || arena.exprs[nf.raw.to_u64()].tag is bpurs_core.CE_VAR | bpurs_core.CE_APP {
+            if try_materialize_concrete_factory_dict(mut arena, mut m, res_app, cx.dicts, dep_facts, mut fuel, node.span)? is .Some(mat) {
+                cx.changes.reducible = true
+                cx.changes.imported = true
+                return rewrite_dict_spec_expr(mut arena, mut m, mat, mut cx, directives, dep_facts, mut fuel, depth + 1u32)?
+            }
+        }
+        return res_app
     }
     if node.tag == bpurs_core.CE_RECORD_PROJ {
         let nt = rewrite_dict_spec_expr(mut arena, mut m, bpurs_core.CoreExprId { raw: node.a }, mut cx, directives, dep_facts, mut fuel, depth + 1u32)?
@@ -313,41 +690,185 @@ priv fn rewrite_dict_spec_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_cor
     finish_children(mut arena, eid, mark, changed, mut fuel.kids)?
 }
 
-/// An application of a dictionary factory with named arguments may use
-/// the same field extraction as a local parameterized instance. The existing
-/// unfolding format scopes the formal parameters over all the methods.
+/// Expand a factory or partial-application spine through known aliases in `dicts`,
+/// unwrapping ANF `CE_LET` prefixes:
+/// - closed `CE_DICT_LIT` bindings (`let $d = { reflectSymbol: ... }`) are substituted into `args`,
+/// - dependent closed chains (`let $d0 = ... in let $d1 = f $d0 in g $d1`) are preserved in
+///   `prefix_binds` so `project_factory` can wrap and alpha-rename them soundly.
+/// When `allow_local` is true (in-place `project_factory` / `register_dict`), also follows
+/// lexically-scoped local partial-application bindings (e.g. `let $t = genericEqSum a in $t b`).
+/// Returns `(head, args, expanded_alias, prefix_binds)`.
+priv fn collect_factory_spine(arena: bpurs_core.CoreArena, app: bpurs_core.CoreExprId, dicts: Vec<KnownDict>, allow_local: bool = false) -> (bpurs_core.CoreExprId, Vec<bpurs_core.CoreExprId>, bool, Vec<bpurs_core.CoreBind>) {
+    let args: Vec<bpurs_core.CoreExprId> = []
+    let local_lets: Vec<VarExprMap> = []
+    let all_lets: Vec<bpurs_core.CoreBind> = []
+    let need_prefix = false
+    let bound: Vec<bpurs_core.CoreVarId> = []
+    let cur = app
+    let expanded = false
+    for _ in 0u32..32u32 {
+        let n = arena.exprs[cur.raw.to_u64()]
+        if n.tag == bpurs_core.CE_LET {
+            let b = arena.binds[n.a.to_u64()]
+            if !allow_local && !is_closed_expr(arena, b.expr, mut bound) { break }
+            all_lets.push(b)
+            bound.push(b.var_id)
+            let empty_bound: Vec<bpurs_core.CoreVarId> = []
+            let refs_prior = local_lets.any({ m => expr_references_var(arena, b.expr, m.var_id) })
+            if !refs_prior && arena.exprs[b.expr.raw.to_u64()].tag == bpurs_core.CE_DICT_LIT && (allow_local || is_closed_expr(arena, b.expr, mut empty_bound)) {
+                local_lets.push(VarExprMap { var_id: b.var_id, expr: b.expr })
+            } else {
+                need_prefix = true
+            }
+            cur = bpurs_core.CoreExprId { raw: n.b }
+        } else if n.tag == bpurs_core.CE_APP {
+            let arg = bpurs_core.CoreExprId { raw: n.b }
+            let an = arena.exprs[arg.raw.to_u64()]
+            if an.tag == bpurs_core.CE_VAR {
+                if lookup_var_expr(local_lets, bpurs_core.CoreVarId { raw: an.a }) is .Some(bound_e) {
+                    arg = bound_e
+                    expanded = true
+                }
+            }
+            args.push(arg)
+            cur = bpurs_core.CoreExprId { raw: n.a }
+        } else if n.tag == bpurs_core.CE_VAR {
+            if lookup_var_expr(local_lets, bpurs_core.CoreVarId { raw: n.a }) is .Some(bound_e) {
+                cur = bound_e
+                expanded = true
+            } else if (allow_local || module_scoped_var(arena, bpurs_core.CoreVarId { raw: n.a })) && find_dict(dicts, bpurs_core.CoreVarId { raw: n.a }) is .Some(at) {
+                let dtag = arena.exprs[dicts[at].expr.raw.to_u64()].tag
+                if dtag == bpurs_core.CE_APP || dtag == bpurs_core.CE_LET {
+                    cur = dicts[at].expr
+                    expanded = true
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    args.reverse()
+    if !local_lets.is_empty() {
+        for i in 0..args.len() {
+            let an = arena.exprs[args[i].raw.to_u64()]
+            if an.tag == bpurs_core.CE_VAR {
+                if lookup_var_expr(local_lets, bpurs_core.CoreVarId { raw: an.a }) is .Some(bound_e) {
+                    args[i] = bound_e
+                    expanded = true
+                }
+            }
+        }
+        if !need_prefix {
+            for m in local_lets {
+                if expr_references_var(arena, cur, m.var_id) || args.any({ a => expr_references_var(arena, a, m.var_id) }) {
+                    need_prefix = true
+                    break
+                }
+            }
+        }
+    }
+    let prefix_binds: Vec<bpurs_core.CoreBind> = if need_prefix { move all_lets } else { [] }
+    (cur, move args, expanded, move prefix_binds)
+}
+
+/// Whether `arg` can be safely substituted or let-bound as a dictionary factory argument.
+/// Note that dictionary factory `CE_APP`s carry `EffectSummary.unknown()` in Core IR even
+/// when purely constructing dictionary objects, so we check structure recursively.
+priv fn is_valid_factory_arg(arena: bpurs_core.CoreArena, arg: bpurs_core.CoreExprId, depth: u32 = 0u32) -> bool {
+    if depth > 128u32 { return false }
+    let n = arena.exprs[arg.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_VAR | bpurs_core.CE_LIT_UNIT | bpurs_core.CE_DICT_LIT | bpurs_core.CE_LAM | bpurs_core.CE_UNCURRIED_LAM => true,
+        bpurs_core.CE_RECORD_LIT => {
+            let start = n.a.to_u64()
+            for i in start..(start + n.b.to_u64()) {
+                if !is_valid_factory_arg(arena, arena.field_lists[i].value, depth + 1u32) { return false }
+            }
+            true
+        },
+        bpurs_core.CE_DICT_PROJ => is_valid_factory_arg(arena, bpurs_core.CoreExprId { raw: n.a }, depth + 1u32),
+        bpurs_core.CE_APP => is_valid_factory_arg(arena, bpurs_core.CoreExprId { raw: n.a }, depth + 1u32) && is_valid_factory_arg(arena, bpurs_core.CoreExprId { raw: n.b }, depth + 1u32),
+        bpurs_core.CE_LET => is_valid_factory_arg(arena, arena.binds[n.a.to_u64()].expr, depth + 1u32) && is_valid_factory_arg(arena, bpurs_core.CoreExprId { raw: n.b }, depth + 1u32),
+        _ => false,
+    }
+}
+
+/// An application of a dictionary factory with named, unit-erased, or small pure dict arguments
+/// may use field extraction. Non-variable arguments are let-bound around the projected member.
 @inline(never)
-priv fn project_factory(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, app: bpurs_core.CoreExprId, proj: bpurs_core.CoreExprNode, mut changes: DictSpecChanges, directives: DirectiveTable, facts: bpurs_core.DepOptFacts, mut fuel: OptFuel) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
-    if changes.factories >= MAX_FACTORY_PROJECTIONS || fuel.growth_capped { return .None }
-    let (head, args, _) = collect_core_app_spine(arena, app)
+priv fn project_factory(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, app: bpurs_core.CoreExprId, proj: bpurs_core.CoreExprNode, mut cx: DictSpec, directives: DirectiveTable, facts: bpurs_core.DepOptFacts, mut fuel: OptFuel) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if cx.changes.factories >= MAX_FACTORY_PROJECTIONS || fuel.growth_capped { return .None }
+    let (head, args, _, prefix_binds) = collect_factory_spine(arena, app, cx.dicts, true)
     let h = arena.exprs[head.raw.to_u64()]
-    if h.tag != bpurs_core.CE_VAR || args.len() > 4 { return .None }
+    if h.tag != bpurs_core.CE_VAR || args.is_empty() || args.len() > 8 { return .None }
     let v = arena.vars[h.a.to_u64()]
     if v.kind != .VarImported { return .None }
     let owner = arena.resolve_text(v.module_name).to_owned()
     if resolve_dict_prop_directive(directives, owner, arena.resolve_text(v.name), arena.resolve_text(bpurs_core.CoreTextId { raw: proj.b })) == .Never { return .None }
     let fact = facts.facts[imported_fact(arena, mut m, facts, bpurs_core.CoreVarId { raw: h.a }) ?? return .None]
-    if !fact.is_dict || fact.directive == .Never || fact.unfolding_range.len == 0u32 || !fuel.can_grow(fact.inline_cost.to_u32()) { return .None }
-    if !all_vars(arena, args) { return .None }
+    if !fact.is_dict || fact.directive == .Never || fact.unfolding_range.len == 0u32 || !fuel.has_growth(fact.inline_cost.to_u32()) { return .None }
+    for pb in prefix_binds {
+        if !can_clone_expr(arena, pb.expr) { return .None }
+    }
+    for a in args {
+        if !is_valid_factory_arg(arena, a) || !can_clone_expr(arena, a) { return .None }
+    }
     let lit = bpurs_core.materialize_unfolding_expr(mut arena, mut m, facts.blob_slice(fact.unfolding_range), proj.span)? ?? return .None
     let n = arena.exprs[lit.raw.to_u64()]
     if n.tag != bpurs_core.CE_DICT_LIT { return .None }
     let desc = arena.dict_descs[n.a.to_u64()]
     if desc.dict_params.len.to_u64() != args.len() { return .None }
-    // Only duplicate functions. An instance with eager member initialization
-    // can contain shared data or foreign calls.
+    // Only duplicate pure/function instances (never eager foreign/mutating member init).
     for field in arena.field_lists[desc.members.start.to_u64()..(desc.members.start + desc.members.len).to_u64()] {
-        if arena.exprs[field.value.raw.to_u64()].tag != bpurs_core.CE_LAM { return .None }
+        let fn_n = arena.exprs[field.value.raw.to_u64()]
+        if fn_n.tag != bpurs_core.CE_LAM && !bpurs_core.can_dce(fn_n.effect) { return .None }
     }
-    let projected = project_known_dict(mut arena, lit, v.name, dict_args(arena, desc, args), proj, owner, directives, mut fuel)? ?? return .None
-    changes.factories += 1u32
-    changes.imported = true
+    let remaps: Vec<VarRemap> = Vec.with_capacity(args.len())
+    let arg_binds: Vec<bpurs_core.CoreBind> = []
+    for i in 0..args.len() {
+        let formal = arena.var_lists[desc.dict_params.start.to_u64() + i]
+        let an = arena.exprs[args[i].raw.to_u64()]
+        if an.tag == bpurs_core.CE_VAR {
+            remaps.push(VarRemap { from: formal, to: bpurs_core.CoreVarId { raw: an.a } })
+        } else {
+            let tmp = arena.alloc_local_var(r"$dfarg", an.repr, an.region_id, proj.span)?
+            let cloned_arg = clone_expr_alpha(mut arena, args[i], [], [])?
+            arg_binds.push(local_bind(arena, tmp, cloned_arg, proj.span))
+            remaps.push(VarRemap { from: formal, to: tmp })
+        }
+    }
+    let projected = project_known_dict(mut arena, lit, v.name, remaps, proj, owner, directives, mut fuel)? ?? return .None
+    let out = wrap_binds(mut arena, arg_binds, projected, proj.span)?
+    if !prefix_binds.is_empty() {
+        let wrapped_p = wrap_binds(mut arena, prefix_binds, out, proj.span)?
+        if !can_clone_expr(arena, wrapped_p) { return .None }
+        out = clone_expr_alpha(mut arena, wrapped_p, [], [])?
+    }
+    cx.changes.factories += 1u32
+    cx.changes.imported = true
     fuel.commit_growth(fact.inline_cost.to_i64())
-    .Some(projected)
+    .Some(out)
 }
 
 priv fn all_vars(arena: bpurs_core.CoreArena, args: Vec<bpurs_core.CoreExprId>) -> bool {
     args.view_of().all { a => arena.exprs[a.raw.to_u64()].tag == bpurs_core.CE_VAR }
+}
+
+priv fn is_concrete_factory_arg(arena: bpurs_core.CoreArena, arg: bpurs_core.CoreExprId, depth: u32 = 0u32) -> bool {
+    if depth > 128u32 { return false }
+    let n = arena.exprs[arg.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_VAR => module_scoped_var(arena, bpurs_core.CoreVarId { raw: n.a }),
+        bpurs_core.CE_LIT_UNIT => true,
+        bpurs_core.CE_DICT_LIT => bpurs_core.can_dce(n.effect) && bpurs_core.compute_expr_cost(arena, arg, 33u16) <= 32u16,
+        bpurs_core.CE_DICT_PROJ => is_concrete_factory_arg(arena, bpurs_core.CoreExprId { raw: n.a }, depth + 1u32),
+        bpurs_core.CE_APP => is_concrete_factory_arg(arena, bpurs_core.CoreExprId { raw: n.a }, depth + 1u32) && is_concrete_factory_arg(arena, bpurs_core.CoreExprId { raw: n.b }, depth + 1u32),
+        _ => false,
+    }
 }
 
 /// The parameters of a dictionary literal with the variables given for them.
@@ -358,12 +879,29 @@ priv fn dict_args(arena: bpurs_core.CoreArena, desc: bpurs_core.CoreDictLitDesc,
 /// Replace the projection `proj` from `dict` by the member, if the instance is known.
 priv fn project_dict(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, dict: bpurs_core.CoreExprId, proj: bpurs_core.CoreExprNode, mut cx: DictSpec, directives: DirectiveTable, dep_facts: bpurs_core.DepOptFacts, mut fuel: OptFuel) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
     let node = arena.exprs[dict.raw.to_u64()]
-    if node.tag == bpurs_core.CE_APP { return project_factory(mut arena, mut m, dict, proj, mut cx.changes, directives, dep_facts, mut fuel)? }
+    if node.tag == bpurs_core.CE_APP { return project_factory(mut arena, mut m, dict, proj, mut cx, directives, dep_facts, mut fuel)? }
+    if node.tag == bpurs_core.CE_LET {
+        if project_known_dict(mut arena, dict, bpurs_core.INVALID_CORE_TEXT, [], proj, cx.mod_name, directives, mut fuel)? is .Some(out) { return .Some(out) }
+        return project_factory(mut arena, mut m, dict, proj, mut cx, directives, dep_facts, mut fuel)?
+    }
+    if node.tag == bpurs_core.CE_LAZY_FORCE {
+        let vid = arena.lazy_descs[node.a.to_u64()].var_id
+        if module_scoped_var(arena, vid) && find_dict(cx.dicts, vid) is .Some(at) {
+            let known = cx.dicts[at].clone()
+            return project_known_dict(mut arena, known.expr, known.name, known.params, proj, cx.mod_name, directives, mut fuel)?
+        }
+        return .None
+    }
     if node.tag != bpurs_core.CE_VAR { return project_known_dict(mut arena, dict, bpurs_core.INVALID_CORE_TEXT, [], proj, cx.mod_name, directives, mut fuel)? }
     let vid = bpurs_core.CoreVarId { raw: node.a }
     if find_dict(cx.dicts, vid) is .Some(at) {
         let known = cx.dicts[at].clone()
-        if arena.exprs[known.expr.raw.to_u64()].tag == bpurs_core.CE_APP { return project_factory(mut arena, mut m, known.expr, proj, mut cx.changes, directives, dep_facts, mut fuel)? }
+        let ktag = arena.exprs[known.expr.raw.to_u64()].tag
+        if ktag == bpurs_core.CE_APP { return project_factory(mut arena, mut m, known.expr, proj, mut cx, directives, dep_facts, mut fuel)? }
+        if ktag == bpurs_core.CE_LET {
+            if project_known_dict(mut arena, known.expr, known.name, known.params, proj, cx.mod_name, directives, mut fuel)? is .Some(out) { return .Some(out) }
+            return project_factory(mut arena, mut m, known.expr, proj, mut cx, directives, dep_facts, mut fuel)?
+        }
         return project_known_dict(mut arena, known.expr, known.name, known.params, proj, cx.mod_name, directives, mut fuel)?
     }
     let v = arena.vars[vid.raw.to_u64()]
@@ -376,9 +914,9 @@ priv fn project_dict(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModu
         if field.field_name != member || field.value_expr_range.len == 0u32 { continue }
         if fuel.growth_capped || fuel.remaining == 0u32 { return .None }
         let stored = bpurs_core.materialize_unfolding_expr(mut arena, mut m, dep_facts.blob_slice(field.value_expr_range), proj.span)? ?? return .None
-        let out = projected_value(arena, stored, proj)
-        let cost = bpurs_core.compute_expr_cost(arena, out, 61u16)
-        if cost > 60u16 || !fuel.can_grow(cost.to_u32()) || !fuel.consume(cost.to_u32()) || arena.exprs[out.raw.to_u64()].repr != proj.repr { return .None }
+        let out = projected_value(mut arena, stored, proj)?
+        let cost = bpurs_core.compute_expr_cost(arena, out, 97u16)
+        if cost > 96u16 || !fuel.can_grow(cost.to_u32()) || !fuel.consume(cost.to_u32()) || arena.exprs[out.raw.to_u64()].repr != proj.repr { return .None }
         cx.changes.imported = true
         return .Some(out)
     }
@@ -392,55 +930,247 @@ priv fn register_dict(arena: bpurs_core.CoreArena, vid: bpurs_core.CoreVarId, ex
     let module_scoped = module_scoped_var(arena, vid)
     match node.tag {
         bpurs_core.CE_DICT_LIT => dicts.push(KnownDict { var_id: vid, name, expr, params: [], is_concrete: module_scoped && arena.dict_descs[node.a.to_u64()].dict_params.is_empty() }),
+        bpurs_core.CE_LAZY_THUNK => {
+            if module_scoped {
+                let init = arena.lazy_descs[node.a.to_u64()].init_expr
+                let inode = arena.exprs[init.raw.to_u64()]
+                if inode.tag == bpurs_core.CE_DICT_LIT && arena.dict_descs[inode.a.to_u64()].dict_params.is_empty() {
+                    dicts.push(KnownDict { var_id: vid, name, expr: init, params: [], is_concrete: true })
+                }
+            }
+        },
+        bpurs_core.CE_LET => {
+            let cur = expr
+            let steps = 0u32
+            while arena.exprs[cur.raw.to_u64()].tag == bpurs_core.CE_LET && steps < 8u32 {
+                cur = bpurs_core.CoreExprId { raw: arena.exprs[cur.raw.to_u64()].b }
+                steps += 1u32
+            }
+            let inner = arena.exprs[cur.raw.to_u64()]
+            if inner.tag == bpurs_core.CE_DICT_LIT && arena.dict_descs[inner.a.to_u64()].dict_params.is_empty() {
+                dicts.push(KnownDict { var_id: vid, name, expr, params: [], is_concrete: module_scoped })
+            } else if inner.tag == bpurs_core.CE_APP {
+                let (head, args, _, prefix_binds) = collect_factory_spine(arena, expr, dicts, true)
+                let h = arena.exprs[head.raw.to_u64()]
+                if h.tag == bpurs_core.CE_VAR && !args.is_empty() {
+                    let bcheck: Vec<bpurs_core.CoreVarId> = []
+                    let is_concrete = module_scoped && (if prefix_binds.is_empty() { args.view_of().all({ a => is_concrete_factory_arg(arena, a) }) } else { is_closed_expr(arena, expr, mut bcheck) })
+                    dicts.push(KnownDict { var_id: vid, name, expr, params: [], is_concrete })
+                }
+            }
+        },
         bpurs_core.CE_VAR => {
             let known = dicts[find_dict(dicts, bpurs_core.CoreVarId { raw: node.a }) ?? return].clone()
             dicts.push(KnownDict { var_id: vid, name, is_concrete: module_scoped && known.is_concrete, ..known })
         },
         bpurs_core.CE_APP => {
-            let (head, args, _) = collect_core_app_spine(arena, expr)
+            let (head, args, _, prefix_binds) = collect_factory_spine(arena, expr, dicts, true)
             let h = arena.exprs[head.raw.to_u64()]
             if h.tag != bpurs_core.CE_VAR { return }
             let factory = bpurs_core.CoreVarId { raw: h.a }
             if arena.vars[factory.raw.to_u64()].kind == .VarImported {
-                dicts.push(KnownDict { var_id: vid, name, expr, params: [], is_concrete: false })
+                let bcheck: Vec<bpurs_core.CoreVarId> = []
+                let is_concrete = module_scoped && (if prefix_binds.is_empty() { args.view_of().all({ a => is_concrete_factory_arg(arena, a) }) } else { is_closed_expr(arena, expr, mut bcheck) })
+                dicts.push(KnownDict { var_id: vid, name, expr, params: [], is_concrete })
                 return
             }
-            let lit = dicts[find_dict(dicts, factory) ?? return].expr
-            let ln = arena.exprs[lit.raw.to_u64()]
-            if ln.tag != bpurs_core.CE_DICT_LIT { return }
-            let desc = arena.dict_descs[ln.a.to_u64()]
-            if desc.dict_params.len.to_u64() != args.len() || !all_vars(arena, args) { return }
-            let params = dict_args(arena, desc, args)
-            let is_concrete = module_scoped && module_scoped_var(arena, factory) && params.view_of().all { p => module_scoped_var(arena, p.to) }
-            dicts.push(KnownDict { var_id: vid, name, expr: lit, params: move params, is_concrete })
+            if find_dict(dicts, factory) is .Some(at) {
+                let lit = dicts[at].expr
+                let ln = arena.exprs[lit.raw.to_u64()]
+                if ln.tag == bpurs_core.CE_DICT_LIT {
+                    let desc = arena.dict_descs[ln.a.to_u64()]
+                    if desc.dict_params.len.to_u64() == args.len() && all_vars(arena, args) {
+                        let params = dict_args(arena, desc, args)
+                        let is_concrete = module_scoped && module_scoped_var(arena, factory) && params.view_of().all { p => module_scoped_var(arena, p.to) }
+                        dicts.push(KnownDict { var_id: vid, name, expr: lit, params: move params, is_concrete })
+                        return
+                    }
+                }
+            }
+            // Also register partial applications of top-level functions (e.g. `prop1 = prop { reflectSymbol: ... }`)
+            // so `collect_factory_spine` can expand them for curried-worker specialization!
+            if module_scoped && !args.is_empty() && args.view_of().all({ a => is_concrete_factory_arg(arena, a) }) {
+                dicts.push(KnownDict { var_id: vid, name, expr, params: [], is_concrete: false })
+            }
         },
         _ => (),
     }
+}
+
+/// Materialize a top-level saturated call to a pure lambda-only imported dictionary factory
+/// with all-variable concrete arguments (e.g. `Data.Tuple.ordTuple(ordInt)(ordInt)`) into an
+/// in-place specialized `CE_DICT_LIT` so downstream `peval` eliminates indirect member calls.
+@inline(never)
+priv fn try_materialize_concrete_factory_dict(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, expr: bpurs_core.CoreExprId, dicts: Vec<KnownDict>, facts: bpurs_core.DepOptFacts, mut fuel: OptFuel, sp: bpurs_base.Span) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    if fuel.growth_capped { return .None }
+    let n0 = arena.exprs[expr.raw.to_u64()]
+    if n0.tag != bpurs_core.CE_APP { return .None }
+    let (head, args, _, prefix_binds) = collect_factory_spine(arena, expr, dicts, false)
+    if !prefix_binds.is_empty() || args.is_empty() || args.len() > 4 { return .None }
+    let h = arena.exprs[head.raw.to_u64()]
+    if h.tag != bpurs_core.CE_VAR || arena.vars[h.a.to_u64()].kind != .VarImported { return .None }
+    if !all_vars(arena, args) { return .None }
+    for a in args {
+        let av = bpurs_core.CoreVarId { raw: arena.exprs[a.raw.to_u64()].a }
+        if !module_scoped_var(arena, av) { return .None }
+        if arena.vars[av.raw.to_u64()].kind == .VarImported {
+            let fat = imported_fact(arena, mut m, facts, av) ?? return .None
+            if !facts.facts[fat].is_dict { return .None }
+        } else if find_dict(dicts, av) is .None {
+            return .None
+        }
+    }
+    let fact = facts.facts[imported_fact(arena, mut m, facts, bpurs_core.CoreVarId { raw: h.a }) ?? return .None]
+    if !fact.is_dict || fact.directive == .Never || fact.unfolding_range.len == 0u32 || fact.inline_cost > 48u16 || !fuel.has_growth(fact.inline_cost.to_u32()) { return .None }
+    let lit = bpurs_core.materialize_unfolding_expr(mut arena, mut m, facts.blob_slice(fact.unfolding_range), sp)? ?? return .None
+    let ln = arena.exprs[lit.raw.to_u64()]
+    if ln.tag != bpurs_core.CE_DICT_LIT { return .None }
+    let desc = arena.dict_descs[ln.a.to_u64()]
+    if desc.dict_params.len.to_u64() != args.len() { return .None }
+    let mstart = desc.members.start.to_u64()
+    let mend = mstart + desc.members.len.to_u64()
+    for fi in mstart..mend {
+        let ft = arena.exprs[arena.field_lists[fi].value.raw.to_u64()].tag
+        if ft != bpurs_core.CE_LAM && ft != bpurs_core.CE_UNCURRIED_LAM { return .None }
+    }
+    let remaps = dict_args(arena, desc, args)
+    let new_members: Vec<bpurs_core.CoreFieldEntry> = Vec.with_capacity(desc.members.len.to_u64())
+    for fi in mstart..mend {
+        let f = arena.field_lists[fi]
+        if !can_clone_expr(arena, f.value) { return .None }
+        let cloned = clone_expr_alpha(mut arena, f.value, remaps, [])?
+        new_members.push(bpurs_core.CoreFieldEntry { value: cloned, ..f })
+    }
+    if !fuel.consume(fact.inline_cost.to_u32()) { return .None }
+    fuel.commit_growth(fact.inline_cost.to_i64())
+    .Some(arena.expr_dict_lit(desc.class_module, desc.class_name, [], new_members.view_of(), ln.region_id, sp)?)
 }
 
 /// Replace projections from known instances by their members, and calls that pass a
 /// known instance by calls to a copy of the function made for it.
 pub fn run_dict_spec_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, directives: DirectiveTable, mut fuel: OptFuel, dep_facts: bpurs_core.DepOptFacts = bpurs_core.DepOptFacts.empty(), projections_only: bool = false) -> DictSpecChanges fails { bpurs_base.InternalError } {
     let cx = DictSpec { mod_name: arena.resolve_text(m.name).to_owned() }
-    for grp in m.bind_groups {
-        for b in arena.binds[grp.binds.start.to_u64()..(grp.binds.start + grp.binds.len).to_u64()] {
-            if b.directive == .Never { continue }
-            register_dict(arena, b.var_id, b.expr, mut cx.dicts)
-            if !projections_only && !b.is_dict && !b.is_lazy { cx.top_fns.push(TopFn { var_id: b.var_id, expr: b.expr, is_rec: grp.is_rec }) }
-        }
-    }
     let groups: Vec<bpurs_core.CoreBindGroup> = Vec.with_capacity(m.bind_groups.len() + 4)
     for gi in 0..m.bind_groups.len() {
         let grp = m.bind_groups[gi]
-        let known = cx.specs.len()
+        let known_emitted = cx.emitted_order.len()
         for bi in grp.binds.start.to_u64()..(grp.binds.start + grp.binds.len).to_u64() {
             if fuel.exhausted { break }
-            let rhs = rewrite_dict_spec_expr(mut arena, mut m, arena.binds[bi].expr, mut cx, directives, dep_facts, mut fuel, 0u32)?
+            let b0 = arena.binds[bi]
+            let rhs = rewrite_dict_spec_expr(mut arena, mut m, b0.expr, mut cx, directives, dep_facts, mut fuel, 0u32)?
+            if !grp.is_rec && !b0.is_lazy && !b0.is_exported && b0.directive != .Never {
+                if try_materialize_concrete_factory_dict(mut arena, mut m, rhs, cx.dicts, dep_facts, mut fuel, b0.span)? is .Some(mat) {
+                    rhs = rewrite_dict_spec_expr(mut arena, mut m, mat, mut cx, directives, dep_facts, mut fuel, 0u32)?
+                    cx.changes.reducible = true
+                    cx.changes.imported = true
+                }
+            }
             set_top_rhs(mut arena, bi, rhs)
         }
-        for i in known..cx.specs.len() { groups.push(bpurs_core.CoreBindGroup { is_rec: cx.specs[i].is_rec, binds: arena.push_binds([cx.specs[i].bind])? }) }
+        for i in known_emitted..cx.emitted_order.len() {
+            let (is_spec, idx) = cx.emitted_order[i]
+            if is_spec {
+                groups.push(bpurs_core.CoreBindGroup { is_rec: cx.specs[idx].is_rec, binds: arena.push_binds([cx.specs[idx].bind])? })
+            } else {
+                groups.push(bpurs_core.CoreBindGroup { is_rec: false, binds: arena.push_binds([cx.extra_dicts[idx]])? })
+            }
+        }
         groups.push(grp)
+        for bi in grp.binds.start.to_u64()..(grp.binds.start + grp.binds.len).to_u64() {
+            let b = arena.binds[bi]
+            if b.directive == .Never { continue }
+            register_dict(arena, b.var_id, b.expr, mut cx.dicts)
+            if !projections_only && !b.is_lazy && (!b.is_dict || is_plain_function(arena, b.expr)) { cx.top_fns.push(TopFn { var_id: b.var_id, expr: b.expr, is_rec: grp.is_rec }) }
+        }
     }
     m.bind_groups = move groups
     cx.changes
+}
+
+priv fn expr_all_tops_defined(arena: bpurs_core.CoreArena, root: bpurs_core.CoreExprId, defined_tops: Vec<bool>) -> bool {
+    let work: Vec<bpurs_core.CoreExprId> = [root]
+    while work.try_pop() is .Some(eid) {
+        let n = arena.exprs[eid.raw.to_u64()]
+        if n.tag == bpurs_core.CE_VAR {
+            let at = n.a.to_u64()
+            if arena.vars[at].kind == .VarTopLevel && (at >= defined_tops.len() || !defined_tops[at]) {
+                return false
+            }
+        } else if n.tag == bpurs_core.CE_LAZY_FORCE {
+            let at = arena.lazy_descs[n.a.to_u64()].var_id.raw.to_u64()
+            if arena.vars[at].kind == .VarTopLevel && (at >= defined_tops.len() || !defined_tops[at]) {
+                return false
+            }
+        }
+        arena.each_child(n) { c => work.push(c) }
+    }
+    true
+}
+
+priv fn hoist_closed_dicts_expr(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, is_top_rhs: bool, defined_tops: Vec<bool>, mut hoisted: Vec<bpurs_core.CoreBind>, mut kids: Vec<bpurs_core.CoreExprId>, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    if depth > MAX_OPT_RECURSION || eid == bpurs_core.INVALID_CORE_EXPR { return eid }
+    let node = arena.exprs[eid.raw.to_u64()]
+    if node.tag <= bpurs_core.CE_VAR || node.tag == bpurs_core.CE_FAIL || node.tag == bpurs_core.CE_LAZY_FORCE { return eid }
+    if !is_top_rhs && node.tag == bpurs_core.CE_DICT_LIT {
+        let desc = arena.dict_descs[node.a.to_u64()]
+        if desc.dict_params.is_empty() && bpurs_core.can_dce(node.effect) {
+            let bound: Vec<bpurs_core.CoreVarId> = []
+            if is_closed_expr(arena, eid, mut bound) && expr_all_tops_defined(arena, eid, defined_tops) {
+                for hb in hoisted {
+                    if exprs_alpha_equal(arena, hb.expr, eid) {
+                        return arena.expr_var(hb.var_id, node.span)?
+                    }
+                }
+                let name = arena.intern_text("hoist_dict_${hoisted.len()}")?
+                let vid = arena.alloc_var(name, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, node.repr, bpurs_core.PUBLIC_REGION, node.effect, 0u16, bpurs_core.CoreVarFlags.default(), node.span)?
+                hoisted.push(bpurs_core.CoreBind { is_dict: true, ..local_bind(arena, vid, eid, node.span) })
+                return arena.expr_var(vid, node.span)?
+            }
+        }
+    }
+    let mark = kids.len()
+    push_opt_children(arena, node, mut kids)
+    let changed = false
+    for i in mark..kids.len() {
+        let old = kids[i]
+        let nk = hoist_closed_dicts_expr(mut arena, old, false, defined_tops, mut hoisted, mut kids, depth + 1u32)?
+        if nk != old {
+            changed = true
+            kids[i] = nk
+        }
+    }
+    finish_children(mut arena, eid, mark, changed, mut kids)?
+}
+
+/// Hoist and deduplicate closed, immutable `CE_DICT_LIT` expressions out of functions and loops
+/// to module top level (eliminating per-call/per-iteration dictionary allocations and collapsing
+/// duplicate closures into monomorphic V8 ICs).
+pub fn run_hoist_closed_dicts_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel) fails { bpurs_base.InternalError } {
+    if fuel.exhausted { return }
+    let hoisted: Vec<bpurs_core.CoreBind> = []
+    let defined_tops = Vec.filled(arena.vars.len(), false)
+    let new_groups: Vec<bpurs_core.CoreBindGroup> = Vec.with_capacity(m.bind_groups.len() + 4)
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
+        let before = hoisted.len()
+        let bs = grp.binds.start.to_u64()
+        let blen = grp.binds.len.to_u64()
+        for bi in bs..(bs + blen) {
+            let b = arena.binds[bi]
+            if b.is_lazy { continue }
+            let nrhs = hoist_closed_dicts_expr(mut arena, b.expr, true, defined_tops, mut hoisted, mut fuel.kids, 0u32)?
+            if nrhs != b.expr { set_top_rhs(mut arena, bi, nrhs) }
+        }
+        for hi in before..hoisted.len() {
+            new_groups.push(bpurs_core.CoreBindGroup { is_rec: false, binds: arena.push_binds([hoisted[hi]])? })
+        }
+        new_groups.push(grp)
+        for bi in bs..(bs + blen) {
+            let at = arena.binds[bi].var_id.raw.to_u64()
+            if at < defined_tops.len() { defined_tops[at] = true }
+        }
+    }
+    if !hoisted.is_empty() {
+        m.bind_groups = move new_groups
+    }
 }

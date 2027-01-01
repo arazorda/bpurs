@@ -81,11 +81,25 @@ pub fn recompute_opt_facts(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.Co
             arena.vars[b.var_id.raw.to_u64()].repr = rnode.repr
             let cost = bpurs_core.compute_expr_cost(arena, body_for_unfold, FINAL_ALWAYS_UNFOLD_COST_CAP + 1u16)
             let cost_limit = if b.directive == .Always || b.directive == .Export { FINAL_ALWAYS_UNFOLD_COST_CAP } else { FINAL_UNFOLD_COST_CAP }
-            // Parameterized dictionaries are factories. Their delayed methods can
-            // be serialized independently of the other members of a recursive
-            // group. Never expose an eager recursive initializer.
-            let factory = rnode.tag == bpurs_core.CE_DICT_LIT && !arena.dict_descs[rnode.a.to_u64()].dict_params.is_empty()
-            let unfolding: Option<bpurs_core.CoreExprId> = if (!grp.is_rec || factory) && !b.is_lazy && b.directive != .Never && (cost <= cost_limit || is_dict) && (is_dict || b.directive != .Default || !builds_shared_value(arena, body_for_unfold)) {
+            // Parameterized dictionaries (factories) and concrete dictionaries whose every
+            // member is a delayed lambda or variable (such as `Effect.monadEffect`,
+            // `Effect.applicativeEffect`, `Effect.bindEffect`, `Data.Identity.monadIdentity`)
+            // can expose their members independently of recursive siblings. Never expose
+            // an eager recursive initializer.
+            let safe_rec_dict = if rnode.tag == bpurs_core.CE_DICT_LIT {
+                let ddesc = arena.dict_descs[rnode.a.to_u64()]
+                if !ddesc.dict_params.is_empty() {
+                    true
+                } else {
+                    for fi in ddesc.members.start.to_u64()..(ddesc.members.start + ddesc.members.len).to_u64() {
+                        let mtag = arena.exprs[arena.field_lists[fi].value.raw.to_u64()].tag
+                        if mtag > bpurs_core.CE_VAR && mtag != bpurs_core.CE_LAM && mtag != bpurs_core.CE_UNCURRIED_LAM {
+                            break false
+                        }
+                    } else { true }
+                }
+            } else { false }
+            let unfolding: Option<bpurs_core.CoreExprId> = if (!grp.is_rec || safe_rec_dict) && !b.is_lazy && b.directive != .Never && (cost <= cost_limit || is_dict) && (is_dict || b.directive != .Default || !builds_shared_value(arena, body_for_unfold)) {
                 .Some(body_for_unfold)
             } else { .None }
             let priv_deps = collect_opt_private_deps(arena, body_for_unfold, b.var_id)
@@ -132,6 +146,9 @@ priv fn run_simplification_passes(mut arena: bpurs_core.CoreArena, mut m: bpurs_
     let reader_loops = lower_reader_loops(mut arena, m, mut fuel)?
     stats.passes_run += 1u32
     if !verify_after_pass(arena, m, "peval", config, mut failures) { return }
+    if !fuel.exhausted && run_eta_lift_pass(mut arena, m, mut fuel)? {
+        if !verify_after_pass(arena, m, "eta_lift", config, mut failures) { return }
+    }
     let calls_imported = run_uncurry_pass(mut arena, mut m, mut fuel, dep_facts)?
     stats.passes_run += 1u32
     if !verify_after_pass(arena, m, "uncurry", config, mut failures) { return }
@@ -145,25 +162,36 @@ priv fn run_simplification_passes(mut arena: bpurs_core.CoreArena, mut m: bpurs_
     stats.effect_st.loops_fused += reader_loops
     stats.passes_run += 1u32
     if !verify_after_pass(arena, m, "effect_st", config, mut failures) { return }
-    if !fuel.exhausted && (calls_imported || dict_changes.imported || dict_changes.reducible || stats.effect_st.any_changed()) {
+    let direct_eff = !fuel.exhausted && run_direct_effect_workers_pass(mut arena, mut m, mut fuel)?
+    if direct_eff {
+        if !verify_after_pass(arena, m, "direct_effect_workers", config, mut failures) { return }
+        let more0 = run_effect_st_pass(mut arena, mut m, mut fuel)?
+        if more0.any_changed() {
+            stats.effect_st.merge(more0)
+            if !verify_after_pass(arena, m, "effect_st_workers", config, mut failures) { return }
+        }
+    }
+    if !fuel.exhausted && (calls_imported || dict_changes.imported || dict_changes.reducible || stats.effect_st.any_changed() || direct_eff) {
         run_peval_pass(mut arena, mut m, 6u8, config.known_prelude_bounds, mut fuel, dep_facts, .FollowUp)?
         if !verify_after_pass(arena, m, "peval_post", config, mut failures) { return }
-        // An imported instance or synthesized record dictionary can expose its
-        // underlying monad, superclasses, or field dictionaries. Only revisit
-        // modules where that actually happened.
-        if dict_changes.factories > 0u32 || stats.record_dicts > 0u32 {
-            for _ in 0u32..3u32 {
+        // An imported instance, partial unfolding, or synthesized record dictionary
+        // can expose its underlying monad, superclasses, or field dictionaries.
+        if dict_changes.factories > 0u32 || dict_changes.projected || dict_changes.reducible || calls_imported || stats.record_dicts > 0u32 {
+            let _ = run_uncurry_pass(mut arena, mut m, mut fuel, dep_facts, true)?
+            if !verify_after_pass(arena, m, "uncurry_mid", config, mut failures) { return }
+            for round in 0u32..16u32 {
                 if fuel.exhausted || fuel.growth_capped { break }
-                let more = run_dict_spec_pass(mut arena, mut m, directives, mut fuel, dep_facts, true)?
-                if !more.projected { break }
+                let more = run_dict_spec_pass(mut arena, mut m, directives, mut fuel, dep_facts, round >= 6u32)?
+                if !more.projected && !more.reducible { break }
                 run_peval_pass(mut arena, mut m, 6u8, config.known_prelude_bounds, mut fuel, dep_facts, .FollowUp)?
                 if !verify_after_pass(arena, m, "parameterized_instances", config, mut failures) { return }
             }
         }
-        if !fuel.exhausted && stats.effect_st.any_changed() {
+        if !fuel.exhausted && (stats.effect_st.any_changed() || direct_eff) {
             // Inlining the helpers around an action brings new ones into view.
             let more = run_effect_st_pass(mut arena, mut m, mut fuel)?
-            if more.any_changed() {
+            let more_w = !fuel.exhausted && run_direct_effect_workers_pass(mut arena, mut m, mut fuel)?
+            if more.any_changed() || more_w {
                 stats.effect_st.merge(more)
                 if !verify_after_pass(arena, m, "effect_st_post", config, mut failures) { return }
                 run_peval_pass(mut arena, mut m, 6u8, config.known_prelude_bounds, mut fuel, dep_facts, .FollowUp)?
@@ -171,30 +199,72 @@ priv fn run_simplification_passes(mut arena: bpurs_core.CoreArena, mut m: bpurs_
             }
         }
         if !fuel.exhausted {
+            let _ = run_eta_lift_pass(mut arena, m, mut fuel)?
             let _ = run_uncurry_pass(mut arena, mut m, mut fuel, dep_facts, true)?
             if !verify_after_pass(arena, m, "uncurry_post", config, mut failures) { return }
         }
     }
     if !fuel.exhausted {
-        stats.array_opt = run_array_opt_pass(mut arena, mut m, mut fuel)?
+        stats.array_opt = run_array_opt_pass(mut arena, mut m, mut fuel, dep_facts)?
         stats.passes_run += 1u32
         if !verify_after_pass(arena, m, "array_opt", config, mut failures) { return }
         if stats.array_opt.any_changed() && !fuel.exhausted {
+            if stats.array_opt.traverses_specialized > 0u32 {
+                for _ in 0u32..4u32 {
+                    if fuel.exhausted || fuel.growth_capped { break }
+                    let more_d = run_dict_spec_pass(mut arena, mut m, directives, mut fuel, dep_facts, true)?
+                    if !more_d.projected && !more_d.reducible { break }
+                    run_peval_pass(mut arena, mut m, 4u8, config.known_prelude_bounds, mut fuel, dep_facts, .FollowUp)?
+                    if !verify_after_pass(arena, m, "dict_post_array", config, mut failures) { return }
+                }
+            }
             run_peval_pass(mut arena, mut m, 4u8, config.known_prelude_bounds, mut fuel, dep_facts, .FollowUp)?
             if !verify_after_pass(arena, m, "peval_post_array", config, mut failures) { return }
+            if stats.array_opt.traverses_specialized > 0u32 && !fuel.exhausted {
+                let more_eff = run_effect_st_pass(mut arena, mut m, mut fuel)?
+                if more_eff.any_changed() {
+                    stats.effect_st.merge(more_eff)
+                    if !verify_after_pass(arena, m, "effect_st_post_array", config, mut failures) { return }
+                }
+            }
         }
     }
     stats.loopify = run_loopify_pass(mut arena, mut m, mut fuel)?
     stats.passes_run += 1u32
     if !verify_after_pass(arena, m, "loopify", config, mut failures) { return }
     if !fuel.exhausted {
-        let _ = run_case_norm_pass(mut arena, mut m)?
+        let cn = run_case_norm_pass(mut arena, mut m)?
+        if (cn.joins_inlined > 0u32 || cn.cases_merged > 0u32) && !fuel.exhausted {
+            run_peval_pass(mut arena, mut m, 2u8, config.known_prelude_bounds, mut fuel, dep_facts, .FollowUp)?
+            if !verify_after_pass(arena, m, "peval_post_case_norm", config, mut failures) { return }
+        }
+        if (stats.effect_st.any_changed() || direct_eff) && (cn.joins_inlined > 0u32 || cn.cases_merged > 0u32) && !fuel.exhausted {
+            let eff_cn = run_effect_st_pass(mut arena, mut m, mut fuel)?
+            if eff_cn.any_changed() {
+                stats.effect_st.merge(eff_cn)
+                if !verify_after_pass(arena, m, "effect_st_post_case_norm", config, mut failures) { return }
+            }
+        }
+    }
+    if !fuel.exhausted {
+        let _ = run_loop_opt_pass(mut arena, mut m, mut fuel, dep_facts)?
+        if !verify_after_pass(arena, m, "loop_opt", config, mut failures) { return }
     }
     stats.cleanup = run_cleanup_pass(mut arena, mut m, mut fuel, dep_facts)?
     stats.passes_run += 1u32
     if !verify_after_pass(arena, m, "cleanup", config, mut failures) { return }
-    run_direct_init(mut arena, mut m, dep_facts)
+    let _ = run_direct_init(mut arena, mut m, dep_facts)
     if !verify_after_pass(arena, m, "direct_init", config, mut failures) { return }
+    if !fuel.exhausted {
+        if split_uncurried_comp_workers(mut arena, mut m, dep_facts, mut fuel)? {
+            if !verify_after_pass(arena, m, "split_comp_workers", config, mut failures) { return }
+        }
+        if uncurry_local_dict_eq_compare(mut arena, mut m, mut fuel)? {
+            if !verify_after_pass(arena, m, "uncurry_dict_eq_compare", config, mut failures) { return }
+        }
+        run_hoist_closed_dicts_pass(mut arena, mut m, mut fuel)?
+        if !verify_after_pass(arena, m, "hoist_closed_dicts", config, mut failures) { return }
+    }
     run_member_exports(mut arena, mut m)?
 }
 
@@ -230,13 +300,38 @@ priv fn run_specialization_passes(mut arena: bpurs_core.CoreArena, mut m: bpurs_
         stats.passes_run += 1u32
         if !verify_after_pass(arena, m, "shape_int32", config, mut failures) { return }
     }
+    run_ctor_reuse_pass(mut arena, m, mut fuel)?
+    if !verify_after_pass(arena, m, "ctor_reuse", config, mut failures) { return }
+}
+
+/// Fast `--dev` mode pipeline: runs only TCO (`run_loopify_pass`), skipping all
+/// cross-module specialization and heavy simplification passes.
+pub fn optimize_dev(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, verify_ir: bool = false) -> OptResult fails { bpurs_base.InternalError } {
+    let stats = OptStats {}
+    let fuel = OptFuel.new(50000u32, 4096u32)
+    let failures: Vec<PassVerifyFailure> = []
+    stats.loopify = run_loopify_pass(mut arena, mut m, mut fuel)?
+    stats.passes_run = 1u32
+    stats.fuel_remaining = fuel.remaining
+    stats.fuel_exhausted = fuel.exhausted
+    if verify_ir {
+        let final_check = bpurs_core.verify_core_module(arena, m)
+        if !final_check.ok {
+            failures.push(PassVerifyFailure { pass_name: "dev_loopify", verify_result: move final_check })
+        }
+    }
+    let ok = failures.is_empty()
+    OptResult { ok, stats: move stats, verify_failures: move failures }
 }
 
 /// Run every applicable transformation and verify the final module before
 /// publishing either its JavaScript or the optimization facts used downstream.
 pub fn optimize(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, config: OptConfig = OptConfig.default(), directives: DirectiveTable = DirectiveTable.empty(), dep_facts: bpurs_core.DepOptFacts = bpurs_core.DepOptFacts.empty()) -> OptResult fails { bpurs_base.InternalError } {
     let stats = OptStats {}
-    let fuel = OptFuel.new(config.fuel_limit, config.max_code_growth)
+    let small_mod = arena.exprs.len() <= 2048
+    let eff_fuel = if small_mod && config.fuel_limit == 50000u32 { 150000u32 } else { config.fuel_limit }
+    let eff_growth = if small_mod && config.max_code_growth == 4096u32 { 16384u32 } else { config.max_code_growth }
+    let fuel = OptFuel.new(eff_fuel, eff_growth)
     fuel.libraries = config.libraries
     m.primitive_ord = config.libraries.primitive_ord
     let failures: Vec<PassVerifyFailure> = []

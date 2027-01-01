@@ -1158,7 +1158,7 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.doesNotMatch(code("Data.Map.Internal"), /\$runtime_lazy\(/);
       assert.doesNotMatch(code("Data.Map.Internal"), /\$ord(?:Int|String)\$\d+ = \(dict,/);
       assert.match(code("OptimizerLoops"), /if \([^\n]* < 0\) \{ return new [\w$]+\.Left\("neg"\)/);
-      assert.match(code("OrderedTree"), /\$mapFold\([\w$]+\.Node,/);
+      assert.match(code("OrderedTree"), /\$mapFold\([\w$]+\.Leaf\.value,/);
       assert.match(code("OrderedTree"), /\$mapBuildInsert\([\w$]+\.Node,/);
       assert.doesNotMatch(code("OrderedTree"), /\.fromFoldable\$2\(Data_Ord\.ordString/);
       assert.match(code("Data.Eq"), /eq !== foreign\.eqIntImpl/);
