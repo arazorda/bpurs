@@ -16,7 +16,7 @@ Reproducible compiler, memory, incremental-rebuild, bundle-size, and generated-J
 
 | Tool | Version | Size on Disk | Notes |
 | --- | --- | ---: | --- |
-| `bpurs` | `0.15.17` | **5.78 MiB** | Stripped native ELF, `libc.so.6` only |
+| `bpurs` | `0.15.17` | **6.25 MiB** | Stripped native ELF, `libc.so.6` only |
 | `iris` | `0.5.0-dev.20261231.08ce387f3028` | 25.19 MiB | Native Rust binary |
 | `purs` | `0.15.17` | 88.15 MiB | Native Haskell binary |
 | `purs-backend-es` | `1.4.3` | 0.30 MiB | JS bundle; requires `purs` (88.15 MiB) + Node (146.55 MiB) |
@@ -162,8 +162,35 @@ Bundled with `bun build --minify --target=node`, gzipped at level 9.
 
 | Pipeline | All 362 Raw JS | `Main` Minified (gzip) | `RealAppBench` Minified (gzip) |
 | --- | ---: | ---: | ---: |
-| **`bpurs`** | **1.64 MiB** | **10.0 KB** (3.6 KB) | **20.8 KB** (6.6 KB) |
+| **`bpurs`** | **1.68 MiB** | **9.4 KB** (3.4 KB) | **19.2 KB** (6.1 KB) |
 | `purs + backend-es --int-tags` | 1.91 MiB | 10.9 KB (3.5 KB) | 21.0 KB (6.5 KB) |
 | `purs + backend-es` | 1.88 MiB | 11.5 KB (3.6 KB) | 22.4 KB (6.7 KB) |
 | `iris 0.5.0-dev` | 2.36 MiB | 15.6 KB (5.4 KB) | 25.8 KB (8.5 KB) |
 | `purs 0.15.17` | 2.63 MiB | 20.0 KB (5.3 KB) | 36.8 KB (9.1 KB) |
+
+---
+
+## 4. `b8x` (2,721 Modules) & `polypurs` (148-Case JS Core) vs `purjs 1.1.1`
+
+### 4.1 `b8x` Monorepo Compile Times (2,721 Total / 1,302 `Test.Main` Closure)
+
+| Build Mode | `bpurs` | `purjs 1.1.1` | Speedup |
+| --- | ---: | ---: | ---: |
+| Cold `--dev --main Test.Main` (1,302–1,303 mods) | **515.8 ms** | 1,201.6 ms | **2.33×** |
+| Cold `--dev` (all 2,721 mods vs 1,303 mods) | **993.9 ms** | 1,201.6 ms | **1.21×** (2.09× mods) |
+| Cold `--release --main Test.Main` (1,302 mods) | **640.2 ms** | 7,964.0 ms | **12.4×** |
+| Cold `--release` (all 2,721 mods) | **1,831.8 ms** | 7,964.0 ms | **4.35×** |
+| Incremental CLI `--release` (lit / struct / shared) | **94.6 / 96.1 / 109.5 ms** | 362.9 / 353.3 / 8,153 ms | **3.7×–74.5×** |
+| Daemon `--dev` (`inotify`: noop / lit / struct / shared) | **3.4 / 13.2 / 12.6 / 17.3 ms** | 6.2 / 115.5 / 66.5 / 67.6 ms | **1.8×–8.8×** |
+
+### 4.2 `polypurs` 148-Case JS Core (`AppStable`, 302 Modules)
+
+Back-to-back paired runs on Node V8 (`v26.15.1`), 148/148 exact oracle matches verified:
+
+| Pipeline | Cold Compile | Total (rel. to `purjs`) | Non-RBT (rel.) | Red-Black Tree (rel.) | Exported ESM ABI |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`bpurs --bundle` (CW-ADT)** | **120.8 + 32.8 ms** | **1.015×–1.047×** | 1.11×–1.18× | **0.91×–1.01×** | Closed-world bundle |
+| **`bpurs --release` (per-module ESM)** | **120.8 ms** | 1.225× | 1.10×–1.17× | 1.26× | **100% stock `0.15.17`** |
+| `purjs 1.1.1 --release` | 1,298.0 ms | 1.000× | 1.00× | 1.00× | Custom tagged objects |
+| `bpurs --dev` | **68.5 ms** | — | — | — | **100% stock `0.15.17`** |
+| `purjs 1.1.1 --dev` | 186.4 ms | — | — | — | Custom tagged objects |

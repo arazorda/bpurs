@@ -21,6 +21,8 @@ Build or watch a Spago workspace directly from `spago.lock` with zero Node/Spago
 ```sh
 ./bpurs build
 ./bpurs build -p my-package --test
+./bpurs build --dev --main Test.Main
+./bpurs build --daemon
 ./bpurs watch
 ```
 
@@ -45,8 +47,9 @@ Pass the same source globs for the project and its dependencies to `graph` and `
 ```
 
 - The default target is `js`. Use `--codegen corefn,docs,js,sourcemaps` for the full Spago output. Source maps imply JavaScript and use UTF-16 columns. Only JavaScript targets need ESM foreign implementations.
+- Use `--dev` for fast TCO-only development builds (fused single-stage emit), `--release` (default) for full cross-module optimization, and `--main MOD` to prune compilation to `MOD` and its transitive dependencies.
 - Use `--source-globs-file FILE` for large input lists, `--jobs N` to limit workers, `--verbose-errors` for related locations and `--json-errors` for machine-readable diagnostics.
-- `compile --bundle` runs the bundler after compilation. `daemon start`, `daemon compile`, `daemon client`, `daemon status` and `daemon stop` manage a persistent compiler. See `./bpurs --help` for the IDE, REPL, docs and graph tools.
+- `compile --bundle` / `build --bundle` prunes the module graph to `--entry`, compiles, and bundles into a single standalone ESM file with whole-program closed-world plain-object ADT lowering (while default per-module ESM preserves 100% PureScript `0.15.17` JS ABI). `bpurs build --daemon` routes workspace builds through a running daemon (`.cache/bpurs/daemon.port`). `daemon start`, `daemon compile`, `daemon client`, `daemon status` and `daemon stop` manage a persistent compiler. See `./bpurs --help` for the IDE, REPL, docs and graph tools.
 
 ## Incremental builds
 
@@ -98,7 +101,7 @@ Measured on a 16-vCPU Linux x86_64 host (Intel Xeon Platinum 8581C, Node `v26.15
 
 | Metric (360-module corpus, 47.8k LOC) | `bpurs` | `iris 0.5.0-dev` | `purs 0.15.17` | `purs` + `backend-es` |
 | --- | ---: | ---: | ---: | ---: |
-| Compiler binary size | **5.78 MiB** | 25.19 MiB | 88.15 MiB | 88.15 + 0.30 MiB (+Node) |
+| Compiler binary size | **6.25 MiB** | 25.19 MiB | 88.15 MiB | 88.15 + 0.30 MiB (+Node) |
 | Cold build (`js,sourcemaps` / `js` for ES) | 143 ms (**33.9 ms** cache restore) | **132 ms** | 8,772 ms | 10,973 ms |
 | Cold build peak RSS | **83.8 MiB** | 460.0 MiB | 680.9 MiB | 710.6 MiB max |
 | No-op rebuild (CLI / daemon `inotify`) | **10.9 ms** / **0.32 ms** | 125.3 ms | 256.6 ms | 3,152 ms *(ES alone)* |
@@ -106,9 +109,17 @@ Measured on a 16-vCPU Linux x86_64 host (Intel Xeon Platinum 8581C, Node `v26.15
 | Cold build, 589-module Halogen (`js,sourcemaps`) | **143 ms** (**78.5 MiB** RSS) | 163 ms (406.1 MiB) | 6,405 ms (462.8 MiB) | 8,677 ms (466.6 MiB) |
 | `RealAppBench` warm runtime, Node V8 (µs/iter) | **59.6 µs** (**3.73×**) | 216.4 µs | 222.2 µs | 192.6 µs (`--int-tags`) |
 | `RealAppBench` warm runtime, Bun JSC (µs/iter) | **74.4 µs** (**3.63×**) | 271.4 µs | 270.0 µs | 292.4 µs (`--int-tags`) |
-| `RealAppBench` / `Main` minified bundle | **20.8** / **10.0 KB** | 25.8 / 15.6 KB | 36.8 / 20.0 KB | 21.0 / 10.9 KB (`--int-tags`) |
+| `RealAppBench` / `Main` minified bundle | **19.2** / **9.4 KB** | 25.8 / 15.6 KB | 36.8 / 20.0 KB | 21.0 / 10.9 KB (`--int-tags`) |
 
-See [full benchmark results and methodology](tests/bench/BENCHMARKS.md) (including 1,032-module Spago 4-target builds, `OptimizerLoops` microbenchmarks, and `bpurs build` timings) and [benchmark harness instructions](tests/bench/README.md).
+### Large-Scale & Ecosystem Benchmarks (`b8x` & `polypurs`)
+
+Against `purjs 1.1.1` on the 2,721-module `b8x` monorepo and the 148-case `polypurs` JS Core (`AppStable`) suite (100% oracle-validated):
+
+- **`b8x` cold `--dev` (`--main Test.Main`, 1,302 reachable modules)**: `bpurs` **515.8 ms** vs `purjs --dev` 1,201.6 ms (**2.33× faster**); all 2,721 modules: **993.9 ms** (**1.21× faster** than `purjs --dev` on half as many modules).
+- **`b8x` cold `--release`**: `bpurs --main Test.Main` **640.2 ms** (all 2,721 modules: **1,831.8 ms**) vs `purjs --release` 7,964 ms (**4.35×–12.4× faster**); incremental body/shared edits: **95–110 ms** CLI / **12.6–17.3 ms** daemon (`inotify`) vs `purjs` 353–8,153 ms CLI / 66.5–115.5 ms daemon.
+- **`polypurs` 148-case JS Core (`AppStable`)**: `bpurs --bundle` (closed-world plain-object ADTs, `32.8 ms` bundle step, 148/148 exact matches) reaches **1.015×–1.047×** of `purjs 1.1.1` total (RBT **0.91×–1.01×**), while default per-module ESM stays **100% stock PureScript `0.15.17` JS ABI** and compiles **10.7× faster** than `purjs --release` (**121 ms** vs 1,298 ms).
+
+See [full benchmark results and methodology](tests/bench/BENCHMARKS.md) (including 1,032-module Spago 4-target builds, `OptimizerLoops` microbenchmarks, `polypurs` 148-case suite, and `b8x` 2,721-module builds) and [benchmark harness instructions](tests/bench/README.md).
 
 ## Verification
 

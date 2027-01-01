@@ -63,6 +63,7 @@ priv struct Simplifier {
     /// Dropped `let` variables that were only ever stored into.
     priv unread: Vec<u32>
     priv stable_gen: u32
+    priv next_blk_label: u32 = 0u32
     priv again: bool
 }
 
@@ -837,6 +838,38 @@ priv fn factor_guard_prefixes(mut js: JsArena, mut cx: Simplifier, move stmts: V
     out
 }
 
+priv fn fold_binary(mut js: JsArena, at: u64) {
+    let n = js.exprs[at]
+    if n.tag != E_BINARY { return }
+    let op = n.binary
+    if op != .BinStrictEq && op != .BinStrictNotEq { return }
+    let la = js.exprs[n.a.to_u64()]
+    let rb = js.exprs[n.b.to_u64()]
+    let (other_id, bool_val): (JsExprId, bool) = if rb.tag == E_BOOL_LIT {
+        (JsExprId { raw: n.a }, rb.a != 0u32)
+    } else if la.tag == E_BOOL_LIT {
+        (JsExprId { raw: n.b }, la.a != 0u32)
+    } else {
+        return
+    }
+    let keep_sense = (op == .BinStrictEq) == bool_val
+    let other = js.exprs[other_id.raw.to_u64()]
+    if keep_sense {
+        if is_boolean(js, other_id) {
+            js.exprs[at] = other
+        }
+    } else if other.tag == E_BINARY {
+        let flipped: Option<JsBinaryOp> = match other.binary {
+            .BinStrictEq => .Some(.BinStrictNotEq),
+            .BinStrictNotEq => .Some(.BinStrictEq),
+            _ => .None,
+        }
+        if flipped is .Some(fop) {
+            js.exprs[at] = JsExprNode { binary: fop, span: n.span, ..other }
+        }
+    }
+}
+
 priv fn fold_ternary(mut js: JsArena, at: u64) fails { bpurs_base.InternalError } {
     let n = js.exprs[at]
     let cond = JsExprId { raw: n.a }
@@ -1279,6 +1312,7 @@ priv fn simplify_expr(mut js: JsArena, mut cx: Simplifier, e: JsExprId) fails { 
                 }
             }
             if n.tag == E_TERNARY { fold_ternary(mut js, at)? }
+            if n.tag == E_BINARY { fold_binary(mut js, at) }
         },
     }
 }
@@ -1402,6 +1436,99 @@ priv fn declares_name(js: JsArena, r: bpurs_base.SliceRange, name: u32) -> bool 
     false
 }
 
+/// Whether any statement inside `r` (including nested blocks/ifs/loops, stopping at functions)
+/// declares `name`.
+priv fn declares_name_nested(js: JsArena, r: bpurs_base.SliceRange, name: u32) -> bool {
+    for s in slice_of(js.stmt_lists, r) {
+        let n = js.stmts[s.raw.to_u64()]
+        if n.tag == S_VAR_DECL && n.a == name { return true }
+        if n.tag == S_FN_DECL && js.fn_descs[n.a.to_u64()].name.raw == name { return true }
+        if declares_name_nested(js, n.nested(), name) { return true }
+    }
+    false
+}
+
+/// Rewrite every `return expr;` inside an IIFE body into `lhs = expr; break lbl;` (skipping
+/// `break lbl;` when the return is already at the tail of the outermost labeled block).
+priv fn rewrite_iife_returns(mut js: JsArena, r: bpurs_base.SliceRange, lhs: JsExprId, lbl: JsTextId, at_tail: bool, depth: u32 = 0u32) -> Vec<JsStmtId> fails { bpurs_base.InternalError } {
+    let items = list_ids(js, r)
+    let out: Vec<JsStmtId> = Vec.with_capacity(items.len() + 2)
+    for i in 0..items.len() {
+        let is_last = at_tail && i + 1 == items.len()
+        let sid = items[i]
+        let n = js.stmts[sid.raw.to_u64()]
+        match n.tag {
+            S_RETURN => {
+                out.push(js.stmt_assign(lhs, JsExprId { raw: n.a }, n.span)?)
+                if !is_last { out.push(js.stmt_break(.Some(lbl), n.span)?) }
+            },
+            S_IF => {
+                let t_body = rewrite_iife_returns(mut js, if_then_range(n), lhs, lbl, is_last, depth + 1u32)?
+                let e_body = rewrite_iife_returns(mut js, if_else_range(n), lhs, lbl, is_last, depth + 1u32)?
+                out.push(js.stmt_if(JsExprId { raw: n.a }, t_body.view_of(), e_body.view_of(), n.span)?)
+            },
+            S_BLOCK => {
+                let sub = rewrite_iife_returns(mut js, n.nested(), lhs, lbl, is_last, depth + 1u32)?
+                out.push(js.stmt_block(sub.view_of(), n.span)?)
+            },
+            S_WHILE => {
+                let sub = rewrite_iife_returns(mut js, n.nested(), lhs, lbl, false, depth + 1u32)?
+                out.push(js.stmt_while(JsExprId { raw: n.a }, sub.view_of(), n.span)?)
+            },
+            S_WHILE_TRUE => {
+                let sub = rewrite_iife_returns(mut js, n.nested(), lhs, lbl, false, depth + 1u32)?
+                let opt_lbl: Option<JsTextId> = if n.a != INVALID_JS_TEXT.raw { .Some(JsTextId { raw: n.a }) } else { .None }
+                out.push(js.stmt_while_true(opt_lbl, sub.view_of(), n.span)?)
+            },
+            S_FOR_IN => {
+                let sub = rewrite_iife_returns(mut js, n.nested(), lhs, lbl, false, depth + 1u32)?
+                out.push(js.stmt_for_in(JsTextId { raw: n.d }, JsExprId { raw: n.a }, sub.view_of(), n.span)?)
+            },
+            S_LABELED => {
+                let inner_sid = js.stmt_lists[n.b.to_u64()]
+                let inner_n = js.stmts[inner_sid.raw.to_u64()]
+                if inner_n.tag == S_BLOCK {
+                    let sub = rewrite_iife_returns(mut js, inner_n.nested(), lhs, lbl, is_last, depth + 1u32)?
+                    let blk = js.stmt_block(sub.view_of(), inner_n.span)?
+                    out.push(js.stmt_labeled(JsTextId { raw: n.a }, blk, n.span)?)
+                } else {
+                    out.push(sid)
+                }
+            },
+            _ => out.push(sid),
+        }
+    }
+    out
+}
+
+/// Lower `x = (() => { ... return a; ... return b; })()` directly into a labeled block (or
+/// `if/else` chain via `unlabel`), eliminating the per-iteration IIFE closure allocation.
+priv fn lower_iife_assign(mut js: JsArena, mut cx: Simplifier, lhs: JsExprId, rhs: JsExprId, sp: bpurs_base.Span, mut out: Vec<JsStmtId>) -> bool fails { bpurs_base.InternalError } {
+    let lhs_n = js.exprs[lhs.raw.to_u64()]
+    if lhs_n.tag != E_IDENT { return false }
+    let body = returning_body(js, cx, rhs) ?? return false
+    if declares_name_nested(js, body, lhs_n.a) { return false }
+    let lbl_id = loop {
+        let idx = cx.next_blk_label
+        cx.next_blk_label += 1u32
+        let prefix = r"$b"
+        let before = js.text_count()
+        let tid = js.intern_text("${prefix}${idx}")?
+        if tid.raw.to_u64() == before {
+            cx.ensure_text(tid.raw)
+            break tid
+        }
+    }
+    let rewritten = rewrite_iife_returns(mut js, body, lhs, lbl_id, true)?
+    if rewritten.len() <= MAX_BLOCK_IFS && (unlabel(mut js, mut cx, rewritten, lbl_id.raw)? is .Some(flat)) {
+        for t in flat { push_store(mut js, mut cx, t, mut out)? }
+        return true
+    }
+    let blk = js.stmt_block(rewritten.view_of(), sp)?
+    out.push(js.stmt_labeled(lbl_id, blk, sp)?)
+    true
+}
+
 /// Turn `(() => { a; return b; })()` into the statements `a` and the value `b`.
 priv fn split_block_value(js: JsArena, cx: Simplifier, e: JsExprId, mut out: Vec<JsStmtId>, avoid_name: u32 = 0xFFFFFFFFu32) -> Option<JsExprId> {
     let body = returning_body(js, cx, e) ?? return .None
@@ -1452,6 +1579,8 @@ priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out:
             if lhs.tag == E_IDENT && split_block_value(js, cx, JsExprId { raw: n.b }, mut out, lhs.a) is .Some(value) {
                 n.b = value.raw
                 js.stmts[at].b = value.raw
+            } else if lhs.tag == E_IDENT && !cx.unread.contains(lhs.a) && lower_iife_assign(mut js, mut cx, JsExprId { raw: n.a }, JsExprId { raw: n.b }, n.span, mut out)? {
+                return
             }
             if lhs.tag == E_IDENT && cx.unread.contains(lhs.a) {
                 cx.writes[lhs.a.to_u64()] -= 1u32
