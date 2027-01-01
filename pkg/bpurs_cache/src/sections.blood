@@ -33,15 +33,9 @@ pub fn SymbolDigests.empty() -> SymbolDigests {
 /// Hash of a `<module>.<class>` name for `provides_class`. Never stored, and never decides a
 /// match on its own.
 pub fn class_name_hash(name: view str) -> u64 {
-    let bytes: [u8] = name
-    fnv1a(bytes)
-}
-
-@overflow(wrap)
-priv fn fnv1a(bytes: [u8]) -> u64 {
-    let h: u64 = 0xCBF2_9CE4_8422_2325
-    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01B3 }
-    h
+    let h = std.hash.Fnv64.new()
+    h.update(name)
+    h.finish()
 }
 
 /// The instance digest of class `name`, whose `class_name_hash` is `hash`. A module asks this of
@@ -59,37 +53,19 @@ priv fn SymbolDigests.assemble(move names: StrTable, move runs: Vec<SymbolRun>, 
     t
 }
 
-pub fn SymbolDigests.is_empty(t: SymbolDigests) -> bool {
-    t.digests.is_empty()
-}
-
 /// Sort `rows`; the first of several rows for one symbol wins.
 pub fn SymbolDigests.from_rows(rows: Vec<SymbolDigestRow>) -> SymbolDigests {
-    let names: Vec<view str> = [borrowed(r.name) for r in rows]
-    let ranks = rank_names(names)
-    let keys: Vec<(u64, u64)> = Vec.with_capacity(rows.len())
-    for i in 0..rows.len() {
-        keys.push(((rows[i].ns.to_u64() << 32) | ranks.rank[i].to_u64(), i))
-    }
-    keys.sort()
-    let sorted: Vec<view str> = Vec.with_capacity(rows.len())
+    let order = row_order([RowKey { num: r.ns.to_u64(), name2: r.name } for r in rows])
+    order.dedup_by { a, b => rows[a].ns == rows[b].ns && rows[a].name == rows[b].name }
     let runs: Vec<SymbolRun> = Vec.new()
-    let digests: Vec<Digest128> = Vec.with_capacity(rows.len())
-    for k in 0..keys.len() {
-        if k > 0 && keys[k - 1].0 == keys[k].0 { continue }
-        let at = keys[k].1
-        let ns = rows[at].ns
-        sorted.push(borrowed(names[at]))
-        digests.push(rows[at].digest)
-        let end = digests.len().to_u32()
+    for k in 0..order.len() {
+        let ns = rows[order[k]].ns
         let last = runs.len()
-        if last > 0 && runs[last - 1].ns == ns {
-            runs[last - 1].end = end
-        } else {
-            runs.push(SymbolRun { ns, end })
-        }
+        if last == 0 || runs[last - 1].ns != ns { runs.push(SymbolRun { ns, end: 0u32 }) }
+        runs[runs.len() - 1].end = (k + 1).to_u32()
     }
-    SymbolDigests.assemble(StrTable.from_views(sorted), move runs, move digests)
+    let names: Vec<view str> = [borrowed(r.name) for r in rows]
+    SymbolDigests.assemble(StrTable.from_views([borrowed(names[i]) for i in order]), move runs, [rows[i].digest for i in order])
 }
 
 /// The half-open index range holding namespace `ns`.
@@ -100,14 +76,6 @@ pub fn SymbolDigests.range_of(t: SymbolDigests, ns: u8) -> (u64, u64) {
         start = run.end.to_u64()
     }
     (0u64, 0u64)
-}
-
-pub fn SymbolDigests.name_at(t: SymbolDigests, i: u64) -> view str from { t } {
-    t.names.at(i)
-}
-
-pub fn SymbolDigests.digest_at(t: SymbolDigests, i: u64) -> Digest128 {
-    t.digests[i]
 }
 
 /// The digest of `(ns, name)`, or `.None` if the module publishes no such symbol.
@@ -136,7 +104,8 @@ pub fn SymbolDigests.encode_into(t: SymbolDigests, mut out: std.bytes.Bytes) {
     for d in t.digests { put_digest128(mut out, d) }
 }
 
-pub fn SymbolDigests.decode(bytes: [u8], mut r: WireReader) -> SymbolDigests fails { CacheError } {
+pub fn SymbolDigests.decode(bytes: [u8]) -> SymbolDigests fails { CacheError } {
+    let r = WireReader {}
     let n_runs = r.count(bytes)?
     let runs: Vec<SymbolRun> = Vec.with_capacity(n_runs)
     let end: u64 = 0
@@ -161,6 +130,7 @@ pub fn SymbolDigests.decode(bytes: [u8], mut r: WireReader) -> SymbolDigests fai
     }
     let digests: Vec<Digest128> = Vec.with_capacity(end)
     for _ in 0..end { digests.push(r.digest128(bytes)?) }
+    r.finish(bytes)?
     SymbolDigests.assemble(move names, move runs, move digests)
 }
 
@@ -179,8 +149,9 @@ pub struct SemanticReadGroup {
     pub end: u64
 }
 
-/// Recorded typeclass instance-set read across all transitive dependencies. `providers` is
-/// `ClassProviders.digest` over every dependency with an instance of the class.
+/// Recorded typeclass instance-set read across all transitive dependencies. `providers` is the
+/// `CanonicalBuf` digest of the name and the instance digest of every dependency with an instance
+/// of the class, in ascending module-name order, so adding, dropping or changing any shows.
 @derive(Eq)
 pub struct ClassInstancesRead {
     pub class_mod: str
@@ -198,50 +169,19 @@ pub struct SemanticReads {
     pub class_insts: Vec<ClassInstancesRead>
 }
 
-/// A record that says nothing, so any changed dependency forces a recheck.
-pub fn SemanticReads.incomplete() -> SemanticReads {
-    SemanticReads { complete: false, groups: Vec.new(), reads: Vec.new(), class_insts: Vec.new() }
-}
-
-priv const NO_MODULE: u64 = std.u64.MAX
-
 /// Sort, deduplicate and group `(dep_module, ns, name)` lookups. Every digest starts as
 /// `.None` for the caller to fill in.
 pub fn SemanticReads.from_lookups(move lookups: Vec<(str, u8, str)>) -> SemanticReads {
-    let n = lookups.len()
-    let keys: Vec<(u64, u64)> = Vec.with_capacity(n)
-    {
-        // A few modules account for all lookups, so they are numbered before they are sorted.
-        let mod_ix: Map<str, u64> = Map.new()
-        let mods: Vec<view str> = Vec.new()
-        let mod_of: Vec<u64> = Vec.with_capacity(n)
-        for l in lookups {
-            let ix = mod_ix.get_view_str(l.0) ?? NO_MODULE
-            if ix == NO_MODULE {
-                ix = mods.len()
-                mod_ix.insert(l.0.clone(), ix)
-                mods.push(borrowed(l.0))
-            }
-            mod_of.push(ix)
-        }
-        let mod_rank = rank_names(mods).rank
-        let name_rank = rank_names([borrowed(l.2) for l in lookups]).rank
-        for i in 0..n {
-            keys.push(((mod_rank[mod_of[i]].to_u64() << 32) | name_rank[i].to_u64(), (lookups[i].1.to_u64() << 32) | i))
-        }
-    }
-    keys.sort()
+    let order = row_order([RowKey { name: l.0, name2: l.2, num2: l.1.to_u64() } for l in lookups])
+    order.dedup_by { a, b => lookups[a] == lookups[b] }
     let groups: Vec<SemanticReadGroup> = Vec.new()
-    let reads: Vec<SemanticRead> = Vec.with_capacity(n)
-    for k in 0..n {
-        let (at, sub) = keys[k]
-        let new_module = k == 0 || (keys[k - 1].0 >> 32) != (at >> 32)
-        if !new_module && keys[k - 1].0 == at && (keys[k - 1].1 >> 32) == (sub >> 32) { continue }
-        let row = lookups[sub & 0xFFFF_FFFFu64]
-        if new_module { groups.push(SemanticReadGroup { dep_module: row.0.clone(), end: 0u64 }) }
-        reads.push(SemanticRead { name: row.2.clone(), ns: row.1, digest: .None })
-        let g = groups.len() - 1
-        groups[g].end = reads.len()
+    let reads: Vec<SemanticRead> = Vec.with_capacity(order.len())
+    for i in order {
+        let (dep_module, ns, name) = lookups[i]
+        let last = groups.len()
+        if last == 0 || groups[last - 1].dep_module != dep_module { groups.push(SemanticReadGroup { dep_module: dep_module.clone(), end: 0u64 }) }
+        reads.push(SemanticRead { name: name.clone(), ns, digest: .None })
+        groups[groups.len() - 1].end = reads.len()
     }
     SemanticReads { complete: false, groups: move groups, reads: move reads, class_insts: Vec.new() }
 }
@@ -249,7 +189,7 @@ pub fn SemanticReads.from_lookups(move lookups: Vec<(str, u8, str)>) -> Semantic
 /// Layout: a completeness byte, the string table, then the groups and the class reads. A name is
 /// one varint of (table index step, whether anything was absent) and a namespace bit mask, as
 /// most type names are looked up both as a type and as a class.
-pub fn SemanticReads.encode_into(s: SemanticReads, mut out: std.bytes.Bytes) fails { CacheError } {
+pub fn SemanticReads.encode_into(s: SemanticReads, mut out: std.bytes.Bytes) {
     let names: Vec<view str> = Vec.with_capacity(s.groups.len() + s.reads.len() + s.class_insts.len() * 2)
     for g in s.groups { names.push(borrowed(g.dep_module)) }
     for rd in s.reads { names.push(borrowed(rd.name)) }
@@ -257,41 +197,35 @@ pub fn SemanticReads.encode_into(s: SemanticReads, mut out: std.bytes.Bytes) fai
         names.push(borrowed(c.class_mod))
         names.push(borrowed(c.class_name))
     }
-    let ranks = rank_names(names)
     out.push_byte(if s.complete { 1u8 } else { 0u8 })
-    let table: Vec<view str> = [borrowed(names[i.to_u64()]) for i in ranks.first]
-    put_str_table(mut out, table)
+    let ranks = put_ranked_table(mut out, names)
     put_varint(mut out, s.groups.len())
     let base = s.groups.len()
     let i: u64 = 0
     let prev_mod: Option<u32> = .None
     for gi in 0..s.groups.len() {
         let end = s.groups[gi].end
-        put_step(mut out, prev_mod, ranks.rank[gi], 0u64, 0u64)?
-        prev_mod = .Some(ranks.rank[gi])
-        if end <= i || end > s.reads.len() { fail .NotCanonical }
+        put_varint(mut out, index_step(prev_mod, ranks[gi]))
+        prev_mod = .Some(ranks[gi])
         let distinct: u64 = 1
         for k in i + 1..end {
-            if ranks.rank[base + k] != ranks.rank[base + k - 1] { distinct += 1 }
+            if ranks[base + k] != ranks[base + k - 1] { distinct += 1 }
         }
         put_varint(mut out, distinct)
         let prev: Option<u32> = .None
         while i < end {
-            let rank = ranks.rank[base + i]
+            let rank = ranks[base + i]
             let first = i
             let mask: u32 = 0u32
             let absent: u32 = 0u32
-            while i < end && ranks.rank[base + i] == rank {
-                let ns = s.reads[i].ns
-                if ns == 0u8 || ns > 31u8 { fail .NotCanonical }
-                let bit = 1u32 << (ns - 1u8).to_u32()
-                // Ascending namespaces keep the digests in mask order.
-                if mask >= bit { fail .NotCanonical }
+            // Ascending namespaces keep the digests in mask order.
+            while i < end && ranks[base + i] == rank {
+                let bit = 1u32 << (s.reads[i].ns - 1u8).to_u32()
                 mask = mask | bit
                 if s.reads[i].digest is .None { absent = absent | bit }
                 i += 1
             }
-            put_step(mut out, prev, rank, 1u64, if absent != 0u32 { 1u64 } else { 0u64 })?
+            put_varint(mut out, index_step(prev, rank) << 1 | if absent != 0u32 { 1 } else { 0 })
             prev = .Some(rank)
             put_varint(mut out, mask.to_u64())
             if absent != 0u32 { put_varint(mut out, absent.to_u64()) }
@@ -300,27 +234,21 @@ pub fn SemanticReads.encode_into(s: SemanticReads, mut out: std.bytes.Bytes) fai
             }
         }
     }
-    if i != s.reads.len() { fail .NotCanonical }
     put_varint(mut out, s.class_insts.len())
     let cbase = base + s.reads.len()
     for ci in 0..s.class_insts.len() {
-        put_varint(mut out, ranks.rank[cbase + ci * 2].to_u64())
-        put_varint(mut out, ranks.rank[cbase + ci * 2 + 1].to_u64())
+        put_varint(mut out, ranks[cbase + ci * 2].to_u64())
+        put_varint(mut out, ranks[cbase + ci * 2 + 1].to_u64())
         put_digest128(mut out, s.class_insts[ci].providers)
     }
 }
 
-/// Append how far `cur` is past `prev` with `flag_bits` of `flag` below it. Refuses input that is
-/// not strictly ascending, which could not be told apart from a duplicate when read back.
-priv fn put_step(mut out: std.bytes.Bytes, prev: Option<u32>, cur: u32, flag_bits: u64, flag: u64) fails { CacheError } {
-    let step = match prev {
-        .None => cur,
-        .Some(p) => {
-            if cur <= p { fail .NotCanonical }
-            cur - p - 1u32
-        },
+/// How far `cur` is past `prev` in an ascending list of table indices.
+priv fn index_step(prev: Option<u32>, cur: u32) -> u64 {
+    match prev {
+        .None => cur.to_u64(),
+        .Some(p) => (cur - p - 1u32).to_u64(),
     }
-    put_varint(mut out, (step.to_u64() << flag_bits) | flag)
 }
 
 priv fn next_index(prev: Option<u64>, step: u64) -> u64 fails { CacheError } {
@@ -331,7 +259,8 @@ priv fn next_index(prev: Option<u64>, step: u64) -> u64 fails { CacheError } {
     }
 }
 
-pub fn SemanticReads.decode(bytes: [u8], mut r: WireReader) -> SemanticReads fails { CacheError } {
+pub fn SemanticReads.decode(bytes: [u8]) -> SemanticReads fails { CacheError } {
+    let r = WireReader {}
     let complete = match r.byte(bytes)? {
         0u8 => false,
         1u8 => true,
@@ -375,46 +304,24 @@ pub fn SemanticReads.decode(bytes: [u8], mut r: WireReader) -> SemanticReads fai
         let providers = r.digest128(bytes)?
         class_insts.push(ClassInstancesRead { class_mod: move class_mod, class_name: move class_name, providers })
     }
+    r.finish(bytes)?
     SemanticReads { complete, groups: move groups, reads: move reads, class_insts: move class_insts }
-}
-
-/// Accumulates the dependencies that provide instances of one class. The digest covers each
-/// provider's name and its instance digest, so adding, dropping or changing any of them shows.
-pub struct ClassProviders {
-    priv bytes: std.bytes.Bytes
-}
-
-pub fn ClassProviders.new() -> ClassProviders {
-    ClassProviders { bytes: std.bytes.Bytes.new() }
-}
-
-/// Add a provider. Callers must go through the providers in ascending module-name order.
-pub fn ClassProviders.add(mut p: ClassProviders, dep_module: view str, digest: Digest128) {
-    p.bytes.push_u64_le(dep_module.len())
-    p.bytes.push_str(dep_module)
-    put_digest128(mut p.bytes, digest)
-}
-
-pub fn ClassProviders.digest(p: ClassProviders) -> Digest128 {
-    Digest128.hash_bytes(p.bytes.view_of())
 }
 
 /// Layout: the string table, the bindings (each with its payload), then the dependency reads
 /// grouped by module. Requires `canonicalize` first.
-pub fn OptFactsSection.encode_into(sec: OptFactsSection, mut out: std.bytes.Bytes) fails { CacheError } {
+pub fn OptFactsSection.encode_into(sec: OptFactsSection, mut out: std.bytes.Bytes) {
     let nb = sec.bindings.len()
     let nr = sec.dep_reads.len()
     let names: Vec<view str> = Vec.with_capacity(nb + nr * 2)
     for b in sec.bindings { names.push(borrowed(b.name)) }
     for d in sec.dep_reads { names.push(borrowed(d.dep_module)) }
     for d in sec.dep_reads { names.push(borrowed(d.dep_symbol)) }
-    let ranks = rank_names(names)
-    let table: Vec<view str> = [borrowed(names[i.to_u64()]) for i in ranks.first]
-    put_str_table(mut out, table)
+    let ranks = put_ranked_table(mut out, names)
     put_varint(mut out, nb)
     for i in 0..nb {
         let b = sec.bindings[i]
-        put_varint(mut out, ranks.rank[i].to_u64())
+        put_varint(mut out, ranks[i].to_u64())
         out.push_byte(b.arity)
         put_varint(mut out, b.effect_flags.to_u64())
         out.push_byte(b.rep_tag)
@@ -427,21 +334,25 @@ pub fn OptFactsSection.encode_into(sec: OptFactsSection, mut out: std.bytes.Byte
     let syms = nb + nr
     let i: u64 = 0
     while i < nr {
-        let m = ranks.rank[mods + i]
+        let m = ranks[mods + i]
         let end = i + 1
-        while end < nr && ranks.rank[mods + end] == m { end += 1 }
+        while end < nr && ranks[mods + end] == m { end += 1 }
         put_varint(mut out, end - i)
         put_varint(mut out, m.to_u64())
         let prev: Option<u32> = .None
         for k in i..end {
-            let sym = ranks.rank[syms + k]
+            let sym = ranks[syms + k]
+            let step = index_step(prev, sym) << 1
             match sec.dep_reads[k].outcome {
                 .Absent { reason } => {
-                    put_step(mut out, prev, sym, 1u64, 1u64)?
-                    out.push_byte(reason.tag())
+                    put_varint(mut out, step | 1)
+                    out.push_byte(match reason {
+                        .MissingUnfolding => 0u8,
+                        .OverInlineThreshold => 1u8,
+                    })
                 },
                 .Present { fact_hash } => {
-                    put_step(mut out, prev, sym, 1u64, 0u64)?
+                    put_varint(mut out, step)
                     put_digest128(mut out, fact_hash)
                 },
             }
@@ -452,7 +363,8 @@ pub fn OptFactsSection.encode_into(sec: OptFactsSection, mut out: std.bytes.Byte
     put_varint(mut out, 0u64)
 }
 
-pub fn OptFactsSection.decode(bytes: [u8], mut r: WireReader) -> OptFactsSection fails { CacheError } {
+pub fn OptFactsSection.decode(bytes: [u8]) -> OptFactsSection fails { CacheError } {
+    let r = WireReader {}
     let table = r.str_table(bytes)?
     let nb = r.count(bytes)?
     let bindings: Vec<OptBindingFact> = Vec.with_capacity(nb)
@@ -488,13 +400,17 @@ pub fn OptFactsSection.decode(bytes: [u8], mut r: WireReader) -> OptFactsSection
             prev = .Some(si)
             let dep_symbol = table.get(si)?.to_owned()
             let outcome: OptReadOutcome = if (head & 1) != 0 {
-                let .Some(reason) = NegativeDepReason.from_tag(r.byte(bytes)?) else { fail .Truncated }
-                .Absent { reason }
+                match r.byte(bytes)? {
+                    0u8 => .Absent { reason: .MissingUnfolding },
+                    1u8 => .Absent { reason: .OverInlineThreshold },
+                    _ => fail .Truncated,
+                }
             } else {
                 .Present { fact_hash: r.digest128(bytes)? }
             }
             dep_reads.push(OptDepRead { dep_module: dep_module.to_owned(), dep_symbol: move dep_symbol, outcome })
         }
     }
+    r.finish(bytes)?
     OptFactsSection { bindings: move bindings, dep_reads: move dep_reads }
 }

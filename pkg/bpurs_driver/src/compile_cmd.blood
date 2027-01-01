@@ -1,743 +1,52 @@
 namespace bpurs_driver
 
-/// Structured result of executing `bpurs compile` (for CLI & unit tests).
+/// Structured result of executing `bpurs compile` (for the CLI, the daemon and other commands).
 pub struct CompileRunOutput {
-    pub exit_code: u8
-    pub total_files: u64
-    pub compiled_modules: u64
-    pub skipped_modules: u64
-    pub error_count: u32
-    pub warning_count: u32
-    pub elapsed_ms: u64
-    pub stdout_bytes: std.bytes.Bytes
-    pub stderr_bytes: std.bytes.Bytes
+    pub exit_code: u8 = 1u8
+    pub compiled_modules: u64 = 0
+    pub skipped_modules: u64 = 0
+    pub error_count: u32 = 0
+    pub warning_count: u32 = 0
+    pub stdout_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub stderr_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-/// Per-file snapshot & header metadata gathered before DAG scheduling.
-priv struct ScannedSourceFile {
-    priv file_idx: u64
-    priv rel_path: str
-    priv abs_path: str
-    priv content: Option<str>
-    priv src_byte_len: u64
-    priv foreign_js: Option<str>
-    priv source_fp: bpurs_cache.Digest32
-    priv foreign_fp: bpurs_cache.Digest32
-    priv has_foreign: bool
-    priv source_stamp: Option<bpurs_cache.FileStatStamp>
-    priv foreign_stamp: Option<bpurs_cache.FileStatStamp>
-    priv header_cached: bool
-    priv header_entry: bpurs_resolve.GraphHeaderEntry
-    priv line_index_opt: Option<bpurs_base.LineIndex>
-    priv preparsed: Option<std.Box<PreparsedStageA>>
+/// Write both streams and return the exit code.
+pub fn CompileRunOutput.print(out: CompileRunOutput) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(out.stdout_bytes.view_of())?
+    std.sys.Stdio.write_err_bytes(out.stderr_bytes.view_of())?
+    out.exit_code
+}
+
+/// The output of a build that stopped with `errors` before it compiled anything.
+priv fn compile_failed(errors: Vec<CompileResolvedDiag>, flags: CommonFlags) -> CompileRunOutput {
+    let out = CompileRunOutput { error_count: errors.len().to_u32() }
+    render_compile_diags_output([], errors, flags, mut out)
+    out
+}
+
+/// The output of `bpurs <cmd>` when the input files can't be listed.
+priv fn inputs_failed(err: DiscoverError, cmd: view str, json_errors: bool) -> CompileRunOutput {
+    let out = CompileRunOutput { error_count: 1u32 }
+    if json_errors {
+        render_json_diags([], [err.diagnostic(cmd)], 500u32, mut out.stdout_bytes)
+    } else {
+        out.stderr_bytes.push_str("bpurs ${cmd}: ${err.message()}\n")
+    }
+    out
 }
 
 priv fn join_out_path(base: view str, child: view str) -> str {
     if base.is_empty() { child.to_owned() } else { std.path.join_in(std.path.host_flavor(), base.to_owned(), child.to_owned()) }
 }
 
-priv fn ensure_esm_package_json(output_dir: view str) -> Option<str> needs { std.sys.Fs } {
-    let pkg_path = join_out_path(output_dir, "package.json")
-    let pkg_bytes = bpurs_js.esm_package_json_bytes()
-    let need_write = if (try std.sys.Fs.exists(pkg_path)) is .Ok(true) {
-        let existing = std.bytes.Bytes.new()
-        match try std.sys.Fs.read_into(pkg_path, mut existing) {
-            .Ok(()) => existing.view_of() != pkg_bytes.view_of(),
-            .Err(_) => true,
-        }
-    } else {
-        true
-    }
-    if !need_write { return .None }
-    match try std.sys.Fs.write_atomic(pkg_path, pkg_bytes.view_of()) {
-        .Ok(()) => .None,
-        .Err(err) => .Some("  Failed to write '${pkg_path}': ${err.kind.message()}\n"),
-    }
-}
-
-priv fn parse_header_for_file(file_idx: u64, shown_path: str, content: str) -> (Option<bpurs_resolve.GraphHeaderEntry>, Option<bpurs_base.LineIndex>, Vec<CompileResolvedDiag>) {
-    let syms = bpurs_base.SymInterner.new()
-    let strs = bpurs_base.PsStrInterner.new()
-    let file_diags = bpurs_base.DiagBag.new(16u32, 64u32)
-    let sid = bpurs_base.SourceId { raw: file_idx.to_u32() }
-    let hdr_res = try bpurs_syntax.parse_module_header(content, sid, mut syms, mut strs, mut file_diags)
-    let li = bpurs_base.LineIndex.build(content) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 }
-    if file_diags.has_errors() {
-        let first = resolve_diag_item(file_diags.errors[0], content, li, shown_path)
-        return (.None, .Some(move li), [first])
-    }
-    match move hdr_res {
-        .Err(ie) => {
-            let diag = CompileResolvedDiag {
-                severity: .Error,
-                code: .InternalCompilerError,
-                message: "  Internal compiler error in ${ie.component}: ${ie.message}\n",
-                filename: .Some(shown_path.clone()),
-                module_name: .None,
-                primary: .None,
-                all_spans: Vec.new(),
-            }
-            (.None, .Some(move li), [diag])
-        },
-        .Ok(.None) => {
-            let diag = CompileResolvedDiag {
-                severity: .Error,
-                code: .ErrorParsingModule,
-                message: "  Unable to parse module header.\n",
-                filename: .Some(shown_path.clone()),
-                module_name: .None,
-                primary: .None,
-                all_spans: Vec.new(),
-            }
-            (.None, .Some(move li), [diag])
-        },
-        .Ok(.Some(hdr)) => {
-            let entry = bpurs_resolve.graph_entry_from_header(hdr, shown_path, syms)
-            (.Some(move entry), .Some(move li), Vec.new())
-        },
-    }
-}
-
-priv struct ScanItem {
-    priv file_idx: u64
-    priv path: str
-}
-
-priv struct RawScanParseJob {
-    priv file_idx: u64
-    priv rel_path: str
-    priv abs_path: str
-    priv content: str
-    priv byte_len: u64
-    priv foreign_js: Option<str>
-    priv has_foreign: bool
-    priv source_fp: bpurs_cache.Digest32
-    priv foreign_fp: bpurs_cache.Digest32
-    priv source_stamp: Option<bpurs_cache.FileStatStamp>
-    priv foreign_stamp: Option<bpurs_cache.FileStatStamp>
-    priv errors: Vec<CompileResolvedDiag>
-}
-
-priv struct ScanOutcome {
-    priv file: Option<ScannedSourceFile>
-    priv errors: Vec<CompileResolvedDiag>
-}
-
-/// Full CST->AST pre-parse used during streaming scan for uncached/changed files so Stage A
-/// skips redundant lexing & parsing completely. Falls back to `parse_header_for_file` on
-/// any parse error so header vs body error behavior stays 100% identical.
-priv fn preparse_file_for_stage_a(file_idx: u64, shown_path: str, content: str, keep_cst: bool, allow_full_parse: bool) -> (Option<bpurs_resolve.GraphHeaderEntry>, Option<bpurs_base.LineIndex>, Option<std.Box<PreparsedStageA>>, Vec<CompileResolvedDiag>) {
-    if !allow_full_parse {
-        let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
-        return (move h, move l, .None, move e)
-    }
-    let li = bpurs_base.LineIndex.build(content) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 }
-    let syms = bpurs_base.SymInterner.new()
-    let strs = bpurs_base.PsStrInterner.new()
-    let file_diags = bpurs_base.DiagBag.new(16u32, 64u32)
-    let sid = bpurs_base.SourceId { raw: file_idx.to_u32() }
-    let parse_res = try bpurs_syntax.parse_cst_with_line_index(content, sid, bpurs_syntax.ParseConfig.default(), li.clone(), mut syms, mut strs, mut file_diags)
-    if file_diags.has_errors() {
-        let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
-        return (move h, move l, .None, move e)
-    }
-    let (cst_opt, trivia) = match move parse_res {
-        .Ok(pair) => move pair,
-        .Err(_) => {
-            let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
-            return (move h, move l, .None, move e)
-        },
-    }
-    let .Some(cst_mod) = move cst_opt else {
-        let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
-        return (move h, move l, .None, move e)
-    }
-    let (pm_res, saved_cst): (Result<bpurs_syntax.ParsedModule, bpurs_base.InternalError>, Option<bpurs_syntax.CstModule>) = if keep_cst {
-        let r = try bpurs_syntax.lower_cst_to_ast_ref(cst_mod)
-        (move r, .Some(move cst_mod))
-    } else {
-        let r = try bpurs_syntax.lower_cst_to_ast(move cst_mod)
-        (move r, .None)
-    }
-    let saved_trivia: Option<Vec<bpurs_syntax.Trivia>> = if keep_cst { .Some(move trivia) } else { .None }
-    let pm = match move pm_res {
-        .Ok(p) => move p,
-        .Err(_) => {
-            let (h, l, e) = parse_header_for_file(file_idx, shown_path, content)
-            return (move h, move l, .None, move e)
-        },
-    }
-    let ghe = graph_entry_from_parsed(pm, shown_path, syms)
-    let pp = std.Box.new(PreparsedStageA {
-        pm: move pm,
-        syms: move syms,
-        strs: move strs,
-        saved_cst: move saved_cst,
-        saved_trivia: move saved_trivia,
-        warnings: move file_diags.warnings,
-    })
-    (.Some(move ghe), .Some(move li), .Some(move pp), Vec.new())
-}
-
-priv fn scan_io_error(move path: str, message: view str) -> CompileResolvedDiag {
-    CompileResolvedDiag {
-        severity: .Error,
-        code: .ErrorParsingModule,
-        message: "  ${message}\n",
-        filename: .Some(path),
-        module_name: .None,
-        primary: .None,
-        all_spans: Vec.new(),
-    }
-}
-
-priv fn longest_common_dir_prefix(paths: Vec<str>) -> str {
-    if paths.is_empty() { return "" }
-    let first = paths[0]
-    let end = first.len()
-    for i in 1..paths.len() {
-        let p = paths[i]
-        let lim = std.num.min(end, p.len())
-        let j: u64 = 0
-        while j < lim && first.byte(j) == p.byte(j) {
-            j += 1
-        }
-        end = j
-    }
-    while end > 0 && first.byte(end - 1) != 47u8 {
-        end -= 1
-    }
-    if end == 0 { "" } else if end == 1 { "/" } else { first[0..(end - 1)].clone() }
-}
-
-priv struct PathResolveContext {
-    priv cwd: str
-    priv common_prefix: str
-    priv resolved_prefix: str
-}
-
-priv fn candidate_abs_path(ctx: PathResolveContext, path: view str) -> Option<str> {
-    if path.contains("..") { return .None }
-    if !ctx.common_prefix.is_empty() && !ctx.resolved_prefix.is_empty() {
-        let prefix_slash = if ctx.common_prefix == "/" { "/" } else { "${ctx.common_prefix}/" }
-        if (try path.strip_prefix(prefix_slash)) is .Ok(rest) {
-            if !rest.contains("/./") && !rest.ends_with("/.") {
-                return .Some(join_dir_child(ctx.resolved_prefix, rest))
-            }
-        }
-    }
-    if path.starts_with("/") {
-        if path.contains("/./") || path.ends_with("/.") { return .None }
-        return .Some(path.to_owned())
-    }
-    if ctx.cwd.is_empty() { return .None }
-    let trimmed: view str = path.strip_prefix("./") ?? path
-    if trimmed.contains("/./") || trimmed.ends_with("/.") { return .None }
-    .Some(join_dir_child(ctx.cwd, trimmed))
-}
-
-priv fn scan_foreign_sibling(purs_path: str, target_js: bool, committed_at: i64, has_cached_foreign: bool, cached_foreign_stamp: Option<bpurs_cache.FileStatStamp>, cached_foreign_fp: bpurs_cache.Digest32, mut errors: Vec<CompileResolvedDiag>) -> (Option<str>, bool, bpurs_cache.Digest32, Option<bpurs_cache.FileStatStamp>) needs { std.sys.Fs } {
-    if !target_js {
-        return (.None, false, bpurs_cache.fingerprint_foreign_bytes(false, .None), .None)
-    }
-    let .Some(js_path) = sibling_js_path(purs_path) else {
-        return (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None), .None)
-    }
-    let st_res = try std.sys.Fs.stat(js_path)
-    match st_res {
-        .Err(_) => (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None), .None),
-        .Ok(lst) => {
-            if lst.kind == .File {
-                if has_cached_foreign {
-                    if cached_foreign_stamp is .Some(fst) && fst.matches_settled(lst, committed_at) {
-                        return (.None, true, cached_foreign_fp, .Some(fst))
-                    }
-                }
-                match try snapshot_source_file(js_path) {
-                    .Ok(js_snap) => {
-                        let bytes: [u8] = js_snap.content
-                        let ffp = bpurs_cache.fingerprint_foreign_bytes(true, .Some(bytes))
-                        (.Some(move js_snap.content), true, ffp, js_snap.stat_stamp)
-                    },
-                    .Err(jerr) => {
-                        errors.push(scan_io_error(move js_path, jerr.message()))
-                        (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None), .None)
-                    },
-                }
-            } else if lst.kind == .Symlink {
-                if (try follow_stat(js_path)) is .Ok(fst) && fst.kind == .File {
-                    match try snapshot_source_file(js_path) {
-                        .Ok(js_snap) => {
-                            let bytes: [u8] = js_snap.content
-                            let ffp = bpurs_cache.fingerprint_foreign_bytes(true, .Some(bytes))
-                            (.Some(move js_snap.content), true, ffp, .None)
-                        },
-                        .Err(jerr) => {
-                            errors.push(scan_io_error(move js_path, jerr.message()))
-                            (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None), .None)
-                        },
-                    }
-                } else {
-                    (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None), .None)
-                }
-            } else {
-                (.None, false, bpurs_cache.fingerprint_foreign_bytes(true, .None), .None)
-            }
-        },
-    }
-}
-
-/// Snapshot one source file and its FFI sibling, fingerprint both, and header-parse the
-/// module unless the manifest already knows this exact settled source. Files are independent,
-/// so `execute_compile` runs this on every worker and merges the outcomes in file order.
-priv fn scan_source_file(item: ScanItem, path_ctx: PathResolveContext, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags, frontend_flags_fp: bpurs_cache.Digest32, committed_at: i64, no_cache: bool, prev_manifest: bpurs_cache.BuildManifest, prev_by_path: Map<str, u64>) -> ScanOutcome needs { std.sys.Fs } {
-    let errors: Vec<CompileResolvedDiag> = Vec.new()
-    if !no_cache && committed_at != 0i64 {
-        if candidate_abs_path(path_ctx, item.path) is .Some(cand_abs) {
-            if prev_by_path.get_view_str(cand_abs) is .Some(idx) {
-                let entry = prev_manifest.modules[idx]
-                if entry.source_flags_fp == frontend_flags_fp {
-                    if entry.source_stamp is .Some(sst) {
-                        if (try std.sys.Fs.stat(item.path)) is .Ok(st) && sst.matches_settled(st, committed_at) {
-                            let can_reuse_ffi = entry.has_foreign && entry.produced_targets.needs_js()
-                            let (foreign_js, has_foreign, foreign_fp, foreign_stamp) = scan_foreign_sibling(item.path, target_js, committed_at, can_reuse_ffi, entry.foreign_stamp, entry.fingerprints.foreign, mut errors)
-                            let ghe = bpurs_resolve.GraphHeaderEntry {
-                                source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() },
-                                module_name: entry.module_name.clone(),
-                                filename: item.path.clone(),
-                                header_span: bpurs_base.Span.empty(),
-                                imports: entry.direct_deps.clone(),
-                                import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
-                            }
-                            return ScanOutcome {
-                                file: .Some(ScannedSourceFile {
-                                    file_idx: item.file_idx,
-                                    rel_path: item.path.clone(),
-                                    abs_path: move cand_abs,
-                                    content: .None,
-                                    src_byte_len: st.len,
-                                    foreign_js: move foreign_js,
-                                    source_fp: entry.fingerprints.source,
-                                    foreign_fp,
-                                    has_foreign,
-                                    source_stamp: .Some(sst),
-                                    foreign_stamp,
-                                    header_cached: true,
-                                    header_entry: move ghe,
-                                    line_index_opt: .None,
-                                    preparsed: .None,
-                                }),
-                                errors: move errors,
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let snap = match try snapshot_source_file(item.path) {
-        .Ok(s) => move s,
-        .Err(err) => return ScanOutcome { file: .None, errors: [scan_io_error(item.path.clone(), err.message())] },
-    }
-    let source_view: [u8] = snap.content
-    let source_fp = bpurs_cache.fingerprint_source(source_view, frontend_flags)
-    let matched_idx: Option<u64> = if !no_cache {
-        if prev_by_path.get_view_str(snap.abs_path) is .Some(idx) && prev_manifest.modules[idx].fingerprints.source == source_fp {
-            .Some(idx)
-        } else {
-            .None
-        }
-    } else {
-        .None
-    }
-    let (can_reuse_ffi, cached_ffi_stamp, cached_ffi_fp): (bool, Option<bpurs_cache.FileStatStamp>, bpurs_cache.Digest32) = match matched_idx {
-        .Some(idx) => {
-            let e = prev_manifest.modules[idx]
-            (e.has_foreign && e.produced_targets.needs_js(), e.foreign_stamp, e.fingerprints.foreign)
-        },
-        .None => (false, .None, bpurs_cache.Digest32.zero()),
-    }
-    let (foreign_js, has_foreign, foreign_fp, foreign_stamp) = scan_foreign_sibling(item.path, target_js, committed_at, can_reuse_ffi, cached_ffi_stamp, cached_ffi_fp, mut errors)
-    if matched_idx is .Some(idx) {
-        let entry = prev_manifest.modules[idx]
-        let ghe = bpurs_resolve.GraphHeaderEntry {
-            source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() },
-            module_name: entry.module_name.clone(),
-            filename: snap.path.clone(),
-            header_span: bpurs_base.Span.empty(),
-            imports: entry.direct_deps.clone(),
-            import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
-        }
-        return ScanOutcome {
-            file: .Some(ScannedSourceFile {
-                file_idx: item.file_idx,
-                rel_path: move snap.path,
-                abs_path: move snap.abs_path,
-                content: .Some(move snap.content),
-                src_byte_len: snap.byte_len,
-                foreign_js: move foreign_js,
-                source_fp,
-                foreign_fp,
-                has_foreign,
-                source_stamp: snap.stat_stamp,
-                foreign_stamp,
-                header_cached: true,
-                header_entry: move ghe,
-                line_index_opt: .None,
-                preparsed: .None,
-            }),
-            errors: move errors,
-        }
-    }
-    let (hdr_opt, li_opt, herrs) = parse_header_for_file(item.file_idx, snap.path, snap.content)
-    errors.append_move(move herrs)
-    let file: Option<ScannedSourceFile> = match move hdr_opt {
-        .Some(ghe) => .Some(ScannedSourceFile {
-            file_idx: item.file_idx,
-            rel_path: move snap.path,
-            abs_path: move snap.abs_path,
-            content: .Some(move snap.content),
-            src_byte_len: snap.byte_len,
-            foreign_js: move foreign_js,
-            source_fp,
-            foreign_fp,
-            has_foreign,
-            source_stamp: snap.stat_stamp,
-            foreign_stamp,
-            header_cached: false,
-            header_entry: move ghe,
-            line_index_opt: move li_opt,
-            preparsed: .None,
-        }),
-        .None => .None,
-    }
-    ScanOutcome { file: move file, errors: move errors }
-}
-
-/// Reader-half of the streaming bounded-reader scan: checks settled `FileStatStamp`s or reads
-/// source + FFI bytes and hashes them, either completing immediately (cache hit / I/O error)
-/// or returning a `RawScanParseJob` to stream into CPU-bound full-AST parse workers.
-priv enum ReaderStep {
-    Done(ScanOutcome)
-    NeedsParse(RawScanParseJob)
-}
-
-priv fn scan_source_file_read_only(item: ScanItem, path_ctx: PathResolveContext, target_js: bool, frontend_flags: bpurs_cache.FrontendFlags, frontend_flags_fp: bpurs_cache.Digest32, committed_at: i64, no_cache: bool, prev_manifest: bpurs_cache.BuildManifest, prev_by_path: Map<str, u64>) -> ReaderStep needs { std.sys.Fs } {
-    let errors: Vec<CompileResolvedDiag> = Vec.new()
-    if !no_cache && committed_at != 0i64 {
-        if candidate_abs_path(path_ctx, item.path) is .Some(cand_abs) {
-            if prev_by_path.get_view_str(cand_abs) is .Some(idx) {
-                let entry = prev_manifest.modules[idx]
-                if entry.source_flags_fp == frontend_flags_fp {
-                    if entry.source_stamp is .Some(sst) {
-                        if (try std.sys.Fs.stat(item.path)) is .Ok(st) && sst.matches_settled(st, committed_at) {
-                            let can_reuse_ffi = entry.has_foreign && entry.produced_targets.needs_js()
-                            let (foreign_js, has_foreign, foreign_fp, foreign_stamp) = scan_foreign_sibling(item.path, target_js, committed_at, can_reuse_ffi, entry.foreign_stamp, entry.fingerprints.foreign, mut errors)
-                            let ghe = bpurs_resolve.GraphHeaderEntry {
-                                source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() },
-                                module_name: entry.module_name.clone(),
-                                filename: item.path.clone(),
-                                header_span: bpurs_base.Span.empty(),
-                                imports: entry.direct_deps.clone(),
-                                import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
-                            }
-                            return .Done(ScanOutcome {
-                                file: .Some(ScannedSourceFile {
-                                    file_idx: item.file_idx,
-                                    rel_path: item.path.clone(),
-                                    abs_path: move cand_abs,
-                                    content: .None,
-                                    src_byte_len: st.len,
-                                    foreign_js: move foreign_js,
-                                    source_fp: entry.fingerprints.source,
-                                    foreign_fp,
-                                    has_foreign,
-                                    source_stamp: .Some(sst),
-                                    foreign_stamp,
-                                    header_cached: true,
-                                    header_entry: move ghe,
-                                    line_index_opt: .None,
-                                    preparsed: .None,
-                                }),
-                                errors: move errors,
-                            })
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let snap = match try snapshot_source_file(item.path) {
-        .Ok(s) => move s,
-        .Err(err) => return .Done(ScanOutcome { file: .None, errors: [scan_io_error(item.path.clone(), err.message())] }),
-    }
-    let source_view: [u8] = snap.content
-    let source_fp = bpurs_cache.fingerprint_source(source_view, frontend_flags)
-    let matched_idx: Option<u64> = if !no_cache {
-        if prev_by_path.get_view_str(snap.abs_path) is .Some(idx) && prev_manifest.modules[idx].fingerprints.source == source_fp {
-            .Some(idx)
-        } else {
-            .None
-        }
-    } else {
-        .None
-    }
-    let (can_reuse_ffi, cached_ffi_stamp, cached_ffi_fp): (bool, Option<bpurs_cache.FileStatStamp>, bpurs_cache.Digest32) = match matched_idx {
-        .Some(idx) => {
-            let e = prev_manifest.modules[idx]
-            (e.has_foreign && e.produced_targets.needs_js(), e.foreign_stamp, e.fingerprints.foreign)
-        },
-        .None => (false, .None, bpurs_cache.Digest32.zero()),
-    }
-    let (foreign_js, has_foreign, foreign_fp, foreign_stamp) = scan_foreign_sibling(item.path, target_js, committed_at, can_reuse_ffi, cached_ffi_stamp, cached_ffi_fp, mut errors)
-    if matched_idx is .Some(idx) {
-        let entry = prev_manifest.modules[idx]
-        let ghe = bpurs_resolve.GraphHeaderEntry {
-            source_id: bpurs_base.SourceId { raw: item.file_idx.to_u32() },
-            module_name: entry.module_name.clone(),
-            filename: snap.path.clone(),
-            header_span: bpurs_base.Span.empty(),
-            imports: entry.direct_deps.clone(),
-            import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
-        }
-        return .Done(ScanOutcome {
-            file: .Some(ScannedSourceFile {
-                file_idx: item.file_idx,
-                rel_path: move snap.path,
-                abs_path: move snap.abs_path,
-                content: .Some(move snap.content),
-                src_byte_len: snap.byte_len,
-                foreign_js: move foreign_js,
-                source_fp,
-                foreign_fp,
-                has_foreign,
-                source_stamp: snap.stat_stamp,
-                foreign_stamp,
-                header_cached: true,
-                header_entry: move ghe,
-                line_index_opt: .None,
-                preparsed: .None,
-            }),
-            errors: move errors,
-        })
-    }
-    .NeedsParse(RawScanParseJob {
-        file_idx: item.file_idx,
-        rel_path: move snap.path,
-        abs_path: move snap.abs_path,
-        content: move snap.content,
-        byte_len: snap.byte_len,
-        foreign_js: move foreign_js,
-        has_foreign,
-        source_fp,
-        foreign_fp,
-        source_stamp: snap.stat_stamp,
-        foreign_stamp,
-        errors: move errors,
-    })
-}
-
-// Charge the major retained arenas after parsing. The source allowance accounts
-// for interned names, auxiliary lists and spare capacity. In-flight parsers may
-// exceed this soft limit by one module per worker.
-priv const PREPARSE_BUDGET: u64 = 12u64 * 1024u64 * 1024u64
-
-priv fn preparse_cost(pp: PreparsedStageA, source_bytes: u64) -> u64 {
-    let ast = pp.pm.ast
-    let nodes = ast.exprs.len() + ast.types.len() + ast.binders.len() + ast.decls.len()
-    let bytes = 2 * source_bytes + ast.extra.len() * 4 + nodes * (std.mem.size_of<bpurs_syntax.PackedNode>() + std.mem.size_of<bpurs_base.Span>())
-    if pp.saved_cst is .Some(cst) {
-        bytes += cst.arena.exprs.len() * std.mem.size_of<bpurs_syntax.CstExpr>()
-        bytes += cst.arena.types.len() * std.mem.size_of<bpurs_syntax.CstType>()
-        bytes += cst.arena.binders.len() * std.mem.size_of<bpurs_syntax.CstBinder>()
-        bytes += cst.arena.decls.len() * std.mem.size_of<bpurs_syntax.CstDecl>()
-    }
-    if pp.saved_trivia is .Some(trivia) { bytes += trivia.len() * std.mem.size_of<bpurs_syntax.Trivia>() }
-    bytes
-}
-
-/// Streaming bounded-reader scan: bounds filesystem readers to 3-4 threads (APFS sweet spot)
-/// while streaming uncached/changed files into full-core CST->AST parse workers for direct
-/// Stage A handoff (eliminating redundant header + full re-parsing on cold builds!).
-priv fn run_streaming_bounded_scan(scan_items: Vec<ScanItem>, path_ctx: PathResolveContext, target_js: bool, keep_cst: bool, frontend_flags: bpurs_cache.FrontendFlags, frontend_flags_fp: bpurs_cache.Digest32, committed_at: i64, no_cache: bool, prev_manifest: bpurs_cache.BuildManifest, prev_by_path: Map<str, u64>, jobs_flag: u64) -> Vec<ScanOutcome> needs { std.sys.Fs, std.tasks.Tasks } {
-    let total = scan_items.len()
-    if total == 0 { return Vec.new() }
-    // A package hit only needs the header for graph construction. On a
-    // miss Stage A parses the retained source, without another file read.
-    let may_restore = !no_cache && prev_manifest.modules.is_empty() && (std.sys.Fs.exists(PACKAGE_DIR) ?? false)
-    if total == 1 || jobs_flag == 1 {
-        let out: Vec<ScanOutcome> = Vec.with_capacity(total)
-        let used_bytes: u64 = 0
-        for item in scan_items {
-            match scan_source_file_read_only(item, path_ctx, target_js, frontend_flags, frontend_flags_fp, committed_at, no_cache, prev_manifest, prev_by_path) {
-                .Done(oc) => out.push(move oc),
-                .NeedsParse(raw) => {
-                    let allow = used_bytes + raw.byte_len <= PREPARSE_BUDGET && !(may_restore && is_package_source(raw.abs_path))
-                    let (hdr_opt, li_opt, pp_opt, herrs) = preparse_file_for_stage_a(raw.file_idx, raw.rel_path, raw.content, keep_cst, allow)
-                    if pp_opt is .Some(pp) { used_bytes += preparse_cost(std.Box.view(pp), raw.byte_len) }
-                    let errs = move raw.errors
-                    errs.append_move(move herrs)
-                    let file: Option<ScannedSourceFile> = match move hdr_opt {
-                        .Some(ghe) => .Some(ScannedSourceFile {
-                            file_idx: raw.file_idx,
-                            rel_path: move raw.rel_path,
-                            abs_path: move raw.abs_path,
-                            content: .Some(move raw.content),
-                            src_byte_len: raw.byte_len,
-                            foreign_js: move raw.foreign_js,
-                            source_fp: raw.source_fp,
-                            foreign_fp: raw.foreign_fp,
-                            has_foreign: raw.has_foreign,
-                            source_stamp: raw.source_stamp,
-                            foreign_stamp: raw.foreign_stamp,
-                            header_cached: false,
-                            header_entry: move ghe,
-                            line_index_opt: move li_opt,
-                            preparsed: move pp_opt,
-                        }),
-                        .None => .None,
-                    }
-                    out.push(ScanOutcome { file: move file, errors: move errs })
-                },
-            }
-        }
-        return out
-    }
-    let parse_workers = effective_worker_count(jobs_flag, total)
-    let reader_workers = std.num.min(4u64, std.num.max(1u64, std.num.min(total, parse_workers)))
-    let parse_ch: std.sync.Channel<RawScanParseJob> = std.sync.Channel.new(std.num.max(parse_workers * 2, 8))
-    defer std.sync.Channel.release(move parse_ch)
-    let next_idx = std.sync.Atomic.new(0u64)
-    let readers_done = std.sync.Atomic.new(0u64)
-    let preparsed_bytes = std.sync.Atomic.new(0u64)
-    let all_outcomes: Vec<(u64, ScanOutcome)> = Vec.with_capacity(total)
-    scope {
-        let reader_handles: Vec<std.tasks.Task<Vec<(u64, ScanOutcome)>, std.tasks.NoError>> = Vec.new_linear()
-        let parser_handles: Vec<std.tasks.Task<Vec<(u64, ScanOutcome)>, std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..reader_workers {
-            Vec.push_linear(mut reader_handles, fork {
-                let local_done: Vec<(u64, ScanOutcome)> = Vec.new()
-                loop {
-                    let fi = next_idx.fetch_add(1u64, .AcqRel)
-                    if fi >= total { break }
-                    match scan_source_file_read_only(scan_items[fi], path_ctx, target_js, frontend_flags, frontend_flags_fp, committed_at, no_cache, prev_manifest, prev_by_path) {
-                        .Done(oc) => local_done.push((fi, move oc)),
-                        .NeedsParse(raw) => {
-                            let _ = parse_ch.send(move raw)
-                        },
-                    }
-                }
-                if readers_done.fetch_add(1u64, .AcqRel) + 1u64 == reader_workers {
-                    std.sync.Channel.close(parse_ch)
-                }
-                local_done
-            })
-        }
-        for _ in 0..parse_workers {
-            Vec.push_linear(mut parser_handles, fork {
-                let local_done: Vec<(u64, ScanOutcome)> = Vec.new()
-                loop {
-                    match try parse_ch.recv() {
-                        .Err(std.sync.ChannelClosed { .. }) => break,
-                        .Ok(raw) => {
-                            let fi = raw.file_idx
-                            let allow = preparsed_bytes.load(.Acquire) + raw.byte_len <= PREPARSE_BUDGET && !(may_restore && is_package_source(raw.abs_path))
-                            let (hdr_opt, li_opt, pp_opt, herrs) = preparse_file_for_stage_a(raw.file_idx, raw.rel_path, raw.content, keep_cst, allow)
-                            if pp_opt is .Some(pp) { let _ = preparsed_bytes.fetch_add(preparse_cost(std.Box.view(pp), raw.byte_len), .AcqRel) }
-                            let errs = move raw.errors
-                            errs.append_move(move herrs)
-                            let file: Option<ScannedSourceFile> = match move hdr_opt {
-                                .Some(ghe) => .Some(ScannedSourceFile {
-                                    file_idx: raw.file_idx,
-                                    rel_path: move raw.rel_path,
-                                    abs_path: move raw.abs_path,
-                                    content: .Some(move raw.content),
-                                    src_byte_len: raw.byte_len,
-                                    foreign_js: move raw.foreign_js,
-                                    source_fp: raw.source_fp,
-                                    foreign_fp: raw.foreign_fp,
-                                    has_foreign: raw.has_foreign,
-                                    source_stamp: raw.source_stamp,
-                                    foreign_stamp: raw.foreign_stamp,
-                                    header_cached: false,
-                                    header_entry: move ghe,
-                                    line_index_opt: move li_opt,
-                                    preparsed: move pp_opt,
-                                }),
-                                .None => .None,
-                            }
-                            local_done.push((fi, ScanOutcome { file: move file, errors: move errs }))
-                        },
-                    }
-                }
-                local_done
-            })
-        }
-        Vec.drain_with(move reader_handles) { move h => all_outcomes.append_move(std.tasks.Task.join_ok(move h)) }
-        Vec.drain_with(move parser_handles) { move h => all_outcomes.append_move(std.tasks.Task.join_ok(move h)) }
-    }
-    let order = bpurs_cache.RowOrder.new(all_outcomes.len())
-    order.sort_by([o.0 for o in all_outcomes])
-    order.apply(mut all_outcomes)
-    let ordered: Vec<ScanOutcome> = Vec.with_capacity(all_outcomes.len())
-    for pair in move all_outcomes {
-        ordered.push(move pair.1)
-    }
-    ordered
-}
-
-/// Evaluate fine-grained `opt_dep_reads` for a cached module against `prev_manifest`
-/// when a prior partial commit advanced a dependency's `opt_facts` digest.
-priv fn eval_manifest_opt_dep_reads(output_dir: str, pe: bpurs_cache.ManifestModuleEntry, prev_manifest: bpurs_cache.BuildManifest, prev_by_mod: Map<str, u64>, mut opt_disk_cache: Map<str, CachedOptFacts>) -> (Vec<bpurs_cache.OptDepRead>, Vec<bpurs_cache.CurrentOptFact>, bool) needs { std.sys.Fs } {
-    if !opt_disk_cache.contains_str(pe.module_name) {
-        let .Some(loaded) = load_cached_opt_facts(output_dir, pe.module_name) else {
-            return (Vec.new(), Vec.new(), false)
-        }
-        if loaded.opt_facts_fp != pe.fingerprints.opt_facts {
-            return (Vec.new(), Vec.new(), false)
-        }
-        opt_disk_cache.insert(pe.module_name.clone(), move loaded)
-    }
-    let unchanged_opt_mods: Set<str> = Set.new()
-    for dep in pe.dependencies {
-        if prev_by_mod.get_view_str(dep.module_name) is .Some(di) {
-            if prev_manifest.modules[di].fingerprints.opt_facts == dep.opt_facts {
-                let _ = unchanged_opt_mods.insert(dep.module_name.clone())
-            }
-        }
-    }
-    let reads_to_check: Vec<bpurs_cache.OptDepRead> = Vec.new()
-    if opt_disk_cache.get_view_str(pe.module_name) is .Some(cached) {
-        for r in cached.section.dep_reads {
-            if !unchanged_opt_mods.contains_str(r.dep_module) {
-                reads_to_check.push(r.clone())
-            }
-        }
-    }
-    let current_facts: Vec<bpurs_cache.CurrentOptFact> = Vec.with_capacity(reads_to_check.len())
-    for rec in reads_to_check {
-        if prev_by_mod.get_view_str(rec.dep_module) is .Some(di) {
-            let exp_fp = prev_manifest.modules[di].fingerprints.opt_facts
-            if !opt_disk_cache.contains_str(rec.dep_module) {
-                let .Some(dep_loaded) = load_cached_opt_facts(output_dir, rec.dep_module) else {
-                    return (Vec.new(), Vec.new(), false)
-                }
-                if dep_loaded.opt_facts_fp != exp_fp {
-                    return (Vec.new(), Vec.new(), false)
-                }
-                opt_disk_cache.insert(rec.dep_module.clone(), move dep_loaded)
-            }
-            if opt_disk_cache.get_view_str(rec.dep_module) is .Some(dc) {
-                let fh_opt = dc.find_fact_hash_any(rec.dep_module, rec.dep_symbol)
-                current_facts.push(bpurs_cache.CurrentOptFact {
-                    dep_module: rec.dep_module.clone(),
-                    dep_symbol: rec.dep_symbol.clone(),
-                    fact_hash: fh_opt,
-                })
-            }
-        }
-    }
-    (move reads_to_check, move current_facts, true)
+/// Write `package.json`, which makes the output ES modules, unless it is there already.
+priv fn ensure_esm_package_json(output_dir: view str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = join_out_path(output_dir, "package.json")
+    let bytes = bpurs_js.esm_package_json_bytes()
+    let existing = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(path, mut existing)) is .Ok(()) && existing.view_of() == bytes.view_of() { return }
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
 }
 
 priv fn format_resolved_compile_diags_text(label: view str, items: Vec<CompileResolvedDiag>, verbose: bool, mut out: std.bytes.Bytes) {
@@ -772,695 +81,229 @@ priv fn format_resolved_compile_diags_text(label: view str, items: Vec<CompileRe
     }
 }
 
-/// The same diagnostics with their paths relative to `dir`.
-pub fn diags_within(diags: Vec<CompileResolvedDiag>, dir: str) -> Vec<CompileResolvedDiag> {
-    let out: Vec<CompileResolvedDiag> = Vec.with_capacity(diags.len())
-    for d in diags {
-        let shown = d.clone()
-        shown.filename = match d.filename {
-            .Some(f) => .Some(path_within(f, dir)),
-            .None => .None,
-        }
-        shown.primary = match d.primary {
-            .Some(s) => .Some(bpurs_base.ResolvedSpan { filename: path_within(s.filename, dir), start_pos: s.start_pos, end_pos: s.end_pos }),
-            .None => .None,
-        }
-        shown.all_spans = [
-            bpurs_base.ResolvedSpan { filename: path_within(s.filename, dir), start_pos: s.start_pos, end_pos: s.end_pos }
-            for s in d.all_spans
-        ]
-        out.push(move shown)
-    }
-    out
-}
-
-priv fn push_resolved_diag_to_bag(d: CompileResolvedDiag, severity: bpurs_base.Severity, mut span_table: Vec<bpurs_base.ResolvedSpan>, mut bag: bpurs_base.DiagBag) {
-    let pfs: Option<bpurs_base.FullSpan> = match d.primary {
-        .Some(rs) => {
-            let id = bpurs_base.SourceId { raw: span_table.len().to_u32() }
-            span_table.push(rs.clone())
-            .Some(bpurs_base.FullSpan.new(id, bpurs_base.Span.empty()))
-        },
-        .None => .None,
-    }
-    let all_fs: Vec<bpurs_base.FullSpan> = Vec.with_capacity(d.all_spans.len())
-    for rs in d.all_spans {
-        let id = bpurs_base.SourceId { raw: span_table.len().to_u32() }
-        span_table.push(rs.clone())
-        all_fs.push(bpurs_base.FullSpan.new(id, bpurs_base.Span.empty()))
-    }
-    bag.push(bpurs_base.Diagnostic {
-        severity,
-        code: d.code.clone(),
-        span: pfs,
-        message: d.message.clone(),
-        module_name: d.module_name.clone(),
-        filename: d.filename.clone(),
-        all_spans: move all_fs,
-    })
-}
-
-priv fn render_compile_diags_output(warnings: Vec<CompileResolvedDiag>, errors: Vec<CompileResolvedDiag>, flags: CommonFlags, mut stdout: std.bytes.Bytes, mut stderr: std.bytes.Bytes) {
+priv fn render_compile_diags_output(warnings: Vec<CompileResolvedDiag>, errors: Vec<CompileResolvedDiag>, flags: CommonFlags, mut out: CompileRunOutput) {
     if flags.json_errors {
-        let bag = bpurs_base.DiagBag.new(500u32, 500u32)
-        let span_table: Vec<bpurs_base.ResolvedSpan> = Vec.with_capacity((warnings.len() + errors.len()) * 2)
-        for w in warnings {
-            push_resolved_diag_to_bag(w, .Warning, mut span_table, mut bag)
-        }
-        for e in errors {
-            push_resolved_diag_to_bag(e, .Error, mut span_table, mut bag)
-        }
-        bpurs_base.render_json_errors_into(bag, { fs =>
-            let idx = fs.source.raw.to_u64()
-            if idx < span_table.len() { .Some(span_table[idx].clone()) } else { .None }
-        }, mut stdout)
-        stdout.push_byte(10u8)
+        render_json_diags(warnings, errors, 500u32, mut out.stdout_bytes)
     } else {
-        if !warnings.is_empty() {
-            format_resolved_compile_diags_text("Warning", warnings, flags.verbose_errors, mut stderr)
-        }
-        if !errors.is_empty() {
-            format_resolved_compile_diags_text("Error", errors, flags.verbose_errors, mut stderr)
-        }
+        format_resolved_compile_diags_text("Warning", warnings, flags.verbose_errors, mut out.stderr_bytes)
+        format_resolved_compile_diags_text("Error", errors, flags.verbose_errors, mut out.stderr_bytes)
     }
 }
 
-/// Compute canonical transitive ancestor indices for every module in `0..n`, ordered by
-/// ascending deterministic `topo_rank` (guarantees `-j 1` == `-j N` byte-identical outputs!).
-priv fn compute_canonical_transitive_deps(n: u64, direct_deps: Vec<Vec<u64>>, topo_rank: Vec<u32>) -> Vec<Vec<u64>> {
-    let by_rank = Vec.filled(n, 0u64)
-    for i in 0..n {
-        by_rank[topo_rank[i].to_u64()] = i
+/// The output of a build that reached the scheduler.
+priv fn build_output(dag: CompileDagOutput, plan: BuildPlan, flags: CommonFlags) -> CompileRunOutput {
+    let out = CompileRunOutput {
+        exit_code: if dag.has_errors() { 1u8 } else { 0u8 },
+        compiled_modules: dag.succeeded,
+        skipped_modules: dag.skipped,
+        error_count: dag.errors.len().to_u32(),
+        warning_count: dag.warnings.len().to_u32(),
     }
-    let width = n / 64 + 1
-    let rows = Vec.filled(n * width, 0u64)
-    let out: Vec<Vec<u64>> = Vec.with_capacity(n)
-    for _ in 0..n {
-        out.push(Vec.new())
+    let total = dag.compiled.len()
+    for i in 0..total {
+        out.stderr_bytes.push_str("[${i + 1} of ${total}] Compiling ${plan.name(dag.compiled[i])}\n")
     }
-    for r in 0..n {
-        let i = by_rank[r]
-        for d in direct_deps[i] {
-            let dr = topo_rank[d].to_u64()
-            for w in 0..(dr / 64 + 1) {
-                rows[r * width + w] = rows[r * width + w] | rows[dr * width + w]
-            }
-            rows[r * width + dr / 64] = rows[r * width + dr / 64] | (1u64 << (dr % 64))
-        }
-        let deps: Vec<u64> = Vec.new()
-        for w in 0..(r / 64 + 1) {
-            let bits = rows[r * width + w]
-            while bits != 0u64 {
-                deps.push(by_rank[w * 64 + bits.trailing_zeros()])
-                bits = bits & (bits - 1u64)
-            }
-        }
-        out[i] = move deps
-    }
+    render_compile_diags_output(dag.warnings, dag.errors, flags, mut out)
     out
+}
+
+/// The output of a build that had nothing to do for its `modules` modules. Stock `purs` may have
+/// left its own cache in the directory, which would now be wrong.
+priv fn unchanged_output(modules: u64, flags: CommonFlags) -> CompileRunOutput needs { std.sys.Fs } {
+    bpurs_cache.remove_stock_cache_db(flags.output_dir) ?? ()
+    let out = CompileRunOutput { exit_code: 0u8, skipped_modules: modules }
+    render_compile_diags_output([], [], flags, mut out)
+    out
+}
+
+/// Where each module of `manifest` is.
+priv fn entries_by_module(manifest: bpurs_cache.BuildManifest) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..manifest.modules.len() { out.insert(manifest.modules[i].module_name.clone(), i) }
+    out
+}
+
+/// What a build knows about its modules before it compiles any of them. The graph has its nodes in
+/// order of their names. The `source_id` of a node is the index of its file.
+pub struct BuildPlan {
+    priv graph: bpurs_resolve.ModuleGraph
+    priv nodes: Vec<CompileNode>
+    priv bits: TransDepBits
+    /// The manifest was filled from the package cache just now.
+    priv restored: bool
+    /// Modules of the manifest that are not in the graph.
+    priv removed: Vec<str>
+}
+
+pub fn BuildPlan.name(plan: BuildPlan, m: u64) -> view str {
+    plan.graph.nodes[m].module_name
+}
+
+/// Compare every module with `manifest`, which gets the entries that the package cache can
+/// restore if it is empty. `committed_at` lets settled outputs pass without a hash. With
+/// `trust_disk` the caller has checked all of them.
+priv fn plan_build(move graph: bpurs_resolve.ModuleGraph, files: Vec<SourceFile>, flags: CommonFlags, artifacts_fp: bpurs_cache.Digest32, source_base: str, map_base: str, use_packages: bool, mut packages: PackageSnapshot, mut manifest: bpurs_cache.BuildManifest, mut by_module: Map<str, u64>, committed_at: i64, trust_disk: bool) -> BuildPlan needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = graph.nodes.len()
+    let builds = empty_builds(n, artifacts_fp)
+    let topo_rank = Vec.filled(n, 0u32)
+    for rank in 0..n {
+        let i = graph.topo_order[rank].to_u64()
+        let file = files[graph.nodes[i].source_id.raw.to_u64()]
+        topo_rank[i] = rank.to_u32()
+        builds[i] = module_build(graph, i, builds, flags, artifacts_fp, file.rel_path, source_base, map_base, file.source_fp, file.foreign_fp)
+        if use_packages { add_package_source(mut packages, graph, i, file.abs_path, builds[i].artifacts, file.source_fp, file.foreign_fp, file.has_foreign) }
+    }
+    if use_packages { package_paths(mut packages) }
+    let restored = use_packages && manifest.modules.is_empty() && try_restore_packages(mut packages, flags.output_dir, mut manifest, mut by_module)
+    let direct_deps: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for node in graph.nodes {
+        let ranks = [topo_rank[d.to_u64()].to_u64() for d in node.dep_indices]
+        ranks.sort()
+        direct_deps.push([graph.topo_order[r].to_u64() for r in ranks])
+    }
+    let bits = build_trans_dep_bits(n, [node.module_name.clone() for node in graph.nodes], direct_deps, graph.topo_order)
+    let nodes: Vec<CompileNode> = Vec.with_capacity(n)
+    for i in 0..n {
+        let module_name = graph.nodes[i].module_name
+        let node = CompileNode { file: files[graph.nodes[i].source_id.raw.to_u64()].clone(), build: builds[i], direct_deps: std.mem.take(mut direct_deps[i]), topo_rank: topo_rank[i] }
+        if by_module.lookup_str(module_name) is .Some(at) && manifest.modules[at].source_path == node.file.abs_path {
+            let entry = manifest.modules[at]
+            node.previous = .Some(at)
+            node.force_recheck = !manifest.check_dependencies(entry, by_module).deps_complete || entry.direct_deps.any({ name => graph.find_node(name) is .None })
+        }
+        nodes.push(move node)
+    }
+    if !restored && !trust_disk {
+        let disk = std.tasks.par_map_dynamic(nodes, 8u64) { (node) -> bpurs_cache.DiskVerifyResult =>
+            let entry = manifest.modules[node.previous ?? return .Valid]
+            if node.force_recheck || entry.fingerprints.source != node.file.source_fp { return .Valid }
+            bpurs_cache.verify_module_artifacts_on_disk(flags.output_dir, entry, flags.codegen, node.file.has_foreign, committed_at)
+        }
+        for i in 0..n { nodes[i].disk = disk[i] }
+    }
+    BuildPlan {
+        nodes: move nodes,
+        bits: move bits,
+        restored,
+        removed: [entry.module_name.clone() for entry in manifest.modules if graph.find_node(entry.module_name) is .None],
+        graph: move graph,
+    }
+}
+
+/// The errors of a module graph that can't be built.
+priv fn graph_errors(files: Vec<SourceFile>, mut headers: Vec<bpurs_resolve.GraphHeaderEntry>, mut texts: Vec<SourceText>) -> Vec<CompileResolvedDiag> needs { std.sys.Fs } {
+    // A header from the manifest has no positions, so parse those files after all.
+    for i in 0..files.len() {
+        let path = files[i].rel_path
+        if texts[i].content is .None {
+            texts[i].content = .Some(if (try snapshot_source_file(path)) is .Ok(snap) { move snap.content } else { "" })
+        }
+        let assert .Some(content) = texts[i].content
+        if texts[i].header_cached && parse_header(i, path, content) is .Ok((header, _)) { headers[i] = move header }
+    }
+    let diags = bpurs_base.DiagBag.new(128u32, 128u32)
+    let _ = bpurs_resolve.build_module_graph(headers, .CompileStrict, mut diags)
+    let errors: Vec<CompileResolvedDiag> = []
+    for d in diags.errors {
+        let assert .Some(at) = d.span
+        let i = at.source.raw.to_u64()
+        let assert .Some(content) = texts[i].content
+        errors.push(resolve_diag_item(d, content, build_line_index(content), files[i].rel_path))
+    }
+    errors
 }
 
 /// Core incremental & parallel `bpurs compile` execution returning structured stdout/stderr,
 /// compiled/skipped counts, diagnostics, and exit code.
-pub fn execute_compile(flags: CommonFlags, max_active_bytes: u64 = COMPILE_MAX_ACTIVE_BYTES) -> CompileRunOutput needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let timer = std.time.Timer.start()
-    let stdout = std.bytes.Bytes.with_capacity(512)
-    let stderr = std.bytes.Bytes.with_capacity(512)
-    if flags.globs.is_empty() && flags.source_globs_files.is_empty() {
-        let msg = "bpurs compile: No input files."
-        if flags.json_errors {
-            let bag = bpurs_base.DiagBag.new()
-            bag.push(bpurs_base.Diagnostic.error(.Custom("NoInputFiles"), .None, "  ${msg}\n"))
-            bpurs_base.render_json_errors_into(bag, { _ => .None }, mut stdout)
-            stdout.push_byte(10u8)
-        } else {
-            stderr.push_str("${msg}\n")
-        }
-        return CompileRunOutput {
-            exit_code: 1u8,
-            total_files: 0,
-            compiled_modules: 0,
-            skipped_modules: 0,
-            error_count: 1u32,
-            warning_count: 0u32,
-            elapsed_ms: timer.elapsed_ms(),
-            stdout_bytes: move stdout,
-            stderr_bytes: move stderr,
-        }
+pub fn execute_compile(flags: CommonFlags, max_active_bytes: u64 = COMPILE_MAX_ACTIVE_BYTES) -> CompileRunOutput needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let paths = match try discover_source_files(flags) {
+        .Ok(found) => move found,
+        .Err(err) => return inputs_failed(err, "compile", flags.json_errors),
     }
-    let files = match try discover_source_files_sorted(flags.globs, flags.source_globs_files, flags.exclude_files) {
-        .Ok(fs) => move fs,
-        .Err(err) => {
-            let msg = err.message()
-            if flags.json_errors {
-                let bag = bpurs_base.DiagBag.new()
-                bag.push(bpurs_base.Diagnostic.error(.ErrorParsingModule, .None, "  ${msg}\n"))
-                bpurs_base.render_json_errors_into(bag, { _ => .None }, mut stdout)
-                stdout.push_byte(10u8)
-            } else {
-                stderr.push_str("bpurs compile: ${msg}\n")
-            }
-            return CompileRunOutput {
-                exit_code: 1u8,
-                total_files: 0,
-                compiled_modules: 0,
-                skipped_modules: 0,
-                error_count: 1u32,
-                warning_count: 0u32,
-                elapsed_ms: timer.elapsed_ms(),
-                stdout_bytes: move stdout,
-                stderr_bytes: move stderr,
-            }
-        },
-    }
-    let total_files = files.len()
-    let target_js = flags.codegen.js || flags.codegen.sourcemaps
+    paths.sort()
+    let cwd = std.sys.Fs.resolve(".") ?? ""
+    let artifacts_fp = bpurs_cache.fingerprint_artifacts(build_artifact_config(flags, this_build(), flags.output_dir, cwd))
     let frontend_flags = build_frontend_flags(flags)
     let frontend_flags_fp = bpurs_cache.fingerprint_frontend_flags(frontend_flags)
-    let cwd = std.sys.Fs.resolve(".") ?? ""
-    let artifact_cfg = build_artifact_config(flags, this_build(), flags.output_dir, cwd)
-    let artifacts_fp = bpurs_cache.fingerprint_artifacts(artifact_cfg)
-    let cache_codegen = driver_to_cache_codegen(flags.codegen)
     let committed_at = bpurs_cache.manifest_change_time(flags.output_dir)
-    let common_prefix = longest_common_dir_prefix(files)
-    let resolved_prefix = if common_prefix.is_empty() { "" } else { std.sys.Fs.resolve(common_prefix) ?? "" }
-    let path_ctx = PathResolveContext { cwd: cwd.clone(), common_prefix: move common_prefix, resolved_prefix: move resolved_prefix }
-    let prev_manifest = if flags.no_cache {
-        bpurs_cache.BuildManifest.empty()
-    } else {
-        read_manifest(flags.output_dir)
+    let previous = if flags.no_cache { bpurs_cache.BuildManifest.empty() } else { read_manifest(flags.output_dir) }
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..previous.modules.len() { by_path.insert(previous.modules[i].source_path.clone(), i) }
+    let common_dir = common_dir_prefix(paths)
+    let ctx = ScanContext {
+        resolved_dir: if common_dir.is_empty() { cwd.clone() } else { std.sys.Fs.resolve(common_dir) ?? "" },
+        common_dir: move common_dir,
+        target_js: flags.codegen.needs_js(),
+        keep_cst: flags.codegen.docs || flags.codegen.corefn,
+        frontend_flags,
+        frontend_flags_fp,
+        committed_at,
+        may_restore: !flags.no_cache && previous.modules.is_empty() && (std.sys.Fs.exists(PACKAGE_DIR) ?? false),
+        previous: move previous,
+        by_path: move by_path,
     }
-    let prev_by_path: Map<str, u64> = Map.new()
-    let prev_by_mod: Map<str, u64> = Map.new()
-    for pmi in 0..prev_manifest.modules.len() {
-        prev_by_path.insert(prev_manifest.modules[pmi].source_path.clone(), pmi)
-        prev_by_mod.insert(prev_manifest.modules[pmi].module_name.clone(), pmi)
+    let scanned = scan_sources(paths, ctx, flags.jobs)
+    let scan_errors: Vec<CompileResolvedDiag> = []
+    for s in scanned { scan_errors.append_move(s.errors.clone()) }
+    if !scan_errors.is_empty() { return compile_failed(scan_errors, flags) }
+    let files: Vec<SourceFile> = Vec.with_capacity(paths.len())
+    let headers: Vec<bpurs_resolve.GraphHeaderEntry> = Vec.with_capacity(paths.len())
+    let texts: Vec<SourceText> = Vec.with_capacity(paths.len())
+    for s in move scanned {
+        let ScannedSource { file, header, text, .. } = move s
+        let assert .Some(parsed) = move header
+        files.push(move file)
+        headers.push(move parsed)
+        texts.push(move text)
     }
-    let scan_items = [ScanItem { file_idx: fi, path: files[fi].clone() } for fi in 0..total_files]
-    let no_cache = flags.no_cache
-    let keep_cst_scan = flags.codegen.docs || flags.codegen.corefn
-    let outcomes = run_streaming_bounded_scan(scan_items, path_ctx, target_js, keep_cst_scan, frontend_flags, frontend_flags_fp, committed_at, no_cache, prev_manifest, prev_by_path, flags.jobs)
-    let scanned: Vec<ScannedSourceFile> = Vec.with_capacity(total_files)
-    let early_errors: Vec<CompileResolvedDiag> = Vec.new()
-    for oc in move outcomes {
-        let ScanOutcome { file, errors } = move oc
-        early_errors.append_move(move errors)
-        if (move file) is .Some(sc) { scanned.push(move sc) }
-    }
-    if !early_errors.is_empty() {
-        let err_cnt = early_errors.len().to_u32()
-        render_compile_diags_output(Vec.new(), early_errors, flags, mut stdout, mut stderr)
-        return CompileRunOutput {
-            exit_code: 1u8,
-            total_files,
-            compiled_modules: 0,
-            skipped_modules: 0,
-            error_count: err_cnt,
-            warning_count: 0u32,
-            elapsed_ms: timer.elapsed_ms(),
-            stdout_bytes: move stdout,
-            stderr_bytes: move stderr,
-        }
-    }
-    let header_entries = [
-        bpurs_resolve.GraphHeaderEntry {
-            source_id: sc.header_entry.source_id,
-            module_name: sc.header_entry.module_name.clone(),
-            filename: sc.header_entry.filename.clone(),
-            header_span: sc.header_entry.header_span,
-            imports: sc.header_entry.imports.clone(),
-            import_spans: sc.header_entry.import_spans.clone(),
-        }
-        for sc in scanned
-    ]
     let graph_diags = bpurs_base.DiagBag.new(128u32, 128u32)
-    let graph = bpurs_resolve.build_module_graph(header_entries, .CompileStrict, mut graph_diags)
-    if graph_diags.has_errors() {
-        let need_recheck_graph = false
-        for sc in mut scanned {
-            if sc.header_cached {
-                if sc.content is .None {
-                    if (try snapshot_source_file(sc.rel_path)) is .Ok(snap) {
-                        sc.content = .Some(move snap.content)
-                    }
-                }
-                if sc.content is .Some(text) {
-                    let (hdr_opt, li_opt, _) = parse_header_for_file(sc.file_idx, sc.rel_path.clone(), text)
-                    if (move hdr_opt) is .Some(ghe) {
-                        sc.header_entry = move ghe
-                        sc.line_index_opt = move li_opt
-                        sc.header_cached = false
-                        need_recheck_graph = true
-                    }
-                }
-            }
-        }
-        if need_recheck_graph {
-            let rebuilt = [
-                bpurs_resolve.GraphHeaderEntry {
-                    source_id: sc.header_entry.source_id,
-                    module_name: sc.header_entry.module_name.clone(),
-                    filename: sc.header_entry.filename.clone(),
-                    header_span: sc.header_entry.header_span,
-                    imports: sc.header_entry.imports.clone(),
-                    import_spans: sc.header_entry.import_spans.clone(),
-                }
-                for sc in scanned
-            ]
-            graph_diags = bpurs_base.DiagBag.new(128u32, 128u32)
-            graph = bpurs_resolve.build_module_graph(rebuilt, .CompileStrict, mut graph_diags)
-        }
-        let resolved_graph_errs: Vec<CompileResolvedDiag> = Vec.with_capacity(graph_diags.errors.len())
-        for d in graph_diags.errors {
-            let matched = false
-            if d.span is .Some(fs) {
-                let fidx = fs.source.raw.to_u64()
-                for sc in mut scanned {
-                    if sc.file_idx == fidx {
-                        if sc.content is .None {
-                            if (try snapshot_source_file(sc.rel_path)) is .Ok(snap) {
-                                sc.content = .Some(move snap.content)
-                            }
-                        }
-                        let text = match sc.content {
-                            .Some(c) => c,
-                            .None => "",
-                        }
-                        let li = match sc.line_index_opt {
-                            .Some(idx) => idx.clone(),
-                            .None => bpurs_base.LineIndex.build(text) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 },
-                        }
-                        resolved_graph_errs.push(resolve_diag_item(d, text, li, sc.rel_path))
-                        matched = true
-                        break
-                    }
-                }
-            }
-            if !matched {
-                resolved_graph_errs.push(CompileResolvedDiag {
-                    severity: .Error,
-                    code: d.code.clone(),
-                    message: d.message.clone(),
-                    filename: d.filename.clone(),
-                    module_name: d.module_name.clone(),
-                    primary: .None,
-                    all_spans: Vec.new(),
-                })
-            }
-        }
-        let err_cnt = resolved_graph_errs.len().to_u32()
-        render_compile_diags_output(Vec.new(), resolved_graph_errs, flags, mut stdout, mut stderr)
-        return CompileRunOutput {
-            exit_code: 1u8,
-            total_files,
-            compiled_modules: 0,
-            skipped_modules: 0,
-            error_count: err_cnt,
-            warning_count: 0u32,
-            elapsed_ms: timer.elapsed_ms(),
-            stdout_bytes: move stdout,
-            stderr_bytes: move stderr,
-        }
-    }
-    let n = graph.nodes.len()
-    let file_to_scan = Vec.filled(total_files, 0u64)
-    for sci in 0..scanned.len() {
-        file_to_scan[scanned[sci].file_idx] = sci
-    }
-    let builds = empty_builds(n, artifacts_fp)
+    let graph = bpurs_resolve.build_module_graph(headers, .CompileStrict, mut graph_diags)
+    if graph_diags.has_errors() { return compile_failed(graph_errors(files, mut headers, mut texts), flags) }
+    let ScanContext { previous: prev_manifest, .. } = move ctx
+    let prev_by_mod = entries_by_module(prev_manifest)
     let packages = new_package_snapshot(flags, cwd)
-    for pos in graph.topo_order {
-        let i = pos.to_u64()
-        let sc = scanned[file_to_scan[graph.nodes[i].source_id.raw.to_u64()]]
-        builds[i] = module_build(graph, i, builds, flags, artifacts_fp, sc.rel_path, "", cwd, sc.source_fp, sc.foreign_fp)
+    let package_changed = false
+    for i in 0..files.len() {
+        if (!texts[i].header_cached || texts[i].foreign_js is .Some(_)) && is_package_source(files[i].abs_path) { package_changed = true }
     }
-    let restored = false
-    let fresh = prev_manifest.modules.is_empty()
-    if !flags.no_cache && (fresh || scanned.any({ sc => (!sc.header_cached || sc.foreign_js is .Some(_)) && is_package_source(sc.abs_path) })) {
-        for pos in graph.topo_order {
-            let i = pos.to_u64()
-            let sc = scanned[file_to_scan[graph.nodes[i].source_id.raw.to_u64()]]
-            add_package_source(mut packages, graph, i, sc.abs_path, builds[i].artifacts, sc.source_fp, sc.foreign_fp, sc.has_foreign)
+    let use_packages = !flags.no_cache && (prev_manifest.modules.is_empty() || package_changed)
+    let plan = plan_build(move graph, files, flags, artifacts_fp, "", cwd, use_packages, mut packages, mut prev_manifest, mut prev_by_mod, committed_at, flags.no_cache)
+    let removed = plan.removed.clone()
+    let cfg = sched_config(flags, frontend_flags_fp, "", "", cwd, max_active_bytes)
+    let cache = ModuleCache.new()
+    defer ModuleCache.release(move cache)
+    let builder = ModuleBuilder.start(plan, prev_manifest, cfg, mut cache, [])
+    // Globs that match nothing still leave an output directory.
+    if !plan.restored && !files.is_empty() && builder.skipped() == files.len() {
+        ensure_esm_package_json(flags.output_dir) ?? ()
+        if !builder.refreshed.is_empty() || !removed.is_empty() {
+            match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, move builder.refreshed, removed) { .Ok(_) | .Err(_) => () }
         }
-        package_paths(mut packages)
-        if fresh { restored = try_restore_packages(mut packages, flags.output_dir, mut prev_manifest, mut prev_by_mod) }
+        return unchanged_output(files.len(), flags)
     }
-    let removed_modules = [pe.module_name.clone() for pe in prev_manifest.modules if graph.find_node(pe.module_name) is .None]
-    let prev_mod_idx: Vec<Option<u64>> = Vec.with_capacity(n)
-    let force_rechecks: Vec<bool> = Vec.with_capacity(n)
-    let dep_statuses: Vec<bpurs_cache.DepMatchStatus> = Vec.with_capacity(n)
-    for ni in 0..n {
-        let gnode = graph.nodes[ni]
-        let sc = scanned[file_to_scan[gnode.source_id.raw.to_u64()]]
-        let pmi_opt: Option<u64> = if flags.no_cache {
-            .None
-        } else if prev_by_mod.get_view_str(gnode.module_name) is .Some(mi) {
-            if prev_manifest.modules[mi].source_path == sc.abs_path { .Some(mi) } else { .None }
-        } else {
-            .None
-        }
-        let force_rc = flags.no_cache
-        let dstat_match = bpurs_cache.DepMatchStatus {}
-        if !force_rc {
-            if pmi_opt is .Some(mi) {
-                let pe = prev_manifest.modules[mi]
-                dstat_match = prev_manifest.check_dependencies(pe, prev_by_mod)
-                force_rc = !dstat_match.deps_complete
-                if !force_rc {
-                    for dep_n in pe.direct_deps {
-                        if graph.find_node(dep_n) is .None {
-                            force_rc = true
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        prev_mod_idx.push(pmi_opt)
-        force_rechecks.push(force_rc)
-        dep_statuses.push(dstat_match)
+    if (try bpurs_cache.prepare_output_dir(flags.output_dir)) is .Err(err) {
+        return compile_failed([CompileResolvedDiag { code: .Custom("FileIOError"), message: "  Failed to prepare output directory '${flags.output_dir}': ${err.kind.message()}\n", filename: .Some(flags.output_dir.clone()) }], flags)
     }
-    let verify_items = [vi for vi in 0..n]
-    let out_dir = flags.output_dir.clone()
-    let disk_statuses: Vec<bpurs_cache.DiskVerifyResult> = if no_cache || restored {
-        [.Valid for _ in 0..n]
-    } else {
-        std.tasks.par_map_dynamic(verify_items, 8u64) { m =>
-            let sc = scanned[file_to_scan[graph.nodes[m].source_id.raw.to_u64()]]
-            match prev_mod_idx[m] {
-                .Some(mi) => {
-                    let pe = prev_manifest.modules[mi]
-                    if !force_rechecks[m] && pe.fingerprints.source == sc.source_fp {
-                        bpurs_cache.verify_module_artifacts_on_disk(out_dir, pe, cache_codegen, sc.has_foreign, committed_at)
-                    } else {
-                        .Valid
-                    }
-                },
-                .None => .Valid,
-            }
-        }
+    if (try ensure_esm_package_json(flags.output_dir)) is .Err(err) {
+        let path = join_out_path(flags.output_dir, "package.json")
+        return compile_failed([CompileResolvedDiag { code: .Custom("FileIOError"), message: "  Failed to write '${path}': ${err.kind.message()}\n", filename: .Some(path.clone()) }], flags)
     }
-    let topo_rank = Vec.filled(n, 0u32)
-    for pos in 0..graph.topo_order.len() {
-        topo_rank[graph.topo_order[pos].to_u64()] = pos.to_u32()
+    let dag = builder.run(plan, prev_manifest, cfg, mut texts, mut cache, packages.pending)
+    for m in dag.unfinished {
+        if prev_by_mod.contains_str(plan.name(m)) { removed.push(plan.name(m).to_owned()) }
     }
-    let direct_deps_all: Vec<Vec<u64>> = Vec.with_capacity(n)
-    let direct_names_all: Vec<Vec<str>> = Vec.with_capacity(n)
-    for ni in 0..n {
-        let gnode = graph.nodes[ni]
-        let ddeps: Vec<u64> = Vec.with_capacity(gnode.dep_indices.len())
-        let dnames: Vec<str> = Vec.with_capacity(gnode.dep_indices.len())
-        for di in gnode.dep_indices {
-            let du = di.to_u64()
-            ddeps.push(topo_rank[du].to_u64())
-            dnames.push(graph.nodes[du].module_name.clone())
-        }
-        ddeps.sort()
-        for d in mut ddeps { d = graph.topo_order[d].to_u64() }
-        dnames.sort()
-        direct_deps_all.push(move ddeps)
-        direct_names_all.push(move dnames)
+    let out = build_output(dag, plan, flags)
+    publish_packages(packages, flags.output_dir, dag.entries, prev_manifest, prev_by_mod, removed)
+    if plan.restored || !dag.entries.is_empty() || !removed.is_empty() {
+        match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, move dag.entries, removed) { .Ok(_) | .Err(_) => () }
     }
-    let mod_names = [graph.nodes[i].module_name.clone() for i in 0..n]
-    let prev_sem_leaves: Vec<Option<bpurs_cache.Digest128>> = Vec.with_capacity(n)
-    for ni in 0..n {
-        prev_sem_leaves.push(match prev_mod_idx[ni] {
-            .Some(mi) => .Some(bpurs_cache.dep_sem_leaf(mod_names[ni], prev_manifest.modules[mi].fingerprints.semantic)),
-            .None => .None,
-        })
-    }
-    let trans_bits = build_trans_dep_bits(n, mod_names, direct_deps_all, graph.topo_order)
-    let all_noop = !restored && !no_cache
-    let opt_disk_cache: Map<str, CachedOptFacts> = Map.new()
-    let noop_refreshed: Vec<bpurs_cache.ManifestModuleEntry> = Vec.new()
-    for nni in 0..n {
-        if !all_noop { break }
-        if force_rechecks[nni] {
-            all_noop = false
-        } else {
-            let sc = scanned[file_to_scan[graph.nodes[nni].source_id.raw.to_u64()]]
-            let dm = dep_statuses[nni]
-            let .Some(mi) = prev_mod_idx[nni] else {
-                all_noop = false
-                break
-            }
-            let pe = prev_manifest.modules[mi]
-            let trans_sem_ok = if !dm.semantic_changed {
-                compute_trans_sem_fp_bits(trans_bits, nni, prev_sem_leaves) == .Some(pe.trans_sem_fp)
-            } else {
-                false
-            }
-            if !trans_sem_ok || dm.semantic_changed {
-                all_noop = false
-                break
-            }
-            if !dm.opt_facts_changed && !dm.runtime_abi_changed && pe.fingerprints.source == sc.source_fp && (!cache_codegen.needs_js() || pe.produced_targets.needs_js() && pe.fingerprints.foreign == sc.foreign_fp && pe.has_foreign == sc.has_foreign) && pe.produced_targets.covers(cache_codegen) && pe.fingerprints.artifacts == builds[nni].artifacts && disk_statuses[nni] == .Valid {
-                let stamp_changed = pe.source_stamp != sc.source_stamp || pe.foreign_stamp != sc.foreign_stamp || pe.source_flags_fp != frontend_flags_fp
-                if stamp_changed {
-                    let ref_e = pe.clone()
-                    ref_e.source_stamp = sc.source_stamp
-                    ref_e.foreign_stamp = sc.foreign_stamp
-                    ref_e.source_flags_fp = frontend_flags_fp
-                    noop_refreshed.push(move ref_e)
-                }
-                continue
-            }
-            let (rec_reads, cur_facts, reads_avail): (Vec<bpurs_cache.OptDepRead>, Vec<bpurs_cache.CurrentOptFact>, bool) = if dm.opt_facts_changed && !dm.runtime_abi_changed && cache_codegen.needs_js() {
-                eval_manifest_opt_dep_reads(flags.output_dir, pe, prev_manifest, prev_by_mod, mut opt_disk_cache)
-            } else {
-                (Vec.new(), Vec.new(), true)
-            }
-            let dec = bpurs_cache.evaluate_module_invalidation(bpurs_cache.EvalInput {
-                cached_entry: .Some(pe.clone()),
-                current_source_fp: sc.source_fp,
-                current_foreign_fp: sc.foreign_fp,
-                current_artifacts_fp: builds[nni].artifacts,
-                requested_targets: cache_codegen,
-                current_has_foreign: sc.has_foreign,
-                dep_changes: bpurs_cache.DepFingerprintChange {
-                    semantic_changed: false,
-                    runtime_abi_changed: dm.runtime_abi_changed,
-                    opt_facts_changed: dm.opt_facts_changed,
-                },
-                recorded_opt_reads: move rec_reads,
-                current_opt_facts: move cur_facts,
-                opt_reads_available: reads_avail,
-                disk_status: disk_statuses[nni].clone(),
-            })
-            if dec.level != .Skip {
-                all_noop = false
-            } else {
-                let stamp_changed = pe.source_stamp != sc.source_stamp || pe.foreign_stamp != sc.foreign_stamp || pe.source_flags_fp != frontend_flags_fp
-                if dm.opt_facts_changed || stamp_changed {
-                    let ref_e = pe.clone()
-                    if dm.opt_facts_changed {
-                        for dep in mut ref_e.dependencies {
-                            if prev_by_mod.get_view_str(dep.module_name) is .Some(di) {
-                                dep.opt_facts = prev_manifest.modules[di].fingerprints.opt_facts
-                            }
-                        }
-                    }
-                    if stamp_changed {
-                        ref_e.source_stamp = sc.source_stamp
-                        ref_e.foreign_stamp = sc.foreign_stamp
-                        ref_e.source_flags_fp = frontend_flags_fp
-                    }
-                    noop_refreshed.push(move ref_e)
-                }
-            }
-        }
-    }
-    if all_noop && n > 0 {
-        if bpurs_cache.has_stock_cache_db(flags.output_dir) ?? false {
-            let _ = bpurs_cache.invalidate_stock_cache_db(flags.output_dir) ?? .NotPresent
-        }
-        let _ = ensure_esm_package_json(flags.output_dir)
-        if restored || !noop_refreshed.is_empty() || !removed_modules.is_empty() {
-            match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, move noop_refreshed, removed_modules) {
-                .Ok(_) | .Err(_) => (),
-            }
-        }
-        if flags.json_errors {
-            stdout.push_str("{\"warnings\":[],\"errors\":[]}\n")
-        }
-        return CompileRunOutput {
-            exit_code: 0u8,
-            total_files,
-            compiled_modules: 0,
-            skipped_modules: n,
-            error_count: 0u32,
-            warning_count: 0u32,
-            elapsed_ms: timer.elapsed_ms(),
-            stdout_bytes: move stdout,
-            stderr_bytes: move stderr,
-        }
-    }
-    let prev_entries: Vec<Option<bpurs_cache.ManifestModuleEntry>> = Vec.with_capacity(n)
-    for ni in 0..n {
-        prev_entries.push(match prev_mod_idx[ni] {
-            .Some(mi) => .Some(prev_manifest.modules[mi].clone()),
-            .None => .None,
-        })
-    }
-    let prep_errors: Vec<CompileResolvedDiag> = Vec.new()
-    if (try bpurs_cache.prepare_output_dir(flags.output_dir)) is .Err(cerr) {
-        let reason = match cerr {
-            .IoFailed { detail, .. } => detail,
-            _ => "cache preparation failed",
-        }
-        prep_errors.push(CompileResolvedDiag {
-            severity: .Error,
-            code: .Custom("FileIOError"),
-            message: "  Failed to prepare output directory '${flags.output_dir}': ${reason}\n",
-            filename: .Some(flags.output_dir.clone()),
-            module_name: .None,
-            primary: .None,
-            all_spans: Vec.new(),
-        })
-    }
-    if prep_errors.is_empty() {
-        if ensure_esm_package_json(flags.output_dir) is .Some(msg) {
-            prep_errors.push(CompileResolvedDiag {
-                severity: .Error,
-                code: .Custom("FileIOError"),
-                message: move msg,
-                filename: .Some(join_out_path(flags.output_dir, "package.json")),
-                module_name: .None,
-                primary: .None,
-                all_spans: Vec.new(),
-            })
-        }
-    }
-    if !prep_errors.is_empty() {
-        let err_cnt = prep_errors.len().to_u32()
-        render_compile_diags_output(Vec.new(), prep_errors, flags, mut stdout, mut stderr)
-        return CompileRunOutput {
-            exit_code: 1u8,
-            total_files,
-            compiled_modules: 0,
-            skipped_modules: 0,
-            error_count: err_cnt,
-            warning_count: 0u32,
-            elapsed_ms: timer.elapsed_ms(),
-            stdout_bytes: move stdout,
-            stderr_bytes: move stderr,
-        }
-    }
-    let trans_deps_all = compute_canonical_transitive_deps(n, direct_deps_all, topo_rank)
-    let compile_nodes: Vec<CompileModuleNode> = Vec.with_capacity(n)
-    for ci in 0..n {
-        let gnode = graph.nodes[ci]
-        let scan_i = file_to_scan[gnode.source_id.raw.to_u64()]
-        let sc_content = scanned[scan_i].content.take()
-        let sc_li = scanned[scan_i].line_index_opt.take()
-        let sc_fjs = scanned[scan_i].foreign_js.take()
-        let sc_pp = scanned[scan_i].preparsed.take()
-        let sc = scanned[scan_i]
-        compile_nodes.push(CompileModuleNode {
-            mod_idx: ci,
-            build: builds[ci],
-            module_name: gnode.module_name.clone(),
-            rel_path: sc.rel_path.clone(),
-            abs_path: sc.abs_path.clone(),
-            src_text: move sc_content,
-            src_byte_len: sc.src_byte_len,
-            line_index: move sc_li,
-            foreign_js: move sc_fjs,
-            preparsed: move sc_pp,
-            direct_deps: direct_deps_all[ci].clone(),
-            direct_names: direct_names_all[ci].clone(),
-            trans_deps: trans_deps_all[ci].clone(),
-            topo_rank: topo_rank[ci],
-            source_fp: sc.source_fp,
-            foreign_fp: sc.foreign_fp,
-            has_foreign: sc.has_foreign,
-            source_stamp: sc.source_stamp,
-            foreign_stamp: sc.foreign_stamp,
-            source_flags_fp: frontend_flags_fp,
-            warm_source_key: .None,
-            prev_entry: prev_entries[ci].clone(),
-            disk_status: disk_statuses[ci].clone(),
-            force_recheck: force_rechecks[ci],
-        })
-    }
-    let sched_cfg = CompileSchedConfig {
-        output_dir: flags.output_dir.clone(),
-        map_root: source_map_root(flags.output_dir),
-        map_base: cwd,
-        source_base: "",
-        codegen: flags.codegen,
-        cache_codegen,
-        verify_ir: flags.verify_ir,
-        no_prefix: flags.no_prefix,
-        comments: flags.comments,
-        workers: flags.jobs,
-        max_active_bytes,
-    }
-    let dag_out = run_compile_dag_scheduler(mut compile_nodes, sched_cfg, packages.pending, trans_bits)
-    for name in dag_out.unfinished_modules {
-        if prev_by_mod.contains_str(name) {
-            removed_modules.push(name.clone())
-        }
-    }
-    let compiled_modules = dag_out.succeeded_entries.len()
-    let entries_to_commit = move dag_out.succeeded_entries
-    entries_to_commit.append_move(move dag_out.refreshed_entries)
-    publish_packages(packages, flags.output_dir, entries_to_commit, prev_manifest, prev_by_mod, removed_modules)
-    if restored || !entries_to_commit.is_empty() || !removed_modules.is_empty() {
-        match try bpurs_cache.commit_partial_manifest(flags.output_dir, move prev_manifest, move entries_to_commit, removed_modules) {
-            .Ok(_) | .Err(_) => (),
-        }
-    }
-    let compiled_total = dag_out.compiled_order.len()
-    for pi in 0..compiled_total {
-        let mid = dag_out.compiled_order[pi]
-        stderr.push_str("[${pi + 1} of ${compiled_total}] Compiling ${graph.nodes[mid].module_name}\n")
-    }
-    let err_count = dag_out.errors.len().to_u32()
-    let warn_count = dag_out.warnings.len().to_u32()
-    let exit_code: u8 = if dag_out.has_errors { 1u8 } else { 0u8 }
-    render_compile_diags_output(dag_out.warnings, dag_out.errors, flags, mut stdout, mut stderr)
-    CompileRunOutput {
-        exit_code,
-        total_files,
-        compiled_modules,
-        skipped_modules: dag_out.skipped_count,
-        error_count: err_count,
-        warning_count: warn_count,
-        elapsed_ms: timer.elapsed_ms(),
-        stdout_bytes: move stdout,
-        stderr_bytes: move stderr,
-    }
+    out
 }
 
-/// Run `bpurs compile` CLI subcommand writing directly to host `Stdio`.
-/// When `--bundle` is passed, also runs native whole-program ESM bundling via `bpurs_js.bundle_from_dir`.
-pub fn run_compile_cmd(flags: CommonFlags) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let res = execute_compile(flags)
-    if !res.stdout_bytes.is_empty() {
-        std.sys.Stdio.write_out(res.stdout_bytes.view_of())?
-    }
-    if !res.stderr_bytes.is_empty() {
-        std.sys.Stdio.write_err_bytes(res.stderr_bytes.view_of())?
-    }
-    if res.exit_code != 0u8 || !flags.bundle {
-        return res.exit_code
-    }
-    let bflags = BundleCliFlags {
-        entry: if flags.bundle_entry.is_empty() { "Main.main" } else { flags.bundle_entry.clone() },
-        output_dir: flags.output_dir.clone(),
-        bundle_out: flags.bundle_out.clone(),
-        run_main: flags.bundle_run_main,
-        minify: flags.bundle_minify,
-        preserve_pure: flags.bundle_preserve_pure,
-        show_help: false,
-    }
-    let bres = execute_bundle(bflags)
-    if !bres.stdout_bytes.is_empty() {
-        std.sys.Stdio.write_out(bres.stdout_bytes.view_of())?
-    }
-    if !bres.stderr_bytes.is_empty() {
-        std.sys.Stdio.write_err_bytes(bres.stderr_bytes.view_of())?
-    }
-    bres.exit_code
+/// Run `bpurs compile` and, with `--bundle`, bundle the output.
+pub fn run_compile_cmd(flags: CommonFlags) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let exit_code = execute_compile(flags).print()?
+    if exit_code != 0u8 || !flags.bundle { return exit_code }
+    let entry = if flags.bundling.entry.is_empty() { "Main.main" } else { flags.bundling.entry.clone() }
+    run_bundle_cmd(BundleFlags { entry, output_dir: flags.output_dir.clone(), ..flags.bundling.clone() })?
 }

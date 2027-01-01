@@ -15,12 +15,8 @@ priv fn push_import_json(i: IdeImport, mut out: std.bytes.Bytes) {
     out.push_str(if i.is_hiding { "hiding" } else if i.has_list { "explicit" } else { "implicit" })
     out.push_byte(34u8)
     if i.has_list {
-        out.push_str(",\"identifiers\":[")
-        for k in 0..i.names.len() {
-            if k > 0 { out.push_byte(44u8) }
-            p7_push_json_str(i.names[k], mut out)
-        }
-        out.push_byte(93u8)
+        out.push_str(",\"identifiers\":")
+        push_json_strs(i.names, mut out)
     }
     if i.alias is .Some(a) {
         out.push_str(",\"qualifier\":")
@@ -42,337 +38,194 @@ priv fn qualified_split(state: IdeServerState, search: view str) -> Option<(str,
     .None
 }
 
+@derive(Copy)
+priv enum IdeReply {
+    Success
+    Failure
+    Quit
+}
+
 /// Execute a single `purs ide` JSON command against `state`, returning `(should_quit, response_bytes)`.
-pub fn handle_ide_command_line(mut state: IdeServerState, req_line: view str) -> (bool, std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let out = std.bytes.Bytes.with_capacity(256)
+pub fn handle_ide_command_line(mut state: IdeServerState, req_line: view str) -> (bool, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let result = std.bytes.Bytes.with_capacity(256)
+    let (kind, quit) = match try run_ide_request(mut state, req_line, mut result) {
+        .Ok(.Success) => ("success", false),
+        .Ok(.Failure) => ("error", false),
+        .Ok(.Quit) => ("success", true),
+        .Err(err) => {
+            p7_push_json_str(err.message, mut result)
+            ("error", false)
+        },
+    }
+    let out = std.bytes.Bytes.with_capacity(result.len() + 40)
+    out.push_str("{\"resultType\":\"${kind}\",\"result\":")
+    out.push_bytes(result.view_of())
+    out.push_str("}\n")
+    (quit, move out)
+}
+
+/// Execute a request and write the JSON of its result to `out`.
+priv fn run_ide_request(mut state: IdeServerState, req_line: view str, mut out: std.bytes.Bytes) -> IdeReply needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { CommandError } {
     let trimmed = req_line.trim()
-    if trimmed.is_empty() {
-        out.push_str("{\"resultType\":\"error\",\"result\":\"Empty command\"}\n")
-        return (false, move out)
-    }
-    let root = match try std.json.Value.parse(trimmed) {
-        .Ok(v) => move v,
-        .Err(_) => {
-            out.push_str("{\"resultType\":\"error\",\"result\":\"Invalid JSON command\"}\n")
-            return (false, move out)
-        },
-    }
+    if trimmed.is_empty() { fail CommandError { message: "Empty command" } }
+    let root = std.json.Value.parse(trimmed) ?? fail CommandError { message: "Invalid JSON command" }
     let cmd = ide_field_str(root, "command")
+    let nothing = std.json.Value.Null
+    let has_params = root.get_view("params") is .Some(_)
+    let params = root.get_view("params") ?? nothing
     match cmd {
-        "cwd" => {
-            out.push_str("{\"resultType\":\"success\",\"result\":")
-            p7_push_json_str(state.project_dir, mut out)
-            out.push_str("}\n")
-            (false, move out)
-        },
+        "cwd" => p7_push_json_str(state.project_dir, mut out),
         "quit" => {
-            out.push_str("{\"resultType\":\"success\",\"result\":\"Shutting down\"}\n")
-            (true, move out)
+            p7_push_json_str("Shutting down", mut out)
+            return .Quit
         },
         "load" => {
             state.manifest = read_manifest(state.output_dir)
-            let req_mods: Vec<str> = match root.get_view("params") {
-                .Some(pv) => ide_field_strs(pv, "modules"),
-                .None => Vec.new(),
+            let names = ide_field_strs(params, "modules")
+            if names.is_empty() { names = modules_with(state.output_dir, "module.psmi") ?? [] }
+            let loaded: u64 = 0
+            for name in names {
+                if ide_load_module(mut state, name) { loaded += 1 }
             }
-            let to_load = if req_mods.is_empty() {
-                ide_list_available_modules(state.output_dir)
-            } else {
-                move req_mods
-            }
-            let loaded_count: u64 = 0
-            for mn in to_load {
-                if ide_load_module(mut state, mn) {
-                    loaded_count += 1
-                }
-            }
-            out.push_str("{\"resultType\":\"success\",\"result\":\"Loaded ${loaded_count} module(s)\"}\n")
-            (false, move out)
+            p7_push_json_str("Loaded ${loaded} module(s)", mut out)
         },
         "reset" => {
             state.modules = primitive_modules()
-            out.push_str("{\"resultType\":\"success\",\"result\":\"State has been reset.\"}\n")
-            (false, move out)
+            p7_push_json_str("State has been reset.", mut out)
         },
         "import" | "caseSplit" | "addClause" => {
-            if root.get_view("params") is .Some(params) {
-                ide_edit(state, cmd, params, mut out)
-            } else {
-                ide_edit_error("Missing params", mut out)
-            }
-            (false, move out)
+            if !has_params { fail CommandError { message: "Missing params" } }
+            ide_edit(state, cmd, params, mut out)?
         },
         "type" | "complete" => {
-            let query = match root.get_view("params") {
-                .Some(pv) => {
-                    let q = parse_ide_query(pv)
-                    if cmd == "type" {
-                        let search = ide_field_str(pv, "search")
-                        match qualified_split(state, search) {
-                            .Some((m, name)) => {
-                                q.modules = narrow(q.modules, [move m])
-                                q.exact = .Some(move name)
-                            },
-                            .None => { q.exact = .Some(move search) },
-                        }
-                    }
-                    move q
-                },
-                .None => IdeQuery.any(),
+            let query = parse_ide_query(params)
+            if cmd == "type" && has_params {
+                let search = ide_field_str(params, "search")
+                query.exact = .Some(search.clone())
+                if qualified_split(state, search) is .Some((m, name)) {
+                    query.modules = narrow(query.modules, [m.clone()])
+                    query.exact = .Some(name.clone())
+                }
             }
-            out.push_str("{\"resultType\":\"success\",\"result\":[")
-            let found = ide_search(state, query)
-            for i in 0..found.len() {
-                if i > 0 { out.push_byte(44u8) }
-                out.push_bytes(found[i].json.view_of())
-            }
-            out.push_str("]}\n")
-            (false, move out)
+            push_matches(ide_search(state, query), mut out)
         },
         "usages" => {
-            let target_mod = ""
-            let target_ident = ""
-            if root.get_view("params") is .Some(pv) {
-                target_mod = ide_field_str(pv, "module")
-                target_ident = ide_field_str(pv, "identifier")
-            }
-            out.push_str("{\"resultType\":\"success\",\"result\":[")
-            let emitted: u64 = 0
-            for mk in state.module_names() {
-                if state.modules.get_view(mk) is .Some(rec) {
-                    for h in ide_usages_in(state, rec, target_mod, target_ident) {
-                        if emitted > 0 { out.push_byte(44u8) }
-                        ide_push_span_json(h, mut out)
-                        emitted += 1
-                    }
+            let target_mod = ide_field_str(params, "module")
+            let target_ident = ide_field_str(params, "identifier")
+            out.push_byte(91u8)
+            let first = true
+            for name in state.module_names() {
+                let assert .Some(rec) = state.modules.get_view(name)
+                for span in ide_usages_in(state, rec, target_mod, target_ident) {
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    ide_push_span_json(span, mut out)
                 }
             }
-            out.push_str("]}\n")
-            (false, move out)
+            out.push_byte(93u8)
         },
-        "list" => {
-            let list_type = match root.get_view("params") {
-                .Some(pv) => ide_field_str(pv, "type"),
-                .None => "loadedModules",
-            }
-            match list_type {
-                "availableModules" => {
-                    let avail = ide_list_available_modules(state.output_dir)
-                    for m in IDE_PRIM_MODULES {
-                        if !avail.contains(m) { avail.push(m.clone()) }
-                    }
-                    avail.sort()
-                    out.push_str("{\"resultType\":\"success\",\"result\":[")
-                    for i in 0..avail.len() {
-                        if i > 0 { out.push_byte(44u8) }
-                        p7_push_json_str(avail[i], mut out)
-                    }
-                    out.push_str("]}\n")
-                    (false, move out)
-                },
-                "import" => {
-                    let fpath = match root.get_view("params") {
-                        .Some(pv) => ide_field_str(pv, "file"),
-                        .None => "",
-                    }
-                    let abs_f = resolve_path_against(state.project_dir, fpath)
-                    let src = std.sys.Fs.read_text(abs_f) ?? {
-                        out.push_str("{\"resultType\":\"error\",\"result\":")
-                        p7_push_json_str("Couldn't find file at: \"${abs_f}\"", mut out)
-                        out.push_str("}\n")
-                        return (false, move out)
-                    }
-                    match read_imports(src) {
-                        .None => out.push_str("{\"resultType\":\"error\",\"result\":\"Failed to parse module header\"}\n"),
-                        .Some((name, imports)) => {
-                            out.push_str("{\"resultType\":\"success\",\"result\":{\"moduleName\":")
-                            p7_push_json_str(name, mut out)
-                            out.push_str(",\"imports\":[")
-                            for k in 0..imports.len() {
-                                if k > 0 { out.push_byte(44u8) }
-                                push_import_json(imports[k], mut out)
-                            }
-                            out.push_str("]}}\n")
-                        },
-                    }
-                    (false, move out)
-                },
-                _ => {
-                    let mod_keys = state.module_names()
-                    mod_keys.retain { m => !IDE_PRIM_MODULES.any({ prim => prim == m }) }
-                    out.push_str("{\"resultType\":\"success\",\"result\":[")
-                    for i in 0..mod_keys.len() {
-                        if i > 0 { out.push_byte(44u8) }
-                        p7_push_json_str(mod_keys[i], mut out)
-                    }
-                    out.push_str("]}\n")
-                    (false, move out)
-                },
-            }
+        "list" => match ide_field_str(params, "type") {
+            "availableModules" => {
+                let available = modules_with(state.output_dir, "module.psmi") ?? []
+                for m in IDE_PRIM_MODULES {
+                    if !available.contains(m) { available.push(m.clone()) }
+                }
+                available.sort()
+                push_json_strs(available, mut out)
+            },
+            "import" => {
+                let path = resolve_path_against(state.project_dir, ide_field_str(params, "file"))
+                let src = std.sys.Fs.read_text(path) ?? fail CommandError { message: "Couldn't find file at: \"${path}\"" }
+                let (name, imports) = read_imports(src) ?? fail CommandError { message: "Failed to parse module header" }
+                out.push_str("{\"moduleName\":")
+                p7_push_json_str(name, mut out)
+                out.push_str(",\"imports\":[")
+                for i in 0..imports.len() {
+                    if i > 0 { out.push_byte(44u8) }
+                    push_import_json(imports[i], mut out)
+                }
+                out.push_str("]}")
+            },
+            _ => push_json_strs([m.clone() for m in state.module_names() if !is_builtin_prim_module(m)], mut out),
         },
         "rebuild" => {
-            let target_file = match root.get_view("params") {
-                .Some(pv) => {
-                    let af = ide_field_str(pv, "actualFile")
-                    if !af.is_empty() { move af } else { ide_field_str(pv, "file") }
-                },
-                .None => "",
+            let target = ide_field_str(params, "actualFile")
+            if target.is_empty() { target = ide_field_str(params, "file") }
+            let paths = [resolve_path_against(state.project_dir, g) for g in state.globs]
+            paths.append_move([entry.source_path.clone() for entry in state.manifest.modules if !entry.source_path.is_empty()])
+            if !target.is_empty() { paths.push(resolve_path_against(state.project_dir, target)) }
+            let flags = CommonFlags { output_dir: state.output_dir.clone(), codegen: bpurs_cache.CodegenTargets { docs: true }, json_errors: true }
+            let seen: Set<str> = Set.new()
+            for path in paths {
+                let real = std.sys.Fs.resolve(path) ?? path.clone()
+                if seen.insert(real.clone()) { flags.globs.push(move real) }
             }
-            let cflags = CommonFlags.default()
-            cflags.output_dir = state.output_dir.clone()
-            cflags.codegen = CodegenTargets { js: true, sourcemaps: false, corefn: false, docs: true }
-            cflags.json_errors = true
-            let seen_paths: Set<str> = Set.new()
-            for g in state.globs {
-                let rg0 = resolve_path_against(state.project_dir, g)
-                let rg = std.sys.Fs.resolve(rg0) ?? move rg0
-                if !seen_paths.contains_str(rg) {
-                    let _ = seen_paths.insert(rg.clone())
-                    cflags.globs.push(move rg)
-                }
-            }
-            for me in state.manifest.modules {
-                if !me.source_path.is_empty() {
-                    let mp = std.sys.Fs.resolve(me.source_path) ?? me.source_path.clone()
-                    if !seen_paths.contains_str(mp) {
-                        let _ = seen_paths.insert(mp.clone())
-                        cflags.globs.push(move mp)
-                    }
-                }
-            }
-            if !target_file.is_empty() {
-                let rf0 = resolve_path_against(state.project_dir, target_file)
-                let rf = std.sys.Fs.resolve(rf0) ?? move rf0
-                if !seen_paths.contains_str(rf) {
-                    let _ = seen_paths.insert(rf.clone())
-                    cflags.globs.push(move rf)
-                }
-            }
-            let cres = execute_compile(cflags)
+            let built = execute_compile(flags)
             state.manifest = read_manifest(state.output_dir)
-            for mn in ide_list_available_modules(state.output_dir) {
-                let _ = ide_load_module(mut state, mn)
-            }
-            let diag_json = cres.stdout_bytes.into_str_lossy()
-            let (res_type, field_name) = if cres.exit_code == 0u8 { ("success", "warnings") } else { ("error", "errors") }
-            let arr_json = "[]"
-            if (try std.json.Value.parse(diag_json)) is .Ok(dv) {
-                if dv.get_view(field_name) is .Some(v) { arr_json = std.json.Value.encode(v) }
-            }
-            out.push_str("{\"resultType\":\"${res_type}\",\"result\":")
-            out.push_str(arr_json)
-            out.push_str("}\n")
-            (false, move out)
+            for name in modules_with(state.output_dir, "module.psmi") ?? [] { let _ = ide_load_module(mut state, name) }
+            let ok = built.exit_code == 0u8
+            let assert .Ok(diags) = try std.json.Value.parse(built.stdout_bytes.into_str_lossy())
+            let assert .Some(list) = diags.get_view(if ok { "warnings" } else { "errors" })
+            out.push_str(std.json.Value.encode(list))
+            if !ok { return .Failure }
         },
-        _ => {
-            out.push_str("{\"resultType\":\"error\",\"result\":")
-            p7_push_json_str("Unknown IDE command '${cmd}'", mut out)
-            out.push_str("}\n")
-            (false, move out)
-        },
+        _ => fail CommandError { message: "Unknown IDE command '${cmd}'" },
     }
+    .Success
 }
 
-priv fn run_ide_server(port: u16, has_port: bool, port_file: str, directory: str, output_dir: str, globs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_ide_server(conn: DaemonConnFlags, directory: str, output_dir: str, globs: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Process.ignore_sigpipe()
-    let proj_dir = if directory.is_empty() {
-        std.sys.Fs.resolve(".") ?? "."
-    } else {
-        std.sys.Fs.resolve(directory) ?? directory
-    }
+    let proj_dir = if directory.is_empty() { std.sys.Fs.resolve(".") ?? "." } else { std.sys.Fs.resolve(directory) ?? directory }
+    let queue = RequestQueue.listen(std.sys.SocketAddr.localhost(conn.listen_port()), "ide")?
+    defer RequestQueue.close(move queue)
+    if !conn.port_file.is_empty() { std.sys.Fs.write_atomic(conn.port_file, "${queue.port}\n") ?? () }
+    std.sys.Stdio.write_out("bpurs ide server listening on 127.0.0.1:${queue.port}\n") ?? ()
     let resolved_out = resolve_path_against(proj_dir, output_dir)
-    let listen_port: u16 = if has_port { port } else if !port_file.is_empty() { 0u16 } else { 4242u16 }
-    let queue = RequestQueue.listen(std.sys.SocketAddr.localhost(listen_port), "ide")?
-    defer queue.close()
-    let actual_port = queue.port
-    if !port_file.is_empty() {
-        let pb = std.bytes.Bytes.with_capacity(16)
-        pb.push_u64(actual_port.to_u64())
-        pb.push_byte(10u8)
-        std.sys.Fs.write_atomic(port_file, pb.view_of()) ?? ()
-    }
-    std.sys.Stdio.write_out("bpurs ide server listening on 127.0.0.1:${actual_port}\n") ?? ()
     let state = IdeServerState.new(move proj_dir, move resolved_out, globs.clone())
-    defer IdeServerState.release(move state)
-    let quitting = false
-    while !quitting {
+    loop {
         let Request { fd, line } = queue.next()
-        let (q, resp) = handle_ide_command_line(mut state, line)
+        let (quit, resp) = handle_ide_command_line(mut state, line)
         net_write_response(fd, resp) ?? ()
         std.sys.Net.close_quiet(move fd)
-        if q { quitting = true }
+        if quit { break }
     }
-    if !port_file.is_empty() {
-        std.sys.Fs.remove(port_file) ?? ()
-    }
+    if !conn.port_file.is_empty() { std.sys.Fs.remove(conn.port_file) ?? () }
     0u8
 }
 
-priv fn run_ide_client(port: u16, has_port: bool, port_file: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
-    let target_port = match try resolve_port_with_file(port, has_port, port_file) {
-        .Ok(p) => p,
-        .Err(err) => {
-            std.sys.Stdio.eprintln("bpurs ide client: ${err.message}")
-            return 1u8
-        },
-    }
-    let in_buf = std.bytes.Bytes.with_capacity(1024)
-    while std.sys.Stdio.read_in(mut in_buf)? > 0 {
-        ()
-    }
-    let cmd_str = in_buf.into_str_lossy().trim()
-    if cmd_str.is_empty() {
-        std.sys.Stdio.eprintln("bpurs ide client: empty command on stdin")
-        return 1u8
-    }
-    let fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(target_port), .None) {
+/// Send one command to the server and read the answer.
+priv fn ide_roundtrip(port: u16, command: str) -> str needs { std.sys.Net } fails { CommandError } {
+    if command.is_empty() { fail CommandError { message: "empty command on stdin" } }
+    let fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
         .Ok(f) => move f,
-        .Err(err) => {
-            std.sys.Stdio.eprintln("bpurs ide client: failed to connect to 127.0.0.1:${target_port}: ${err.kind.message()}")
-            return 1u8
-        },
+        .Err(err) => fail CommandError { message: "failed to connect to 127.0.0.1:${port}: ${err.kind.message()}" },
     }
     defer std.sys.Net.close_quiet(move fd)
-    let payload = std.bytes.Bytes.with_capacity(cmd_str.len() + 1)
-    payload.push_str(cmd_str)
-    payload.push_byte(10u8)
-    if (try net_write_line(fd, payload.view_of())) is .Err(err) {
-        std.sys.Stdio.eprintln("bpurs ide client: failed to send command: ${err.kind.message()}")
-        return 1u8
-    }
+    if (try std.sys.Net.send(fd, "${command}\n")) is .Err(err) { fail CommandError { message: "failed to send command: ${err.kind.message()}" } }
     std.sys.Net.shutdown_write(fd) ?? ()
     match try net_read_line(fd) {
-        .Err(err) => {
-            std.sys.Stdio.eprintln("bpurs ide client: failed to read response: ${err.kind.message()}")
-            1u8
-        },
-        .Ok(resp) => {
-            std.sys.Stdio.write_out("${resp}\n")?
-            0u8
-        },
+        .Ok(resp) => move resp,
+        .Err(err) => fail CommandError { message: "failed to read response: ${err.kind.message()}" },
     }
 }
 
 /// Dispatch `bpurs ide <server|client>`.
 pub fn run_ide_cmd(move cmd: IdeCliCommand) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    match move cmd {
-        .IdeHelp => {
-            std.sys.Stdio.write_out(IDE_USAGE)?
-            0u8
-        },
-        .IdeServer { port, has_port, port_file, directory, output_dir, globs, show_help } => {
-            if show_help {
-                std.sys.Stdio.write_out(IDE_USAGE)?
-                return 0u8
-            }
-            run_ide_server(port, has_port, port_file, directory, output_dir, globs)?
-        },
-        .IdeClient { port, has_port, port_file, show_help } => {
-            if show_help {
-                std.sys.Stdio.write_out(IDE_USAGE)?
-                return 0u8
-            }
-            run_ide_client(port, has_port, port_file)?
-        },
+    let conn = match move cmd {
+        .IdeServer { conn, directory, output_dir, globs } => return run_ide_server(conn, directory, output_dir, globs)?,
+        .IdeClient(conn) => move conn,
     }
+    let answer = try {
+        let port = conn.server_port()?
+        ide_roundtrip(port, read_stdin()?.trim())?
+    } catch {
+        CommandError { message } => {
+            std.sys.Stdio.eprintln("bpurs ide client: ${message}")
+            return 1u8
+        },
+        _ => ?
+    }
+    std.sys.Stdio.write_out("${answer}\n")?
+    0u8
 }

@@ -1,6 +1,6 @@
 # bpurs
 
-`bpurs` is a clean-room PureScript 0.15.17 compiler written in stock Blood 0.0.26+. It emits optimized ES modules, source maps, CoreFn and documentation. The CLI and build daemon use the same optimizer and preserve the PureScript JavaScript ABI.
+`bpurs` is a clean-room PureScript 0.15.17 compiler written in stock Blood 0.0.29+. It emits optimized ES modules, source maps, CoreFn and documentation. The CLI and build daemon use the same optimizer and preserve the PureScript JavaScript ABI.
 
 ## Build and run
 

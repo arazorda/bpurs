@@ -1,14 +1,6 @@
 namespace bpurs_opt
 
 @derive(Copy, Eq)
-pub struct UncurryStats {
-    pub workers_created: u32 = 0u32
-    pub calls_uncurried: u32 = 0u32
-    pub cross_mod_calls_uncurried: u32 = 0u32
-    pub calls_rejected_effect: u32 = 0u32
-}
-
-@derive(Copy, Eq)
 priv struct WorkerEntry {
     priv orig_var: bpurs_core.CoreVarId
     priv worker_var: bpurs_core.CoreVarId
@@ -16,32 +8,21 @@ priv struct WorkerEntry {
     priv is_cross_mod: bool = false
 }
 
-priv fn lookup_worker(workers: Vec<WorkerEntry>, vid: bpurs_core.CoreVarId) -> Option<WorkerEntry> {
-    for w in workers {
+/// Resolve the native entry of `vid`, asking the facts of an imported module on first use.
+priv fn Uncurry.worker(mut cx: Uncurry, mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, dep_facts: bpurs_core.DepOptFacts, vid: bpurs_core.CoreVarId, sp: bpurs_base.Span) -> Option<WorkerEntry> fails { bpurs_base.InternalError } {
+    for w in cx.workers {
         if w.orig_var == vid { return .Some(w) }
     }
-    .None
-}
-
-priv fn lookup_or_resolve_worker(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut workers: Vec<WorkerEntry>, dep_facts: bpurs_core.DepOptFacts, vid: bpurs_core.CoreVarId, sp: bpurs_base.Span) -> Option<WorkerEntry> fails { bpurs_base.InternalError } {
-    if lookup_worker(workers, vid) is .Some(w) { return .Some(w) }
-    let v = arena.vars[vid.raw.to_u64()]
-    if v.kind == .VarImported && v.module_name != bpurs_core.INVALID_CORE_TEXT && v.module_name != m.name {
-        let dmod = arena.resolve_text(v.module_name)
-        let dsym = arena.resolve_text(v.name)
-        if bpurs_core.query_dep_opt_fact(dep_facts, dmod, dsym, mut m.opt_dep_reads) is .Some(fidx) {
-            let fact = dep_facts.facts[fidx]
-            if fact.worker_abi is .WorkerUncurried { worker_name, arity } && arity >= 2u16 {
-                let wtid = arena.intern_text(worker_name)?
-                bpurs_core.ensure_core_module_import(mut m, arena, v.module_name)
-                let wvid = arena.alloc_var(wtid, .VarImported, v.module_name, .UncurriedFn { arity }, bpurs_core.PUBLIC_REGION, fact.effect, arity, bpurs_core.CoreVarFlags.default(), sp)?
-                let entry = WorkerEntry { orig_var: vid, worker_var: wvid, arity, is_cross_mod: true }
-                workers.push(entry)
-                return .Some(entry)
-            }
-        }
-    }
-    .None
+    let at = imported_fact(arena, mut m, dep_facts, vid) ?? return .None
+    let .WorkerUncurried { worker_name, arity } = dep_facts.facts[at].worker_abi else { return .None }
+    if arity < 2u16 { return .None }
+    let name = arena.intern_text(worker_name)?
+    let owner = arena.vars[vid.raw.to_u64()].module_name
+    bpurs_core.ensure_core_module_import(mut m, arena, owner)
+    let worker_var = arena.alloc_var(name, .VarImported, owner, .UncurriedFn { arity }, bpurs_core.PUBLIC_REGION, dep_facts.facts[at].effect, arity, bpurs_core.CoreVarFlags.default(), sp)?
+    let entry = WorkerEntry { orig_var: vid, worker_var, arity, is_cross_mod: true }
+    cx.workers.push(entry)
+    .Some(entry)
 }
 
 /// Match `Data.Function.Uncurried.runFn1`..`runFn10` returning arity `1..10`.
@@ -64,616 +45,253 @@ priv fn match_run_fn_arity(arena: bpurs_core.CoreArena, vid: bpurs_core.CoreVarI
     }
 }
 
-/// Track ANF intermediate partial-application bindings `let t = f(a0)...(a_k)` so
-/// ANF-split curried calls `let t = f(a) in let b = g() in t(b)` can be uncurried
-/// when `can_uncurry_app` proves it sound!
-/// Also tracks `Data.Function.Uncurried.runFnN(fn_atom)(a0)...(a_{N-1})` -> `fn_atom(a0, ..., a_{N-1})`!
-priv struct PartialAppInfo {
+/// What a partial application calls once it has all its arguments.
+@derive(Copy)
+priv enum NativeCallee {
+    /// The operand of `runFnN`.
+    Operand(bpurs_core.CoreExprId)
+    Worker(WorkerEntry)
+}
+
+/// A binding `let t = f a0 .. ak` whose only use may complete the call: `let t = f a in let b = g in t b`.
+priv struct PartialApp {
     priv var_id: bpurs_core.CoreVarId
-    priv orig_fn: bpurs_core.CoreVarId
-    priv worker_var: bpurs_core.CoreVarId
-    priv worker_expr: bpurs_core.CoreExprId
+    priv callee: NativeCallee
     priv arity: u16
-    priv is_cross_mod: bool
     priv args: Vec<bpurs_core.CoreExprId>
-    priv inter_eff: bpurs_core.EffectSummary
+    priv effect: bpurs_core.EffectSummary
+    /// False once an effect that may not move before the application was seen.
+    priv active: bool = true
 }
 
 @derive(Copy)
 priv struct UncurryLetFrame {
-    priv orig_eid: bpurs_core.CoreExprId
-    priv orig_body: bpurs_core.CoreExprId
-    priv bind: bpurs_core.CoreBind
-    priv nrhs: bpurs_core.CoreExprId
-    priv recorded_partial: bool
-    priv span: bpurs_base.Span
+    priv eid: bpurs_core.CoreExprId
+    priv rhs: bpurs_core.CoreExprId
+    priv is_partial: bool
 }
 
-priv const INVALID_PARTIAL_IDX: u32 = 0xFFFFFFFFu32
+priv const NO_PARTIAL: u32 = 0xFFFFFFFFu32
 
-priv struct PartialAppState {
-    priv entries: Vec<PartialAppInfo>
-    priv active: Vec<bool>
-    priv impure_active: Vec<u32>
+priv struct Uncurry {
+    priv workers: Vec<WorkerEntry>
+    priv uses: VarUseStats
+    priv partials: Vec<PartialApp> = []
+    /// Partial applications that not every effect may cross.
+    priv impure: Vec<u32> = []
     priv by_var: Vec<u32>
-    priv scope_floor: u32
+    /// Partial applications below this index belong to an enclosing function.
+    priv scope_floor: u32 = 0u32
+    priv lets: Vec<UncurryLetFrame> = []
+    /// A call to an imported function became native.
+    priv called_import: bool = false
 }
 
-priv fn PartialAppState.new(nvars: u64) -> PartialAppState {
-    PartialAppState {
-        entries: Vec.with_capacity(16),
-        active: Vec.with_capacity(16),
-        impure_active: [],
-        by_var: Vec.filled(nvars, INVALID_PARTIAL_IDX),
-        scope_floor: 0u32,
-    }
+priv fn Uncurry.find_partial(cx: Uncurry, v: bpurs_core.CoreVarId) -> Option<u64> {
+    let at = cx.by_var[v.raw.to_u64()]
+    if at != NO_PARTIAL && at >= cx.scope_floor && cx.partials[at.to_u64()].active { .Some(at.to_u64()) } else { .None }
 }
 
-priv fn PartialAppState.lookup(st: PartialAppState, vid: bpurs_core.CoreVarId) -> Option<u64> {
-    let vidx = vid.raw.to_u64()
-    if vidx >= st.by_var.len() { return .None }
-    let idx = st.by_var[vidx]
-    if idx == INVALID_PARTIAL_IDX || idx < st.scope_floor { return .None }
-    let u = idx.to_u64()
-    if u < st.active.len() && st.active[u] { .Some(u) } else { .None }
+priv fn Uncurry.push_partial(mut cx: Uncurry, move p: PartialApp) {
+    let at = cx.partials.len().to_u32()
+    cx.by_var[p.var_id.raw.to_u64()] = at
+    if p.effect.flags.intersects(bpurs_core.EFF_MAY_THROW | bpurs_core.EFF_MAY_DIVERGE | bpurs_core.EFF_READS_MUTABLE | bpurs_core.EFF_WRITES_MUTABLE | bpurs_core.EFF_CALLS_UNKNOWN) { cx.impure.push(at) }
+    cx.partials.push(move p)
 }
 
-priv fn PartialAppState.push(mut st: PartialAppState, move info: PartialAppInfo) {
-    let vidx = info.var_id.raw.to_u64()
-    if vidx >= st.by_var.len() {
-        let need = vidx + 1 - st.by_var.len()
-        st.by_var.reserve(need)
-        while st.by_var.len() <= vidx {
-            st.by_var.push(INVALID_PARTIAL_IDX)
-        }
-    }
-    let idx = st.entries.len().to_u32()
-    let is_impure = info.inter_eff.flags.intersects(
-        bpurs_core.EFF_MAY_THROW | bpurs_core.EFF_MAY_DIVERGE | bpurs_core.EFF_READS_MUTABLE | bpurs_core.EFF_WRITES_MUTABLE | bpurs_core.EFF_CALLS_UNKNOWN
-    )
-    st.entries.push(move info)
-    st.active.push(true)
-    st.by_var[vidx] = idx
-    if is_impure {
-        st.impure_active.push(idx)
-    }
-}
-
-priv fn PartialAppState.invalidate_for_effect(mut st: PartialAppState, eff: bpurs_core.EffectSummary, mut deactivated: Vec<u32>, mut stats: UncurryStats) {
-    if st.impure_active.is_empty() { return }
-    let i = st.impure_active.len()
-    while i > 0 {
+priv fn Uncurry.pass_effect(mut cx: Uncurry, eff: bpurs_core.EffectSummary, mut blocked: Vec<u32>) {
+    let i = cx.impure.len()
+    while i > 0 && cx.impure[i - 1] >= cx.scope_floor {
         i -= 1
-        let idx = st.impure_active[i]
-        if idx < st.scope_floor { break }
-        let u = idx.to_u64()
-        if st.active[u] && !bpurs_core.can_uncurry_app(st.entries[u].inter_eff, eff) {
-            st.active[u] = false
-            deactivated.push(idx)
-            stats.calls_rejected_effect += 1u32
+        let at = cx.impure[i].to_u64()
+        if cx.partials[at].active && !bpurs_core.can_uncurry_app(cx.partials[at].effect, eff) {
+            cx.partials[at].active = false
+            blocked.push(at.to_u32())
         }
     }
 }
 
-priv fn PartialAppState.restore(mut st: PartialAppState, entry_mark: u64, deactivated: Vec<u32>) {
-    while st.entries.len() > entry_mark {
-        let popped = st.entries.try_pop() ?? break
-        let _ = st.active.try_pop()
-        let vidx = popped.var_id.raw.to_u64()
-        if vidx < st.by_var.len() { st.by_var[vidx] = INVALID_PARTIAL_IDX }
+priv fn Uncurry.leave_lets(mut cx: Uncurry, mark: u64, blocked: Vec<u32>) {
+    while cx.partials.len() > mark {
+        cx.by_var[cx.partials[cx.partials.len() - 1].var_id.raw.to_u64()] = NO_PARTIAL
+        cx.partials.truncate(cx.partials.len() - 1)
     }
-    let mark32 = entry_mark.to_u32()
-    while !st.impure_active.is_empty() && st.impure_active[st.impure_active.len() - 1] >= mark32 {
-        let _ = st.impure_active.try_pop()
-    }
-    for idx in deactivated {
-        let u = idx.to_u64()
-        if u < st.active.len() { st.active[u] = true }
+    while !cx.impure.is_empty() && cx.impure[cx.impure.len() - 1].to_u64() >= mark { let _ = cx.impure.try_pop() }
+    for at in blocked {
+        if at.to_u64() < mark { cx.partials[at.to_u64()].active = true }
     }
 }
 
-/// Determine effective intermediate effect of a partial application `f(a)` when checking
-/// `can_uncurry_app`:
-/// - If `f` is a known pure curried worker (`f$N`) AND `app_eff` is only the conservative
-/// `EffectSummary.unknown()` stamped by `from_elab`, the true partial-app effect is just
-/// `arg_eff` (applying a pure lambda spine allocates a pure closure after evaluating `arg`).
-/// - Otherwise (explicit throw/diverge/read/write/unknown effect, or non-worker head),
-/// preserve `app_eff` verbatim so `can_uncurry_app` enforces full soundness!
-priv fn effective_partial_app_effect(is_known_pure_worker: bool, app_eff: bpurs_core.EffectSummary, arg_eff: bpurs_core.EffectSummary) -> bpurs_core.EffectSummary {
-    if is_known_pure_worker && app_eff == bpurs_core.EffectSummary.unknown() {
-        arg_eff
-    } else {
-        app_eff
-    }
+/// `from_elab` marks every application unknown. A known curried function only
+/// evaluates the argument and allocates a closure until it has all its arguments.
+priv fn partial_app_effect(app: bpurs_core.EffectSummary, arg: bpurs_core.EffectSummary) -> bpurs_core.EffectSummary {
+    if app == bpurs_core.EffectSummary.unknown() { arg } else { app }
 }
 
-priv fn spine_can_uncurry(arena: bpurs_core.CoreArena, app_nodes: Vec<bpurs_core.CoreExprId>, nargs: Vec<bpurs_core.CoreExprId>, count: u64) -> bool {
-    for k in 0..(count - 1) {
-        let app_eff = arena.exprs[app_nodes[k].raw.to_u64()].effect
-        let arg_k_eff = arena.exprs[nargs[k].raw.to_u64()].effect
-        let inter_eff = effective_partial_app_effect(true, app_eff, arg_k_eff)
-        let next_eff = arena.exprs[nargs[k + 1].raw.to_u64()].effect
-        if !bpurs_core.can_uncurry_app(inter_eff, next_eff) { return false }
+/// Call `callee` with `args` in place of the application `app`.
+priv fn native_call(mut arena: bpurs_core.CoreArena, callee: bpurs_core.CoreExprId, args: [bpurs_core.CoreExprId], app: bpurs_core.CoreExprNode, sp: bpurs_base.Span) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let pure_annot = (app.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8
+    if args.len == 1 { return arena.expr_app(callee, args[0], app.effect, app.repr, app.region_id, pure_annot, sp)? }
+    arena.expr_uncurried_app(callee, args, args.len.to_u16(), app.effect, app.repr, app.region_id, pure_annot, sp)?
+}
+
+/// Pass `args[skip..]` to `callee` at once, if evaluating them all first is allowed.
+priv fn saturate_spine(mut arena: bpurs_core.CoreArena, callee: bpurs_core.CoreExprId, arity: u16, skip: u64, args: Vec<bpurs_core.CoreExprId>, apps: Vec<bpurs_core.CoreExprId>, sp: bpurs_base.Span, mut fuel: OptFuel) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    let end = skip + arity.to_u64()
+    if args.len() < end { return .None }
+    for i in 1..end {
+        let before = partial_app_effect(arena.exprs[apps[i - 1].raw.to_u64()].effect, arena.exprs[args[i - 1].raw.to_u64()].effect)
+        if !bpurs_core.can_uncurry_app(before, arena.exprs[args[i].raw.to_u64()].effect) { return .None }
     }
-    true
+    if !fuel.consume() { return .None }
+    let call = native_call(mut arena, callee, args[skip..end], arena.exprs[apps[end - 1].raw.to_u64()], sp)?
+    .Some(reapply_spine(mut arena, call, args, apps, end))
 }
 
 @inline(never)
-priv fn rewrite_uncurry_app(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, node: bpurs_core.CoreExprNode, mut workers: Vec<WorkerEntry>, dep_facts: bpurs_core.DepOptFacts, mut partials: PartialAppState, mut let_frames: Vec<UncurryLetFrame>, use_stats: VarUseStats, mut fuel: OptFuel, mut stats: UncurryStats, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
-    let sp = node.span
-    let fn_e0 = bpurs_core.CoreExprId { raw: node.a }
-    let arg_e0 = bpurs_core.CoreExprId { raw: node.b }
-    let narg0 = rewrite_uncurry_expr(mut arena, mut m, arg_e0, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-    let fn0_node = arena.exprs[fn_e0.raw.to_u64()]
-    if fn0_node.tag == bpurs_core.CE_VAR {
-        if partials.lookup(bpurs_core.CoreVarId { raw: fn0_node.a }) is .Some(pidx) {
-            let pinfo = partials.entries[pidx]
-            let next_arg_eff = arena.exprs[narg0.raw.to_u64()].effect
-            if !bpurs_core.can_uncurry_app(pinfo.inter_eff, next_arg_eff) {
-                stats.calls_rejected_effect += 1u32
-            } else if pinfo.args.len() + 1 == pinfo.arity.to_u64() && fuel.consume() {
-                let call_args = pinfo.args.clone()
-                call_args.push(narg0)
-                let wvar_e = if pinfo.worker_expr != bpurs_core.INVALID_CORE_EXPR { pinfo.worker_expr } else { arena.expr_var(pinfo.worker_var, sp)? }
-                let pure_a = (node.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8
-                stats.calls_uncurried += 1u32
-                if pinfo.is_cross_mod { stats.cross_mod_calls_uncurried += 1u32 }
-                if pinfo.arity == 1u16 {
-                    return arena.expr_app(wvar_e, call_args[0], node.effect, node.repr, node.region_id, pure_a, sp)?
-                }
-                return arena.expr_uncurried_app(wvar_e, call_args.view_of(), pinfo.arity, node.effect, node.repr, node.region_id, pure_a, sp)?
-            }
-        }
-    }
-    if fn0_node.tag != bpurs_core.CE_APP {
-        let nhead = rewrite_uncurry_expr(mut arena, mut m, fn_e0, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-        if nhead == fn_e0 && narg0 == arg_e0 { return eid }
-        return arena.expr_app(nhead, narg0, node.effect, node.repr, node.region_id, (node.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, sp)?
-    }
-    let (head, raw_args, app_nodes) = collect_core_app_spine(arena, eid)
-    let nhead = rewrite_uncurry_expr(mut arena, mut m, head, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-    let nargs: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(raw_args.len())
-    let sub_ch = nhead != head
-    for i in 0..raw_args.len() {
-        let na = if i + 1 == raw_args.len() {
-            narg0
-        } else {
-            rewrite_uncurry_expr(mut arena, mut m, raw_args[i], mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-        }
-        if na != raw_args[i] { sub_ch = true }
-        nargs.push(na)
-    }
-    if nargs.len() >= 2 {
-        let hnode = arena.exprs[nhead.raw.to_u64()]
-        if hnode.tag == bpurs_core.CE_VAR {
-            let hvid = bpurs_core.CoreVarId { raw: hnode.a }
-            if match_run_fn_arity(arena, hvid) is .Some(rf_arity) {
-                let needed = rf_arity.to_u64() + 1
-                if nargs.len() >= needed && arena.is_atom(nargs[0]) {
-                    if !spine_can_uncurry(arena, app_nodes, nargs, needed) {
-                        stats.calls_rejected_effect += 1u32
-                    } else if fuel.consume() {
-                        let fn_atom = nargs[0]
-                        let last_sat_node = arena.exprs[app_nodes[needed - 1].raw.to_u64()]
-                        let pure_a = (last_sat_node.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8
-                        let cur = if rf_arity == 1u16 {
-                            arena.expr_app(fn_atom, nargs[1], last_sat_node.effect, last_sat_node.repr, last_sat_node.region_id, pure_a, sp)?
-                        } else {
-                            arena.expr_uncurried_app(fn_atom, nargs.view_of()[1..needed], rf_arity, last_sat_node.effect, last_sat_node.repr, last_sat_node.region_id, pure_a, sp)?
-                        }
-                        for rem in needed..nargs.len() {
-                            let an = arena.exprs[app_nodes[rem].raw.to_u64()]
-                            cur = arena.expr_app(cur, nargs[rem], an.effect, an.repr, an.region_id, (an.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, an.span)?
-                        }
-                        stats.calls_uncurried += 1u32
-                        return cur
-                    }
-                }
-            }
-            match lookup_or_resolve_worker(mut arena, mut m, mut workers, dep_facts, hvid, sp)? {
-                .Some(w) => {
-                    let arity_u64 = w.arity.to_u64()
-                    if nargs.len() >= arity_u64 {
-                        if !spine_can_uncurry(arena, app_nodes, nargs, arity_u64) {
-                            stats.calls_rejected_effect += 1u32
-                        } else if fuel.consume() {
-                            let wvar_e = arena.expr_var(w.worker_var, sp)?
-                            let last_sat_node = arena.exprs[app_nodes[arity_u64 - 1].raw.to_u64()]
-                            let pure_a = (last_sat_node.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8
-                            let cur = arena.expr_uncurried_app(wvar_e, nargs.view_of()[0..arity_u64], w.arity, last_sat_node.effect, last_sat_node.repr, last_sat_node.region_id, pure_a, sp)?
-                            for rem in arity_u64..nargs.len() {
-                                let an = arena.exprs[app_nodes[rem].raw.to_u64()]
-                                cur = arena.expr_app(cur, nargs[rem], an.effect, an.repr, an.region_id, (an.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, an.span)?
-                            }
-                            stats.calls_uncurried += 1u32
-                            if w.is_cross_mod { stats.cross_mod_calls_uncurried += 1u32 }
-                            return cur
-                        }
-                    }
-                },
-                .None => {
-                    let inter_eff = arena.exprs[app_nodes[0].raw.to_u64()].effect
-                    let next_eff = arena.exprs[nargs[1].raw.to_u64()].effect
-                    if !bpurs_core.can_uncurry_app(inter_eff, next_eff) {
-                        stats.calls_rejected_effect += 1u32
-                    }
-                },
-            }
-        }
-    }
-    if !sub_ch { return eid }
-    let cur = nhead
-    for j in 0..nargs.len() {
-        let an = arena.exprs[app_nodes[j].raw.to_u64()]
-        cur = arena.expr_app(cur, nargs[j], an.effect, an.repr, an.region_id, (an.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, an.span)?
-    }
-    cur
-}
-
-@inline(never)
-priv fn rewrite_uncurry_let(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, mut workers: Vec<WorkerEntry>, dep_facts: bpurs_core.DepOptFacts, mut partials: PartialAppState, mut let_frames: Vec<UncurryLetFrame>, use_stats: VarUseStats, mut fuel: OptFuel, mut stats: UncurryStats, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
-    let entry_mark = partials.entries.len()
-    let deactivated: Vec<u32> = []
-    let frame_base = let_frames.len()
-    let cur = eid
-    while arena.exprs[cur.raw.to_u64()].tag == bpurs_core.CE_LET && !fuel.exhausted {
-        let cnode = arena.exprs[cur.raw.to_u64()]
-        let b = arena.binds[cnode.a.to_u64()]
-        let nrhs = rewrite_uncurry_expr(mut arena, mut m, b.expr, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-        let rnode = arena.exprs[nrhs.raw.to_u64()]
-        partials.invalidate_for_effect(rnode.effect, mut deactivated, mut stats)
-        let bidx = b.var_id.raw.to_u64()
-        let uc = if bidx < use_stats.counts.len() { use_stats.counts[bidx] } else { 2u32 }
-        let ul = bidx < use_stats.under_lambda.len() && use_stats.under_lambda[bidx]
-        let recorded_partial = false
-        if uc == 1u32 && !ul && rnode.tag == bpurs_core.CE_APP {
-            let fn_e = bpurs_core.CoreExprId { raw: rnode.a }
-            let arg_e = bpurs_core.CoreExprId { raw: rnode.b }
-            let fn_node = arena.exprs[fn_e.raw.to_u64()]
-            let arg_node = arena.exprs[arg_e.raw.to_u64()]
-            if fn_node.tag == bpurs_core.CE_VAR && arena.is_atom(arg_e) {
-                let fvid = bpurs_core.CoreVarId { raw: fn_node.a }
-                if match_run_fn_arity(arena, fvid) is .Some(rf_arity) {
-                    let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
-                    partials.push(move PartialAppInfo {
-                        var_id: b.var_id,
-                        orig_fn: fvid,
-                        worker_var: bpurs_core.INVALID_CORE_VAR,
-                        worker_expr: arg_e,
-                        arity: rf_arity,
-                        is_cross_mod: false,
-                        args: Vec.with_capacity(rf_arity.to_u64()),
-                        inter_eff: ieff,
-                    })
-                    recorded_partial = true
-                }
-                if !recorded_partial {
-                    match lookup_or_resolve_worker(mut arena, mut m, mut workers, dep_facts, fvid, cnode.span)? {
-                        .Some(w) => {
-                            if w.arity >= 2u16 {
-                                let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
-                                partials.push(move PartialAppInfo {
-                                    var_id: b.var_id,
-                                    orig_fn: fvid,
-                                    worker_var: w.worker_var,
-                                    worker_expr: bpurs_core.INVALID_CORE_EXPR,
-                                    arity: w.arity,
-                                    is_cross_mod: w.is_cross_mod,
-                                    args: [arg_e],
-                                    inter_eff: ieff,
-                                })
-                                recorded_partial = true
-                            }
-                        },
-                        .None => {
-                            if partials.lookup(fvid) is .Some(prev_idx) {
-                                let prev_arity = partials.entries[prev_idx].arity
-                                let prev_len = partials.entries[prev_idx].args.len()
-                                let prev_inter = partials.entries[prev_idx].inter_eff
-                                if prev_len + 1 < prev_arity.to_u64() {
-                                    if bpurs_core.can_uncurry_app(prev_inter, arg_node.effect) {
-                                        let ext_args = partials.entries[prev_idx].args.clone()
-                                        ext_args.push(arg_e)
-                                        let ieff = effective_partial_app_effect(true, rnode.effect, arg_node.effect)
-                                        let prev_orig = partials.entries[prev_idx].orig_fn
-                                        let prev_wvar = partials.entries[prev_idx].worker_var
-                                        let prev_wexpr = partials.entries[prev_idx].worker_expr
-                                        let prev_cross = partials.entries[prev_idx].is_cross_mod
-                                        partials.push(move PartialAppInfo {
-                                            var_id: b.var_id,
-                                            orig_fn: prev_orig,
-                                            worker_var: prev_wvar,
-                                            worker_expr: prev_wexpr,
-                                            arity: prev_arity,
-                                            is_cross_mod: prev_cross,
-                                            args: move ext_args,
-                                            inter_eff: bpurs_core.EffectSummary.seq(prev_inter, ieff),
-                                        })
-                                        recorded_partial = true
-                                    } else {
-                                        stats.calls_rejected_effect += 1u32
-                                    }
-                                }
-                            }
-                        },
-                    }
-                }
-            }
-        }
-        let obody = bpurs_core.CoreExprId { raw: cnode.b }
-        let_frames.push(UncurryLetFrame { orig_eid: cur, orig_body: obody, bind: b, nrhs, recorded_partial, span: cnode.span })
-        cur = obody
-    }
-    let nbody = rewrite_uncurry_expr(mut arena, mut m, cur, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-    partials.restore(entry_mark, deactivated)
-    let fi = let_frames.len()
-    while fi > frame_base {
-        fi -= 1
-        let f = let_frames[fi]
-        if f.recorded_partial && nbody != f.orig_body && !expr_references_var(arena, nbody, f.bind.var_id) {
-            continue
-        }
-        if f.nrhs == f.bind.expr && nbody == f.orig_body {
-            nbody = f.orig_eid
-        } else {
-            let rnode = arena.exprs[f.nrhs.raw.to_u64()]
-            nbody = arena.expr_let(bpurs_core.CoreBind { expr: f.nrhs, effect: rnode.effect, repr: rnode.repr, region_id: rnode.region_id, ..f.bind }, nbody, f.span)?
-        }
-    }
-    let_frames.truncate(frame_base)
-    nbody
-}
-
-priv fn rewrite_uncurry_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, mut workers: Vec<WorkerEntry>, dep_facts: bpurs_core.DepOptFacts, mut partials: PartialAppState, mut let_frames: Vec<UncurryLetFrame>, use_stats: VarUseStats, mut fuel: OptFuel, mut stats: UncurryStats, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
-    if depth > MAX_OPT_RECURSION || fuel.exhausted { return eid }
+priv fn rewrite_uncurry_app(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, dep_facts: bpurs_core.DepOptFacts, mut cx: Uncurry, mut fuel: OptFuel, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
     let node = arena.exprs[eid.raw.to_u64()]
     let sp = node.span
-    match node.tag {
-        bpurs_core.CE_PRIM_OP => {
-            let desc = arena.prim_descs[node.a.to_u64()]
-            let start = desc.args.start.to_u64()
-            let new_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(desc.args.len.to_u64())
-            let changed = false
-            for i in start..(start + desc.args.len.to_u64()) {
-                let oa = arena.expr_lists[i]
-                let na = rewrite_uncurry_expr(mut arena, mut m, oa, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if na != oa { changed = true }
-                new_args.push(na)
+    let ofn = bpurs_core.CoreExprId { raw: node.a }
+    let last = rewrite_uncurry_expr(mut arena, mut m, bpurs_core.CoreExprId { raw: node.b }, dep_facts, mut cx, mut fuel, depth + 1u32)?
+    let fn_node = arena.exprs[ofn.raw.to_u64()]
+    if fn_node.tag == bpurs_core.CE_VAR {
+        if cx.find_partial(bpurs_core.CoreVarId { raw: fn_node.a }) is .Some(at) {
+            let known = cx.partials[at].args.len()
+            if bpurs_core.can_uncurry_app(cx.partials[at].effect, arena.exprs[last.raw.to_u64()].effect) && known + 1 == cx.partials[at].arity.to_u64() && fuel.consume() {
+                let args = cx.partials[at].args.clone()
+                args.push(last)
+                let callee = match cx.partials[at].callee {
+                    .Operand(e) => e,
+                    .Worker(w) => {
+                        if w.is_cross_mod { cx.called_import = true }
+                        arena.expr_var(w.worker_var, sp)?
+                    },
+                }
+                return native_call(mut arena, callee, args.view_of(), node, sp)?
             }
-            if !changed { return eid }
-            arena.expr_prim_op(desc.op, new_args.view_of(), node.effect, node.repr, node.region_id, sp)?
-        },
-        bpurs_core.CE_APP => rewrite_uncurry_app(mut arena, mut m, eid, node, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth)?,
-        bpurs_core.CE_UNCURRIED_APP => {
-            let ofn = bpurs_core.CoreExprId { raw: node.a }
-            let nfn = rewrite_uncurry_expr(mut arena, mut m, ofn, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            let start = node.b.to_u64()
-            let new_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(node.c.to_u64())
-            let changed = nfn != ofn
-            for i in start..(start + node.c.to_u64()) {
-                let oa = arena.expr_lists[i]
-                let na = rewrite_uncurry_expr(mut arena, mut m, oa, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if na != oa { changed = true }
-                new_args.push(na)
-            }
-            if !changed { return eid }
-            arena.expr_uncurried_app(nfn, new_args.view_of(), node.aux, node.effect, node.repr, node.region_id, (node.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, sp)?
-        },
-        bpurs_core.CE_LAM => {
-            let ob = bpurs_core.CoreExprId { raw: node.b }
-            let saved_floor = partials.scope_floor
-            partials.scope_floor = partials.entries.len().to_u32()
-            let nb = rewrite_uncurry_expr(mut arena, mut m, ob, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            partials.scope_floor = saved_floor
-            if nb == ob { return eid }
-            arena.expr_lam(bpurs_core.CoreVarId { raw: node.a }, nb, node.effect.latent, node.region_id, sp)?
-        },
-        bpurs_core.CE_UNCURRIED_LAM => {
-            let ob = bpurs_core.CoreExprId { raw: node.c }
-            let saved_floor = partials.scope_floor
-            partials.scope_floor = partials.entries.len().to_u32()
-            let nb = rewrite_uncurry_expr(mut arena, mut m, ob, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            partials.scope_floor = saved_floor
-            if nb == ob { return eid }
-            let pstart = node.a.to_u64()
-            let params = arena.var_lists[pstart..(pstart + node.b.to_u64())].to_vec()
-            arena.expr_uncurried_lam(params.view_of(), nb, node.aux, node.effect.latent, node.region_id, sp)?
-        },
-        bpurs_core.CE_LET => rewrite_uncurry_let(mut arena, mut m, eid, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth)?,
-        bpurs_core.CE_LET_REC => {
-            let bs = node.a.to_u64()
-            let blen = node.b.to_u64()
-            let new_binds: Vec<bpurs_core.CoreBind> = Vec.with_capacity(blen)
-            let changed = false
-            let saved_floor = partials.scope_floor
-            partials.scope_floor = partials.entries.len().to_u32()
-            for i in bs..(bs + blen) {
-                let b = arena.binds[i]
-                let nrhs = rewrite_uncurry_expr(mut arena, mut m, b.expr, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                let rnode = arena.exprs[nrhs.raw.to_u64()]
-                if nrhs != b.expr { changed = true }
-                new_binds.push(bpurs_core.CoreBind { expr: nrhs, effect: rnode.effect, repr: rnode.repr, region_id: rnode.region_id, ..b })
-            }
-            partials.scope_floor = saved_floor
-            let obody = bpurs_core.CoreExprId { raw: node.c }
-            let nbody = rewrite_uncurry_expr(mut arena, mut m, obody, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            if !changed && nbody == obody { return eid }
-            arena.expr_let_rec(new_binds.view_of(), nbody, sp)?
-        },
-        bpurs_core.CE_JOIN => {
-            let jid = bpurs_core.CoreJoinId { raw: node.a }
-            let jinfo = arena.joins[jid.raw.to_u64()]
-            let ocont = bpurs_core.CoreExprId { raw: node.b }
-            let ncont = rewrite_uncurry_expr(mut arena, mut m, ocont, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            let saved_floor = partials.scope_floor
-            partials.scope_floor = partials.entries.len().to_u32()
-            let njbody = rewrite_uncurry_expr(mut arena, mut m, jinfo.body, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            partials.scope_floor = saved_floor
-            arena.set_join_body(jid, njbody)
-            if ncont == ocont { return eid }
-            arena.expr_join(jid, ncont, sp)?
-        },
-        bpurs_core.CE_JUMP => {
-            let start = node.b.to_u64()
-            let new_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(node.c.to_u64())
-            let changed = false
-            for i in start..(start + node.c.to_u64()) {
-                let oa = arena.expr_lists[i]
-                let na = rewrite_uncurry_expr(mut arena, mut m, oa, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if na != oa { changed = true }
-                new_args.push(na)
-            }
-            if !changed { return eid }
-            arena.expr_jump(bpurs_core.CoreJoinId { raw: node.a }, new_args.view_of(), node.repr, node.region_id, sp)?
-        },
-        bpurs_core.CE_CASE => {
-            let desc = arena.case_descs[node.a.to_u64()]
-            let nscrut = rewrite_uncurry_expr(mut arena, mut m, desc.scrutinee, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            let astart = desc.alts.start.to_u64()
-            let new_alts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(desc.alts.len.to_u64())
-            let changed = nscrut != desc.scrutinee
-            for i in astart..(astart + desc.alts.len.to_u64()) {
-                let alt = arena.alts[i]
-                let nb = rewrite_uncurry_expr(mut arena, mut m, alt.branch.body, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if nb != alt.branch.body { changed = true }
-                let bn = arena.exprs[nb.raw.to_u64()]
-                new_alts.push(bpurs_core.CoreAlt { pat: alt.pat, branch: bpurs_core.CoreBranch { body: nb, repr: bn.repr, effect: bn.effect, span: alt.branch.span } })
-            }
-            let ndef = if desc.default_branch != bpurs_core.INVALID_CORE_EXPR {
-                let d = rewrite_uncurry_expr(mut arena, mut m, desc.default_branch, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if d != desc.default_branch { changed = true }
-                d
-            } else { bpurs_core.INVALID_CORE_EXPR }
-            if !changed { return eid }
-            arena.expr_case(nscrut, new_alts.view_of(), ndef, desc.is_partial, node.repr, node.region_id, sp)?
-        },
-        bpurs_core.CE_CTOR_APP => {
-            let desc = arena.ctor_descs[node.a.to_u64()]
-            let start = desc.args.start.to_u64()
-            let new_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(desc.args.len.to_u64())
-            let changed = false
-            for i in start..(start + desc.args.len.to_u64()) {
-                let oa = arena.expr_lists[i]
-                let na = rewrite_uncurry_expr(mut arena, mut m, oa, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if na != oa { changed = true }
-                new_args.push(na)
-            }
-            if !changed { return eid }
-            let shape: bpurs_core.CoreCtorShape = if desc.is_newtype { .CoreCtorNewtype } else if desc.is_product { .CoreCtorProduct } else { .CoreCtorSum }
-            arena.expr_ctor_app(desc.module_name, desc.type_name, desc.ctor_name, desc.tag, desc.arity, shape, new_args.view_of(), node.repr, node.region_id, sp, desc.siblings, desc.is_pure_enum)?
-        },
-        bpurs_core.CE_ARRAY_LIT => {
-            let start = node.a.to_u64()
-            let elems: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(node.b.to_u64())
-            let changed = false
-            for i in start..(start + node.b.to_u64()) {
-                let oe = arena.expr_lists[i]
-                let ne = rewrite_uncurry_expr(mut arena, mut m, oe, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if ne != oe { changed = true }
-                elems.push(ne)
-            }
-            if !changed { return eid }
-            arena.expr_array_lit(elems.view_of(), node.region_id, sp)?
-        },
-        bpurs_core.CE_RECORD_LIT => {
-            let start = node.a.to_u64()
-            let fields: Vec<bpurs_core.CoreFieldEntry> = Vec.with_capacity(node.b.to_u64())
-            let changed = false
-            for i in start..(start + node.b.to_u64()) {
-                let fe = arena.field_lists[i]
-                let nv = rewrite_uncurry_expr(mut arena, mut m, fe.value, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if nv != fe.value { changed = true }
-                fields.push(bpurs_core.CoreFieldEntry { value: nv, ..fe })
-            }
-            if !changed { return eid }
-            arena.expr_record_lit(fields.view_of(), node.repr, node.region_id, sp)?
-        },
-        bpurs_core.CE_RECORD_PROJ => {
-            let ot = bpurs_core.CoreExprId { raw: node.a }
-            let nt = rewrite_uncurry_expr(mut arena, mut m, ot, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            if nt == ot { return eid }
-            arena.retarget_projection(node, nt)?
-        },
-        bpurs_core.CE_RECORD_UPDATE_CLOSED => {
-            let desc = arena.update_descs[node.a.to_u64()]
-            let nt = rewrite_uncurry_expr(mut arena, mut m, desc.target, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            let ustart = desc.updates.start.to_u64()
-            let updates: Vec<bpurs_core.CoreFieldEntry> = Vec.with_capacity(desc.updates.len.to_u64())
-            let changed = nt != desc.target
-            for i in ustart..(ustart + desc.updates.len.to_u64()) {
-                let fe = arena.field_lists[i]
-                let nv = rewrite_uncurry_expr(mut arena, mut m, fe.value, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if nv != fe.value { changed = true }
-                updates.push(bpurs_core.CoreFieldEntry { value: nv, ..fe })
-            }
-            if !changed { return eid }
-            let labels = copy_label_slice(arena, desc.copy_fields)
-            arena.expr_record_update_closed(nt, labels.view_of(), updates.view_of(), node.repr, node.region_id, sp)?
-        },
-        bpurs_core.CE_RECORD_UPDATE_OPEN => {
-            let desc = arena.update_descs[node.a.to_u64()]
-            let nt = rewrite_uncurry_expr(mut arena, mut m, desc.target, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            let ustart = desc.updates.start.to_u64()
-            let updates: Vec<bpurs_core.CoreFieldEntry> = Vec.with_capacity(desc.updates.len.to_u64())
-            let changed = nt != desc.target
-            for i in ustart..(ustart + desc.updates.len.to_u64()) {
-                let fe = arena.field_lists[i]
-                let nv = rewrite_uncurry_expr(mut arena, mut m, fe.value, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if nv != fe.value { changed = true }
-                updates.push(bpurs_core.CoreFieldEntry { value: nv, ..fe })
-            }
-            if !changed { return eid }
-            arena.expr_record_update_open(nt, updates.view_of(), node.repr, node.region_id, sp)?
-        },
-        bpurs_core.CE_DICT_LIT => {
-            let desc = arena.dict_descs[node.a.to_u64()]
-            let mstart = desc.members.start.to_u64()
-            let members: Vec<bpurs_core.CoreFieldEntry> = Vec.with_capacity(desc.members.len.to_u64())
-            let changed = false
-            let saved_floor = partials.scope_floor
-            partials.scope_floor = partials.entries.len().to_u32()
-            for i in mstart..(mstart + desc.members.len.to_u64()) {
-                let fe = arena.field_lists[i]
-                let nv = rewrite_uncurry_expr(mut arena, mut m, fe.value, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-                if nv != fe.value { changed = true }
-                members.push(bpurs_core.CoreFieldEntry { value: nv, ..fe })
-            }
-            partials.scope_floor = saved_floor
-            if !changed { return eid }
-            let pstart = desc.dict_params.start.to_u64()
-            let params = arena.var_lists[pstart..(pstart + desc.dict_params.len.to_u64())].to_vec()
-            arena.expr_dict_lit(desc.class_module, desc.class_name, params.view_of(), members.view_of(), node.region_id, sp)?
-        },
-        bpurs_core.CE_DICT_PROJ => {
-            let od = bpurs_core.CoreExprId { raw: node.a }
-            let nd = rewrite_uncurry_expr(mut arena, mut m, od, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            if nd == od { return eid }
-            let is_super = (node.flags & bpurs_core.CEFLAG_SUPERCLASS_THUNK) != 0u8
-            arena.expr_dict_proj(nd, bpurs_core.CoreTextId { raw: node.b }, is_super, node.repr, node.region_id, sp)?
-        },
-        bpurs_core.CE_COERCE => {
-            let desc = arena.coerce_descs[node.a.to_u64()]
-            let ni = rewrite_uncurry_expr(mut arena, mut m, desc.expr, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            if ni == desc.expr { return eid }
-            arena.expr_coerce(ni, desc.source_repr, desc.target_repr, desc.nested_depth, desc.constraint_id, node.region_id, sp)?
-        },
-        bpurs_core.CE_MATERIALIZE => {
-            let desc = arena.mat_descs[node.a.to_u64()]
-            let ni = rewrite_uncurry_expr(mut arena, mut m, desc.expr, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            if ni == desc.expr { return eid }
-            rebuild_materialize(mut arena, node, ni)?
-        },
-        bpurs_core.CE_LAZY_THUNK => {
-            let desc = arena.lazy_descs[node.a.to_u64()]
-            let saved_floor = partials.scope_floor
-            partials.scope_floor = partials.entries.len().to_u32()
-            let ni = rewrite_uncurry_expr(mut arena, mut m, desc.init_expr, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, depth + 1u32)?
-            partials.scope_floor = saved_floor
-            if ni == desc.init_expr { return eid }
-            arena.expr_lazy_thunk(desc.var_id, desc.orig_name, ni, desc.line_number, node.repr, node.region_id, sp)?
-        },
-        _ => eid,
+        }
     }
+    if fn_node.tag != bpurs_core.CE_APP {
+        let nfn = rewrite_uncurry_expr(mut arena, mut m, ofn, dep_facts, mut cx, mut fuel, depth + 1u32)?
+        if nfn == ofn && last.raw == node.b { return eid }
+        return rebuild_node(mut arena, node, [nfn, last])?
+    }
+    let (head, args, apps) = collect_core_app_spine(arena, eid)
+    let nhead = rewrite_uncurry_expr(mut arena, mut m, head, dep_facts, mut cx, mut fuel, depth + 1u32)?
+    let changed = nhead != head || last.raw != node.b
+    for i in 0..args.len() - 1 {
+        let arg = rewrite_uncurry_expr(mut arena, mut m, args[i], dep_facts, mut cx, mut fuel, depth + 1u32)?
+        if arg != args[i] { changed = true }
+        args[i] = arg
+    }
+    args[args.len() - 1] = last
+    let hnode = arena.exprs[nhead.raw.to_u64()]
+    if hnode.tag == bpurs_core.CE_VAR {
+        let hv = bpurs_core.CoreVarId { raw: hnode.a }
+        if match_run_fn_arity(arena, hv) is .Some(arity) && arena.is_atom(args[0]) {
+            if saturate_spine(mut arena, args[0], arity, 1, args, apps, sp, mut fuel)? is .Some(call) { return call }
+        }
+        if cx.worker(mut arena, mut m, dep_facts, hv, sp)? is .Some(w) {
+            let callee = arena.expr_var(w.worker_var, sp)?
+            if saturate_spine(mut arena, callee, w.arity, 0, args, apps, sp, mut fuel)? is .Some(call) {
+                if w.is_cross_mod { cx.called_import = true }
+                return call
+            }
+        }
+    }
+    if changed { reapply_spine(mut arena, nhead, args, apps, 0) } else { eid }
+}
+
+/// The partial application that `let v = app` starts or extends.
+priv fn partial_app_of(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, v: bpurs_core.CoreVarId, app: bpurs_core.CoreExprNode, sp: bpurs_base.Span, dep_facts: bpurs_core.DepOptFacts, mut cx: Uncurry) -> Option<PartialApp> fails { bpurs_base.InternalError } {
+    let head = arena.exprs[app.a.to_u64()]
+    let arg = bpurs_core.CoreExprId { raw: app.b }
+    if head.tag != bpurs_core.CE_VAR || !arena.is_atom(arg) { return .None }
+    let hv = bpurs_core.CoreVarId { raw: head.a }
+    let arg_effect = arena.exprs[arg.raw.to_u64()].effect
+    let effect = partial_app_effect(app.effect, arg_effect)
+    if match_run_fn_arity(arena, hv) is .Some(arity) { return .Some(PartialApp { var_id: v, callee: .Operand(arg), arity, args: [], effect }) }
+    if cx.worker(mut arena, mut m, dep_facts, hv, sp)? is .Some(w) { return .Some(PartialApp { var_id: v, callee: .Worker(w), arity: w.arity, args: [arg], effect }) }
+    let at = cx.find_partial(hv) ?? return .None
+    if cx.partials[at].args.len() + 1 >= cx.partials[at].arity.to_u64() || !bpurs_core.can_uncurry_app(cx.partials[at].effect, arg_effect) { return .None }
+    let args = cx.partials[at].args.clone()
+    args.push(arg)
+    .Some(PartialApp { var_id: v, callee: cx.partials[at].callee, arity: cx.partials[at].arity, args: move args, effect: bpurs_core.EffectSummary.seq(cx.partials[at].effect, effect) })
+}
+
+@inline(never)
+priv fn rewrite_uncurry_let(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, dep_facts: bpurs_core.DepOptFacts, mut cx: Uncurry, mut fuel: OptFuel, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let mark = cx.partials.len()
+    let first = cx.lets.len()
+    let blocked: Vec<u32> = []
+    let cur = eid
+    while arena.exprs[cur.raw.to_u64()].tag == bpurs_core.CE_LET && !fuel.exhausted {
+        let node = arena.exprs[cur.raw.to_u64()]
+        let b = arena.binds[node.a.to_u64()]
+        let rhs = rewrite_uncurry_expr(mut arena, mut m, b.expr, dep_facts, mut cx, mut fuel, depth + 1u32)?
+        let rn = arena.exprs[rhs.raw.to_u64()]
+        cx.pass_effect(rn.effect, mut blocked)
+        let v = b.var_id.raw.to_u64()
+        let partial: Option<PartialApp> = if cx.uses.counts[v] == 1u32 && !cx.uses.under_lambda[v] && rn.tag == bpurs_core.CE_APP { partial_app_of(mut arena, mut m, b.var_id, rn, node.span, dep_facts, mut cx)? } else { .None }
+        cx.lets.push(UncurryLetFrame { eid: cur, rhs, is_partial: partial is .Some(_) })
+        if move partial is .Some(p) { cx.push_partial(move p) }
+        cur = bpurs_core.CoreExprId { raw: node.b }
+    }
+    let body = rewrite_uncurry_expr(mut arena, mut m, cur, dep_facts, mut cx, mut fuel, depth + 1u32)?
+    cx.leave_lets(mark, blocked)
+    while cx.lets.len() > first {
+        let f = cx.lets.try_pop() ?? break
+        let node = arena.exprs[f.eid.raw.to_u64()]
+        let b = arena.binds[node.a.to_u64()]
+        if body.raw != node.b && f.is_partial && !expr_references_var(arena, body, b.var_id) { continue }
+        body = if f.rhs == b.expr && body.raw == node.b { f.eid } else { arena.expr_let(rebind(arena, b, f.rhs), body, node.span)? }
+    }
+    body
+}
+
+priv fn rewrite_uncurry_expr(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, eid: bpurs_core.CoreExprId, dep_facts: bpurs_core.DepOptFacts, mut cx: Uncurry, mut fuel: OptFuel, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let node = arena.exprs[eid.raw.to_u64()]
+    if node.tag <= bpurs_core.CE_VAR || depth > MAX_OPT_RECURSION || fuel.exhausted { return eid }
+    if node.tag == bpurs_core.CE_APP { return rewrite_uncurry_app(mut arena, mut m, eid, dep_facts, mut cx, mut fuel, depth)? }
+    if node.tag == bpurs_core.CE_LET { return rewrite_uncurry_let(mut arena, mut m, eid, dep_facts, mut cx, mut fuel, depth)? }
+    if node.tag == bpurs_core.CE_LAM {
+        let floor = cx.scope_floor
+        cx.scope_floor = cx.partials.len().to_u32()
+        let nb = rewrite_uncurry_expr(mut arena, mut m, bpurs_core.CoreExprId { raw: node.b }, dep_facts, mut cx, mut fuel, depth + 1u32)?
+        cx.scope_floor = floor
+        return if nb.raw == node.b { eid } else { push_node(mut arena, bpurs_core.CoreExprNode { b: nb.raw, ..node }) }
+    }
+    if node.tag == bpurs_core.CE_UNCURRIED_LAM {
+        let floor = cx.scope_floor
+        cx.scope_floor = cx.partials.len().to_u32()
+        let nb = rewrite_uncurry_expr(mut arena, mut m, bpurs_core.CoreExprId { raw: node.c }, dep_facts, mut cx, mut fuel, depth + 1u32)?
+        cx.scope_floor = floor
+        return if nb.raw == node.c { eid } else { push_node(mut arena, bpurs_core.CoreExprNode { c: nb.raw, ..node }) }
+    }
+    if node.tag == bpurs_core.CE_RECORD_PROJ {
+        let nt = rewrite_uncurry_expr(mut arena, mut m, bpurs_core.CoreExprId { raw: node.a }, dep_facts, mut cx, mut fuel, depth + 1u32)?
+        return if nt.raw == node.a { eid } else { arena.retarget_projection(node, nt)? }
+    }
+    let mark = fuel.kids.len()
+    push_opt_children(arena, node, mut fuel.kids)
+    let end = fuel.kids.len()
+    let changed = false
+    let floor = cx.scope_floor
+    for i in mark..end {
+        let runs_later = match node.tag {
+            bpurs_core.CE_LAM | bpurs_core.CE_UNCURRIED_LAM | bpurs_core.CE_DICT_LIT | bpurs_core.CE_LAZY_THUNK => true,
+            bpurs_core.CE_LET_REC => i + 1 < end,
+            bpurs_core.CE_JOIN => i > mark,
+            _ => false,
+        }
+        cx.scope_floor = if runs_later { cx.partials.len().to_u32() } else { floor }
+        let kid = rewrite_uncurry_expr(mut arena, mut m, fuel.kids[i], dep_facts, mut cx, mut fuel, depth + 1u32)?
+        if kid != fuel.kids[i] { changed = true }
+        fuel.kids[i] = kid
+    }
+    cx.scope_floor = floor
+    finish_children(mut arena, eid, mark, changed, mut fuel.kids)?
 }
 
 priv fn is_bind_exported_in_mod(m: bpurs_core.CoreModule, vid: bpurs_core.CoreVarId) -> bool {
@@ -699,7 +317,7 @@ priv fn foreign_wrapper_arity(arena: bpurs_core.CoreArena, b: bpurs_core.CoreBin
     match_run_fn_arity(arena, bpurs_core.CoreVarId { raw: head.a }) ?? 0u16
 }
 
-priv fn split_bind_member(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, b: bpurs_core.CoreBind, mut workers: Vec<bpurs_core.CoreBind>, mut fuel: OptFuel, mut stats: UncurryStats) -> bpurs_core.CoreBind fails { bpurs_base.InternalError } {
+priv fn split_bind_member(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, b: bpurs_core.CoreBind, mut workers: Vec<bpurs_core.CoreBind>, mut fuel: OptFuel) -> bpurs_core.CoreBind fails { bpurs_base.InternalError } {
     let n = arena.exprs[b.expr.raw.to_u64()]
     if n.tag != bpurs_core.CE_DICT_LIT || b.directive == .Never || b.is_lazy { return b }
     let d = arena.dict_descs[n.a.to_u64()]
@@ -719,11 +337,11 @@ priv fn split_bind_member(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.Cor
         let name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
         let suffix = r"$bind$2"
         let tid = arena.intern_text("${name}${suffix}")?
-        let reg = m.alloc_closed_region(bpurs_core.PUBLIC_REGION, .Canonical)?
+        let reg = m.alloc_closed_region()
         let worker = arena.expr_uncurried_lam(ps.view_of(), body, 2u16, latent, reg, n.span)?
         let wn = arena.exprs[worker.raw.to_u64()]
         let w = arena.alloc_var(tid, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, wn.repr, reg, wn.effect, 2u16, bpurs_core.CoreVarFlags.default(), n.span)?
-        workers.push(bpurs_core.CoreBind { var_id: w, expr: worker, effect: wn.effect, repr: wn.repr, region_id: reg, directive: .Default, is_dict: false, is_ctor: false, is_exported: false, is_lazy: false, span: n.span })
+        workers.push(local_bind(arena, w, worker, n.span))
         add_worker_export_unique(mut m, tid, tid, w, 2u16)
         let x = clone_fresh_var(mut arena, ps[0])?
         let k = clone_fresh_var(mut arena, ps[1])?
@@ -732,7 +350,6 @@ priv fn split_bind_member(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.Cor
         let shim = arena.expr_lam(x, arena.expr_lam(k, call, latent)?)?
         fields[i].value = shim
         changed = true
-        stats.workers_created += 1u32
     }
     if !changed { return b }
     bpurs_core.CoreBind { expr: arena.expr_dict_lit(d.class_module, d.class_name, [], fields.view_of(), n.region_id, n.span)?, ..b }
@@ -788,7 +405,7 @@ priv fn is_forwarded_function(arena: bpurs_core.CoreArena, head: bpurs_core.Core
     head.tag == bpurs_core.CE_VAR && arena.vars[head.a.to_u64()].kind == .VarImported
 }
 
-/// Skip redundant workers for short wrappers without local saturated calls.
+/// Whether `body` only passes `params` on, so that a worker without a saturated local call gains nothing.
 priv fn is_trivial_wrapper(arena: bpurs_core.CoreArena, params: Vec<bpurs_core.CoreVarId>, body: bpurs_core.CoreExprId) -> bool {
     let bnode = arena.exprs[body.raw.to_u64()]
     if params.len() <= 3 && (bnode.tag == bpurs_core.CE_PRIM_OP || bnode.tag == bpurs_core.CE_LET) {
@@ -807,163 +424,89 @@ priv fn is_trivial_wrapper(arena: bpurs_core.CoreArena, params: Vec<bpurs_core.C
         }
         if cur.tag == bpurs_core.CE_PRIM_OP { return small_primitive(arena, params, cur, mut remaining, prior) }
     }
-    if bnode.tag == bpurs_core.CE_CTOR_APP {
-        let d = arena.ctor_descs[bnode.a.to_u64()]
-        let start = d.args.start.to_u64()
-        for i in start..(start + d.args.len.to_u64()) {
-            if !arena.is_atom(arena.expr_lists[i]) { return false }
-        }
-        return true
-    }
-    if bnode.tag == bpurs_core.CE_UNCURRIED_APP {
-        let fn_n = arena.exprs[bnode.a.to_u64()]
-        if fn_n.tag == bpurs_core.CE_VAR && arena.vars[fn_n.a.to_u64()].kind == .VarImported && bnode.c.to_u64() == params.len() {
-            let start = bnode.b.to_u64()
+    match bnode.tag {
+        bpurs_core.CE_CTOR_APP => {
+            let args = arena.ctor_descs[bnode.a.to_u64()].args
+            arena.expr_lists[args.start.to_u64()..(args.start + args.len).to_u64()].all { a => arena.is_atom(a) }
+        },
+        bpurs_core.CE_UNCURRIED_APP => {
+            let head = arena.exprs[bnode.a.to_u64()]
+            head.tag == bpurs_core.CE_VAR && arena.vars[head.a.to_u64()].kind == .VarImported && args_are_params(arena, arena.expr_lists[bnode.b.to_u64()..(bnode.b + bnode.c).to_u64()], params)
+        },
+        bpurs_core.CE_APP => {
+            let (head, args, _) = collect_core_app_spine(arena, body)
+            is_forwarded_function(arena, arena.exprs[head.raw.to_u64()]) && args_are_params(arena, args.view_of(), params)
+        },
+        bpurs_core.CE_LET => {
+            // `let t0 = Mod.f p0 in let t1 = t0 p1 in ... tk pk`
+            let cur = bnode
+            let prev = bpurs_core.INVALID_CORE_VAR
             for i in 0..params.len() {
-                let an = arena.exprs[arena.expr_lists[start + i].raw.to_u64()]
-                if an.tag != bpurs_core.CE_VAR || an.a != params[i].raw { return false }
+                let app = cur
+                let bound = bpurs_core.INVALID_CORE_VAR
+                if i + 1 < params.len() {
+                    if cur.tag != bpurs_core.CE_LET { return false }
+                    app = arena.exprs[arena.binds[cur.a.to_u64()].expr.raw.to_u64()]
+                    bound = arena.binds[cur.a.to_u64()].var_id
+                    cur = arena.exprs[cur.b.to_u64()]
+                }
+                if app.tag != bpurs_core.CE_APP || !is_ref(arena, bpurs_core.CoreExprId { raw: app.b }, params[i]) { return false }
+                if !(if i == 0 { is_forwarded_function(arena, arena.exprs[app.a.to_u64()]) } else { is_ref(arena, bpurs_core.CoreExprId { raw: app.a }, prev) }) { return false }
+                prev = bound
             }
-            return true
-        }
-        return false
+            true
+        },
+        _ => false,
     }
-    if bnode.tag == bpurs_core.CE_APP {
-        let (head, args, _) = collect_core_app_spine(arena, body)
-        let hn = arena.exprs[head.raw.to_u64()]
-        if is_forwarded_function(arena, hn) && args.len() == params.len() {
-            for i in 0..params.len() {
-                let an = arena.exprs[args[i].raw.to_u64()]
-                if an.tag != bpurs_core.CE_VAR || an.a != params[i].raw { return false }
-            }
-            return true
-        }
-        return false
-    }
-    if bnode.tag == bpurs_core.CE_LET {
-        // Check ANF partial-app chain: `let t0 = Mod.f p0 in let t1 = t0 p1 in ... in tk p_last`
-        let cur = body
-        let prev_var = bpurs_core.INVALID_CORE_VAR
-        let matched: u64 = 0
-        while arena.exprs[cur.raw.to_u64()].tag == bpurs_core.CE_LET {
-            let cn = arena.exprs[cur.raw.to_u64()]
-            let lb = arena.binds[cn.a.to_u64()]
-            let rn = arena.exprs[lb.expr.raw.to_u64()]
-            if rn.tag != bpurs_core.CE_APP { return false }
-            let fn_n = arena.exprs[rn.a.to_u64()]
-            let arg_n = arena.exprs[rn.b.to_u64()]
-            if arg_n.tag != bpurs_core.CE_VAR || matched >= params.len() || arg_n.a != params[matched].raw { return false }
-            if matched == 0 {
-                if !is_forwarded_function(arena, fn_n) { return false }
-            } else if fn_n.tag != bpurs_core.CE_VAR || fn_n.a != prev_var.raw {
-                return false
-            }
-            prev_var = lb.var_id
-            matched += 1
-            cur = bpurs_core.CoreExprId { raw: cn.b }
-        }
-        let tn = arena.exprs[cur.raw.to_u64()]
-        if tn.tag == bpurs_core.CE_APP && matched + 1 == params.len() {
-            let fn_n = arena.exprs[tn.a.to_u64()]
-            let arg_n = arena.exprs[tn.b.to_u64()]
-            return fn_n.tag == bpurs_core.CE_VAR && fn_n.a == prev_var.raw && arg_n.tag == bpurs_core.CE_VAR && arg_n.a == params[matched].raw
-        }
-    }
-    false
 }
 
-/// Mark every top-level variable that appears as the head of a saturated (`>= 2`-arg) call
-/// anywhere in `m` (either direct `CE_APP` spine, `CE_UNCURRIED_APP`, or ANF `let` partial chain).
+/// The top-level functions that some call in `m` gives at least two arguments, directly or
+/// through a chain of partial applications.
 priv fn find_locally_saturated_calls(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule) -> Vec<bool> {
-    let sat = Vec.filled(arena.vars.len(), false)
-    let partial_head = Vec.filled(arena.vars.len(), bpurs_core.INVALID_CORE_VAR)
-    let work: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(64)
-    let visited_joins = Vec.filled(arena.joins.len(), false)
-    for grp in m.bind_groups {
-        let bs = grp.binds.start.to_u64()
-        for bi in bs..(bs + grp.binds.len.to_u64()) {
-            work.push(arena.binds[bi].expr)
-        }
-    }
+    let saturated = Vec.filled(arena.vars.len(), false)
+    let partial_of = Vec.filled(arena.vars.len(), bpurs_core.INVALID_CORE_VAR)
+    let work = top_level_rhs(arena, m)
     while work.try_pop() is .Some(eid) {
-        if eid == bpurs_core.INVALID_CORE_EXPR { continue }
         let node = arena.exprs[eid.raw.to_u64()]
         match node.tag {
             bpurs_core.CE_APP => {
-                let fn_n = arena.exprs[node.a.to_u64()]
-                if fn_n.tag == bpurs_core.CE_APP {
-                    let (h, args, _) = collect_core_app_spine(arena, eid)
+                let head = arena.exprs[node.a.to_u64()]
+                if head.tag == bpurs_core.CE_APP {
+                    let (h, _, _) = collect_core_app_spine(arena, eid)
                     let hn = arena.exprs[h.raw.to_u64()]
-                    if args.len() >= 2 && hn.tag == bpurs_core.CE_VAR {
-                        let vidx = hn.a.to_u64()
-                        if vidx < sat.len() { sat[vidx] = true }
-                    }
-                } else if fn_n.tag == bpurs_core.CE_VAR {
-                    let fidx = fn_n.a.to_u64()
-                    if fidx < partial_head.len() && partial_head[fidx] != bpurs_core.INVALID_CORE_VAR {
-                        let orig = partial_head[fidx].raw.to_u64()
-                        if orig < sat.len() { sat[orig] = true }
-                    }
+                    if hn.tag == bpurs_core.CE_VAR { saturated[hn.a.to_u64()] = true }
+                } else if head.tag == bpurs_core.CE_VAR && partial_of[head.a.to_u64()] != bpurs_core.INVALID_CORE_VAR {
+                    saturated[partial_of[head.a.to_u64()].raw.to_u64()] = true
                 }
-                work.push(bpurs_core.CoreExprId { raw: node.a })
-                work.push(bpurs_core.CoreExprId { raw: node.b })
             },
             bpurs_core.CE_UNCURRIED_APP => {
-                let fn_n = arena.exprs[node.a.to_u64()]
-                if fn_n.tag == bpurs_core.CE_VAR && node.c >= 2u32 {
-                    let vidx = fn_n.a.to_u64()
-                    if vidx < sat.len() { sat[vidx] = true }
-                }
-                push_opt_children(arena, node, mut work)
+                let head = arena.exprs[node.a.to_u64()]
+                if head.tag == bpurs_core.CE_VAR && node.c >= 2u32 { saturated[head.a.to_u64()] = true }
             },
             bpurs_core.CE_LET => {
-                let lb = arena.binds[node.a.to_u64()]
-                let rn = arena.exprs[lb.expr.raw.to_u64()]
-                if rn.tag == bpurs_core.CE_APP {
-                    let fn_n = arena.exprs[rn.a.to_u64()]
-                    if fn_n.tag == bpurs_core.CE_VAR {
-                        let bidx = lb.var_id.raw.to_u64()
-                        let fidx = fn_n.a.to_u64()
-                        if bidx < partial_head.len() && fidx < arena.vars.len() {
-                            let root = if fidx < partial_head.len() && partial_head[fidx] != bpurs_core.INVALID_CORE_VAR {
-                                partial_head[fidx]
-                            } else if arena.vars[fidx].kind == .VarTopLevel {
-                                bpurs_core.CoreVarId { raw: fn_n.a }
-                            } else {
-                                bpurs_core.INVALID_CORE_VAR
-                            }
-                            if root != bpurs_core.INVALID_CORE_VAR {
-                                partial_head[bidx] = root
-                            }
-                        }
+                let b = arena.binds[node.a.to_u64()]
+                let rn = arena.exprs[b.expr.raw.to_u64()]
+                if rn.tag == bpurs_core.CE_APP && arena.exprs[rn.a.to_u64()].tag == bpurs_core.CE_VAR {
+                    let f = bpurs_core.CoreVarId { raw: arena.exprs[rn.a.to_u64()].a }
+                    if partial_of[f.raw.to_u64()] != bpurs_core.INVALID_CORE_VAR {
+                        partial_of[b.var_id.raw.to_u64()] = partial_of[f.raw.to_u64()]
+                    } else if arena.vars[f.raw.to_u64()].kind == .VarTopLevel {
+                        partial_of[b.var_id.raw.to_u64()] = f
                     }
                 }
-                work.push(bpurs_core.CoreExprId { raw: node.b })
-                work.push(lb.expr)
             },
-            bpurs_core.CE_JOIN => {
-                let jidx = node.a.to_u64()
-                work.push(bpurs_core.CoreExprId { raw: node.b })
-                if jidx < visited_joins.len() && !visited_joins[jidx] {
-                    visited_joins[jidx] = true
-                    let jb = arena.joins[jidx].body
-                    if jb != bpurs_core.INVALID_CORE_EXPR { work.push(jb) }
-                }
-            },
-            _ => {
-                if node.tag > bpurs_core.CE_VAR {
-                    push_opt_children(arena, node, mut work)
-                }
-            },
+            _ => (),
         }
+        if node.tag > bpurs_core.CE_VAR { push_opt_children(arena, node, mut work) }
     }
-    sat
+    saturated
 }
 
 /// `lifted_members` also splits class members that were lifted out of their uses. Before
-/// inlining has seen them, a split would only hide them from it.
-pub fn run_uncurry_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, config: OptConfig, mut fuel: OptFuel, dep_facts: bpurs_core.DepOptFacts = bpurs_core.DepOptFacts.empty(), lifted_members: bool = false) -> UncurryStats fails { bpurs_base.InternalError } {
-    let stats = UncurryStats {}
-    if fuel.exhausted { return stats }
+/// inlining has seen them, a split would only hide them from it. Returns whether a call to
+/// an imported function became native.
+pub fn run_uncurry_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel, dep_facts: bpurs_core.DepOptFacts = bpurs_core.DepOptFacts.empty(), lifted_members: bool = false) -> bool fails { bpurs_base.InternalError } {
+    if fuel.exhausted { return false }
     let locally_sat = find_locally_saturated_calls(arena, m)
     let workers: Vec<WorkerEntry> = []
     let worker_reg: Option<bpurs_core.RegionId> = .None
@@ -991,7 +534,7 @@ pub fn run_uncurry_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreM
                 }
             }
             let native_arity = foreign_wrapper_arity(arena, b)
-            if !grp.is_rec && native_arity >= 2u16 && native_arity <= config.max_inline_cost && fuel.remaining > native_arity.to_u32() && fuel.can_grow(native_arity.to_u32() + 4u32) && fuel.consume(native_arity.to_u32()) {
+            if !grp.is_rec && native_arity >= 2u16 && fuel.remaining > native_arity.to_u32() && fuel.can_grow(native_arity.to_u32() + 4u32) && fuel.consume(native_arity.to_u32()) {
                 let args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(native_arity.to_u64())
                 while params.len() < native_arity.to_u64() {
                     let p = arena.alloc_param_var("arg")?
@@ -1003,19 +546,19 @@ pub fn run_uncurry_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreM
                 let orig_name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
                 let suffix = r"$native"
                 let captured = arena.alloc_var(arena.intern_text("${orig_name}${suffix}")?, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, nn.repr, nn.region_id)?
-                group_origs.push(bpurs_core.CoreBind { var_id: captured, expr: native, effect: nn.effect, repr: nn.repr, region_id: nn.region_id, directive: .Never, is_dict: false, is_ctor: false, is_exported: false, is_lazy: false, span: b.span })
+                group_origs.push(bpurs_core.CoreBind { directive: .Never, ..local_bind(arena, captured, native, b.span) })
                 body = arena.expr_uncurried_app(arena.expr_var(captured)?, args.view_of(), native_arity, bpurs_core.EffectSummary.foreign_call(), .Canonical, bpurs_core.PUBLIC_REGION, false, b.span)?
             }
             // A downstream @inline never still needs a saturated entry for
             // multi-stage curried exports. Two-argument wrappers stay compact.
             let skip_trivial_worker = params.len() >= 2 && !(b.is_exported && params.len() > 2) && !grp.is_rec && native_arity == 0u16 && b.directive == .Default
-                && !(b.var_id.raw.to_u64() < locally_sat.len() && locally_sat[b.var_id.raw.to_u64()])
+                && !locally_sat[b.var_id.raw.to_u64()]
                 && is_trivial_wrapper(arena, params, body)
             if params.len() >= 2 && !b.is_lazy && !skip_trivial_worker && (!b.is_dict || lifted_members && is_plain_function(arena, b.expr)) && fuel.consume() {
                 let reg = match worker_reg {
                     .Some(r) => r,
                     .None => {
-                        let r = m.alloc_closed_region(bpurs_core.PUBLIC_REGION, .Canonical)?
+                        let r = m.alloc_closed_region()
                         worker_reg = .Some(r)
                         r
                     },
@@ -1051,8 +594,7 @@ pub fn run_uncurry_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreM
                     }
                 }
                 let ulam = arena.expr_uncurried_lam(params.view_of(), body, arity, latent, reg, b.span)?
-                let unode = arena.exprs[ulam.raw.to_u64()]
-                group_workers.push(bpurs_core.CoreBind { var_id: worker_vid, expr: ulam, effect: unode.effect, repr: worker_repr, region_id: reg, directive: b.directive, is_dict: false, is_ctor: false, is_exported: false, is_lazy: false, span: b.span })
+                group_workers.push(bpurs_core.CoreBind { directive: b.directive, ..local_bind(arena, worker_vid, ulam, b.span) })
                 if b.is_exported || is_bind_exported_in_mod(m, b.var_id) {
                     add_worker_export_unique(mut m, orig_tid, worker_tid, worker_vid, arity)
                 }
@@ -1064,9 +606,8 @@ pub fn run_uncurry_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreM
                 arena.vars[b.var_id.raw.to_u64()].effect = mnode.effect
                 group_origs.push(bpurs_core.CoreBind { expr: mat, effect: mnode.effect, repr: .Canonical, region_id: bpurs_core.PUBLIC_REGION, ..b })
                 workers.push(WorkerEntry { orig_var: b.var_id, worker_var: worker_vid, arity, is_cross_mod: false })
-                stats.workers_created += 1u32
             } else if !grp.is_rec && !fuel.exhausted {
-                group_origs.push(split_bind_member(mut arena, mut m, b, mut group_workers, mut fuel, mut stats)?)
+                group_origs.push(split_bind_member(mut arena, mut m, b, mut group_workers, mut fuel)?)
             } else {
                 group_origs.push(b)
             }
@@ -1085,11 +626,13 @@ pub fn run_uncurry_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreM
         }
     }
     m.bind_groups = move new_groups
-    rewrite_worker_calls(mut arena, mut m, mut workers, dep_facts, mut fuel, mut stats)?
-    stats
+    rewrite_worker_calls(mut arena, mut m, move workers, dep_facts, mut fuel)?
 }
 
-priv fn uncurry_projected_workers(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel, mut stats: UncurryStats) fails { bpurs_base.InternalError } {
+
+/// Dictionary specialization can leave a local function that only calls an imported worker.
+/// Send its calls to the worker directly. Returns whether a call changed.
+priv fn uncurry_projected_workers(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel) -> bool fails { bpurs_base.InternalError } {
     let workers: Vec<WorkerEntry> = []
     for grp in m.bind_groups {
         if grp.is_rec { continue }
@@ -1097,46 +640,29 @@ priv fn uncurry_projected_workers(mut arena: bpurs_core.CoreArena, mut m: bpurs_
         for i in bs..(bs + grp.binds.len.to_u64()) {
             let b = arena.binds[i]
             if b.directive == .Never || b.is_lazy || arena.exprs[b.expr.raw.to_u64()].tag != bpurs_core.CE_LAM { continue }
-            let (ps, body, _) = collect_core_lam_spine(arena, b.expr)
+            let (params, body, _) = collect_core_lam_spine(arena, b.expr)
             let call = arena.exprs[body.raw.to_u64()]
-            if ps.len() != 2 || call.tag != bpurs_core.CE_UNCURRIED_APP || call.c != 2u32 || call.aux != 2u16 { continue }
-            let fn_node = arena.exprs[call.a.to_u64()]
-            if fn_node.tag != bpurs_core.CE_VAR { continue }
-            let worker = arena.vars[fn_node.a.to_u64()]
-            if (worker.kind != .VarImported || worker.repr != .UncurriedFn { arity: 2u16 }) { continue }
-            let a = arena.exprs[arena.expr_lists[call.b.to_u64()].raw.to_u64()]
-            let k = arena.exprs[arena.expr_lists[call.b.to_u64() + 1].raw.to_u64()]
-            if a.tag == bpurs_core.CE_VAR && a.a == ps[0].raw && k.tag == bpurs_core.CE_VAR && k.a == ps[1].raw {
-                workers.push(WorkerEntry { orig_var: b.var_id, worker_var: bpurs_core.CoreVarId { raw: fn_node.a }, arity: 2u16, is_cross_mod: true })
+            if params.len() != 2 || call.tag != bpurs_core.CE_UNCURRIED_APP || arena.exprs[call.a.to_u64()].tag != bpurs_core.CE_VAR { continue }
+            let worker_var = bpurs_core.CoreVarId { raw: arena.exprs[call.a.to_u64()].a }
+            let worker = arena.vars[worker_var.raw.to_u64()]
+            if worker.kind != .VarImported || worker.repr != (bpurs_core.ReprKind.UncurriedFn { arity: 2u16 }) { continue }
+            if args_are_params(arena, arena.expr_lists[call.b.to_u64()..(call.b + call.c).to_u64()], params) {
+                workers.push(WorkerEntry { orig_var: b.var_id, worker_var, arity: 2u16, is_cross_mod: true })
             }
         }
     }
-    if !workers.is_empty() {
-        rewrite_worker_calls(mut arena, mut m, mut workers, bpurs_core.DepOptFacts.empty(), mut fuel, mut stats)?
-    }
+    !workers.is_empty() && rewrite_worker_calls(mut arena, mut m, move workers, bpurs_core.DepOptFacts.empty(), mut fuel)?
 }
 
-priv fn rewrite_worker_calls(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut workers: Vec<WorkerEntry>, dep_facts: bpurs_core.DepOptFacts, mut fuel: OptFuel, mut stats: UncurryStats) fails { bpurs_base.InternalError } {
-    let use_stats = count_module_uses(arena, m)
-    let partials = PartialAppState.new(arena.vars.len())
-    let let_frames: Vec<UncurryLetFrame> = Vec.with_capacity(32)
+/// Returns whether a call to an imported function became native.
+priv fn rewrite_worker_calls(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, move workers: Vec<WorkerEntry>, dep_facts: bpurs_core.DepOptFacts, mut fuel: OptFuel) -> bool fails { bpurs_base.InternalError } {
+    let cx = Uncurry { workers: move workers, uses: count_module_uses(arena, m), by_var: Vec.filled(arena.vars.len(), NO_PARTIAL) }
     for grp in m.bind_groups {
-        if fuel.exhausted { break }
         let bs = grp.binds.start.to_u64()
-        let blen = grp.binds.len.to_u64()
-        for bi2 in 0..blen {
-            if fuel.exhausted { break }
-            let b = arena.binds[bs + bi2]
-            if arena.exprs[b.expr.raw.to_u64()].tag != bpurs_core.CE_MATERIALIZE {
-                partials.restore(0, [])
-                partials.scope_floor = 0u32
-                let_frames.clear()
-                let nrhs = rewrite_uncurry_expr(mut arena, mut m, b.expr, mut workers, dep_facts, mut partials, mut let_frames, use_stats, mut fuel, mut stats, 0u32)?
-                let rnode = arena.exprs[nrhs.raw.to_u64()]
-                arena.binds[bs + bi2].expr = nrhs
-                arena.binds[bs + bi2].effect = rnode.effect
-                arena.binds[bs + bi2].repr = rnode.repr
-            }
+        for i in bs..(bs + grp.binds.len.to_u64()) {
+            let rhs = rewrite_uncurry_expr(mut arena, mut m, arena.binds[i].expr, dep_facts, mut cx, mut fuel, 0u32)?
+            arena.binds[i] = rebind(arena, arena.binds[i], rhs)
         }
     }
+    cx.called_import
 }

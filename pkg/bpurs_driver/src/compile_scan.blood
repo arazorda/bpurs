@@ -1,0 +1,281 @@
+namespace bpurs_driver
+
+/// A source and its foreign file, as the planner and the manifest see them.
+priv struct SourceFile {
+    priv rel_path: str
+    priv abs_path: str = ""
+    priv byte_len: u64 = 0
+    priv source_fp: bpurs_cache.Digest32 = bpurs_cache.Digest32.zero()
+    priv foreign_fp: bpurs_cache.Digest32 = bpurs_cache.Digest32.zero()
+    priv has_foreign: bool = false
+    priv source_stamp: Option<bpurs_cache.FileStatStamp> = .None
+    priv foreign_stamp: Option<bpurs_cache.FileStatStamp> = .None
+}
+
+/// What the scan read of a file, for Stage A to take over. The texts are missing if the
+/// manifest knew the file by its stamp.
+priv struct SourceText {
+    priv content: Option<str> = .None
+    priv foreign_js: Option<str> = .None
+    priv line_index: Option<bpurs_base.LineIndex> = .None
+    priv preparsed: Option<std.Box<PreparsedStageA>> = .None
+    /// The header comes from the manifest, so it has no positions.
+    priv header_cached: bool = false
+}
+
+priv struct ScannedSource {
+    priv file: SourceFile
+    /// `.None` until the file is parsed.
+    priv header: Option<bpurs_resolve.GraphHeaderEntry> = .None
+    priv text: SourceText = SourceText {}
+    priv errors: Vec<CompileResolvedDiag> = []
+}
+
+/// Pre-parsed full CST produced during bounded-reader scan so Stage A skips
+/// redundant re-lexing and re-parsing on cold and changed modules.
+pub struct PreparsedStageA {
+    pub cst: bpurs_syntax.CstModule
+    pub syms: bpurs_base.SymInterner
+    pub strs: bpurs_base.PsStrInterner
+    pub saved_trivia: Option<Vec<bpurs_syntax.Trivia>>
+    pub warnings: Vec<bpurs_base.Diagnostic>
+}
+
+/// Lex and parse a whole source. The first error goes to `diags`.
+priv fn parse_whole(file_idx: u64, content: view str, move line_index: bpurs_base.LineIndex, keep_trivia: bool, mut diags: bpurs_base.DiagBag) -> Option<PreparsedStageA> {
+    let syms = bpurs_base.SymInterner.new()
+    let strs = bpurs_base.PsStrInterner.new()
+    let file_diags = bpurs_base.DiagBag.new(16u32, 64u32)
+    let (cst_opt, trivia) = match try bpurs_syntax.parse_cst_with_line_index(content, bpurs_base.SourceId { raw: file_idx.to_u32() }, bpurs_syntax.ParseConfig.default(), move line_index, mut syms, mut strs, mut file_diags) {
+        .Ok(pair) => move pair,
+        .Err(ie) => {
+            diags.push_internal(ie)
+            return .None
+        },
+    }
+    if file_diags.has_errors() {
+        diags.push(file_diags.errors[0].clone())
+        return .None
+    }
+    let assert .Some(cst) = move cst_opt
+    .Some(PreparsedStageA {
+        cst: move cst,
+        syms: move syms,
+        strs: move strs,
+        saved_trivia: if keep_trivia { .Some(move trivia) } else { .None },
+        warnings: move file_diags.warnings,
+    })
+}
+
+/// What every file of a scan is compared with.
+priv struct ScanContext {
+    /// The directory prefix of all input paths, and what it resolves to.
+    priv common_dir: str
+    priv resolved_dir: str
+    priv target_js: bool
+    priv keep_cst: bool
+    priv frontend_flags: bpurs_cache.FrontendFlags
+    priv frontend_flags_fp: bpurs_cache.Digest32
+    priv committed_at: i64
+    priv previous: bpurs_cache.BuildManifest
+    priv by_path: Map<str, u64>
+    /// A package hit only needs the header for graph construction. On a
+    /// miss Stage A parses the retained source, without another file read.
+    priv may_restore: bool
+}
+
+/// The directory part that all of the sorted `paths` have in common.
+priv fn common_dir_prefix(paths: Vec<str>) -> str {
+    if paths.is_empty() { return "" }
+    let first = paths[0]
+    let last = paths[paths.len() - 1]
+    let end: u64 = 0
+    for i in 0..std.num.min(first.len(), last.len()) {
+        if first.byte(i) != last.byte(i) { break }
+        if first.byte(i) == 47u8 { end = i + 1 }
+    }
+    first[0..end].clone()
+}
+
+/// The absolute form of `path` for a manifest lookup, without asking the file system.
+priv fn candidate_abs_path(ctx: ScanContext, path: str) -> Option<str> {
+    if path.contains("..") || path.contains("/./") { return .None }
+    if ctx.common_dir.is_empty() && path.starts_with("/") { return .Some(path.clone()) }
+    .Some(join_dir_child(ctx.resolved_dir, path[ctx.common_dir.len()..]))
+}
+
+/// Fill in the foreign file beside a source, and return its text if it had to be read.
+/// `known` is the stamp and hash from the last build.
+priv fn read_foreign(mut file: SourceFile, target_js: bool, committed_at: i64, known: Option<(bpurs_cache.FileStatStamp, bpurs_cache.Digest32)>, mut errors: Vec<CompileResolvedDiag>) -> Option<str> needs { std.sys.Fs } {
+    file.foreign_fp = bpurs_cache.fingerprint_foreign_bytes(target_js, .None)
+    if !target_js { return .None }
+    let js_path = sibling_js_path(file.rel_path) ?? return .None
+    let st = std.sys.Fs.stat(js_path) ?? return .None
+    if known is .Some((stamp, fp)) && stamp.matches_settled(st, committed_at) {
+        file.has_foreign = true
+        file.foreign_fp = fp
+        file.foreign_stamp = .Some(stamp)
+        return .None
+    }
+    if st.kind == .Symlink { st = follow_stat(js_path) ?? return .None }
+    if st.kind != .File { return .None }
+    match try snapshot_source_file(js_path) {
+        .Ok(js) => {
+            file.has_foreign = true
+            file.foreign_fp = bpurs_cache.fingerprint_foreign_bytes(true, .Some(js.content))
+            file.foreign_stamp = js.stat_stamp
+            .Some(move js.content)
+        },
+        .Err(err) => {
+            errors.push(source_error(js_path, err.message()))
+            .None
+        },
+    }
+}
+
+/// Snapshot one source file and its FFI sibling and fingerprint both. The header is left
+/// open unless the manifest already knows this exact source.
+priv fn read_source(ctx: ScanContext, file_idx: u64, path: str) -> ScannedSource needs { std.sys.Fs } {
+    let s = ScannedSource { file: SourceFile { rel_path: path.clone() } }
+    let known: Option<u64> = .None
+    if candidate_abs_path(ctx, path) is .Some(abs_path) && ctx.by_path.get_view_str(abs_path) is .Some(i) {
+        let entry = ctx.previous.modules[i]
+        if entry.source_flags_fp == ctx.frontend_flags_fp && entry.source_stamp is .Some(stamp) && (try std.sys.Fs.stat(path)) is .Ok(st) && stamp.matches_settled(st, ctx.committed_at) {
+            known = .Some(i)
+            s.file.abs_path = move abs_path
+            s.file.byte_len = st.len
+            s.file.source_fp = entry.fingerprints.source
+            s.file.source_stamp = .Some(stamp)
+        }
+    }
+    if known is .None {
+        let snap = match try snapshot_source_file(path) {
+            .Ok(found) => move found,
+            .Err(err) => {
+                s.errors.push(source_error(path, err.message()))
+                return s
+            },
+        }
+        s.file.source_fp = bpurs_cache.fingerprint_source(snap.content, ctx.frontend_flags)
+        if ctx.by_path.get_view_str(snap.abs_path) is .Some(i) && ctx.previous.modules[i].fingerprints.source == s.file.source_fp { known = .Some(i) }
+        s.file.abs_path = move snap.abs_path
+        s.file.byte_len = snap.byte_len
+        s.file.source_stamp = snap.stat_stamp
+        s.text.content = .Some(move snap.content)
+    }
+    let known_foreign: Option<(bpurs_cache.FileStatStamp, bpurs_cache.Digest32)> = .None
+    if known is .Some(i) {
+        let entry = ctx.previous.modules[i]
+        if entry.has_foreign && entry.produced_targets.needs_js() && entry.foreign_stamp is .Some(stamp) { known_foreign = .Some((stamp, entry.fingerprints.foreign)) }
+        s.text.header_cached = true
+        s.header = .Some(bpurs_resolve.GraphHeaderEntry {
+            source_id: bpurs_base.SourceId { raw: file_idx.to_u32() },
+            module_name: entry.module_name.clone(),
+            filename: path.clone(),
+            header_span: bpurs_base.Span.empty(),
+            imports: entry.direct_deps.clone(),
+            import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
+        })
+    }
+    s.text.foreign_js = read_foreign(mut s.file, ctx.target_js, ctx.committed_at, known_foreign, mut s.errors)
+    s
+}
+
+// Charge the major retained arenas after parsing. The source allowance accounts
+// for interned names, auxiliary lists and spare capacity. In-flight parsers may
+// exceed this soft limit by one module per worker.
+priv const PREPARSE_BUDGET: u64 = 12u64 * 1024u64 * 1024u64
+
+priv fn preparse_cost(pp: PreparsedStageA, source_bytes: u64) -> u64 {
+    let a = pp.cst.arena
+    let bytes = 2 * source_bytes
+        + a.exprs.len() * std.mem.size_of<bpurs_syntax.CstExpr>()
+        + a.types.len() * std.mem.size_of<bpurs_syntax.CstType>()
+        + a.binders.len() * std.mem.size_of<bpurs_syntax.CstBinder>()
+        + a.decls.len() * std.mem.size_of<bpurs_syntax.CstDecl>()
+    if pp.saved_trivia is .Some(trivia) { bytes += trivia.len() * std.mem.size_of<bpurs_syntax.Trivia>() }
+    bytes
+}
+
+/// Parse a new or changed file completely for Stage A while the budget lasts. Otherwise, and
+/// whenever that fails, parse the header alone, so that header and body errors stay apart.
+priv fn parse_source(ctx: ScanContext, file_idx: u64, mut s: ScannedSource, used_bytes: std.sync.Atomic<u64>) {
+    let assert .Some(content) = s.text.content
+    let whole = used_bytes.load(.Acquire) + s.file.byte_len <= PREPARSE_BUDGET && !(ctx.may_restore && is_package_source(s.file.abs_path))
+    if whole {
+        let line_index = build_line_index(content)
+        let unused = bpurs_base.DiagBag.new()
+        if parse_whole(file_idx, content, line_index.clone(), ctx.keep_cst, mut unused) is .Some(parsed) {
+            let _ = used_bytes.fetch_add(preparse_cost(parsed, s.file.byte_len), .AcqRel)
+            s.header = .Some(graph_entry_from_parsed(parsed.cst, s.file.rel_path, parsed.syms))
+            s.text.line_index = .Some(move line_index)
+            s.text.preparsed = .Some(std.Box.new(move parsed))
+            return
+        }
+    }
+    match move parse_header(file_idx, s.file.rel_path, content) {
+        .Ok((header, line_index)) => {
+            s.header = .Some(move header)
+            s.text.line_index = .Some(move line_index)
+        },
+        .Err(errors) => s.errors.push(errors[0].clone()),
+    }
+}
+
+/// Streaming bounded-reader scan: bounds filesystem readers to 3-4 threads (APFS sweet spot)
+/// while streaming uncached/changed files into full-core CST->AST parse workers for direct
+/// Stage A handoff (eliminating redundant header + full re-parsing on cold builds!).
+priv fn scan_sources(files: Vec<str>, ctx: ScanContext, jobs: u64) -> Vec<ScannedSource> needs { std.sys.Fs, std.tasks.Tasks } {
+    let total = files.len()
+    let used_bytes = std.sync.Atomic.new(0u64)
+    if total <= 1 || jobs == 1 {
+        let out: Vec<ScannedSource> = Vec.with_capacity(total)
+        for i in 0..total {
+            let s = read_source(ctx, i, files[i])
+            if s.header is .None && s.text.content is .Some(_) { parse_source(ctx, i, mut s, used_bytes) }
+            out.push(move s)
+        }
+        return out
+    }
+    let parsers = effective_worker_count(jobs, total)
+    let readers = std.num.min(4u64, parsers)
+    let unparsed: std.sync.Channel<(u64, ScannedSource)> = std.sync.Channel.new(std.num.max(parsers * 2, 8))
+    defer std.sync.Channel.release(move unparsed)
+    let next = std.sync.Atomic.new(0u64)
+    let readers_done = std.sync.Atomic.new(0u64)
+    let scanned: Vec<(u64, ScannedSource)> = Vec.with_capacity(total)
+    scope {
+        let handles: Vec<std.tasks.Task<Vec<(u64, ScannedSource)>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..readers {
+            Vec.push_linear(mut handles, fork {
+                let done: Vec<(u64, ScannedSource)> = []
+                loop {
+                    let i = next.fetch_add(1u64, .AcqRel)
+                    if i >= total { break }
+                    let s = read_source(ctx, i, files[i])
+                    if s.header is .None && s.text.content is .Some(_) {
+                        let _ = unparsed.send((i, move s))
+                    } else {
+                        done.push((i, move s))
+                    }
+                }
+                if readers_done.fetch_add(1u64, .AcqRel) + 1u64 == readers { std.sync.Channel.close(unparsed) }
+                done
+            })
+        }
+        for _ in 0..parsers {
+            Vec.push_linear(mut handles, fork {
+                let done: Vec<(u64, ScannedSource)> = []
+                loop {
+                    let .Ok((i, s)) = try unparsed.recv() else { break }
+                    parse_source(ctx, i, mut s, used_bytes)
+                    done.push((i, move s))
+                }
+                done
+            })
+        }
+        Vec.drain_with(move handles) { move h => scanned.append_move(std.tasks.Task.join_ok(move h)) }
+    }
+    bpurs_cache.apply_order(bpurs_cache.row_order([bpurs_cache.RowKey { num: s.0 } for s in scanned]), mut scanned)
+    [move s.1 for s in move scanned]
+}

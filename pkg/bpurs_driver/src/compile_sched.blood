@@ -8,56 +8,23 @@ pub fn effective_worker_count(requested: u64, item_count: u64) -> u64 needs { st
     if item_count == 0 { 1 } else { std.num.min(base, item_count) }
 }
 
-priv const COMPILE_NO_SLOT: u64 = 18446744073709551615
-
-/// Pre-resolved diagnostic transferred out of a compile worker (allows dropping source/AST).
-pub struct CompileResolvedDiag {
-    pub severity: bpurs_base.Severity
-    pub code: bpurs_base.DiagCode
-    pub message: str
-    pub filename: Option<str>
-    pub module_name: Option<str>
-    pub primary: Option<bpurs_base.ResolvedSpan>
-    pub all_spans: Vec<bpurs_base.ResolvedSpan>
-}
-
-/// Pre-parsed full CST/AST produced during bounded-reader scan so Stage A skips
-/// redundant re-lexing and re-parsing on cold and changed modules.
-pub struct PreparsedStageA {
-    pub pm: bpurs_syntax.ParsedModule
-    pub syms: bpurs_base.SymInterner
-    pub strs: bpurs_base.PsStrInterner
-    pub saved_cst: Option<bpurs_syntax.CstModule>
-    pub saved_trivia: Option<Vec<bpurs_syntax.Trivia>>
-    pub warnings: Vec<bpurs_base.Diagnostic>
-}
-
-/// Per-module input specification fed into `run_compile_dag_scheduler`.
-pub struct CompileModuleNode {
+/// One module of a build, by its index in the module graph.
+priv struct CompileNode {
+    priv file: SourceFile
     priv build: ModuleBuild
-    pub mod_idx: u64
-    pub module_name: str
-    pub rel_path: str
-    pub abs_path: str
-    pub src_text: Option<str>
-    pub src_byte_len: u64
-    pub line_index: Option<bpurs_base.LineIndex>
-    pub foreign_js: Option<str>
-    pub preparsed: Option<std.Box<PreparsedStageA>> = .None
-    pub direct_deps: Vec<u64>
-    pub direct_names: Vec<str>
-    pub trans_deps: Vec<u64>
-    pub topo_rank: u32
-    pub source_fp: bpurs_cache.Digest32
-    pub foreign_fp: bpurs_cache.Digest32
-    pub has_foreign: bool
-    pub source_stamp: Option<bpurs_cache.FileStatStamp> = .None
-    pub foreign_stamp: Option<bpurs_cache.FileStatStamp> = .None
-    pub source_flags_fp: bpurs_cache.Digest32 = bpurs_cache.Digest32.zero()
-    pub warm_source_key: Option<str> = .None
-    pub prev_entry: Option<bpurs_cache.ManifestModuleEntry>
-    pub disk_status: bpurs_cache.DiskVerifyResult
-    pub force_recheck: bool
+    /// In topological order, so that `-j 1` and `-j N` give the same bytes.
+    priv direct_deps: Vec<u64>
+    priv topo_rank: u32
+    /// Its entry in the manifest of the last build.
+    priv previous: Option<u64> = .None
+    priv disk: bpurs_cache.DiskVerifyResult = .Valid
+    priv force_recheck: bool = false
+}
+
+priv fn ranked_deps(nodes: Vec<CompileNode>, deps: Vec<u64>) -> Vec<u64> {
+    let order = [(nodes[i].topo_rank, i) for i in deps]
+    order.sort()
+    [pair.1 for pair in order]
 }
 
 /// Shared compile configuration for all workers.
@@ -66,13 +33,33 @@ pub struct CompileSchedConfig {
     pub map_root: str
     pub map_base: str
     pub source_base: str
-    pub codegen: CodegenTargets
-    pub cache_codegen: bpurs_cache.CodegenTargets
+    pub frontend_flags_fp: bpurs_cache.Digest32
+    pub codegen: bpurs_cache.CodegenTargets
     pub verify_ir: bool
     pub no_prefix: bool
     pub comments: bool
     pub workers: u64
     pub max_active_bytes: u64
+    /// Keep what each module read with its summary, for the next build in this process.
+    pub keep_reads: bool
+}
+
+/// `map_output` is the output directory as the user gave it.
+priv fn sched_config(flags: CommonFlags, frontend_flags_fp: bpurs_cache.Digest32, map_output: str, source_base: str, map_base: str, max_active_bytes: u64 = COMPILE_MAX_ACTIVE_BYTES, keep_reads: bool = false) -> CompileSchedConfig {
+    CompileSchedConfig {
+        output_dir: flags.output_dir.clone(),
+        map_root: source_map_root(if map_output.is_empty() { flags.output_dir } else { map_output }),
+        map_base: map_base.clone(),
+        source_base: source_base.clone(),
+        frontend_flags_fp,
+        codegen: flags.codegen,
+        verify_ir: flags.verify_ir,
+        no_prefix: flags.no_prefix,
+        comments: flags.comments,
+        workers: flags.jobs,
+        max_active_bytes,
+        keep_reads,
+    }
 }
 
 /// The way from a module's output directory back to the working directory, as stock counts it:
@@ -104,2449 +91,685 @@ priv fn source_map_path(cfg: CompileSchedConfig, source: str) -> str {
     if path.starts_with("/") { path } else { "${cfg.map_root}${path}" }
 }
 
-/// Final output of `run_compile_dag_scheduler`.
 pub struct CompileDagOutput {
-    pub compiled_order: Vec<u64>
-    pub skipped_count: u64
-    pub succeeded_entries: Vec<bpurs_cache.ManifestModuleEntry>
-    pub refreshed_entries: Vec<bpurs_cache.ManifestModuleEntry> = Vec.new()
-    pub unfinished_modules: Vec<str> = Vec.new()
+    /// The modules that were compiled, in topological order.
+    pub compiled: Vec<u64>
+    pub skipped: u64
+    pub succeeded: u64
+    /// Of the modules that succeeded and of those whose inputs changed only in ways that don't matter.
+    pub entries: Vec<bpurs_cache.ManifestModuleEntry>
+    /// Those that failed or depend on one that did.
+    pub unfinished: Vec<u64>
     pub errors: Vec<CompileResolvedDiag>
     pub warnings: Vec<CompileResolvedDiag>
-    pub has_errors: bool
 }
 
-/// Shared in-memory source & line index payload cached by the build daemon so
-/// incremental daemon builds never deep-clone unchanged source strings.
-pub struct CachedSourcePayload {
-    pub content: str
-    pub foreign_js: Option<str>
-    pub line_index: bpurs_base.LineIndex
+pub fn CompileDagOutput.has_errors(dag: CompileDagOutput) -> bool {
+    !dag.errors.is_empty() || !dag.unfinished.is_empty()
 }
 
-pub fn release_cached_source_payloads(move xs: Vec<std.sync.Shared<CachedSourcePayload>>) {
-    Vec.drain_with(move xs) { move sh => std.sync.Shared.release(move sh) }
+@derive(Copy, Eq)
+priv enum ModuleState {
+    Waiting
+    /// Unchanged so far, but the optimization facts of a dependency are still open.
+    Deferred
+    Started
+    Skipped
 }
 
-/// Persistent warm in-memory interface cache (`Shared<ModuleInterface>` + `Shared<ModuleExports>` +
-/// `Shared<CachedOptFacts>` + `Shared<CachedSourcePayload>`) kept alive across `bpurs daemon`
-/// builds for zero-`.psmi`-decode warm edits!
-pub linear struct WarmIfaceCache {
-    pub ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>
-    pub exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>
-    pub mod_slot: Map<str, u64>
-    pub mod_sem: Map<str, bpurs_cache.Digest32>
-    pub sem_summaries: Vec<std.sync.Shared<CachedSemSummary>>
-    pub sem_sum_slot: Map<str, u64>
-    pub opt_facts: Vec<std.sync.Shared<CachedOptFacts>>
-    pub opt_slot: Map<str, u64>
-    pub source_payloads: Vec<std.sync.Shared<CachedSourcePayload>>
-    pub source_slot: Map<str, u64>
-    priv source_users: Map<str, u64>
-    priv evicted: bool = false
+priv enum ModuleCheck {
+    Rebuild
+    Defer
+    /// With the manifest entry, if that has to be written again.
+    Skip(Option<bpurs_cache.ManifestModuleEntry>)
 }
 
-pub fn WarmIfaceCache.new() -> WarmIfaceCache {
-    WarmIfaceCache {
-        ifaces: Vec.new_linear(),
-        exports: Vec.new_linear(),
-        mod_slot: Map.new(),
-        mod_sem: Map.new(),
-        sem_summaries: Vec.new_linear(),
-        sem_sum_slot: Map.new(),
-        opt_facts: Vec.new_linear(),
-        opt_slot: Map.new(),
-        source_payloads: Vec.new_linear(),
-        source_slot: Map.new(),
-        source_users: Map.new(),
+@derive(Copy)
+priv struct DepChanges {
+    priv semantic: bool
+    priv runtime_abi: bool
+    priv opt_facts: bool
+}
+
+/// The state of a build. Lists have one item per module unless noted.
+pub struct ModuleBuilder {
+    priv by_name: Map<str, u64>
+    priv dependents: Vec<Vec<u64>>
+    /// How many direct dependencies have not finished Stage A, and Stage B.
+    priv waits_a: Vec<u32>
+    priv waits_b: Vec<u32>
+    priv priority_a: Vec<u64>
+    priv priority_b: Vec<u64>
+    /// Modules that can start: the priority, the order among equals and the index.
+    priv ready_a: std.BinaryHeap<(u64, u32, u64)>
+    priv ready_b: std.BinaryHeap<(u64, u32, u64)>
+    /// Modules whose dependencies are known, so that they can be compared with the manifest.
+    priv unchecked: Vec<u64>
+    priv state: Vec<ModuleState>
+    /// It or a dependency failed.
+    priv blocked: Vec<bool>
+    /// The next three are there when Stage A is done or skipped.
+    priv fps: Vec<Option<bpurs_cache.Fingerprints6>>
+    priv sem_leaves: Vec<Option<bpurs_cache.Digest128>>
+    priv has_instances: Vec<bool>
+    /// Slots in the module cache, once this build has used them.
+    priv iface: Vec<u64>
+    priv sum: Vec<u64>
+    priv opt: Vec<u64>
+    /// Results of Stage A that wait for Stage B.
+    priv held: Vec<Option<std.Box<StageBInput>>>
+    priv errors: Vec<Vec<CompileResolvedDiag>>
+    priv warnings: Vec<Vec<CompileResolvedDiag>>
+    /// One item per module that succeeded.
+    priv succeeded: Vec<bpurs_cache.ManifestModuleEntry> = []
+    priv refreshed: Vec<bpurs_cache.ManifestModuleEntry> = []
+    priv reserved_bytes: u64 = 0
+    priv in_flight: u64 = 0
+}
+
+/// Skip everything that did not change. Only `affected` modules are compared, unless it is empty.
+pub fn ModuleBuilder.start(plan: BuildPlan, manifest: bpurs_cache.BuildManifest, config: CompileSchedConfig, mut cache: ModuleCache, affected: Vec<bool>) -> ModuleBuilder needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = plan.nodes.len()
+    let by_name: Map<str, u64> = Map.with_capacity(n)
+    for m in 0..n { by_name.insert_str_view(plan.name(m), m) }
+    let b = ModuleBuilder {
+        by_name: move by_name,
+        dependents: Vec.filled(n, []),
+        waits_a: Vec.filled(n, 0u32),
+        waits_b: [],
+        priority_a: Vec.filled(n, 0u64),
+        priority_b: Vec.filled(n, 0u64),
+        ready_a: std.BinaryHeap.new(),
+        ready_b: std.BinaryHeap.new(),
+        unchecked: [],
+        state: Vec.filled(n, .Waiting),
+        blocked: Vec.filled(n, false),
+        fps: Vec.filled(n, .None),
+        sem_leaves: Vec.filled(n, .None),
+        has_instances: Vec.filled(n, false),
+        iface: Vec.filled(n, NO_SLOT),
+        sum: Vec.filled(n, NO_SLOT),
+        opt: Vec.filled(n, NO_SLOT),
+        held: [.None for _ in 0..n],
+        errors: Vec.filled(n, []),
+        warnings: Vec.filled(n, []),
     }
-}
-
-pub fn WarmIfaceCache.release(move cache: WarmIfaceCache) {
-    let WarmIfaceCache { ifaces, exports, sem_summaries, opt_facts, source_payloads, .. } = move cache
-    bpurs_typecheck.release_module_ifaces(move ifaces)
-    bpurs_resolve.release_module_exports(move exports)
-    release_cached_sem_summaries(move sem_summaries)
-    release_cached_opt_facts(move opt_facts)
-    release_cached_source_payloads(move source_payloads)
-}
-
-pub fn WarmIfaceCache.count(cache: WarmIfaceCache) -> u64 {
-    cache.mod_slot.len()
-}
-
-priv fn warm_cache_key(output_dir: view str, mod_name: view str) -> str {
-    "${output_dir}\n${mod_name}"
-}
-
-pub fn WarmIfaceCache.put(mut cache: WarmIfaceCache, output_dir: view str, mod_name: view str, sem_fp: bpurs_cache.Digest32, move iface: std.sync.Shared<bpurs_typecheck.ModuleInterface>, move exp: std.sync.Shared<bpurs_resolve.ModuleExports>) {
-    let key = warm_cache_key(output_dir, mod_name)
-    let unchanged = match cache.mod_sem.get_view_str(key) {
-        .Some(old_fp) => old_fp == sem_fp && cache.mod_slot.contains_str(key),
-        .None => false,
+    for m in 0..n {
+        if affected.is_empty() || affected[m] { continue }
+        let assert .Some(at) = plan.nodes[m].previous
+        b.state[m] = .Skipped
+        b.publish(m, plan, manifest.modules[at].fingerprints, manifest.modules[at].has_instances)
     }
-    if unchanged {
-        std.sync.Shared.release(move iface)
-        std.sync.Shared.release(move exp)
-        return
-    }
-    let slot = Vec.len_linear(cache.ifaces)
-    Vec.push_linear(mut cache.ifaces, move iface)
-    Vec.push_linear(mut cache.exports, move exp)
-    cache.mod_slot.insert(key.clone(), slot)
-    cache.mod_sem.insert(move key, sem_fp)
-}
-
-pub fn WarmIfaceCache.put_sem_summary(mut cache: WarmIfaceCache, output_dir: view str, mod_name: view str, move sum: std.sync.Shared<CachedSemSummary>) {
-    let key = warm_cache_key(output_dir, mod_name)
-    let slot = Vec.len_linear(cache.sem_summaries)
-    Vec.push_linear(mut cache.sem_summaries, move sum)
-    cache.sem_sum_slot.insert(move key, slot)
-}
-
-/// Always replace the cached slot so updated consumer-side `dep_reads` are never dropped
-/// even when the module's exported `opt_facts_fp` is unchanged.
-pub fn WarmIfaceCache.put_opt_facts(mut cache: WarmIfaceCache, output_dir: view str, mod_name: view str, move facts: std.sync.Shared<CachedOptFacts>) {
-    let key = warm_cache_key(output_dir, mod_name)
-    let slot = Vec.len_linear(cache.opt_facts)
-    Vec.push_linear(mut cache.opt_facts, move facts)
-    cache.opt_slot.insert(move key, slot)
-}
-
-/// Drop cached `OptFacts` and `SemSummary` entries belonging to `output_dir` (e.g. when an
-/// external build updated `<output_dir>/bpurs-manifest.bin` on disk).
-pub fn WarmIfaceCache.invalidate_opt_facts_for(mut cache: WarmIfaceCache, output_dir: view str) {
-    cache.evicted = true
-    let prefix = "${output_dir}\n"
-    let stale_mod: Vec<str> = Vec.new()
-    for k in cache.mod_slot.keys_view() {
-        if k.starts_with(prefix) { stale_mod.push(k.clone()) }
-    }
-    for k in stale_mod {
-        let _ = cache.mod_slot.remove(k)
-        let _ = cache.mod_sem.remove(k)
-    }
-    let stale: Vec<str> = Vec.new()
-    for k in cache.opt_slot.keys_view() {
-        if k.starts_with(prefix) { stale.push(k.clone()) }
-    }
-    for k in stale {
-        let _ = cache.opt_slot.remove(k)
-    }
-    let stale_sem: Vec<str> = Vec.new()
-    for k in cache.sem_sum_slot.keys_view() {
-        if k.starts_with(prefix) { stale_sem.push(k.clone()) }
-    }
-    for k in stale_sem {
-        let _ = cache.sem_sum_slot.remove(k)
-    }
-}
-
-pub fn WarmIfaceCache.put_source_payload(mut cache: WarmIfaceCache, key: view str, move payload: std.sync.Shared<CachedSourcePayload>) {
-    if cache.source_users.get_view_str(key) is .Some(count) {
-        let next = count + 1
-        cache.source_users.insert(key.to_owned(), next)
-        std.sync.Shared.release(move payload)
-        return
-    }
-    cache.source_users.insert(key.to_owned(), 1u64)
-    let slot = Vec.len_linear(cache.source_payloads)
-    Vec.push_linear(mut cache.source_payloads, move payload)
-    cache.source_slot.insert(key.to_owned(), slot)
-}
-
-pub fn WarmIfaceCache.remove_source_payload(mut cache: WarmIfaceCache, key: view str) {
-    let count = cache.source_users.remove(key.to_owned()) ?? return
-    if count > 1 { cache.source_users.insert(key.to_owned(), count - 1) }
-    else { let _ = cache.source_slot.remove(key.to_owned()) }
-}
-
-pub fn WarmIfaceCache.share_source_payload(cache: WarmIfaceCache, key: view str) -> Option<std.sync.Shared<CachedSourcePayload>> {
-    if cache.source_slot.get_view_str(key) is .Some(slot) {
-        let pv = Vec.view_linear(cache.source_payloads)
-        if slot < pv.len {
-            return .Some(std.sync.Shared.share(pv[slot]))
+    for m in 0..n {
+        if b.state[m] == .Skipped { continue }
+        for dep in plan.nodes[m].direct_deps {
+            if b.state[dep] == .Skipped { continue }
+            b.dependents[dep].push(m)
+            b.waits_a[m] += 1u32
         }
+        if b.waits_a[m] == 0u32 { b.unchecked.push(m) }
     }
-    .None
-}
-
-/// Several output directories may point at the same immutable payload.
-/// Retain one Shared handle per live slot and preserve aliases when moving it.
-priv fn compact_slots(slots: Map<str, u64>, count: u64) -> (Map<str, u64>, Vec<u64>) {
-    let remap = Vec.filled(count, count)
-    let keys: Map<str, u64> = Map.new()
-    let live: Vec<u64> = []
-    for k in slots.keys_view() {
-        let i = slots.get_view_str(k) ?? continue
-        if i >= count { continue }
-        if remap[i] == count {
-            remap[i] = live.len()
-            live.push(i)
+    b.waits_b = b.waits_a.clone()
+    // The longest path from each stage to the end of the build, with the source size as cost.
+    // A late start of a long chain is the main reason for idle cores at the end.
+    for k in 1..=n {
+        let m = plan.graph.topo_order[n - k].to_u64()
+        let cost = plan.nodes[m].file.byte_len + 1024
+        let after_a = 0u64
+        let after_b = 0u64
+        for kid in b.dependents[m] {
+            after_a = std.num.max(after_a, b.priority_a[kid])
+            after_b = std.num.max(after_b, b.priority_b[kid])
         }
-        keys.insert(k.clone(), remap[i])
+        b.priority_b[m] = after_b + cost / 2
+        b.priority_a[m] = std.num.max(after_a, b.priority_b[m]) + cost
     }
-    (move keys, move live)
+    b.check_modules(plan, manifest, config, mut cache)
+    b
 }
 
-/// Compact stale `Shared` slots when superseded entries accumulate.
-pub fn WarmIfaceCache.compact_if_needed(move cache: WarmIfaceCache) -> WarmIfaceCache {
-    let need_iface = cache.evicted || Vec.len_linear(cache.ifaces) > cache.mod_slot.len() * 2 + 64
-    let need_sum = cache.evicted || Vec.len_linear(cache.sem_summaries) > cache.sem_sum_slot.len() * 2 + 64
-    let need_opt = cache.evicted || Vec.len_linear(cache.opt_facts) > cache.opt_slot.len() * 2 + 64
-    let need_src = cache.evicted || Vec.len_linear(cache.source_payloads) > cache.source_slot.len() * 2 + 64
-    if !need_iface && !need_sum && !need_opt && !need_src { return cache }
-    let WarmIfaceCache { ifaces, exports, mod_slot, mod_sem, sem_summaries, sem_sum_slot, opt_facts, opt_slot, source_payloads, source_slot, source_users, .. } = move cache
-    let (out_ifaces, out_exports, out_mod_slot) = if need_iface {
-        defer bpurs_typecheck.release_module_ifaces(move ifaces)
-        defer bpurs_resolve.release_module_exports(move exports)
-        let new_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>> = Vec.new_linear()
-        let new_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>> = Vec.new_linear()
-        let view_old = Vec.view_linear(ifaces)
-        let view_exp = Vec.view_linear(exports)
-        let (new_slot, live) = compact_slots(mod_slot, std.num.min(view_old.len, view_exp.len))
-        for old_idx in live {
-            Vec.push_linear(mut new_ifaces, std.sync.Shared.share(view_old[old_idx]))
-            Vec.push_linear(mut new_exports, std.sync.Shared.share(view_exp[old_idx]))
-        }
-        (move new_ifaces, move new_exports, move new_slot)
-    } else {
-        (move ifaces, move exports, move mod_slot)
-    }
-    let (out_sum, out_sum_slot) = if need_sum {
-        defer release_cached_sem_summaries(move sem_summaries)
-        let new_sum: Vec<std.sync.Shared<CachedSemSummary>> = Vec.new_linear()
-        let view_sum = Vec.view_linear(sem_summaries)
-        let (new_sslot, live) = compact_slots(sem_sum_slot, view_sum.len)
-        for old_idx in live {
-            Vec.push_linear(mut new_sum, std.sync.Shared.share(view_sum[old_idx]))
-        }
-        (move new_sum, move new_sslot)
-    } else {
-        (move sem_summaries, move sem_sum_slot)
-    }
-    let (out_opt, out_opt_slot) = if need_opt {
-        defer release_cached_opt_facts(move opt_facts)
-        let new_opt: Vec<std.sync.Shared<CachedOptFacts>> = Vec.new_linear()
-        let view_opt = Vec.view_linear(opt_facts)
-        let (new_oslot, live) = compact_slots(opt_slot, view_opt.len)
-        for old_idx in live {
-            Vec.push_linear(mut new_opt, std.sync.Shared.share(view_opt[old_idx]))
-        }
-        (move new_opt, move new_oslot)
-    } else {
-        (move opt_facts, move opt_slot)
-    }
-    let (out_src, out_src_slot) = if need_src {
-        defer release_cached_source_payloads(move source_payloads)
-        let new_src: Vec<std.sync.Shared<CachedSourcePayload>> = Vec.new_linear()
-        let view_src = Vec.view_linear(source_payloads)
-        let (new_sslot, live) = compact_slots(source_slot, view_src.len)
-        for old_idx in live {
-            Vec.push_linear(mut new_src, std.sync.Shared.share(view_src[old_idx]))
-        }
-        (move new_src, move new_sslot)
-    } else {
-        (move source_payloads, move source_slot)
-    }
-    WarmIfaceCache {
-        ifaces: move out_ifaces,
-        exports: move out_exports,
-        mod_slot: move out_mod_slot,
-        mod_sem: move mod_sem,
-        sem_summaries: move out_sum,
-        sem_sum_slot: move out_sum_slot,
-        opt_facts: move out_opt,
-        opt_slot: move out_opt_slot,
-        source_payloads: move out_src,
-        source_slot: move out_src_slot,
-        source_users: move source_users,
+pub fn ModuleBuilder.skipped(b: ModuleBuilder) -> u64 {
+    b.state.count({ s => s == .Skipped })
+}
+
+/// What dependents compare with the last build.
+priv fn ModuleBuilder.publish(mut b: ModuleBuilder, m: u64, plan: BuildPlan, fps: bpurs_cache.Fingerprints6, has_instances: bool) {
+    b.sem_leaves[m] = .Some(bpurs_cache.dep_sem_leaf(plan.name(m), fps.semantic))
+    b.fps[m] = .Some(fps.clone())
+    b.has_instances[m] = has_instances
+}
+
+/// The fingerprints of a module that is done.
+priv fn ModuleBuilder.fps_of(b: ModuleBuilder, m: u64) -> view bpurs_cache.Fingerprints6 {
+    let assert .Some(fps) = b.fps[m]
+    fps
+}
+
+/// Dependents of `m` can go through Stage A.
+priv fn ModuleBuilder.end_stage_a(mut b: ModuleBuilder, m: u64) {
+    for kid in b.dependents[m] {
+        b.waits_a[kid] -= 1u32
+        if b.waits_a[kid] == 0u32 { b.unchecked.push(kid) }
     }
 }
 
-priv struct StageBElabBundle {
-    priv elab: bpurs_elab.ElaboratedResult
-    priv strs: bpurs_base.PsStrInterner
-    priv line_index: bpurs_base.LineIndex
-    priv src_text: str
-    priv src_rel: str
-    priv foreign_js: Option<str>
-    priv psmi: bpurs_cache.PsmiModule
-    priv cfn_src: Option<bpurs_elab.CoreFnSource>
-    priv module_dir: str
-    priv stage_a_had_files: bool
-    priv artifacts: Vec<bpurs_cache.ArtifactRecord>
-    priv byte_est: u64
-}
-
-priv linear struct CompileStageAJob {
-    priv mod_idx: u64
-    priv module_name: str
-    priv rel_path: str
-    priv shown_path: str
-    priv src_text: Option<str>
-    priv line_index: Option<bpurs_base.LineIndex>
-    priv foreign_js: Option<str>
-    priv has_foreign: bool
-    priv preparsed: Option<std.Box<PreparsedStageA>>
-    priv shared_payload: Option<std.sync.Shared<CachedSourcePayload>>
-    priv source_fp: bpurs_cache.Digest32
-    priv foreign_fp: bpurs_cache.Digest32
-    priv artifacts_fp: bpurs_cache.Digest32
-    priv output_dir: str
-    priv codegen: CodegenTargets
-    priv needs_stage_b: bool
-    priv expect_new: bool
-    priv dep_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>
-    priv dep_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>
-    /// Of all transitive dependencies, in ascending module-name order.
-    priv dep_sem_summaries: Vec<std.sync.Shared<CachedSemSummary>>
-    /// Publish the recorded reads with the summary, for a later build in this process.
-    priv keep_sem_reads: bool
-    priv direct_dep_sem_fps: Vec<bpurs_cache.DepSemanticHash>
-}
-
-priv linear struct CompileStageBJob {
-    priv libraries: bpurs_opt.VerifiedLibraries
-    priv mod_idx: u64
-    priv module_name: str
-    priv map_source: str
-    priv codegen: CodegenTargets
-    priv verify_ir: bool
-    priv no_prefix: bool
-    priv comments: bool
-    priv expect_new: bool
-    priv dep_opt_facts: Vec<std.sync.Shared<CachedOptFacts>>
-    priv bundle: std.Box<StageBElabBundle>
-}
-
-// Single-arg struct/linear-struct wrappers preserve Blood 0.0.26 workaround against linear enum struct-variant match move clones.
-priv linear struct StageAJobWrap {
-    priv job: CompileStageAJob
-    priv reserved_bytes: u64
-}
-
-priv linear struct StageBJobWrap {
-    priv job: CompileStageBJob
-    priv reserved_bytes: u64
-}
-
-priv linear enum CompileJob {
-    JobStageA(StageAJobWrap)
-    JobStageB(StageBJobWrap)
-}
-
-priv linear struct StageAOkPayload {
-    priv iface: std.sync.Shared<bpurs_typecheck.ModuleInterface>
-    priv exports: std.sync.Shared<bpurs_resolve.ModuleExports>
-    priv sem_summary: std.sync.Shared<CachedSemSummary>
-    priv has_instances: bool
-    priv fingerprints: bpurs_cache.Fingerprints6
-    priv artifacts: Vec<bpurs_cache.ArtifactRecord>
-    priv stage_b: Option<std.Box<StageBElabBundle>>
-    priv warnings: Vec<CompileResolvedDiag>
-}
-
-priv linear struct StageBOkPayload {
-    priv artifacts: Vec<bpurs_cache.ArtifactRecord>
-    priv final_fps: Option<bpurs_cache.Fingerprints6>
-    priv opt_facts: Option<std.sync.Shared<CachedOptFacts>>
-    priv warnings: Vec<CompileResolvedDiag>
-}
-
-priv struct StageFailedPayload {
-    priv errors: Vec<CompileResolvedDiag>
-    priv warnings: Vec<CompileResolvedDiag>
-}
-
-priv linear enum CompileJobOutcome {
-    StageAOk(StageAOkPayload)
-    StageBOk(StageBOkPayload)
-    StageFailed(StageFailedPayload)
-    StageCancelled
-}
-
-priv linear struct CompileJobResult {
-    priv mod_idx: u64
-    priv is_stage_b: bool
-    priv reserved_bytes: u64
-    priv outcome: CompileJobOutcome
-}
-
-priv fn resolve_diag_item(d: bpurs_base.Diagnostic, src: view str, line_idx: bpurs_base.LineIndex, shown_path: view str) -> CompileResolvedDiag {
-    let primary: Option<bpurs_base.ResolvedSpan> = match d.span {
-        .Some(fs) => {
-            let (sp, ep) = line_idx.span_positions(src, fs.span)
-            .Some(bpurs_base.ResolvedSpan { filename: shown_path.to_owned(), start_pos: sp, end_pos: ep })
-        },
-        .None => .None,
-    }
-    let spans: Vec<bpurs_base.ResolvedSpan> = Vec.with_capacity(d.all_spans.len())
-    for aspan in d.all_spans {
-        let (sp, ep) = line_idx.span_positions(src, aspan.span)
-        spans.push(bpurs_base.ResolvedSpan { filename: shown_path.to_owned(), start_pos: sp, end_pos: ep })
-    }
-    let fname: Option<str> = match d.filename {
-        .Some(f) => .Some(f.clone()),
-        .None => if primary is .None { .None } else { .Some(shown_path.to_owned()) },
-    }
-    CompileResolvedDiag {
-        severity: d.severity,
-        code: d.code.clone(),
-        message: d.message.clone(),
-        filename: move fname,
-        module_name: d.module_name.clone(),
-        primary,
-        all_spans: move spans,
+/// Dependents of `m` can go through Stage B, or be skipped.
+priv fn ModuleBuilder.end_stage_b(mut b: ModuleBuilder, m: u64, plan: BuildPlan) {
+    for kid in b.dependents[m] {
+        b.waits_b[kid] -= 1u32
+        if b.waits_b[kid] != 0u32 { continue }
+        if b.held[kid] is .Some(_) { b.ready_b.push((b.priority_b[kid], ready_order(plan, kid), kid)) }
+        if b.state[kid] == .Deferred { b.unchecked.push(kid) }
     }
 }
 
-priv fn resolve_bag_diags(bag: bpurs_base.DiagBag, src: view str, line_idx: bpurs_base.LineIndex, shown_path: view str) -> (Vec<CompileResolvedDiag>, Vec<CompileResolvedDiag>) {
-    let errs = [resolve_diag_item(d, src, line_idx, shown_path) for d in bag.errors]
-    let warns = [resolve_diag_item(d, src, line_idx, shown_path) for d in bag.warnings]
-    (move errs, move warns)
+/// Among equals, the first module in topological order starts first.
+priv fn ready_order(plan: BuildPlan, m: u64) -> u32 {
+    std.u32.MAX - plan.nodes[m].topo_rank
 }
 
-/// Queue one artifact of the current stage and record its hash for the manifest.
-priv fn stage_artifact(mut files: Vec<ArtifactFile>, mut artifacts: Vec<bpurs_cache.ArtifactRecord>, module_name: view str, kind: bpurs_cache.ArtifactKind, move data: std.bytes.Bytes) {
-    let filename = kind.default_filename()
-    let rel_path = "${module_name}/${filename}"
-    artifacts.push(bpurs_cache.ArtifactRecord.from_bytes(kind, rel_path, data.view_of()))
-    files.push(ArtifactFile { filename: move filename, data: .Generated(move data) })
-}
-
-priv fn release_opt_source_payload(move sp: Option<std.sync.Shared<CachedSourcePayload>>) {
-    if (move sp) is .Some(sh) { std.sync.Shared.release(move sh) }
-}
-
-priv fn release_opt_cached_facts(move of: Option<std.sync.Shared<CachedOptFacts>>) {
-    if (move of) is .Some(sh) { std.sync.Shared.release(move sh) }
-}
-
-priv fn dispose_compile_job(move job: CompileJob) {
-    match move job {
-        .JobStageA(wrap) => {
-            let StageAJobWrap { job: inner, .. } = move wrap
-            let CompileStageAJob { shared_payload, dep_exports, dep_ifaces, dep_sem_summaries, .. } = move inner
-            release_opt_source_payload(move shared_payload)
-            bpurs_typecheck.release_module_ifaces(move dep_ifaces)
-            bpurs_resolve.release_module_exports(move dep_exports)
-            release_cached_sem_summaries(move dep_sem_summaries)
-        },
-        .JobStageB(wrap) => {
-            let StageBJobWrap { job: inner, .. } = move wrap
-            let CompileStageBJob { dep_opt_facts, .. } = move inner
-            release_cached_opt_facts(move dep_opt_facts)
-        },
+/// What changed in the dependencies of `m` since the last build. `.None` if it has to be
+/// compiled in any case.
+priv fn ModuleBuilder.dep_changes(b: ModuleBuilder, m: u64, plan: BuildPlan, manifest: bpurs_cache.BuildManifest) -> Option<DepChanges> {
+    let at = plan.nodes[m].previous ?? return .None
+    if plan.nodes[m].force_recheck { return .None }
+    let old = manifest.modules[at]
+    let changes = DepChanges { semantic: compute_trans_sem_fp_bits(plan.bits, m, b.sem_leaves) != .Some(old.trans_sem_fp), runtime_abi: false, opt_facts: false }
+    let finalized = b.waits_b[m] == 0u32
+    for dep in old.dependencies {
+        let i = b.by_name.get_view_str(dep.module_name) ?? return .None
+        let .Some(fps) = b.fps[i] else { return .None }
+        if fps.semantic != dep.semantic { changes.semantic = true }
+        if finalized && fps.runtime_abi != dep.runtime_abi { changes.runtime_abi = true }
+        if finalized && fps.opt_facts != dep.opt_facts { changes.opt_facts = true }
     }
+    .Some(changes)
 }
 
-priv fn dispose_compile_result(move res: CompileJobResult) {
-    let CompileJobResult { outcome, .. } = move res
-    match move outcome {
-        .StageAOk(payload) => {
-            let StageAOkPayload { iface, exports, sem_summary, .. } = move payload
-            std.sync.Shared.release(move iface)
-            std.sync.Shared.release(move exports)
-            std.sync.Shared.release(move sem_summary)
-        },
-        .StageBOk(payload) => {
-            let StageBOkPayload { opt_facts, .. } = move payload
-            release_opt_cached_facts(move opt_facts)
-        },
-        .StageFailed(_) | .StageCancelled => (),
-    }
-}
-
-priv fn make_stage_failed(diags: bpurs_base.DiagBag, src_text: view str, line_index: bpurs_base.LineIndex, shown_path: view str) -> CompileJobOutcome {
-    let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-    .StageFailed(StageFailedPayload { errors: move errs, warnings: move warns })
-}
-
-/// The queue closes only after every worker is done, so the send can't be refused.
-priv fn queue_artifacts(writes: std.sync.Channel<ArtifactBatch>, move batch: ArtifactBatch) {
-    let _ = writes.send(move batch)
-}
-
-priv fn parse_and_resolve_stage_a(module_name: view str, shown_path: view str, src_text: view str, line_index: bpurs_base.LineIndex, keep_cst: bool, move preparsed: Option<std.Box<PreparsedStageA>>, move dep_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, mut syms: bpurs_base.SymInterner, mut strs: bpurs_base.PsStrInterner, mut diags: bpurs_base.DiagBag) -> Option<(bpurs_resolve.ResolvedModule, Option<bpurs_syntax.CstModule>, Option<Vec<bpurs_syntax.Trivia>>, Vec<(str, u8, str)>)> {
-    defer bpurs_resolve.release_module_exports(move dep_exports)
-    let (pm, saved_cst, saved_trivia): (bpurs_syntax.ParsedModule, Option<bpurs_syntax.CstModule>, Option<Vec<bpurs_syntax.Trivia>>) = match move preparsed {
-        .Some(boxed) => {
-            let pp = std.Box.take(mut boxed)
-            let PreparsedStageA { pm: pp_pm, syms: pp_syms, strs: pp_strs, saved_cst: pp_cst, saved_trivia: pp_tr, warnings: pp_warns } = move pp
-            syms = move pp_syms
-            strs = move pp_strs
-            for w in pp_warns {
-                diags.push(w.clone())
-            }
-            (move pp_pm, move pp_cst, move pp_tr)
-        },
-        .None => {
-            let sid = bpurs_base.SourceId { raw: 0u32 }
-            let file_diags = bpurs_base.DiagBag.new(16u32, 64u32)
-            let (cst_opt, trivia) = match try bpurs_syntax.parse_cst_with_line_index(src_text, sid, bpurs_syntax.ParseConfig.default(), line_index.clone(), mut syms, mut strs, mut file_diags) {
-                .Ok(pair) => move pair,
-                .Err(ie) => {
-                    diags.push_internal(ie)
-                    return .None
+/// Compare the modules in `unchecked` with the manifest, and then the dependents of those that
+/// can be skipped.
+@inline(never)
+priv fn ModuleBuilder.check_modules(mut b: ModuleBuilder, plan: BuildPlan, manifest: bpurs_cache.BuildManifest, cfg: CompileSchedConfig, mut cache: ModuleCache) needs { std.sys.Fs, std.tasks.Tasks } {
+    while !b.unchecked.is_empty() {
+        let wave = [m for m in std.mem.take(mut b.unchecked) if !b.blocked[m]]
+        let changes = [b.dep_changes(m, plan, manifest) for m in wave]
+        b.prefetch_reads(wave, changes, plan, manifest, cfg, mut cache)
+        for i in 0..wave.len() {
+            let m = wave[i]
+            match move b.check_module(m, changes[i], plan, manifest, cfg, mut cache) {
+                .Rebuild => b.ready_a.push((b.priority_a[m], ready_order(plan, m), m)),
+                .Defer => { b.state[m] = .Deferred },
+                .Skip(refreshed) => {
+                    let assert .Some(at) = plan.nodes[m].previous
+                    b.state[m] = .Skipped
+                    b.publish(m, plan, manifest.modules[at].fingerprints, manifest.modules[at].has_instances)
+                    if (move refreshed) is .Some(entry) { b.refreshed.push(move entry) }
+                    b.end_stage_b(m, plan)
+                    b.end_stage_a(m)
                 },
             }
-            if file_diags.has_errors() {
-                diags.push(file_diags.errors[0].clone())
-                return .None
-            }
-            for w in file_diags.warnings {
-                diags.push(w.clone())
-            }
-            let .Some(cst_mod) = move cst_opt else {
-                diags.push(bpurs_base.Diagnostic.error(.ErrorParsingModule, .None, "  parse_module returned None without diagnostics.\n", .Some(module_name.to_owned()), .Some(shown_path.to_owned())))
-                return .None
-            }
-            let (pm_res, s_cst): (Result<bpurs_syntax.ParsedModule, bpurs_base.InternalError>, Option<bpurs_syntax.CstModule>) = if keep_cst {
-                let r = try bpurs_syntax.lower_cst_to_ast_ref(cst_mod)
-                (move r, .Some(move cst_mod))
-            } else {
-                let r = try bpurs_syntax.lower_cst_to_ast(move cst_mod)
-                (move r, .None)
-            }
-            let s_trivia: Option<Vec<bpurs_syntax.Trivia>> = if keep_cst { .Some(move trivia) } else { .None }
-            let parsed = match move pm_res {
-                .Ok(p) => move p,
-                .Err(ie) => {
-                    diags.push_internal(ie)
-                    return .None
-                },
-            }
-            (move parsed, move s_cst, move s_trivia)
-        },
+        }
     }
-    let dep_exp_view = Vec.view_linear(dep_exports)
-    let rm = match try bpurs_resolve.resolve_module_shared(pm, src_text, .Some(shown_path.to_owned()), dep_exp_view, mut syms, mut diags) {
-        .Ok(r) => move r,
-        .Err(ie) => {
-            diags.push_internal(ie)
-            return .None
-        },
-    }
-    // Export transitivity is checked early, but declaration lint logically
-    // precedes it. Only a fully resolved module can safely proceed to inference.
-    if diags.has_errors() && (rm.decls.is_empty() || !only_export_errors(diags)) { return .None }
-    let raw_res_reads: Vec<(str, u8, str)> = Vec.new()
-    collect_resolution_sem_reads(pm, rm, syms, dep_exp_view, mut raw_res_reads)
-    .Some((move rm, move saved_cst, move saved_trivia, move raw_res_reads))
 }
 
-priv fn only_export_errors(diags: bpurs_base.DiagBag) -> bool {
-    for e in diags.errors {
-        if e.code.as_str() != "TransitiveExportError" { return false }
+/// Read the recorded reads and facts that `check_module` will want for more than one module of
+/// `wave` in parallel, each file once.
+priv fn ModuleBuilder.prefetch_reads(mut b: ModuleBuilder, wave: Vec<u64>, changes: Vec<Option<DepChanges>>, plan: BuildPlan, manifest: bpurs_cache.BuildManifest, cfg: CompileSchedConfig, mut cache: ModuleCache) needs { std.sys.Fs, std.tasks.Tasks } {
+    let wanted: Vec<(u64, bool, bool)> = []
+    for i in 0..wave.len() {
+        let m = wave[i]
+        let change = changes[i] ?? continue
+        let assert .Some(at) = plan.nodes[m].previous
+        if plan.nodes[m].disk != .Valid || manifest.modules[at].fingerprints.source != plan.nodes[m].file.source_fp { continue }
+        let sum = (change.semantic || change.runtime_abi) && b.sum[m] == NO_SLOT
+        let opt = cfg.codegen.needs_js() && (change.opt_facts || change.runtime_abi) && b.opt[m] == NO_SLOT
+        if sum || opt { wanted.push((m, sum, opt)) }
+    }
+    if wanted.len() < 2 { return }
+    let loaded = std.tasks.par_map_dynamic(wanted, 4u64) { want => load_cached_sem_and_opt(cfg.output_dir, plan.name(want.0).to_owned(), want.1, want.2) }
+    let next = 0u64
+    for pair in move loaded {
+        let (sum, opt) = move pair
+        let m = wanted[next].0
+        next += 1
+        let assert .Some(at) = plan.nodes[m].previous
+        let key = module_key(cfg.output_dir, plan.name(m))
+        if (move sum) is .Some(s) && s.semantic_fp == manifest.modules[at].fingerprints.semantic { b.sum[m] = cache.sums.put(key, move s) }
+        if (move opt) is .Some(o) && o.opt_facts_fp == manifest.modules[at].fingerprints.opt_facts { b.opt[m] = cache.opt_facts.put(key, move o) }
+    }
+}
+
+/// Find out whether the last build of `m` still holds, now that its dependencies are known.
+priv fn ModuleBuilder.check_module(mut b: ModuleBuilder, m: u64, changed: Option<DepChanges>, plan: BuildPlan, manifest: bpurs_cache.BuildManifest, cfg: CompileSchedConfig, mut cache: ModuleCache) -> ModuleCheck needs { std.sys.Fs, std.tasks.Tasks } {
+    let changes = changed ?? return .Rebuild
+    let node = plan.nodes[m]
+    let assert .Some(at) = node.previous
+    let old = manifest.modules[at]
+    let same_source = old.fingerprints.source == node.file.source_fp
+    // A file that was not verified has to have the recorded hash.
+    let psmi_hash: Option<bpurs_cache.Digest32> = if node.disk != .Valid && old.find_artifact(.ModulePsmi) is .Some(psmi) { .Some(psmi.content_hash) } else { .None }
+    let sem_reads: bpurs_cache.ReadCheck = .Unavailable
+    if same_source && (changes.semantic || changes.runtime_abi) && b.load_reads(m, plan, cfg, old.fingerprints.semantic, psmi_hash, mut cache) {
+        sem_reads = if !changes.semantic { .Unchanged } else { b.changed_sem_read(m, plan, cfg, mut cache) }
+    }
+    let opt_reads: bpurs_cache.ReadCheck = .Unchanged
+    if same_source && cfg.codegen.needs_js() && old.produced_targets.needs_js() && (changes.opt_facts || changes.runtime_abi && sem_reads != .Unavailable) {
+        opt_reads = b.current_opt_reads(m, plan, cfg, old, psmi_hash, mut cache)
+    }
+    let level = bpurs_cache.evaluate_module_invalidation(old, bpurs_cache.EvalInput {
+        current_source_fp: node.file.source_fp,
+        current_foreign_fp: node.file.foreign_fp,
+        current_artifacts_fp: node.build.artifacts,
+        requested_targets: cfg.codegen,
+        current_has_foreign: node.file.has_foreign,
+        semantic_changed: changes.semantic,
+        runtime_abi_changed: changes.runtime_abi,
+        opt_facts_changed: changes.opt_facts,
+        sem_reads,
+        opt_reads,
+        disk_status: node.disk,
+    })
+    if level != .Skip { return .Rebuild }
+    if b.waits_b[m] != 0u32 { return .Defer }
+    if !changes.semantic && !changes.runtime_abi && !changes.opt_facts && old.source_stamp == node.file.source_stamp && old.foreign_stamp == node.file.foreign_stamp && old.source_flags_fp == cfg.frontend_flags_fp { return .Skip(.None) }
+    let entry = old.clone()
+    entry.trans_sem_fp = compute_trans_sem_fp_bits(plan.bits, m, b.sem_leaves) ?? old.trans_sem_fp
+    entry.dependencies = b.capture([dep.module_name.clone() for dep in old.dependencies])
+    entry.source_stamp = node.file.source_stamp
+    entry.foreign_stamp = node.file.foreign_stamp
+    entry.source_flags_fp = cfg.frontend_flags_fp
+    .Skip(.Some(move entry))
+}
+
+/// The fingerprints of dependencies that are done.
+priv fn ModuleBuilder.capture(b: ModuleBuilder, names: Vec<str>) -> Vec<bpurs_cache.DependencyFingerprint> {
+    let out: Vec<bpurs_cache.DependencyFingerprint> = Vec.with_capacity(names.len())
+    for name in names {
+        let assert .Some(m) = b.by_name.get_view_str(name)
+        out.push(bpurs_cache.DependencyFingerprint.capture(name, b.fps_of(m)))
+    }
+    out
+}
+
+/// With the reads, and if `psmi_hash` is given from that file.
+priv fn is_own_summary(s: CachedSemSummary, semantic: bpurs_cache.Digest32, psmi_hash: Option<bpurs_cache.Digest32>) -> bool {
+    s.semantic_fp == semantic && s.reads is .Some(_) && (psmi_hash is .None || psmi_hash == .Some(s.psmi_hash))
+}
+
+/// Get the summary of `m` itself with everything that its last build read.
+priv fn ModuleBuilder.load_reads(mut b: ModuleBuilder, m: u64, plan: BuildPlan, cfg: CompileSchedConfig, semantic: bpurs_cache.Digest32, psmi_hash: Option<bpurs_cache.Digest32>, mut cache: ModuleCache) -> bool needs { std.sys.Fs } {
+    let key = module_key(cfg.output_dir, plan.name(m))
+    let slot = cache.sums.find(b.sum[m], { s => is_own_summary(s, semantic, psmi_hash) }) ?? cache.sums.find(cache.sums.slot(key), { s => is_own_summary(s, semantic, psmi_hash) }) ?? {
+        let summary = load_cached_sem_summary(cfg.output_dir, plan.name(m).to_owned(), true, psmi_hash is .Some(_)) ?? return false
+        if !is_own_summary(summary, semantic, psmi_hash) { return false }
+        cache.sums.put(key, move summary)
+    }
+    b.sum[m] = slot
+    cache.sums.find(slot, { s => s.reads is .Some(reads) && reads.complete }) is .Some(_)
+}
+
+/// Get the summaries of `mods`, whose fingerprints are known. False if one can't be read.
+priv fn ModuleBuilder.load_summaries(mut b: ModuleBuilder, mods: Vec<u64>, plan: BuildPlan, cfg: CompileSchedConfig, mut cache: ModuleCache) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let missing: Vec<u64> = []
+    for m in mods {
+        if b.sum[m] != NO_SLOT || missing.contains(m) { continue }
+        let semantic = b.fps_of(m).semantic
+        if cache.sums.find(cache.sums.slot(module_key(cfg.output_dir, plan.name(m))), { s => s.semantic_fp == semantic }) is .Some(slot) { b.sum[m] = slot } else { missing.push(m) }
+    }
+    let loaded = std.tasks.par_map_dynamic(missing, 4u64) { m => load_cached_sem_summary(cfg.output_dir, plan.name(m).to_owned(), false) }
+    let next = 0u64
+    for item in move loaded {
+        let m = missing[next]
+        next += 1
+        if (move item) is .Some(s) && s.semantic_fp == b.fps_of(m).semantic { b.sum[m] = cache.sums.put(module_key(cfg.output_dir, plan.name(m)), move s) }
+    }
+    missing.all({ m => b.sum[m] != NO_SLOT })
+}
+
+/// Compare what the last build of `m` read from its dependencies with what they publish now.
+priv fn ModuleBuilder.changed_sem_read(mut b: ModuleBuilder, m: u64, plan: BuildPlan, cfg: CompileSchedConfig, mut cache: ModuleCache) -> bpurs_cache.ReadCheck needs { std.sys.Fs, std.tasks.Tasks } {
+    // The module behind each group of reads, or `NO_SLOT` if it is no longer a dependency.
+    let (groups, reads_classes): (Vec<u64>, bool) = Vec.view_linear(cache.sums.items)[b.sum[m]].with { summary =>
+        let assert .Some(reads) = summary.reads
+        let mods = [b.by_name.lookup_str(group.dep_module) ?? NO_SLOT for group in reads.groups]
+        (move mods, !reads.class_insts.is_empty())
+    }
+    for dep in mut groups { if dep != NO_SLOT && !plan.bits.contains(m, dep) { dep = NO_SLOT } }
+    let providers: Vec<u64> = if reads_classes { [dep for dep in plan.bits.deps_by_name(m) if b.has_instances[dep]] } else { [] }
+    let needed = [dep for dep in groups if dep != NO_SLOT]
+    needed.append_move(providers.clone())
+    if !b.load_summaries(needed, plan, cfg, mut cache) { return .Unavailable }
+    let sums = Vec.view_linear(cache.sums.items)
+    sums[b.sum[m]].with { summary =>
+        let assert .Some(reads) = summary.reads
+        let changed = bpurs_cache.sem_reads_changed(reads, { (group: u64, ns: u8, name: view str) -> Option<bpurs_cache.Digest128> =>
+            if groups[group] == NO_SLOT { .None } else { sums[b.sum[groups[group]]].with { dep => dep.symbols.find(ns, name) } }
+        }, { (class_mod: view str, class_name: view str) -> bpurs_cache.Digest128 =>
+            // As `build_stage_a_sem_reads` recorded it.
+            let class = "${class_mod}.${class_name}"
+            let hash = bpurs_cache.class_name_hash(class)
+            let found = bpurs_cache.CanonicalBuf.new()
+            for dep in providers {
+                if sums[b.sum[dep]].with({ s => s.symbols.find_class(hash, class) }) is .Some(digest) {
+                    found.update_str(plan.name(dep))
+                    found.update_digest128(digest)
+                }
+            }
+            found.digest128()
+        })
+        if changed { .Changed } else { .Unchanged }
+    }
+}
+
+priv fn are_facts(o: CachedOptFacts, opt_facts: bpurs_cache.Digest32, psmi_hash: Option<bpurs_cache.Digest32>) -> bool {
+    o.opt_facts_fp == opt_facts && (psmi_hash is .None || psmi_hash == .Some(o.psmi_hash))
+}
+
+priv fn ModuleBuilder.load_opt_facts(mut b: ModuleBuilder, m: u64, plan: BuildPlan, cfg: CompileSchedConfig, opt_facts: bpurs_cache.Digest32, psmi_hash: Option<bpurs_cache.Digest32>, mut cache: ModuleCache) -> bool needs { std.sys.Fs } {
+    let key = module_key(cfg.output_dir, plan.name(m))
+    b.opt[m] = cache.opt_facts.find(b.opt[m], { o => are_facts(o, opt_facts, psmi_hash) }) ?? cache.opt_facts.find(cache.opt_facts.slot(key), { o => are_facts(o, opt_facts, psmi_hash) }) ?? {
+        let facts = load_cached_opt_facts(cfg.output_dir, plan.name(m).to_owned(), psmi_hash is .Some(_)) ?? return false
+        if !are_facts(facts, opt_facts, psmi_hash) { return false }
+        cache.opt_facts.put(key, move facts)
     }
     true
 }
 
-priv fn execute_stage_a_job(move job: CompileStageAJob, writes: std.sync.Channel<ArtifactBatch>) -> CompileJobOutcome needs { std.sys.Fs } {
-    let CompileStageAJob { mod_idx, module_name, expect_new, rel_path, shown_path, src_text: src_text_opt, line_index: line_index_opt, foreign_js: foreign_js_opt, has_foreign, preparsed, shared_payload, source_fp, foreign_fp, artifacts_fp, output_dir, codegen, needs_stage_b, dep_exports, dep_ifaces, dep_sem_summaries, direct_dep_sem_fps, keep_sem_reads, .. } = move job
-    defer bpurs_typecheck.release_module_ifaces(move dep_ifaces)
-    defer release_cached_sem_summaries(move dep_sem_summaries)
-    let (src_text, line_index, foreign_js): (str, bpurs_base.LineIndex, Option<str>) = match move shared_payload {
-        .Some(sp) => {
-            let res = sp.with { p => (p.content.clone(), p.line_index.clone(), p.foreign_js.clone()) }
-            std.sync.Shared.release(move sp)
-            move res
-        },
-        .None => {
-            let loaded_src: str = match move src_text_opt {
-                .Some(s) => move s,
-                .None => match try snapshot_source_file(rel_path) {
-                    .Ok(snap) => move snap.content,
-                    .Err(err) => {
-                        bpurs_resolve.release_module_exports(move dep_exports)
-                        return .StageFailed(StageFailedPayload {
-                            errors: [CompileResolvedDiag {
-                                severity: .Error,
-                                code: .ErrorParsingModule,
-                                message: "  ${err.message()}\n",
-                                filename: .Some(shown_path.clone()),
-                                module_name: .Some(module_name.clone()),
-                                primary: .None,
-                                all_spans: Vec.new(),
-                            }],
-                            warnings: Vec.new(),
-                        })
-                    },
-                },
-            }
-            let loaded_li: bpurs_base.LineIndex = match move line_index_opt {
-                .Some(li) => move li,
-                .None => bpurs_base.LineIndex.build(loaded_src) ?? bpurs_base.LineIndex { line_starts: [0u32], byte_len: 0u32 },
-            }
-            let loaded_fjs: Option<str> = match move foreign_js_opt {
-                .Some(f) => .Some(move f),
-                .None => if has_foreign {
-                    if sibling_js_path(rel_path) is .Some(js_path) {
-                        match try snapshot_source_file(js_path) {
-                            .Ok(js_snap) => .Some(move js_snap.content),
-                            .Err(jerr) => {
-                                bpurs_resolve.release_module_exports(move dep_exports)
-                                return .StageFailed(StageFailedPayload {
-                                    errors: [CompileResolvedDiag {
-                                        severity: .Error,
-                                        code: .ErrorParsingModule,
-                                        message: "  ${jerr.message()}\n",
-                                        filename: .Some(js_path),
-                                        module_name: .Some(module_name.clone()),
-                                        primary: .None,
-                                        all_spans: Vec.new(),
-                                    }],
-                                    warnings: Vec.new(),
-                                })
-                            },
-                        }
-                    } else {
-                        .None
-                    }
-                } else {
-                    .None
-                },
-            }
-            (move loaded_src, move loaded_li, move loaded_fjs)
-        },
+/// Compare the facts that the last build of `m` read from changed dependencies with what those
+/// dependencies publish now.
+priv fn ModuleBuilder.current_opt_reads(mut b: ModuleBuilder, m: u64, plan: BuildPlan, cfg: CompileSchedConfig, old: bpurs_cache.ManifestModuleEntry, psmi_hash: Option<bpurs_cache.Digest32>, mut cache: ModuleCache) -> bpurs_cache.ReadCheck needs { std.sys.Fs } {
+    if !b.load_opt_facts(m, plan, cfg, old.fingerprints.opt_facts, psmi_hash, mut cache) { return .Unavailable }
+    let unchanged: Set<str> = Set.new()
+    for dep in old.dependencies {
+        let fps = b.fps_of(b.by_name.get_view_str(dep.module_name) ?? continue)
+        if fps.opt_facts == dep.opt_facts && fps.runtime_abi == dep.runtime_abi { let _ = unchanged.insert_str_view(dep.module_name) }
     }
-    let syms = bpurs_base.SymInterner.new()
-    let strs = bpurs_base.PsStrInterner.new()
-    let diags = bpurs_base.DiagBag.new(500u32, 500u32)
-    let target_js = codegen.js || codegen.sourcemaps
-    let keep_cst = codegen.docs || codegen.corefn
-    let .Some((rm, saved_cst, saved_trivia, raw_res_reads)) = parse_and_resolve_stage_a(module_name, shown_path, src_text, line_index, keep_cst, move preparsed, move dep_exports, mut syms, mut strs, mut diags) else {
-        return make_stage_failed(diags, src_text, line_index, shown_path)
-    }
-    if diags.has_errors() {
-        let lint = bpurs_base.DiagBag.new()
-        let partial = bpurs_typecheck.check_resolved_module(rm, syms, strs, dep_ifaces, mut lint, canonical_module_id(rm.module_name), .Some(shown_path.clone()))
-        partial.release()
-        for w in lint.warnings {
-            if w.code == .MissingKindDeclaration || w.code == .MissingTypeDeclaration || w.code.as_str() == "UnusedDeclaration" {
-                diags.push(w.clone())
-            }
-        }
-        return make_stage_failed(diags, src_text, line_index, shown_path)
-    }
-    let checked = bpurs_typecheck.check_resolved_module(rm, syms, strs, dep_ifaces, mut diags, canonical_module_id(rm.module_name), .Some(shown_path.clone()))
-    if !checked.ok || diags.has_errors() {
-        if !diags.has_errors() {
-            diags.push(bpurs_base.Diagnostic.error(.Custom("TypecheckInternalError"), .None, "  Typecheck failed without diagnostic for module ${rm.module_name}.\n", .Some(rm.module_name.clone()), .Some(shown_path.clone())))
-        }
-        checked.release()
-        return make_stage_failed(diags, src_text, line_index, shown_path)
-    }
-    let elab = match try bpurs_elab.elaborate_checked_module(rm, checked, syms, mut strs, dep_ifaces, shown_path, mut diags) {
-        .Ok(el) => move el,
-        .Err(ie) => {
-            diags.push_internal(ie)
-            checked.release()
-            return make_stage_failed(diags, src_text, line_index, shown_path)
-        },
-    }
-    if diags.has_errors() {
-        // A strict value cycle is caught during regrouping, before stock
-        // runs type and import lint. Instance dictionaries are generated later.
-        for err in diags.errors {
-            if err.code.as_str() != "CycleInDeclaration" { continue }
-            let .Some(site) = err.span else { continue }
-            let in_instance = for decl in rm.decls {
-                if decl is .ResDeclInstance { span, .. } && span.start <= site.span.start && span.end >= site.span.end { break true }
-            } else { false }
-            if !in_instance {
-                diags.warnings = [w.clone() for w in diags.warnings if w.code != .MissingTypeDeclaration && w.code != .UnusedImport]
-                break
-            }
-        }
-        checked.release()
-        return make_stage_failed(diags, src_text, line_index, shown_path)
-    }
-    match foreign_js {
-        .Some(js_text) => {
-            let js_slice: view str = js_text[0..js_text.len()]
-            let _ = bpurs_resolve.validate_ffi(target_js, rm.module_name, rm.source_id, rm.module_span, .Some(shown_path.clone()), rm.foreign_values, .Some(js_slice), mut diags)
-        },
-        .None => {
-            let _ = bpurs_resolve.validate_ffi(target_js, rm.module_name, rm.source_id, rm.module_span, .Some(shown_path.clone()), rm.foreign_values, .None, mut diags)
-        },
-    }
-    if diags.has_errors() {
-        checked.release()
-        return make_stage_failed(diags, src_text, line_index, shown_path)
-    }
-    let tc_sem_reads = std.mem.take(mut checked.sem_reads)
-    let tc_class_insts = std.mem.take(mut checked.class_inst_reads)
-    let raw_iface_sh = checked.into_iface()
-    let compacted = raw_iface_sh.with { raw => compact_module_interface(raw, rm.exports) }
-    std.sync.Shared.release(move raw_iface_sh)
-    let has_instances = !compacted.iface.arena.instances.is_empty()
-    let cfn_src: Option<bpurs_elab.CoreFnSource> = if codegen.corefn {
-        match saved_cst {
-            .Some(cst_ref) => match saved_trivia {
-                .Some(tr_ref) => .Some(bpurs_elab.corefn_source_from_cst(elab.arena, elab.module_, src_text, syms, cst_ref, tr_ref)),
-                .None => .None,
-            },
-            .None => .None,
-        }
-    } else {
-        .None
-    }
-    let docs: Option<std.bytes.Bytes> = .None
-    if codegen.docs {
-        if (move saved_cst) is .Some(cst_owned) {
-            let tr_owned = (move saved_trivia) ?? Vec.new()
-            docs = .Some(bpurs_elab.emit_docs_json_with_cst(rm, compacted.iface.arena, dep_ifaces, syms, strs, src_text, shown_path, move cst_owned, move tr_owned))
-        }
-    } else {
-        saved_cst = .None
-        saved_trivia = .None
-    }
-    let sem_reads = build_stage_a_sem_reads(rm.module_name, move raw_res_reads, move tc_sem_reads, move tc_class_insts, Vec.view_linear(dep_sem_summaries))
-    let (psmi, fps) = build_psmi_module(rm.exports, compacted, source_fp, foreign_fp, artifacts_fp, direct_dep_sem_fps, move sem_reads)
-    let artifacts: Vec<bpurs_cache.ArtifactRecord> = Vec.with_capacity(6)
-    let files: Vec<ArtifactFile> = Vec.with_capacity(3)
-    // Early interface publication: when Stage B will run, defer `.psmi` encoding and `corefn.json`
-    // serialization to Stage B so dependent Stage A jobs unblock immediately on the critical path!
-    let psmi_hash_a = bpurs_cache.Digest32.zero()
-    if !needs_stage_b {
-        match try bpurs_cache.encode_psmi(mut psmi) {
-            .Ok(pbytes) => {
-                psmi_hash_a = bpurs_cache.Digest32.hash_bytes(pbytes.view_of())
-                stage_artifact(mut files, mut artifacts, rm.module_name, .ModulePsmi, move pbytes)
-            },
-            .Err(_) => diags.push(bpurs_base.Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode .psmi interface for module ${rm.module_name}.\n", .Some(rm.module_name.clone()), .Some(shown_path.clone()))),
-        }
-    }
-    if codegen.corefn && !needs_stage_b && !diags.has_errors() {
-        if cfn_src.take() is .Some(csrc) {
-            let cfn_bytes = bpurs_elab.emit_corefn_json_with_source_bytes(elab.arena, strs, elab.module_, mut csrc, .Some(rm.line_index), src_text)
-            stage_artifact(mut files, mut artifacts, rm.module_name, .CoreFnJson, move cfn_bytes)
-        }
-    }
-    if !diags.has_errors() {
-        if (move docs) is .Some(json) { stage_artifact(mut files, mut artifacts, rm.module_name, .DocsJson, move json) }
-    }
-    let (errs, warns) = resolve_bag_diags(diags, src_text, line_index, shown_path)
-    if !errs.is_empty() {
-        return .StageFailed(StageFailedPayload { errors: move errs, warnings: move warns })
-    }
-    let module_dir = artifact_path(output_dir, rm.module_name)
-    let stage_a_had_files = !files.is_empty()
-    if stage_a_had_files {
-        queue_artifacts(writes, ArtifactBatch {
-            mod_idx,
-            module_dir: module_dir.clone(),
-            files: move files,
-            ensure_dir: true,
-            expect_new,
-            drop_foreign: false,
-        })
-    }
-    let shared_sem_summary = std.sync.Shared.new(CachedSemSummary {
-        module_name: rm.module_name.clone(),
-        semantic_fp: fps.semantic,
-        psmi_hash: psmi_hash_a,
-        symbols: psmi.sem_summary.clone(),
-        reads: if keep_sem_reads { .Some(psmi.sem_reads.clone()) } else { .None },
-    })
-    let shared_iface = std.sync.Shared.new(move compacted.iface)
-    let shared_exports = std.sync.Shared.new(move rm.exports)
-    let (stage_b_opt, completed): (Option<std.Box<StageBElabBundle>>, Vec<bpurs_cache.ArtifactRecord>) = if needs_stage_b {
-        let byte_est = src_text.len() * 4 + 4096
-        (
-            .Some(std.Box.new(StageBElabBundle {
-                elab: move elab,
-                strs: move strs,
-                line_index: move rm.line_index,
-                src_text: move src_text,
-                src_rel: move rel_path,
-                foreign_js: move foreign_js,
-                psmi: move psmi,
-                cfn_src: move cfn_src,
-                byte_est,
-                module_dir: move module_dir,
-                stage_a_had_files,
-                artifacts: move artifacts,
-            })),
-            Vec.new(),
-        )
-    } else {
-        (.None, move artifacts)
-    }
-    .StageAOk(StageAOkPayload {
-        iface: move shared_iface,
-        exports: move shared_exports,
-        sem_summary: move shared_sem_summary,
-        has_instances,
-        fingerprints: move fps,
-        artifacts: move completed,
-        stage_b: move stage_b_opt,
-        warnings: move warns,
-    })
-}
-
-/// BLAKE3 of the exact prelude 6.0.3 and parsing 11.0.0 producers.
-/// A different source (or a replacement Eq.js) keeps ordinary lowering.
-priv fn known_library(name: view str, bundle: StageBElabBundle) -> bpurs_core.LibraryImplementation {
-    if name == "Data.Eq" && bundle.foreign_js is .Some(js)
-        && bpurs_cache.Digest32.hash_str(bundle.src_text).to_hex() == "2ab6add228dee706dd7ac61c82110c56f54df658e1cf1114ab5a06aba14ee21b"
-        && bpurs_cache.Digest32.hash_str(js).to_hex() == "335c6e586bf402c0ceef54eb0e0533e4feefcda750c419cdfa9271d19c09b434" {
-        return .PreludeEquality
-    }
-    if name == "Parsing" && bpurs_cache.Digest32.hash_str(bundle.src_text).to_hex() == "b5072fb4b99740bf391ea94af220434867b928fc31d9bff5c6a0d2ff528491cb" {
-        return .Parsing
-    }
-    if name == "Parsing.String" && bpurs_cache.Digest32.hash_str(bundle.src_text).to_hex() == "450d7609172645ebad4c95f980dffab97f1068632a74a2202600c13ea6df91e4" {
-        return .ParsingString
-    }
-    .Ordinary
-}
-
-priv fn execute_stage_b_job(move job: CompileStageBJob, writes: std.sync.Channel<ArtifactBatch>) -> CompileJobOutcome {
-    let CompileStageBJob { mod_idx, module_name, libraries, map_source, expect_new, codegen, verify_ir, no_prefix, comments, dep_opt_facts, bundle: boxed_bundle, .. } = move job
-    defer release_cached_opt_facts(move dep_opt_facts)
-    let bundle = std.Box.take(mut boxed_bundle)
-    let diags = bpurs_base.DiagBag.new(64u32, 64u32)
-    let library = known_library(module_name, bundle)
-    let artifacts = move bundle.artifacts
-    let files: Vec<ArtifactFile> = Vec.with_capacity(4)
-    let final_fps_opt: Option<bpurs_cache.Fingerprints6> = .None
-    let opt_facts_opt: Option<CachedOptFacts> = .None
-    let js_opts = bpurs_js.JsEmitOptions {
-        no_prefix,
-        emit_comments: comments,
-        sourcemap_url: if codegen.sourcemaps { .Some("index.js.map") } else { .None },
-    }
-    let directives = bpurs_opt.parse_inline_directives_from_source(bundle.src_text)
-    let opt_cfg = bpurs_opt.OptConfig {
-        verify_each_pass: verify_ir,
-        libraries,
-        known_prelude_bounds: module_name == "Data.Bounded" && (bundle.foreign_js is .Some(js) && bpurs_opt.has_prelude_bounds(js)),
-    }
-    match try bpurs_core.lower_elab_to_core(bundle.elab.arena, bundle.elab.module_, bundle.strs) {
-        .Err(ie) => diags.push_internal(ie),
-        .Ok((core, cmod)) => {
-            let dep_opt_view = Vec.view_linear(dep_opt_facts)
-            let dep_facts = merge_shared_dep_opt_facts(dep_opt_view)
-            bpurs_opt.apply_import_directives(directives, mut dep_facts)
-            let opt_res_try = try bpurs_opt.optimize(mut core, mut cmod, opt_cfg, directives, dep_facts)
-            match move opt_res_try {
-                .Err(ie) => diags.push_internal(ie),
-                .Ok(opt_res) => {
-                    if !opt_res.ok {
-                        for fail_item in opt_res.verify_failures {
-                            let details = std.bytes.Bytes.with_capacity(128)
-                            details.push_str("  Core IR verification failed after pass '${fail_item.pass_name}' in module ${module_name}:\n")
-                            let shown: u64 = 0
-                            for verr in fail_item.verify_result.errors {
-                                if shown >= 8 { break }
-                                details.push_str("    - ${verr.message}\n")
-                                shown += 1
-                            }
-                            diags.push(bpurs_base.Diagnostic.error(.InternalCompilerError, .None, details.into_str_lossy(), .Some(module_name.clone()), .Some(bundle.src_rel.clone())))
-                        }
-                    }
-                    if !diags.has_errors() {
-                        if codegen.sourcemaps {
-                            match try bpurs_core.emit_core_to_js_with_sourcemap(core, cmod, bundle.strs, "index.js", map_source, bundle.line_index, bundle.src_text, js_opts, library, libraries.array_append) {
-                                .Err(ie) => diags.push_internal(ie),
-                                .Ok(emitted) => {
-                                    stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move emitted.js)
-                                    if (move emitted.sourcemap) is .Some(sm_bytes) {
-                                        stage_artifact(mut files, mut artifacts, module_name, .IndexJsMap, move sm_bytes)
-                                    }
-                                },
-                            }
-                        } else {
-                            match try bpurs_core.emit_core_to_js(core, cmod, bundle.strs, js_opts, library, libraries.array_append) {
-                                .Err(ie) => diags.push_internal(ie),
-                                .Ok(js_bytes) => stage_artifact(mut files, mut artifacts, module_name, .IndexJs, move js_bytes),
-                            }
-                        }
-                        if !diags.has_errors() {
-                            let (final_psmi, final_fps) = finalize_psmi_stage_b(move bundle.psmi, core, cmod, dep_opt_view, dep_facts, .Some(bundle.strs))
-                            match try bpurs_cache.encode_psmi(mut final_psmi) {
-                                .Ok(pbytes) => {
-                                    let psmi_hash = bpurs_cache.Digest32.hash_bytes(pbytes.view_of())
-                                    stage_artifact(mut files, mut artifacts, module_name, .ModulePsmi, move pbytes)
-                                    let cached_opt = CachedOptFacts.from_section(module_name, final_fps.opt_facts, move final_psmi.opt_facts, psmi_hash)
-                                    final_fps_opt = .Some(move final_fps)
-                                    opt_facts_opt = .Some(move cached_opt)
-                                },
-                                .Err(_) => diags.push(bpurs_base.Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode Stage-B .psmi interface for module ${module_name}.\n", .Some(module_name.clone()), .Some(bundle.src_rel.clone()))),
-                            }
-                        }
-                    }
-                },
-            }
-        },
-    }
-    if codegen.corefn && !diags.has_errors() {
-        if (move bundle.cfn_src) is .Some(csrc) {
-            let cfn_bytes = bpurs_elab.emit_corefn_json_with_source_bytes(bundle.elab.arena, bundle.strs, bundle.elab.module_, mut csrc, .Some(bundle.line_index), bundle.src_text)
-            stage_artifact(mut files, mut artifacts, module_name, .CoreFnJson, move cfn_bytes)
-        }
-    }
-    let has_foreign = bundle.foreign_js is .Some(_)
-    if (move bundle.foreign_js) is .Some(raw_fjs) {
-        artifacts.push(bpurs_cache.ArtifactRecord.from_bytes(.ForeignJs, "${module_name}/foreign.js", raw_fjs))
-        files.push(ArtifactFile { filename: "foreign.js", data: .ForeignSource(move raw_fjs) })
-    }
-    let (errs, warns) = resolve_bag_diags(diags, bundle.src_text, bundle.line_index, bundle.src_rel)
-    if !errs.is_empty() {
-        return .StageFailed(StageFailedPayload { errors: move errs, warnings: move warns })
-    }
-    queue_artifacts(writes, ArtifactBatch {
-        mod_idx,
-        module_dir: move bundle.module_dir,
-        files: move files,
-        ensure_dir: !bundle.stage_a_had_files,
-        expect_new,
-        drop_foreign: !has_foreign && !expect_new,
-    })
-    let shared_opt_facts: Option<std.sync.Shared<CachedOptFacts>> = match move opt_facts_opt {
-        .Some(c) => .Some(std.sync.Shared.new(move c)),
-        .None => .None,
-    }
-    .StageBOk(StageBOkPayload {
-        artifacts: move artifacts,
-        final_fps: move final_fps_opt,
-        opt_facts: move shared_opt_facts,
-        warnings: move warns,
-    })
-}
-
-priv fn compile_worker_loop(work: std.sync.Channel<CompileJob>, results: std.sync.Channel<CompileJobResult>, writes: std.sync.Channel<ArtifactBatch>, cancelled: std.sync.Atomic<bool>) needs { std.sys.Fs } {
-    loop {
-        match try work.recv() {
-            .Err(std.sync.ChannelClosed { .. }) => break,
-            .Ok(job) => {
-                let res = if cancelled.load(.Acquire) {
-                    let (mid, is_b, rbytes) = match move job {
-                        .JobStageA(wrap) => {
-                            let StageAJobWrap { job: aj, reserved_bytes } = move wrap
-                            let CompileStageAJob { mod_idx, shared_payload, dep_exports, dep_ifaces, dep_sem_summaries, .. } = move aj
-                            release_opt_source_payload(move shared_payload)
-                            bpurs_typecheck.release_module_ifaces(move dep_ifaces)
-                            bpurs_resolve.release_module_exports(move dep_exports)
-                            release_cached_sem_summaries(move dep_sem_summaries)
-                            (mod_idx, false, reserved_bytes)
-                        },
-                        .JobStageB(wrap) => {
-                            let StageBJobWrap { job: bj, reserved_bytes } = move wrap
-                            let CompileStageBJob { mod_idx, dep_opt_facts, .. } = move bj
-                            release_cached_opt_facts(move dep_opt_facts)
-                            (mod_idx, true, reserved_bytes)
-                        },
-                    }
-                    CompileJobResult { mod_idx: mid, is_stage_b: is_b, reserved_bytes: rbytes, outcome: .StageCancelled }
-                } else {
-                    match move job {
-                        .JobStageA(wrap) => {
-                            let StageAJobWrap { job: aj, reserved_bytes } = move wrap
-                            let mid = aj.mod_idx
-                            let out = execute_stage_a_job(move aj, writes)
-                            CompileJobResult { mod_idx: mid, is_stage_b: false, reserved_bytes, outcome: move out }
-                        },
-                        .JobStageB(wrap) => {
-                            let StageBJobWrap { job: bj, reserved_bytes } = move wrap
-                            let mid = bj.mod_idx
-                            let out = execute_stage_b_job(move bj, writes)
-                            CompileJobResult { mod_idx: mid, is_stage_b: true, reserved_bytes, outcome: move out }
-                        },
-                    }
-                }
-                match results.send(move res) {
-                    .Ok(_) => (),
-                    .Err(.Closed { item }) | .Err(.Full { item }) => dispose_compile_result(move item),
-                }
-            },
-        }
-    }
-}
-
-/// Binary max-heap of ready module indices ordered by `(priority[m] DESC, topo_rank[m] ASC)`.
-priv struct ReadyHeap {
-    priv items: Vec<u64>
-}
-
-priv fn ReadyHeap.with_capacity(cap: u64) -> ReadyHeap {
-    ReadyHeap { items: Vec.with_capacity(cap) }
-}
-
-priv fn ReadyHeap.is_empty(h: ReadyHeap) -> bool {
-    h.items.is_empty()
-}
-
-priv fn ReadyHeap.peek(h: ReadyHeap) -> Option<u64> {
-    if h.items.is_empty() { .None } else { .Some(h.items[0]) }
-}
-
-priv fn ready_higher(a: u64, b: u64, priority: Vec<u64>, nodes: Vec<CompileModuleNode>) -> bool {
-    let pa = priority[a]
-    let pb = priority[b]
-    pa > pb || pa == pb && nodes[a].topo_rank < nodes[b].topo_rank
-}
-
-priv fn ReadyHeap.push(mut h: ReadyHeap, m: u64, priority: Vec<u64>, nodes: Vec<CompileModuleNode>) {
-    h.items.push(m)
-    let i = h.items.len() - 1
-    while i > 0 {
-        let p = (i - 1) / 2
-        if ready_higher(h.items[i], h.items[p], priority, nodes) {
-            let tmp = h.items[p]
-            h.items[p] = h.items[i]
-            h.items[i] = tmp
-            i = p
+    let recorded = Vec.view_linear(cache.opt_facts.items)[b.opt[m]].with { facts => [read.clone() for read in facts.section.dep_reads if !unchanged.contains_str(read.dep_module)] }
+    for read in recorded {
+        let now: Option<bpurs_cache.Digest128> = if b.by_name.lookup_str(read.dep_module) is .Some(dep) {
+            let .Some(fps) = b.fps[dep] else { return .Unavailable }
+            if !b.load_opt_facts(dep, plan, cfg, fps.opt_facts, .None, mut cache) { return .Unavailable }
+            Vec.view_linear(cache.opt_facts.items)[b.opt[dep]].with { facts => facts.find_fact_hash_any(read.dep_module, read.dep_symbol) }
         } else {
-            break
+            .None
         }
+        if read.outcome.changed(now) { return .Changed }
     }
+    .Unchanged
 }
 
-priv fn ReadyHeap.pop(mut h: ReadyHeap, priority: Vec<u64>, nodes: Vec<CompileModuleNode>) -> Option<u64> {
-    let n = h.items.len()
-    if n == 0 { return .None }
-    let top = h.items[0]
-    let last = h.items.try_pop() ?? top
-    if n == 1 { return .Some(top) }
-    h.items[0] = last
-    let len = n - 1
-    let i: u64 = 0
-    loop {
-        let l = i * 2 + 1
-        if l >= len { break }
-        let r = l + 1
-        let best = if r < len && ready_higher(h.items[r], h.items[l], priority, nodes) { r } else { l }
-        if ready_higher(h.items[best], h.items[i], priority, nodes) {
-            let tmp = h.items[i]
-            h.items[i] = h.items[best]
-            h.items[best] = tmp
-            i = best
-        } else {
-            break
-        }
+/// Get the facts of the dependencies that `m` imports after elaboration. A file that can't be
+/// read only costs optimizations.
+priv fn ModuleBuilder.stage_b_job(mut b: ModuleBuilder, m: u64, plan: BuildPlan, cfg: CompileSchedConfig, mut cache: ModuleCache) -> CompileJob needs { std.sys.Fs, std.tasks.Tasks } {
+    let assert .Some(bundle) = b.held[m].take()
+    let deps = plan.nodes[m].direct_deps.clone()
+    let elab = std.Box.view(bundle).elab
+    for imported in elab.module_.imports {
+        let dep = b.by_name.lookup_str(elab.arena.resolve_text(imported.module_name)) ?? continue
+        if plan.bits.contains(m, dep) && !deps.contains(dep) { deps.push(dep) }
     }
-    .Some(top)
-}
-
-/// Longest remaining path from each module's Stage A and Stage B to the end of the build,
-/// with source size as the cost estimate. A late start of a long chain is the main reason
-/// cores sit idle at the end, so ready jobs are taken in this order.
-priv fn critical_path_priorities(nodes: Vec<CompileModuleNode>, dependents: Vec<Vec<u64>>, needs_stage_b: bool) -> (Vec<u64>, Vec<u64>) {
-    let n = nodes.len()
-    let order: Vec<(u64, u64)> = [(nodes[i].topo_rank.to_u64(), i) for i in 0..n]
-    let pri_a = Vec.filled(n, 0u64)
-    let pri_b = Vec.filled(n, 0u64)
-    order.sort()
-    for k in 0..n {
-        let m = order[n - 1 - k].1
-        let cost = nodes[m].src_byte_len + 1024
-        let after_a: u64 = 0
-        let after_b: u64 = 0
-        for kid in dependents[m] {
-            after_a = std.num.max(after_a, pri_a[kid])
-            after_b = std.num.max(after_b, pri_b[kid])
-        }
-        if needs_stage_b {
-            pri_b[m] = after_b + cost / 2
-            after_a = std.num.max(after_a, pri_b[m])
-        }
-        pri_a[m] = after_a + cost
+    let missing: Vec<u64> = []
+    for dep in deps {
+        if b.opt[dep] != NO_SLOT { continue }
+        let opt_facts = b.fps_of(dep).opt_facts
+        if cache.opt_facts.find(cache.opt_facts.slot(module_key(cfg.output_dir, plan.name(dep))), { o => o.opt_facts_fp == opt_facts }) is .Some(slot) { b.opt[dep] = slot } else { missing.push(dep) }
     }
-    (pri_a, pri_b)
-}
-
-@derive(Copy)
-priv struct NodeEvalResult {
-    priv level: bpurs_cache.RebuildLevel
-    priv needs_dep_refresh: bool
-    priv needs_stamp_refresh: bool
-    priv current_trans_sem_fp: bpurs_cache.Digest32
-}
-
-priv fn ensure_mod_sem_summary(m: u64, nodes: Vec<CompileModuleNode>, output_dir: str, expected_sem_fp: Option<bpurs_cache.Digest32>, expected_psmi_hash: Option<bpurs_cache.Digest32>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut warm: WarmIfaceCache, use_warm: bool, need_reads: bool = false) -> Option<u64> needs { std.sys.Fs } {
-    if sem_sum_slot[m] != COMPILE_NO_SLOT {
-        let slot = sem_sum_slot[m]
-        let pv = Vec.view_linear(sem_sum_pool)
-        let valid = slot < pv.len
-            && (!need_reads || pv[slot].with({ c => c.reads is .Some(_) }))
-            && (match expected_sem_fp {
-                .Some(efp) => pv[slot].with({ c => c.semantic_fp }) == efp,
-                .None => true,
-            })
-            && (match expected_psmi_hash {
-                .Some(eph) => pv[slot].with({ c => c.psmi_hash }) == eph,
-                .None => true,
-            })
-        if valid {
-            return .Some(slot)
-        }
-        sem_sum_slot[m] = COMPILE_NO_SLOT
-    }
-    if use_warm {
-        let wk = warm_cache_key(output_dir, nodes[m].module_name)
-        if warm.sem_sum_slot.get_view_str(wk) is .Some(wslot) {
-            let wv = Vec.view_linear(warm.sem_summaries)
-            if wslot < wv.len {
-                let fp_ok = match expected_sem_fp {
-                    .Some(efp) => wv[wslot].with({ c => c.semantic_fp }) == efp,
-                    .None => true,
-                }
-                let psmi_ok = match expected_psmi_hash {
-                    .Some(eph) => wv[wslot].with({ c => c.psmi_hash }) == eph,
-                    .None => true,
-                }
-                let reads_ok = !need_reads || wv[wslot].with({ c => c.reads is .Some(_) })
-                if fp_ok && psmi_ok && reads_ok {
-                    let slot = Vec.len_linear(sem_sum_pool)
-                    Vec.push_linear(mut sem_sum_pool, std.sync.Shared.share(wv[wslot]))
-                    sem_sum_slot[m] = slot
-                    return .Some(slot)
-                }
-            }
-        }
-    }
-    let need_hash = expected_psmi_hash is .Some(_)
-    let .Some(cached) = load_cached_sem_summary(output_dir, nodes[m].module_name, need_reads, need_hash) else { return .None }
-    if expected_sem_fp is .Some(efp) && cached.semantic_fp != efp { return .None }
-    if expected_psmi_hash is .Some(eph) && cached.psmi_hash != eph { return .None }
-    let sh = std.sync.Shared.new(move cached)
-    if use_warm {
-        warm.put_sem_summary(output_dir, nodes[m].module_name, std.sync.Shared.share(sh))
-    }
-    let slot = Vec.len_linear(sem_sum_pool)
-    Vec.push_linear(mut sem_sum_pool, move sh)
-    sem_sum_slot[m] = slot
-    .Some(slot)
-}
-
-priv fn batch_ensure_sem_summaries(needed: Vec<u64>, nodes: Vec<CompileModuleNode>, output_dir: str, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut warm: WarmIfaceCache, use_warm: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
-    let missing: Vec<u64> = Vec.new()
-    for d in needed {
-        let exp_fp: Option<bpurs_cache.Digest32> = match final_fps[d] {
-            .Some(fp) => .Some(fp.semantic),
-            .None => .None,
-        }
-        if sem_sum_slot[d] != COMPILE_NO_SLOT {
-            let sl = sem_sum_slot[d]
-            let pv = Vec.view_linear(sem_sum_pool)
-            let ok = sl < pv.len && (match exp_fp {
-                .Some(efp) => pv[sl].with({ c => c.semantic_fp }) == efp,
-                .None => true,
-            })
-            if ok { continue }
-            sem_sum_slot[d] = COMPILE_NO_SLOT
-        }
-        let hit_warm = false
-        if use_warm {
-            let wk = warm_cache_key(output_dir, nodes[d].module_name)
-            if warm.sem_sum_slot.get_view_str(wk) is .Some(wslot) {
-                let wv = Vec.view_linear(warm.sem_summaries)
-                if wslot < wv.len {
-                    let ok = match exp_fp {
-                        .Some(efp) => wv[wslot].with({ c => c.semantic_fp }) == efp,
-                        .None => true,
-                    }
-                    if ok {
-                        let slot = Vec.len_linear(sem_sum_pool)
-                        Vec.push_linear(mut sem_sum_pool, std.sync.Shared.share(wv[wslot]))
-                        sem_sum_slot[d] = slot
-                        hit_warm = true
-                    }
-                }
-            }
-        }
-        if !hit_warm {
-            missing.push(d)
-        }
-    }
-    if missing.is_empty() { return true }
-    if missing.len() == 1 {
-        let d = missing[0]
-        let exp_fp: Option<bpurs_cache.Digest32> = match final_fps[d] {
-            .Some(fp) => .Some(fp.semantic),
-            .None => .None,
-        }
-        return ensure_mod_sem_summary(d, nodes, output_dir, exp_fp, .None, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm) is .Some(_)
-    }
-    let mod_names = [nodes[d].module_name.clone() for d in missing]
-    let out_dir_copy = output_dir.clone()
-    let loaded = std.tasks.par_map_dynamic(mod_names, 4u64) { mn =>
-        load_cached_sem_summary(out_dir_copy, mn, false)
-    }
-    let all_ok = true
-    let idx: u64 = 0
+    let loaded = std.tasks.par_map_dynamic(missing, 4u64) { dep => load_cached_opt_facts(cfg.output_dir, plan.name(dep).to_owned()) }
+    let next = 0u64
     for item in move loaded {
-        let d = missing[idx]
-        idx += 1
-        match move item {
-            .Some(cached) => {
-                let fp_ok = match final_fps[d] {
-                    .Some(fp) => cached.semantic_fp == fp.semantic,
-                    .None => true,
-                }
-                if !fp_ok {
-                    all_ok = false
-                } else {
-                    let sh = std.sync.Shared.new(move cached)
-                    if use_warm {
-                        warm.put_sem_summary(output_dir, nodes[d].module_name, std.sync.Shared.share(sh))
-                    }
-                    let slot = Vec.len_linear(sem_sum_pool)
-                    Vec.push_linear(mut sem_sum_pool, move sh)
-                    sem_sum_slot[d] = slot
-                }
-            },
-            .None => { all_ok = false },
-        }
+        let dep = missing[next]
+        next += 1
+        if (move item) is .Some(facts) { b.opt[dep] = cache.opt_facts.put(module_key(cfg.output_dir, plan.name(dep)), move facts) }
     }
-    all_ok
+    let job = CompileJob.new(m, .StageB(move bundle))
+    for dep in ranked_deps(plan.nodes, deps) {
+        if b.opt[dep] != NO_SLOT { Vec.push_linear(mut job.opts, cache.opt_facts.share(b.opt[dep])) }
+    }
+    job
 }
 
-priv struct ClassInstIndex {
-    priv indexed: Vec<bool>
-    priv slots: Map<str, u64>
-    priv lists: Vec<Vec<(u64, bpurs_cache.Digest128)>>
-}
-
-priv fn ClassInstIndex.new(n: u64) -> ClassInstIndex {
-    ClassInstIndex { indexed: Vec.filled(n, false), slots: Map.new(), lists: Vec.new() }
-}
-
-priv fn index_mod_class_instances(m: u64, has_insts: bool, sem_sum_slot: Vec<u64>, sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut cidx: ClassInstIndex) {
-    if cidx.indexed[m] || !has_insts { return }
-    let slot = sem_sum_slot[m]
-    if slot == COMPILE_NO_SLOT { return }
-    let pv = Vec.view_linear(sem_sum_pool)
-    if slot >= pv.len { return }
-    cidx.indexed[m] = true
-    pv[slot].with { dc =>
-        let (lo, hi) = dc.symbols.range_of(bpurs_cache.SEM_NS_CLASS_INSTANCES)
-        for i in lo..hi {
-            let name = dc.symbols.name_at(i)
-            let entry = (m, dc.symbols.digest_at(i))
-            if cidx.slots.get_view_str(name) is .Some(li) {
-                cidx.lists[li].push(entry)
-            } else {
-                let li = cidx.lists.len()
-                cidx.lists.push([entry])
-                cidx.slots.insert(name.to_owned(), li)
-            }
-        }
-    }
-}
-
-/// The digest over every dependency of `m` that has instances of `class`, as recorded by
-/// `build_stage_a_sem_reads`.
-priv fn current_class_providers(cidx: ClassInstIndex, class: view str, m: u64, nodes: Vec<CompileModuleNode>, trans_bits: TransDepBits) -> bpurs_cache.Digest128 {
-    let provs = bpurs_cache.ClassProviders.new()
-    if cidx.slots.get_view_str(class) is .Some(li) {
-        let list = cidx.lists[li]
-        let order: Vec<(u64, u64)> = Vec.new()
-        for i in 0..list.len() {
-            if trans_bits.contains(m, list[i].0) { order.push((trans_bits.lex_rank[list[i].0], i)) }
-        }
-        order.sort()
-        for o in order { provs.add(nodes[list[o.1].0].module_name, list[o.1].1) }
-    }
-    provs.digest()
-}
-
-/// Compare what cached module `m` read from its dependencies with what they publish now. The
-/// outer `.None` means that its record or a dependency's summary is not available.
-priv fn recheck_sem_reads(m: u64, self_slot: u64, nodes: Vec<CompileModuleNode>, trans_bits: TransDepBits, output_dir: str, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, final_has_instances: Vec<bool>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut class_inst_idx: ClassInstIndex, mut warm: WarmIfaceCache, use_warm: bool) -> Option<Option<bpurs_cache.InvalidationReason>> needs { std.sys.Fs, std.tasks.Tasks } {
-    // The module behind each read group, or `COMPILE_NO_SLOT` if it is no longer a dependency.
-    let (group_mods, reads_classes): (Vec<u64>, bool) = Vec.view_linear(sem_sum_pool)[self_slot].with { cached =>
-        let .Some(rs) = cached.reads else { return (Vec.new(), false) }
-        let mods: Vec<u64> = Vec.with_capacity(rs.groups.len())
-        for g in rs.groups {
-            let di = by_name.get_view_str(g.dep_module) ?? COMPILE_NO_SLOT
-            mods.push(if di != COMPILE_NO_SLOT && trans_bits.contains(m, di) { di } else { COMPILE_NO_SLOT })
-        }
-        (move mods, !rs.class_insts.is_empty())
-    }
-    let needed: Vec<u64> = Vec.with_capacity(group_mods.len())
-    let seen: Set<u64> = Set.new()
-    for di in group_mods {
-        if di != COMPILE_NO_SLOT && seen.insert(di) { needed.push(di) }
-    }
-    if reads_classes {
-        for td in nodes[m].trans_deps {
-            if final_has_instances[td] && seen.insert(td) { needed.push(td) }
-        }
-    }
-    if !batch_ensure_sem_summaries(needed, nodes, output_dir, final_fps, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm) { return .None }
-    for td in needed {
-        if final_has_instances[td] { index_mod_class_instances(td, true, sem_sum_slot, sem_sum_pool, mut class_inst_idx) }
-    }
-    let pool = Vec.view_linear(sem_sum_pool)
-    pool[self_slot].with { cached =>
-        let .Some(rs) = cached.reads else { return .None }
-        .Some(bpurs_cache.check_sem_reads(rs, { (gi: u64, ns: u8, name: view str) -> Option<bpurs_cache.Digest128> =>
-            if group_mods[gi] == COMPILE_NO_SLOT { return .None }
-            let slot = sem_sum_slot[group_mods[gi]]
-            if slot == COMPILE_NO_SLOT || slot >= pool.len { return .None }
-            pool[slot].with { dc => dc.symbols.find(ns, name) }
-        }, { (class_mod: view str, class_name: view str) -> bpurs_cache.Digest128 =>
-            current_class_providers(class_inst_idx, "${class_mod}.${class_name}", m, nodes, trans_bits)
-        }))
-    }
-}
-
-priv fn ensure_mod_opt_facts(m: u64, nodes: Vec<CompileModuleNode>, output_dir: str, expected_fp: Option<bpurs_cache.Digest32>, expected_psmi_hash: Option<bpurs_cache.Digest32>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) -> Option<u64> needs { std.sys.Fs } {
-    if opt_slot[m] != COMPILE_NO_SLOT {
-        let slot = opt_slot[m]
-        let pv = Vec.view_linear(opt_pool)
-        let valid = slot < pv.len
-            && (match expected_fp {
-                .Some(efp) => pv[slot].with({ c => c.opt_facts_fp }) == efp,
-                .None => true,
-            })
-            && (match expected_psmi_hash {
-                .Some(eph) => pv[slot].with({ c => c.psmi_hash }) == eph,
-                .None => true,
-            })
-        if valid {
-            return .Some(slot)
-        }
-        opt_slot[m] = COMPILE_NO_SLOT
-    }
-    if use_warm {
-        let wk = warm_cache_key(output_dir, nodes[m].module_name)
-        if warm.opt_slot.get_view_str(wk) is .Some(wslot) {
-            let wv = Vec.view_linear(warm.opt_facts)
-            if wslot < wv.len {
-                let fp_ok = match expected_fp {
-                    .Some(efp) => wv[wslot].with({ c => c.opt_facts_fp }) == efp,
-                    .None => true,
-                }
-                let psmi_ok = match expected_psmi_hash {
-                    .Some(eph) => wv[wslot].with({ c => c.psmi_hash }) == eph,
-                    .None => true,
-                }
-                if fp_ok && psmi_ok {
-                    let slot = Vec.len_linear(opt_pool)
-                    Vec.push_linear(mut opt_pool, std.sync.Shared.share(wv[wslot]))
-                    opt_slot[m] = slot
-                    return .Some(slot)
-                }
-            }
-        }
-    }
-    let need_hash = expected_psmi_hash is .Some(_)
-    let .Some(cached) = load_cached_opt_facts(output_dir, nodes[m].module_name, need_hash) else { return .None }
-    if expected_fp is .Some(efp) && cached.opt_facts_fp != efp { return .None }
-    if expected_psmi_hash is .Some(eph) && cached.psmi_hash != eph { return .None }
-    let sh = std.sync.Shared.new(move cached)
-    if use_warm {
-        warm.put_opt_facts(output_dir, nodes[m].module_name, std.sync.Shared.share(sh))
-    }
-    let slot = Vec.len_linear(opt_pool)
-    Vec.push_linear(mut opt_pool, move sh)
-    opt_slot[m] = slot
-    .Some(slot)
-}
-
+/// Get the interfaces of skipped dependencies in `deps`, which are in topological order. The type
+/// IDs in an interface have to be those of the interfaces before it. False if one can't be read.
 @inline(never)
-priv fn eval_node_invalidation(m: u64, nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, cfg: CompileSchedConfig, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, final_sem_leaves: Vec<Option<bpurs_cache.Digest128>>, final_has_instances: Vec<bool>, finalized: bool, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut class_inst_idx: ClassInstIndex, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) -> NodeEvalResult needs { std.sys.Fs, std.tasks.Tasks } {
-    let node = nodes[m]
-    let z = bpurs_cache.Digest32.zero()
-    if node.force_recheck { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: z } }
-    let .Some(pe) = node.prev_entry else { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: z } }
-    let .Some(cur_trans_sem_fp) = compute_trans_sem_fp_bits(trans_bits, m, final_sem_leaves) else {
-        return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: z }
-    }
-    let sem_changed = pe.trans_sem_fp != cur_trans_sem_fp
-    let runtime_abi_changed = false
-    let opt_facts_changed = false
-    for dep in pe.dependencies {
-        let i = by_name.get_view_str(dep.module_name) ?? return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: cur_trans_sem_fp }
-        let .Some(fp) = final_fps[i] else { return NodeEvalResult { level: .RecheckStageA, needs_dep_refresh: false, needs_stamp_refresh: false, current_trans_sem_fp: cur_trans_sem_fp } }
-        if fp.semantic != dep.semantic { sem_changed = true }
-        if finalized {
-            if fp.runtime_abi != dep.runtime_abi { runtime_abi_changed = true }
-            if fp.opt_facts != dep.opt_facts { opt_facts_changed = true }
-        }
-    }
-    let sem_read_change: Option<bpurs_cache.InvalidationReason> = .None
-    let sem_reads_available = false
-    let expected_self_psmi: Option<bpurs_cache.Digest32> = if node.disk_status == .Valid {
-        .None
-    } else {
-        match pe.find_artifact(.ModulePsmi) {
-            .Some(rec) => .Some(rec.content_hash),
-            .None => .None,
-        }
-    }
-    if (sem_changed || (finalized && runtime_abi_changed)) && pe.fingerprints.source == node.source_fp {
-        if ensure_mod_sem_summary(m, nodes, cfg.output_dir, .Some(pe.fingerprints.semantic), expected_self_psmi, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm, true) is .Some(mslot) {
-            let is_complete = Vec.view_linear(sem_sum_pool)[mslot].with { cached => if cached.reads is .Some(rs) { rs.complete } else { false } }
-            if is_complete && !sem_changed {
-                sem_reads_available = true
-            } else if is_complete {
-                if recheck_sem_reads(m, mslot, nodes, trans_bits, cfg.output_dir, by_name, final_fps, final_has_instances, mut sem_sum_slot, mut sem_sum_pool, mut class_inst_idx, mut warm, use_warm) is .Some(change) {
-                    sem_read_change = change
-                    sem_reads_available = true
-                }
-            }
-        }
-    }
-    let recorded_opt_reads: Vec<bpurs_cache.OptDepRead> = Vec.new()
-    let current_opt_facts: Vec<bpurs_cache.CurrentOptFact> = Vec.new()
-    let opt_reads_available = true
-    let need_opt_check = finalized && cfg.cache_codegen.needs_js() && (opt_facts_changed || runtime_abi_changed && sem_reads_available) && pe.fingerprints.source == node.source_fp && pe.produced_targets.needs_js()
-    if need_opt_check {
-        match ensure_mod_opt_facts(m, nodes, cfg.output_dir, .Some(pe.fingerprints.opt_facts), expected_self_psmi, mut opt_slot, mut opt_pool, mut warm, use_warm) {
-            .None => { opt_reads_available = false },
-            .Some(mslot) => {
-                let unchanged_opt_mods: Set<str> = Set.new()
-                for dep in pe.dependencies {
-                    if by_name.get_view_str(dep.module_name) is .Some(di) {
-                        if final_fps[di] is .Some(dfp) && dfp.opt_facts == dep.opt_facts && dfp.runtime_abi == dep.runtime_abi {
-                            let _ = unchanged_opt_mods.insert(dep.module_name.clone())
-                        }
-                    }
-                }
-                let raw_reads: Vec<bpurs_cache.OptDepRead> = Vec.view_linear(opt_pool)[mslot].with { cached =>
-                    let filtered: Vec<bpurs_cache.OptDepRead> = Vec.new()
-                    for r in cached.section.dep_reads {
-                        if !unchanged_opt_mods.contains_str(r.dep_module) {
-                            filtered.push(r.clone())
-                        }
-                    }
-                    move filtered
-                }
-                for rec in raw_reads {
-                    if by_name.get_view_str(rec.dep_module) is .Some(di) {
-                        let exp_dep_fp: Option<bpurs_cache.Digest32> = match final_fps[di] {
-                            .Some(dfp) => .Some(dfp.opt_facts),
-                            .None => .None,
-                        }
-                        match ensure_mod_opt_facts(di, nodes, cfg.output_dir, exp_dep_fp, .None, mut opt_slot, mut opt_pool, mut warm, use_warm) {
-                            .None => {
-                                opt_reads_available = false
-                                break
-                            },
-                            .Some(dslot) => {
-                                let fh_opt: Option<bpurs_cache.Digest128> = Vec.view_linear(opt_pool)[dslot].with { dc =>
-                                    dc.find_fact_hash_any(rec.dep_module, rec.dep_symbol)
-                                }
-                                current_opt_facts.push(bpurs_cache.CurrentOptFact {
-                                    dep_module: rec.dep_module.clone(),
-                                    dep_symbol: rec.dep_symbol.clone(),
-                                    fact_hash: fh_opt,
-                                })
-                            },
-                        }
-                    }
-                }
-                recorded_opt_reads = move raw_reads
-            },
-        }
-    }
-    let dec = bpurs_cache.evaluate_module_invalidation(bpurs_cache.EvalInput {
-        cached_entry: node.prev_entry.clone(),
-        current_source_fp: node.source_fp,
-        current_foreign_fp: node.foreign_fp,
-        current_artifacts_fp: node.build.artifacts,
-        requested_targets: cfg.cache_codegen,
-        current_has_foreign: node.has_foreign,
-        dep_changes: bpurs_cache.DepFingerprintChange {
-            semantic_changed: sem_changed,
-            runtime_abi_changed: finalized && runtime_abi_changed,
-            opt_facts_changed: finalized && opt_facts_changed,
-        },
-        recorded_opt_reads: move recorded_opt_reads,
-        current_opt_facts: move current_opt_facts,
-        opt_reads_available,
-        sem_read_change: move sem_read_change,
-        sem_reads_available,
-        disk_status: node.disk_status.clone(),
-    })
-    let stamp_changed = pe.source_stamp != node.source_stamp || pe.foreign_stamp != node.foreign_stamp || pe.source_flags_fp != node.source_flags_fp
-    let dep_changed_any = sem_changed || runtime_abi_changed || opt_facts_changed
-    NodeEvalResult {
-        level: dec.level,
-        needs_dep_refresh: dec.level == .Skip && finalized && dep_changed_any,
-        needs_stamp_refresh: dec.level == .Skip && finalized && stamp_changed,
-        current_trans_sem_fp: cur_trans_sem_fp,
-    }
-}
-
-priv fn str_vec_contains(xs: Vec<str>, needle: view str) -> bool {
-    for x in xs {
-        if x == needle { return true }
-    }
-    false
-}
-
-priv fn collect_stage_b_needed_mod_names(bundle: StageBElabBundle, direct_names: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(bundle.elab.module_.imports.len() + direct_names.len())
-    for dn in direct_names {
-        if !str_vec_contains(out, dn) { out.push(dn.clone()) }
-    }
-    for imp in bundle.elab.module_.imports {
-        let mname = bundle.elab.arena.resolve_text(imp.module_name)
-        if !mname.is_empty() && !str_vec_contains(out, mname) {
-            out.push(mname.to_owned())
-        }
-    }
-    out
-}
-
-/// Capture direct inputs and modules reached indirectly by positive or negative
-/// optimization reads. The coordinator has finalized all ancestors at this point.
-priv fn capture_dependencies(node: CompileModuleNode, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, opt_slot_m: u64, opt_pool: Vec<std.sync.Shared<CachedOptFacts>>) -> Vec<bpurs_cache.DependencyFingerprint> {
-    let names = node.direct_names.clone()
-    if opt_slot_m != COMPILE_NO_SLOT {
-        let ov = Vec.view_linear(opt_pool)
-        if opt_slot_m < ov.len {
-            let extra = ov[opt_slot_m].with { cached =>
-                let xs: Vec<str> = Vec.new()
-                for read in cached.section.dep_reads {
-                    xs.push(read.dep_module.clone())
-                }
-                move xs
-            }
-            for dep_mod in move extra {
-                if !str_vec_contains(names, dep_mod) {
-                    if by_name.get_view_str(dep_mod) is .Some(i) && node.trans_deps.contains(i) {
-                        names.push(move dep_mod)
-                    }
-                }
-            }
-        }
-    }
-    let snapshots: Vec<bpurs_cache.DependencyFingerprint> = Vec.with_capacity(names.len())
-    for name in names {
-        let assert .Some(i) = by_name.get_view_str(name)
-        let assert .Some(fp) = final_fps[i]
-        snapshots.push(bpurs_cache.DependencyFingerprint.capture(name, fp))
-    }
-    snapshots
-}
-
-priv fn completed_entry(m: u64, nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, cfg: CompileSchedConfig, by_name: Map<str, u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, final_sem_leaves: Vec<Option<bpurs_cache.Digest128>>, has_instances: bool, opt_slot_m: u64, opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, move fingerprints: bpurs_cache.Fingerprints6, move artifacts: Vec<bpurs_cache.ArtifactRecord>) -> bpurs_cache.ManifestModuleEntry {
-    let node = nodes[m]
-    let trans_sem_fp = compute_trans_sem_fp_bits(trans_bits, m, final_sem_leaves) ?? bpurs_cache.Digest32.zero()
-    bpurs_cache.ManifestModuleEntry {
-        module_name: node.module_name.clone(),
-        source_path: node.abs_path.clone(),
-        fingerprints: move fingerprints,
-        direct_deps: node.direct_names.clone(),
-        dependencies: capture_dependencies(node, by_name, final_fps, opt_slot_m, opt_pool),
-        produced_targets: cfg.cache_codegen,
-        has_foreign: node.has_foreign,
-        artifacts: move artifacts,
-        source_stamp: node.source_stamp,
-        foreign_stamp: node.foreign_stamp,
-        source_flags_fp: node.source_flags_fp,
-        trans_sem_fp,
-        has_instances,
-    }
-}
-
-priv fn gather_filtered_dep_opt_facts(candidate_deps: Vec<u64>, wanted_mods: Vec<str>, nodes: Vec<CompileModuleNode>, output_dir: str, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) -> Vec<std.sync.Shared<CachedOptFacts>> needs { std.sys.Fs, std.tasks.Tasks } {
-    let needed_deps: Vec<u64> = Vec.with_capacity(wanted_mods.len())
-    let missing: Vec<u64> = Vec.new()
-    for dep in candidate_deps {
-        if !wanted_mods.is_empty() && !str_vec_contains(wanted_mods, nodes[dep].module_name) { continue }
-        needed_deps.push(dep)
-        if opt_slot[dep] != COMPILE_NO_SLOT { continue }
-        let hit_warm = false
-        if use_warm {
-            let wk = warm_cache_key(output_dir, nodes[dep].module_name)
-            if warm.opt_slot.get_view_str(wk) is .Some(wslot) {
-                let wv = Vec.view_linear(warm.opt_facts)
-                if wslot < wv.len {
-                    let expected_fp: Option<bpurs_cache.Digest32> = match final_fps[dep] {
-                        .Some(fp) => .Some(fp.opt_facts),
-                        .None => match nodes[dep].prev_entry {
-                            .Some(pe) => .Some(pe.fingerprints.opt_facts),
-                            .None => .None,
-                        },
-                    }
-                    let ok = match expected_fp {
-                        .Some(efp) => wv[wslot].with { c => c.opt_facts_fp } == efp,
-                        .None => true,
-                    }
-                    if ok {
-                        let slot = Vec.len_linear(opt_pool)
-                        Vec.push_linear(mut opt_pool, std.sync.Shared.share(wv[wslot]))
-                        opt_slot[dep] = slot
-                        hit_warm = true
-                    }
-                }
-            }
-        }
-        if !hit_warm {
+priv fn ModuleBuilder.load_ifaces(mut b: ModuleBuilder, m: u64, deps: Vec<u64>, plan: BuildPlan, cfg: CompileSchedConfig, mut cache: ModuleCache) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let missing: Vec<u64> = []
+    for dep in deps {
+        if b.iface[dep] != NO_SLOT { continue }
+        let key = module_key(cfg.output_dir, plan.name(dep))
+        let ifaces = Vec.view_linear(cache.ifaces.items)
+        if cache.iface_fps.lookup_str(key) == .Some(b.fps_of(dep).semantic) && !ifaces[cache.ifaces.slot(key)].with({ iface => iface_needs_rebind_against_sem_pool(iface, ifaces, b.iface, b.by_name) }) {
+            b.iface[dep] = cache.ifaces.slot(key)
+        } else {
             missing.push(dep)
         }
     }
-    if missing.len() == 1 {
-        let dep = missing[0]
-        if load_cached_opt_facts(output_dir, nodes[dep].module_name) is .Some(cached) {
-            let sh = std.sync.Shared.new(move cached)
-            if use_warm {
-                warm.put_opt_facts(output_dir, nodes[dep].module_name, std.sync.Shared.share(sh))
-            }
-            let slot = Vec.len_linear(opt_pool)
-            Vec.push_linear(mut opt_pool, move sh)
-            opt_slot[dep] = slot
-        }
-    } else if missing.len() > 1 {
-        let mod_names = [nodes[dep].module_name.clone() for dep in missing]
-        let out_dir_copy = output_dir.clone()
-        let loaded_vec = std.tasks.par_map_dynamic(mod_names, 4u64) { mn =>
-            load_cached_opt_facts(out_dir_copy, mn)
-        }
-        let idx: u64 = 0
-        for item in move loaded_vec {
-            let dep = missing[idx]
-            idx += 1
-            if (move item) is .Some(cached) {
-                let sh = std.sync.Shared.new(move cached)
-                if use_warm {
-                    warm.put_opt_facts(output_dir, nodes[dep].module_name, std.sync.Shared.share(sh))
-                }
-                let slot = Vec.len_linear(opt_pool)
-                Vec.push_linear(mut opt_pool, move sh)
-                opt_slot[dep] = slot
-            }
-        }
-    }
-    let out: Vec<std.sync.Shared<CachedOptFacts>> = Vec.new_linear()
-    let pv = Vec.view_linear(opt_pool)
-    for dep in needed_deps {
-        let sl = opt_slot[dep]
-        if sl != COMPILE_NO_SLOT && sl < pv.len {
-            Vec.push_linear(mut out, std.sync.Shared.share(pv[sl]))
-        }
-    }
-    out
-}
-
-/// A failed Stage B may already have Stage A descendants in flight. Drop
-/// retained bundles now, but leave worker credits to the normal receive path.
-priv fn block_compile_branch(failed: u64, dependents: Vec<Vec<u64>>, mut blocked: Vec<bool>, mut held: Vec<Option<std.Box<StageBElabBundle>>>, mut reservations: Vec<u64>, mut reserved_bytes: u64, mut remaining: u64) {
-    let work: Vec<u64> = [failed]
-    while !work.is_empty() {
-        let assert .Some(m) = work.try_pop()
-        if blocked[m] { continue }
-        blocked[m] = true
-        remaining -= 1
-        reserved_bytes -= reservations[m]
-        reservations[m] = 0
-        held[m] = .None
-        for kid in dependents[m] {
-            if !blocked[kid] { work.push(kid) }
-        }
-    }
-}
-
-/// Load any skipped transitive dependencies of `node` from warm memory or `.psmi` on disk
-/// (in parallel across worker threads when multiple skipped deps need decoding), populating
-/// both `sem_ifaces`/`sem_exports` and `sem_sum_pool`, and rebinding `PForeignType` IDs in
-/// ascending topological order against the current live `sem_ifaces`!
-@inline(never)
-priv fn ensure_skipped_deps_loaded(node: CompileModuleNode, nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, needs_stage_b: bool, by_name: Map<str, u64>, is_skipped: Vec<bool>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut iface_slot: Vec<u64>, mut sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>, mut sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut mod_errors: Vec<Vec<CompileResolvedDiag>>, mut warm: WarmIfaceCache, use_warm: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
-    let to_load: Vec<u64> = Vec.new()
-    // First pass (in ascending topo_rank order): try warm cache hits, checking whether any
-    // `PForeignType` IDs need rebinding against the current live `sem_ifaces`!
-    for dep in node.trans_deps {
-        if !is_skipped[dep] { continue }
-        if iface_slot[dep] != COMPILE_NO_SLOT {
-            if sem_sum_slot[dep] == COMPILE_NO_SLOT {
-                let exp_sem: Option<bpurs_cache.Digest32> = match final_fps[dep] {
-                    .Some(fp) => .Some(fp.semantic),
-                    .None => .None,
-                }
-                let _ = ensure_mod_sem_summary(dep, nodes, cfg.output_dir, exp_sem, .None, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm)
-            }
+    // Stage B reads the facts of every direct dependency, so take them while the file is open.
+    let reqs: Vec<(str, bool)> = [(plan.name(dep).to_owned(), cfg.codegen.needs_js() && b.opt[dep] == NO_SLOT && plan.nodes[m].direct_deps.contains(dep)) for dep in missing]
+    let loaded = std.tasks.par_map_dynamic(reqs, 4u64) { req => load_cached_stage_a_raw(cfg.output_dir, req.0, req.1) }
+    let ok = true
+    let next = 0u64
+    for item in move loaded {
+        let dep = missing[next]
+        next += 1
+        let .Some(raw) = move item else {
+            let name = plan.name(dep).to_owned()
+            b.errors[dep].push(CompileResolvedDiag { code: .Custom("CacheCorrupt"), message: "  Failed to decode cached .psmi interface for module ${name}.\n", filename: .Some(path_within(plan.nodes[dep].file.rel_path, cfg.source_base)), module_name: .Some(move name) })
+            ok = false
             continue
         }
-        let hit_warm = false
-        if use_warm {
-            let wkey = warm_cache_key(cfg.output_dir, nodes[dep].module_name)
-            let expected_sem = match final_fps[dep] {
-                .Some(fp) => fp.semantic,
-                .None => bpurs_cache.Digest32.zero(),
-            }
-            if warm.mod_sem.get_view_str(wkey) == .Some(expected_sem) {
-                if warm.mod_slot.get_view_str(wkey) is .Some(wslot) {
-                    let wview = Vec.view_linear(warm.ifaces)
-                    let wexp_view = Vec.view_linear(warm.exports)
-                    if wslot < wview.len && wslot < wexp_view.len {
-                        let sv = Vec.view_linear(sem_ifaces)
-                        let needs_rebind = wview[wslot].with { mi =>
-                            iface_needs_rebind_against_sem_pool(mi, sv, iface_slot, by_name)
-                        }
-                        if !needs_rebind {
-                            let slot = Vec.len_linear(sem_ifaces)
-                            Vec.push_linear(mut sem_ifaces, std.sync.Shared.share(wview[wslot]))
-                            Vec.push_linear(mut sem_exports, std.sync.Shared.share(wexp_view[wslot]))
-                            iface_slot[dep] = slot
-                            let _ = ensure_mod_sem_summary(dep, nodes, cfg.output_dir, .Some(expected_sem), .None, mut sem_sum_slot, mut sem_sum_pool, mut warm, use_warm)
-                            hit_warm = true
-                        }
-                    }
-                }
-            }
+        let LoadedCachedStageARaw { header, exports, iface, symbols, opt_facts } = move raw
+        let key = module_key(cfg.output_dir, plan.name(dep))
+        rebind_iface_against_sem_pool(mut iface, Vec.view_linear(cache.ifaces.items), b.iface, b.by_name)
+        b.iface[dep] = cache.put_iface(key, b.fps_of(dep).semantic, move iface, move exports)
+        if b.sum[dep] == NO_SLOT {
+            b.sum[dep] = cache.sums.put(key, CachedSemSummary { module_name: plan.name(dep).to_owned(), semantic_fp: header.fingerprints.semantic, psmi_hash: bpurs_cache.Digest32.zero(), symbols: move symbols, reads: .None })
         }
-        if !hit_warm {
-            to_load.push(dep)
-        }
+        if (move opt_facts) is .Some(facts) { b.opt[dep] = cache.opt_facts.put(key, move facts) }
     }
-    if to_load.is_empty() { return true }
-    // Stage B reads the facts of every direct dependency, so take them while the file is open.
-    let reqs = [(nodes[dep].module_name.clone(), needs_stage_b && opt_slot[dep] == COMPILE_NO_SLOT && node.direct_deps.contains(dep)) for dep in to_load]
-    let out_dir = cfg.output_dir.clone()
-    let loaded: Vec<Option<LoadedCachedStageARaw>> = if reqs.len() == 1 {
-        [load_cached_stage_a_raw(out_dir, reqs[0].0, reqs[0].1)]
-    } else {
-        std.tasks.par_map_dynamic(reqs, 4u64) { req =>
-            load_cached_stage_a_raw(out_dir, req.0, req.1)
-        }
-    }
-    let all_ok = true
-    let idx: u64 = 0
-    for item in move loaded {
-        let dep = to_load[idx]
-        idx += 1
-        match move item {
-            .Some(raw) => {
-                let LoadedCachedStageARaw { header, exports, iface, symbols, opt_facts } = move raw
-                rebind_iface_against_sem_pool(mut iface, Vec.view_linear(sem_ifaces), iface_slot, by_name)
-                let sh_iface = std.sync.Shared.new(move iface)
-                let sh_exp = std.sync.Shared.new(move exports)
-                let sh_sum = std.sync.Shared.new(CachedSemSummary {
-                    module_name: nodes[dep].module_name.clone(),
-                    semantic_fp: header.fingerprints.semantic,
-                    psmi_hash: bpurs_cache.Digest32.zero(),
-                    symbols: move symbols,
-                    reads: .None,
-                })
-                if use_warm {
-                    let exp_sem = match final_fps[dep] {
-                        .Some(fp) => fp.semantic,
-                        .None => bpurs_cache.Digest32.zero(),
-                    }
-                    warm.put(cfg.output_dir, nodes[dep].module_name, exp_sem, std.sync.Shared.share(sh_iface), std.sync.Shared.share(sh_exp))
-                    warm.put_sem_summary(cfg.output_dir, nodes[dep].module_name, std.sync.Shared.share(sh_sum))
-                }
-                let slot = Vec.len_linear(sem_ifaces)
-                Vec.push_linear(mut sem_ifaces, move sh_iface)
-                Vec.push_linear(mut sem_exports, move sh_exp)
-                iface_slot[dep] = slot
-                if sem_sum_slot[dep] == COMPILE_NO_SLOT {
-                    let sslot = Vec.len_linear(sem_sum_pool)
-                    Vec.push_linear(mut sem_sum_pool, move sh_sum)
-                    sem_sum_slot[dep] = sslot
-                } else {
-                    std.sync.Shared.release(move sh_sum)
-                }
-                if (move opt_facts) is .Some(facts) {
-                    let sh_opt = std.sync.Shared.new(move facts)
-                    if use_warm { warm.put_opt_facts(cfg.output_dir, nodes[dep].module_name, std.sync.Shared.share(sh_opt)) }
-                    opt_slot[dep] = Vec.len_linear(opt_pool)
-                    Vec.push_linear(mut opt_pool, move sh_opt)
-                }
-            },
-            .None => {
-                mod_errors[dep].push(CompileResolvedDiag {
-                    severity: .Error,
-                    code: .Custom("CacheCorrupt"),
-                    message: "  Failed to decode cached .psmi interface for module ${nodes[dep].module_name}.\n",
-                    filename: .Some(path_within(nodes[dep].rel_path, cfg.source_base)),
-                    module_name: .Some(nodes[dep].module_name.clone()),
-                    primary: .None,
-                    all_spans: Vec.new(),
-                })
-                all_ok = false
-            },
-        }
-    }
-    all_ok
+    // A missing summary only makes the next build compile the module again.
+    let _ = b.load_summaries(deps, plan, cfg, mut cache)
+    ok
 }
 
-/// Build a `CompileStageAJob` for module `m`, moving any pre-parsed AST and sharing its
-/// direct exports, transitive interfaces, semantic summaries, and daemon source payload.
-@inline(never)
-priv fn build_stage_a_job(m: u64, mut nodes: Vec<CompileModuleNode>, cfg: CompileSchedConfig, needs_stage_b: bool, iface_slot: Vec<u64>, sem_sum_slot: Vec<u64>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>, sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>, sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, trans_bits: TransDepBits, warm: WarmIfaceCache, use_warm: bool) -> CompileStageAJob {
-    let preparsed = nodes[m].preparsed.take()
-    let node = nodes[m]
-    let dep_exports_vec: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>> = Vec.new_linear()
-    let direct_sem_fps: Vec<bpurs_cache.DepSemanticHash> = Vec.with_capacity(node.direct_deps.len())
-    let exp_view = Vec.view_linear(sem_exports)
+/// `.None` if a dependency can't be read.
+priv fn ModuleBuilder.stage_a_job(mut b: ModuleBuilder, m: u64, plan: BuildPlan, cfg: CompileSchedConfig, mut texts: Vec<SourceText>, mut cache: ModuleCache) -> Option<CompileJob> needs { std.sys.Fs, std.tasks.Tasks } {
+    let node = plan.nodes[m]
+    let deps = ranked_deps(plan.nodes, plan.bits.deps_by_name(m))
+    if !b.load_ifaces(m, deps, plan, cfg, mut cache) { return .None }
+    let text = if texts.is_empty() {
+        let slot = cache.sources.slot(source_key(node.file))
+        Vec.view_linear(cache.sources.items)[slot].with { text => text.clone() }
+    } else {
+        std.mem.replace(mut texts[plan.graph.nodes[m].source_id.raw.to_u64()], SourceText {})
+    }
+    let job = CompileJob.new(m, .StageA(move text))
     for dep in node.direct_deps {
-        let sl = iface_slot[dep]
-        if sl != COMPILE_NO_SLOT {
-            Vec.push_linear(mut dep_exports_vec, std.sync.Shared.share(exp_view[sl]))
-        }
-        let dfp = match final_fps[dep] {
-            .Some(fp) => fp.semantic,
-            .None => bpurs_cache.Digest32.zero(),
-        }
-        direct_sem_fps.push(bpurs_cache.DepSemanticHash { module_name: nodes[dep].module_name.clone(), semantic_fp: dfp })
+        Vec.push_linear(mut job.exports, cache.exports.share(b.iface[dep]))
     }
-    let dep_ifaces_vec: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>> = Vec.new_linear()
-    let sem_view = Vec.view_linear(sem_ifaces)
-    let dep_sums_vec: Vec<std.sync.Shared<CachedSemSummary>> = Vec.new_linear()
-    let sum_view = Vec.view_linear(sem_sum_pool)
-    for dep in node.trans_deps {
-        let sl = iface_slot[dep]
-        if sl != COMPILE_NO_SLOT {
-            Vec.push_linear(mut dep_ifaces_vec, std.sync.Shared.share(sem_view[sl]))
-        }
+    for dep in deps { Vec.push_linear(mut job.ifaces, cache.ifaces.share(b.iface[dep])) }
+    for dep in plan.bits.deps_by_name(m) {
+        if b.sum[dep] != NO_SLOT { Vec.push_linear(mut job.sums, cache.sums.share(b.sum[dep])) }
     }
-    for dep in trans_bits.deps_by_name(m) {
-        let ssl = sem_sum_slot[dep]
-        if ssl != COMPILE_NO_SLOT && ssl < sum_view.len {
-            Vec.push_linear(mut dep_sums_vec, std.sync.Shared.share(sum_view[ssl]))
+    .Some(move job)
+}
+
+/// An estimate of what a module holds from the start of Stage A to the end of Stage B.
+priv fn CompileNode.active_bytes(node: CompileNode) -> u64 {
+    node.file.byte_len * 4 + 8192
+}
+
+/// The next job, or `.None` if one has to end first. Something is always ready if nothing is
+/// running, so a module over the memory limit runs alone.
+priv fn ModuleBuilder.next_job(mut b: ModuleBuilder, plan: BuildPlan, cfg: CompileSchedConfig, mut texts: Vec<SourceText>, mut cache: ModuleCache) -> Option<CompileJob> needs { std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let best_a = b.ready_a.peek_cloned()
+        let fits = best_a is .Some(top) && b.reserved_bytes + plan.nodes[top.2].active_bytes() <= cfg.max_active_bytes
+        if b.ready_b.peek_cloned() is .Some(best_b) && !(fits && best_a is .Some(top) && top.0 > best_b.0) {
+            let _ = b.ready_b.pop()
+            return .Some(b.stage_b_job(best_b.2, plan, cfg, mut cache))
         }
-    }
-    let shared_payload: Option<std.sync.Shared<CachedSourcePayload>> = if use_warm {
-        match node.warm_source_key {
-            .Some(wkey) => warm.share_source_payload(wkey),
-            .None => .None,
+        let m = (best_a ?? return .None).2
+        if !fits && b.in_flight > 0 && !b.blocked[m] { return .None }
+        let _ = b.ready_a.pop()
+        if b.blocked[m] { continue }
+        if b.stage_a_job(m, plan, cfg, mut texts, mut cache) is .Some(job) {
+            b.state[m] = .Started
+            b.reserved_bytes += plan.nodes[m].active_bytes()
+            return .Some(move job)
         }
-    } else {
-        .None
-    }
-    CompileStageAJob {
-        mod_idx: m,
-        module_name: node.module_name.clone(),
-        rel_path: node.rel_path.clone(),
-        shown_path: path_within(node.rel_path, cfg.source_base),
-        src_text: node.src_text.clone(),
-        line_index: node.line_index.clone(),
-        foreign_js: node.foreign_js.clone(),
-        has_foreign: node.has_foreign,
-        preparsed: move preparsed,
-        shared_payload: move shared_payload,
-        source_fp: node.source_fp,
-        foreign_fp: node.foreign_fp,
-        artifacts_fp: node.build.artifacts,
-        output_dir: cfg.output_dir.clone(),
-        codegen: cfg.codegen,
-        needs_stage_b,
-        expect_new: node.prev_entry is .None,
-        dep_exports: move dep_exports_vec,
-        dep_ifaces: move dep_ifaces_vec,
-        dep_sem_summaries: move dep_sums_vec,
-        keep_sem_reads: use_warm,
-        direct_dep_sem_fps: move direct_sem_fps,
+        b.block(m, plan)
     }
 }
 
-/// Wave-level parallel prefetch of `SEC_SEM_SUMMARY` + `SEC_OPT_FACTS` (single file read
-/// per module, bounded to 4 reader threads) for ready cached modules whose deps changed.
-@inline(never)
-priv fn prefetch_eval_wave(wave: Vec<u64>, nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, cfg: CompileSchedConfig, by_name: Map<str, u64>, initial_pass: bool, stage_b_rem: Vec<u32>, blocked: Vec<bool>, final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, final_sem_leaves: Vec<Option<bpurs_cache.Digest128>>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool) needs { std.sys.Fs, std.tasks.Tasks } {
-    if wave.len() <= 1 { return }
-    let reqs: Vec<(u64, str, bool, bool)> = Vec.new()
-    for dm in wave {
-        if blocked[dm] || nodes[dm].force_recheck { continue }
-        let .Some(pe) = nodes[dm].prev_entry else { continue }
-        if pe.fingerprints.source != nodes[dm].source_fp || nodes[dm].disk_status != .Valid { continue }
-        let .Some(cur_tsf) = compute_trans_sem_fp_bits(trans_bits, dm, final_sem_leaves) else { continue }
-        let finalized = initial_pass || stage_b_rem[dm] == 0u32
-        let sem_changed = pe.trans_sem_fp != cur_tsf
-        let runtime_abi_changed = false
-        let opt_facts_changed = false
-        for dep in pe.dependencies {
-            if by_name.get_view_str(dep.module_name) is .Some(i) && final_fps[i] is .Some(fp) {
-                if fp.semantic != dep.semantic { sem_changed = true }
-                if finalized {
-                    if fp.runtime_abi != dep.runtime_abi { runtime_abi_changed = true }
-                    if fp.opt_facts != dep.opt_facts { opt_facts_changed = true }
-                }
-            }
-        }
-        let need_sem = (sem_changed || (finalized && runtime_abi_changed)) && sem_sum_slot[dm] == COMPILE_NO_SLOT
-        let need_opt = finalized && cfg.cache_codegen.needs_js() && (opt_facts_changed || runtime_abi_changed) && opt_slot[dm] == COMPILE_NO_SLOT
-        if need_sem || need_opt {
-            reqs.push((dm, nodes[dm].module_name.clone(), need_sem, need_opt))
-        }
-    }
-    if reqs.len() <= 1 { return }
-    let out_dir_copy = cfg.output_dir.clone()
-    let loaded = std.tasks.par_map_dynamic(reqs, 4u64) { req =>
-        let (sem_opt, opt_opt) = load_cached_sem_and_opt(out_dir_copy, req.1, req.2, req.3)
-        (req.0, move sem_opt, move opt_opt)
-    }
-    for item in move loaded {
-        let dm = item.0
-        let .Some(pe) = nodes[dm].prev_entry else { continue }
-        if (move item.1) is .Some(cs) && cs.semantic_fp == pe.fingerprints.semantic && sem_sum_slot[dm] == COMPILE_NO_SLOT {
-            let sh = std.sync.Shared.new(move cs)
-            if use_warm { warm.put_sem_summary(cfg.output_dir, nodes[dm].module_name, std.sync.Shared.share(sh)) }
-            let slot = Vec.len_linear(sem_sum_pool)
-            Vec.push_linear(mut sem_sum_pool, move sh)
-            sem_sum_slot[dm] = slot
-        }
-        if (move item.2) is .Some(co) && co.opt_facts_fp == pe.fingerprints.opt_facts && opt_slot[dm] == COMPILE_NO_SLOT {
-            let sh = std.sync.Shared.new(move co)
-            if use_warm { warm.put_opt_facts(cfg.output_dir, nodes[dm].module_name, std.sync.Shared.share(sh)) }
-            let slot = Vec.len_linear(opt_pool)
-            Vec.push_linear(mut opt_pool, move sh)
-            opt_slot[dm] = slot
-        }
+/// Give up on `failed` and everything that depends on it. A job that is running gives its
+/// reservation back when it ends.
+priv fn ModuleBuilder.block(mut b: ModuleBuilder, failed: u64, plan: BuildPlan) {
+    let work: Vec<u64> = [failed]
+    while work.try_pop() is .Some(m) {
+        if b.blocked[m] { continue }
+        b.blocked[m] = true
+        if b.held[m].take() is .Some(_) { b.reserved_bytes -= plan.nodes[m].active_bytes() }
+        for kid in b.dependents[m] { work.push(kid) }
     }
 }
 
-/// Evaluate queued ready modules for early-cutoff skip propagation.
-@inline(never)
-priv fn propagate_eval_queue(nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, dependents: Vec<Vec<u64>>, cfg: CompileSchedConfig, by_name: Map<str, u64>, initial_pass: bool, pri_a: Vec<u64>, blocked: Vec<bool>, mut eval_queue: Vec<u64>, mut stage_a_rem: Vec<u32>, mut stage_b_rem: Vec<u32>, mut deferred_eval: Vec<bool>, mut is_skipped: Vec<bool>, mut final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut final_sem_leaves: Vec<Option<bpurs_cache.Digest128>>, mut final_has_instances: Vec<bool>, mut sem_sum_slot: Vec<u64>, mut sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>>, mut class_inst_idx: ClassInstIndex, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut warm: WarmIfaceCache, use_warm: bool, mut ready_a: ReadyHeap, mut refreshed_entries: Vec<bpurs_cache.ManifestModuleEntry>, mut skipped_count: u64, mut remaining_mods: u64) needs { std.sys.Fs, std.tasks.Tasks } {
-    let qi: u64 = 0
-    while qi < eval_queue.len() {
-        let wave_end = eval_queue.len()
-        if wave_end - qi > 1 {
-            let wave = [eval_queue[k] for k in qi..wave_end]
-            prefetch_eval_wave(wave, nodes, mod_names, trans_bits, cfg, by_name, initial_pass, stage_b_rem, blocked, final_fps, final_sem_leaves, mut sem_sum_slot, mut sem_sum_pool, mut opt_slot, mut opt_pool, mut warm, use_warm)
-        }
-        while qi < wave_end {
-            let dm = eval_queue[qi]
-            qi += 1
-            if blocked[dm] { continue }
-            let finalized = initial_pass || stage_b_rem[dm] == 0u32
-            let eval_res = eval_node_invalidation(dm, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_leaves, final_has_instances, finalized, mut sem_sum_slot, mut sem_sum_pool, mut class_inst_idx, mut opt_slot, mut opt_pool, mut warm, use_warm)
-            if !initial_pass && eval_res.level == .Skip && stage_b_rem[dm] > 0u32 {
-                deferred_eval[dm] = true
-                continue
-            }
-            if eval_res.level != .Skip {
-                ready_a.push(dm, pri_a, nodes)
-                continue
-            }
-            is_skipped[dm] = true
-            skipped_count += 1
-            remaining_mods -= 1
-            if nodes[dm].prev_entry is .Some(pe) {
-                final_fps[dm] = .Some(pe.fingerprints.clone())
-                final_sem_leaves[dm] = .Some(bpurs_cache.dep_sem_leaf(nodes[dm].module_name, pe.fingerprints.semantic))
-                final_has_instances[dm] = pe.has_instances
-                if pe.has_instances && sem_sum_slot[dm] != COMPILE_NO_SLOT {
-                    index_mod_class_instances(dm, true, sem_sum_slot, sem_sum_pool, mut class_inst_idx)
-                }
-                if eval_res.needs_dep_refresh || eval_res.needs_stamp_refresh {
-                    let refreshed = pe.clone()
-                    if eval_res.needs_dep_refresh {
-                        refreshed.trans_sem_fp = eval_res.current_trans_sem_fp
-                        for dep in mut refreshed.dependencies {
-                            if by_name.get_view_str(dep.module_name) is .Some(di) {
-                                if final_fps[di] is .Some(dfp) {
-                                    dep.semantic = dfp.semantic
-                                    dep.runtime_abi = dfp.runtime_abi
-                                    dep.opt_facts = dfp.opt_facts
-                                }
-                            }
-                        }
-                    }
-                    if eval_res.needs_stamp_refresh {
-                        refreshed.source_stamp = nodes[dm].source_stamp
-                        refreshed.foreign_stamp = nodes[dm].foreign_stamp
-                        refreshed.source_flags_fp = nodes[dm].source_flags_fp
-                    }
-                    refreshed_entries.push(move refreshed)
-                }
-            }
-            for kid in dependents[dm] {
-                if blocked[kid] { continue }
-                stage_a_rem[kid] -= 1u32
-                if stage_b_rem[kid] > 0u32 {
-                    stage_b_rem[kid] -= 1u32
-                }
-                if stage_a_rem[kid] == 0u32 { eval_queue.push(kid) }
-            }
-        }
+/// Record a module that is done. `read` names the modules whose facts it used.
+priv fn ModuleBuilder.succeed(mut b: ModuleBuilder, m: u64, plan: BuildPlan, cfg: CompileSchedConfig, fps: bpurs_cache.Fingerprints6, move artifacts: Vec<bpurs_cache.ArtifactRecord>, read: Vec<str>) {
+    let node = plan.nodes[m]
+    // The graph has its modules in order of their names.
+    let direct = node.direct_deps.clone()
+    direct.sort()
+    let direct_deps: Vec<str> = [plan.name(dep).to_owned() for dep in direct]
+    let names = direct_deps.clone()
+    for name in read {
+        if !names.contains(name) && b.by_name.lookup_str(name) is .Some(dep) && plan.bits.contains(m, dep) { names.push(name.clone()) }
     }
-    eval_queue.clear()
+    b.succeeded.push(bpurs_cache.ManifestModuleEntry {
+        module_name: plan.name(m).to_owned(),
+        source_path: node.file.abs_path.clone(),
+        fingerprints: fps.clone(),
+        direct_deps: move direct_deps,
+        dependencies: b.capture(names),
+        produced_targets: cfg.codegen,
+        has_foreign: node.file.has_foreign,
+        artifacts: move artifacts,
+        source_stamp: node.file.source_stamp,
+        foreign_stamp: node.file.foreign_stamp,
+        source_flags_fp: cfg.frontend_flags_fp,
+        trans_sem_fp: compute_trans_sem_fp_bits(plan.bits, m, b.sem_leaves) ?? bpurs_cache.Digest32.zero(),
+        has_instances: b.has_instances[m],
+    })
 }
 
-/// Drain any queued work and in-flight results during shutdown/abort.
-@inline(never)
-priv fn drain_compile_channels_on_exit(work: std.sync.Channel<CompileJob>, results: std.sync.Channel<CompileJobResult>, nodes: Vec<CompileModuleNode>, mod_names: Vec<str>, trans_bits: TransDepBits, cfg: CompileSchedConfig, by_name: Map<str, u64>, needs_stage_b: bool, mut in_flight: u64, mut reserved_bytes: u64, mut active_stage_b: u64, mut final_fps: Vec<Option<bpurs_cache.Fingerprints6>>, mut final_sem_leaves: Vec<Option<bpurs_cache.Digest128>>, final_has_instances: Vec<bool>, mut opt_slot: Vec<u64>, mut opt_pool: Vec<std.sync.Shared<CachedOptFacts>>, mut mod_warnings: Vec<Vec<CompileResolvedDiag>>, mut mod_errors: Vec<Vec<CompileResolvedDiag>>, mut succeeded_entries: Vec<bpurs_cache.ManifestModuleEntry>) {
-    while in_flight > 0 {
-        loop {
-            match work.try_recv() {
-                .Ok(job) => {
-                    let (is_b, rbytes) = match move job {
-                        .JobStageA(wrap) => {
-                            let StageAJobWrap { job: inner, reserved_bytes: rb } = move wrap
-                            let CompileStageAJob { shared_payload, dep_exports, dep_ifaces, dep_sem_summaries, .. } = move inner
-                            release_opt_source_payload(move shared_payload)
-                            bpurs_typecheck.release_module_ifaces(move dep_ifaces)
-                            bpurs_resolve.release_module_exports(move dep_exports)
-                            release_cached_sem_summaries(move dep_sem_summaries)
-                            (false, rb)
-                        },
-                        .JobStageB(wrap) => {
-                            let StageBJobWrap { job: inner, reserved_bytes: rb } = move wrap
-                            let CompileStageBJob { dep_opt_facts, .. } = move inner
-                            release_cached_opt_facts(move dep_opt_facts)
-                            (true, rb)
-                        },
-                    }
-                    reserved_bytes -= rbytes
-                    if is_b { active_stage_b -= 1 }
-                    in_flight -= 1
-                },
-                .Err(_) => break,
+priv fn ModuleBuilder.receive(mut b: ModuleBuilder, move result: CompileResult, plan: BuildPlan, cfg: CompileSchedConfig, mut cache: ModuleCache) {
+    let CompileResult { m, output, errors, warnings } = move result
+    let bytes = plan.nodes[m].active_bytes()
+    b.in_flight -= 1
+    b.reserved_bytes -= bytes
+    if b.blocked[m] { return }
+    b.errors[m].append_move(move errors)
+    b.warnings[m].append_move(move warnings)
+    let key = module_key(cfg.output_dir, plan.name(m))
+    match move output {
+        .Failed => b.block(m, plan),
+        .StageA(done) => {
+            let StageAOutput { iface, exports, summary, has_instances, fingerprints, artifacts, stage_b } = move done
+            b.iface[m] = cache.put_iface(key, fingerprints.semantic, move iface, move exports)
+            b.sum[m] = cache.sums.put(key, move summary)
+            b.publish(m, plan, fingerprints, has_instances)
+            if (move stage_b) is .Some(bundle) {
+                b.held[m] = .Some(move bundle)
+                b.reserved_bytes += bytes
+                if b.waits_b[m] == 0u32 { b.ready_b.push((b.priority_b[m], ready_order(plan, m), m)) }
+            } else {
+                b.succeed(m, plan, cfg, fingerprints, move artifacts, [])
+                b.end_stage_b(m, plan)
             }
-        }
-        if in_flight == 0 { break }
-        match try results.recv() {
-            .Err(std.sync.ChannelClosed { .. }) => break,
-            .Ok(res) => {
-                in_flight -= 1
-                let CompileJobResult { mod_idx: m, is_stage_b, reserved_bytes: rbytes, outcome } = move res
-                reserved_bytes -= rbytes
-                if is_stage_b { active_stage_b -= 1 }
-                match move outcome {
-                    .StageAOk(payload) => {
-                        let StageAOkPayload { iface, exports, sem_summary, has_instances, fingerprints, artifacts, warnings, .. } = move payload
-                        std.sync.Shared.release(move iface)
-                        std.sync.Shared.release(move exports)
-                        std.sync.Shared.release(move sem_summary)
-                        mod_warnings[m].append_move(move warnings)
-                        if !needs_stage_b {
-                            succeeded_entries.push(completed_entry(m, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_leaves, has_instances, opt_slot[m], opt_pool, move fingerprints, move artifacts))
-                        }
-                    },
-                    .StageBOk(payload) => {
-                        let StageBOkPayload { artifacts, final_fps: b_fps, opt_facts, warnings } = move payload
-                        if (move opt_facts) is .Some(opt_sh) {
-                            let sl = Vec.len_linear(opt_pool)
-                            Vec.push_linear(mut opt_pool, move opt_sh)
-                            opt_slot[m] = sl
-                        }
-                        mod_warnings[m].append_move(move warnings)
-                        if (move b_fps) is .Some(ff) {
-                            final_sem_leaves[m] = .Some(bpurs_cache.dep_sem_leaf(nodes[m].module_name, ff.semantic))
-                            final_fps[m] = .Some(move ff)
-                        }
-                        let fps = match final_fps[m] {
-                            .Some(f) => f.clone(),
-                            .None => bpurs_cache.Fingerprints6.zero(),
-                        }
-                        succeeded_entries.push(completed_entry(m, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_leaves, final_has_instances[m], opt_slot[m], opt_pool, move fps, move artifacts))
-                    },
-                    .StageFailed(payload) => {
-                        let StageFailedPayload { errors, warnings } = move payload
-                        mod_warnings[m].append_move(move warnings)
-                        mod_errors[m].append_move(move errors)
-                    },
-                    .StageCancelled => (),
-                }
-            },
-        }
+            b.end_stage_a(m)
+        },
+        .StageB(done) => {
+            let StageBOutput { fingerprints, opt_facts, artifacts } = move done
+            b.publish(m, plan, fingerprints, b.has_instances[m])
+            b.succeed(m, plan, cfg, fingerprints, move artifacts, [read.dep_module.clone() for read in opt_facts.section.dep_reads])
+            b.opt[m] = cache.opt_facts.put(key, move opt_facts)
+            b.end_stage_b(m, plan)
+        },
     }
 }
 
-/// Execute the incremental parallel two-stage compilation DAG (PLAN.md §4.1, §4.2, §4.5).
-priv fn run_compile_dag_scheduler(mut nodes: Vec<CompileModuleNode>, config: CompileSchedConfig, pending: RestoreWrites, trans_bits: TransDepBits) -> CompileDagOutput needs { std.sys.Fs, std.tasks.Tasks } {
-    let empty_warm = WarmIfaceCache.new()
-    defer WarmIfaceCache.release(move empty_warm)
-    run_compile_dag_scheduler_with_warm(mut nodes, config, mut empty_warm, false, pending, trans_bits, [])
-}
-
-/// Execute the incremental parallel two-stage compilation DAG backed by an optional persistent
-/// warm `WarmIfaceCache` (`Shared<ModuleInterface>`s kept resident across daemon requests).
-priv fn run_compile_dag_scheduler_with_warm(mut nodes: Vec<CompileModuleNode>, config: CompileSchedConfig, mut warm: WarmIfaceCache, use_warm: bool, pending: RestoreWrites, trans_bits: TransDepBits, affected: Vec<bool>) -> CompileDagOutput needs { std.sys.Fs, std.tasks.Tasks } {
-    let cfg = config
-    let n = nodes.len()
-    if n == 0 {
-        return CompileDagOutput {
-            compiled_order: Vec.new(),
-            skipped_count: 0,
-            succeeded_entries: Vec.new(),
-            errors: Vec.new(),
-            warnings: Vec.new(),
-            has_errors: false,
+/// Compile what is left in two stages (PLAN.md 4.1, 4.2, 4.5). Without `texts`, which are by file,
+/// the sources come from the cache. The writers also restore the `pending` files of packages.
+pub fn ModuleBuilder.run(move b: ModuleBuilder, plan: BuildPlan, manifest: bpurs_cache.BuildManifest, config: CompileSchedConfig, mut texts: Vec<SourceText>, mut cache: ModuleCache, pending: RestoreWrites) -> CompileDagOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = plan.nodes.len()
+    let left = n - b.skipped()
+    if left > 0 || !pending.files.is_empty() {
+        let workers = effective_worker_count(config.workers, left)
+        // Share the pool with a large restore, leaving at least half of the
+        // available workers for compilation. Explicit job counts take priority.
+        let lanes = package_io_width(config.workers, pending.files.len(), 512, 6)
+        if config.workers == 0 && !pending.files.is_empty() {
+            let width = std.tasks.Tasks.width()
+            workers = std.num.min(workers, std.num.max(1u64, width - std.num.min(lanes, width / 2)))
         }
-    }
-    let needs_stage_b = cfg.codegen.js || cfg.codegen.sourcemaps
-    let dependents: Vec<Vec<u64>> = Vec.with_capacity(n)
-    let stage_a_rem: Vec<u32> = Vec.with_capacity(n)
-    let stage_b_rem: Vec<u32> = Vec.with_capacity(n)
-    let by_name: Map<str, u64> = Map.new()
-    let blocked = Vec.filled(n, false)
-    let deferred_eval = Vec.filled(n, false)
-    let is_skipped = Vec.filled(n, false)
-    let waiting_b = Vec.filled(n, false)
-    let was_compiled = Vec.filled(n, false)
-    let iface_slot = Vec.filled(n, COMPILE_NO_SLOT)
-    let sem_sum_slot = Vec.filled(n, COMPILE_NO_SLOT)
-    let opt_slot = Vec.filled(n, COMPILE_NO_SLOT)
-    let final_fps: Vec<Option<bpurs_cache.Fingerprints6>> = Vec.with_capacity(n)
-    let final_sem_leaves: Vec<Option<bpurs_cache.Digest128>> = Vec.filled(n, .None)
-    let final_has_instances = Vec.filled(n, false)
-    let class_inst_idx = ClassInstIndex.new(n)
-    let mod_names = [nodes[i].module_name.clone() for i in 0..n]
-    let held_b_bundles: Vec<Option<std.Box<StageBElabBundle>>> = Vec.with_capacity(n)
-    let b_reserved = Vec.filled(n, 0u64)
-    let mod_errors: Vec<Vec<CompileResolvedDiag>> = Vec.with_capacity(n)
-    let mod_warnings: Vec<Vec<CompileResolvedDiag>> = Vec.with_capacity(n)
-    let eval_queue: Vec<u64> = Vec.with_capacity(n)
-    // For a validated warm graph, seed unchanged branches directly from
-    // their committed entries. Dirty modules and their descendants still go
-    // through the normal dependency-read and invalidation checks.
-    let skipped_count = 0u64
-    for i in 0..n {
-        dependents.push(Vec.new())
-        stage_a_rem.push(0u32)
-        stage_b_rem.push(0u32)
-        by_name.insert(nodes[i].module_name.clone(), i)
-        held_b_bundles.push(.None)
-        mod_errors.push(Vec.new())
-        mod_warnings.push(Vec.new())
-        if !affected.is_empty() && !affected[i] {
-            let assert .Some(pe) = nodes[i].prev_entry
-            is_skipped[i] = true
-            skipped_count += 1
-            final_fps.push(.Some(pe.fingerprints.clone()))
-            final_sem_leaves[i] = .Some(bpurs_cache.dep_sem_leaf(nodes[i].module_name, pe.fingerprints.semantic))
-            final_has_instances[i] = pe.has_instances
-        } else {
-            final_fps.push(.None)
-        }
-    }
-    for ui in 0..n {
-        if is_skipped[ui] { continue }
-        for dep in nodes[ui].direct_deps {
-            if is_skipped[dep] { continue }
-            dependents[dep].push(ui)
-            stage_a_rem[ui] += 1u32
-        }
-        if needs_stage_b { stage_b_rem[ui] = stage_a_rem[ui] }
-        if stage_a_rem[ui] == 0u32 { eval_queue.push(ui) }
-    }
-    let sem_ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>> = Vec.new_linear()
-    defer bpurs_typecheck.release_module_ifaces(move sem_ifaces)
-    let sem_exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>> = Vec.new_linear()
-    defer bpurs_resolve.release_module_exports(move sem_exports)
-    let sem_sum_pool: Vec<std.sync.Shared<CachedSemSummary>> = Vec.new_linear()
-    defer release_cached_sem_summaries(move sem_sum_pool)
-    let opt_pool: Vec<std.sync.Shared<CachedOptFacts>> = Vec.new_linear()
-    defer release_cached_opt_facts(move opt_pool)
-    let (pri_a, pri_b) = critical_path_priorities(nodes, dependents, needs_stage_b)
-    let ready_a = ReadyHeap.with_capacity(n)
-    let ready_b = ReadyHeap.with_capacity(n)
-    let succeeded_entries: Vec<bpurs_cache.ManifestModuleEntry> = Vec.with_capacity(n)
-    let refreshed_entries: Vec<bpurs_cache.ManifestModuleEntry> = Vec.new()
-    let remaining_mods = n - skipped_count
-    propagate_eval_queue(nodes, mod_names, trans_bits, dependents, cfg, by_name, true, pri_a, blocked, mut eval_queue, mut stage_a_rem, mut stage_b_rem, mut deferred_eval, mut is_skipped, mut final_fps, mut final_sem_leaves, mut final_has_instances, mut sem_sum_slot, mut sem_sum_pool, mut class_inst_idx, mut opt_slot, mut opt_pool, mut warm, use_warm, mut ready_a, mut refreshed_entries, mut skipped_count, mut remaining_mods)
-    if remaining_mods == 0 && pending.files.is_empty() {
-        return CompileDagOutput {
-            compiled_order: Vec.new(),
-            skipped_count,
-            succeeded_entries: Vec.new(),
-            refreshed_entries: move refreshed_entries,
-            errors: Vec.new(),
-            warnings: Vec.new(),
-            has_errors: false,
-        }
-    }
-    let workers = effective_worker_count(cfg.workers, remaining_mods)
-    // Share the pool with a large restore, leaving at least half of the
-    // available workers for compilation. Explicit job counts take priority.
-    let lanes = package_io_width(cfg.workers, pending.files.len(), 512, 6)
-    if cfg.workers == 0 && !pending.files.is_empty() {
-        let width = std.tasks.Tasks.width()
-        workers = std.num.min(workers, std.num.max(1u64, width - std.num.min(lanes, width / 2)))
-    }
-    let cap = std.num.max(workers * 2, 4)
-    let work: std.sync.Channel<CompileJob> = std.sync.Channel.new(cap)
-    defer std.sync.Channel.close_drain(move work) { move job => dispose_compile_job(move job) }
-    let results: std.sync.Channel<CompileJobResult> = std.sync.Channel.new(cap)
-    defer std.sync.Channel.close_drain(move results) { move res => dispose_compile_result(move res) }
-    let writes: std.sync.Channel<ArtifactBatch> = std.sync.Channel.new(WRITE_QUEUE_CAP)
-    defer std.sync.Channel.release(move writes)
-    let write_failures: Vec<ArtifactWriteFailure> = Vec.new()
-    let cancelled = std.sync.Atomic.new(false)
-    let in_flight: u64 = 0
-    let reserved_bytes: u64 = 0
-    let active_stage_b: u64 = 0
-    let aborting = false
-    let next_restore = std.sync.Atomic.new(0u64)
-    scope {
-        let worker_handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        let writer_handles: Vec<std.tasks.Task<Vec<ArtifactWriteFailure>, std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..std.num.max(artifact_writer_count(workers), lanes) {
-            Vec.push_linear(mut writer_handles, fork {
-                artifact_writer_loop(writes, cfg.output_dir, pending, next_restore)
-            })
-        }
-        for _ in 0..workers {
-            Vec.push_linear(mut worker_handles, fork { compile_worker_loop(work, results, writes, cancelled) })
-        }
-        while (remaining_mods > 0 || in_flight > 0) && !aborting {
-            while in_flight < cap && !aborting {
-                let dispatched = false
-                let best_a_opt = ready_a.peek()
-                let best_b_opt = ready_b.peek()
-                let a_first = match best_a_opt {
-                    .Some(ma) => match best_b_opt {
-                        .Some(mb) => pri_a[ma] > pri_b[mb] && reserved_bytes + nodes[ma].src_byte_len * 4 + 8192 <= cfg.max_active_bytes,
-                        .None => true,
-                    },
-                    .None => false,
-                }
-                if best_b_opt is .Some(m) && !a_first {
-                    let b_res_cur = b_reserved[m]
-                    let b_bytes = b_res_cur + 4096
-                    let projected = reserved_bytes - b_res_cur + b_bytes
-                    if active_stage_b == 0 || projected <= cfg.max_active_bytes {
-                        let taken = Vec.replace(mut held_b_bundles, m, .None) ?? .None
-                        match move taken {
-                            .Some(bundle) => {
-                                reserved_bytes = projected
-                                b_reserved[m] = 0
-                                waiting_b[m] = false
-                                let needed_mods = collect_stage_b_needed_mod_names(std.Box.view(bundle), nodes[m].direct_names)
-                                let dep_opt_facts = gather_filtered_dep_opt_facts(nodes[m].trans_deps, needed_mods, nodes, cfg.output_dir, final_fps, mut opt_slot, mut opt_pool, mut warm, use_warm)
-                                let bjob = CompileStageBJob {
-                                    libraries: nodes[m].build.libraries,
-                                    mod_idx: m,
-                                    module_name: nodes[m].module_name.clone(),
-                                    map_source: source_map_path(cfg, nodes[m].rel_path),
-                                    codegen: cfg.codegen,
-                                    verify_ir: cfg.verify_ir,
-                                    no_prefix: cfg.no_prefix,
-                                    comments: cfg.comments,
-                                    expect_new: nodes[m].prev_entry is .None,
-                                    dep_opt_facts: move dep_opt_facts,
-                                    bundle: move bundle,
-                                }
-                                match work.try_send(.JobStageB(StageBJobWrap { job: move bjob, reserved_bytes: b_bytes })) {
-                                    .Ok(_) => {
-                                        let _ = ready_b.pop(pri_b, nodes)
-                                        in_flight += 1
-                                        active_stage_b += 1
-                                        dispatched = true
-                                    },
-                                    .Err(.Full { item }) | .Err(.Closed { item }) => {
-                                        match move item {
-                                            .JobStageB(back_wrap) => {
-                                                let StageBJobWrap { job: back_job, .. } = move back_wrap
-                                                let CompileStageBJob { dep_opt_facts: back_deps, bundle: back_bundle, .. } = move back_job
-                                                release_cached_opt_facts(move back_deps)
-                                                let _ = Vec.replace(mut held_b_bundles, m, .Some(move back_bundle)) ?? .None
-                                                reserved_bytes = reserved_bytes - b_bytes + b_res_cur
-                                                b_reserved[m] = b_res_cur
-                                                waiting_b[m] = true
-                                            },
-                                            .JobStageA(wrap) => dispose_compile_job(.JobStageA(move wrap)),
-                                        }
-                                        break
-                                    },
-                                }
-                            },
-                            .None => {
-                                let _ = ready_b.pop(pri_b, nodes)
-                            },
-                        }
+        let cap = std.num.max(workers * 2, 4)
+        let work: std.sync.Channel<CompileJob> = std.sync.Channel.new(cap)
+        defer std.sync.Channel.close_drain(move work) { move job => job.release() }
+        let results: std.sync.Channel<CompileResult> = std.sync.Channel.new(cap)
+        defer std.sync.Channel.release(move results)
+        let writes: std.sync.Channel<ArtifactBatch> = std.sync.Channel.new(WRITE_QUEUE_CAP)
+        defer std.sync.Channel.release(move writes)
+        let next_restore = std.sync.Atomic.new(0u64)
+        let failures: Vec<ArtifactWriteFailure> = []
+        scope {
+            let writer_handles: Vec<std.tasks.Task<Vec<ArtifactWriteFailure>, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..std.num.max(artifact_writer_count(workers), lanes) {
+                Vec.push_linear(mut writer_handles, fork { artifact_writer_loop(writes, config.output_dir, pending, next_restore) })
+            }
+            let worker_handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..workers {
+                Vec.push_linear(mut worker_handles, fork { compile_worker_loop(plan, config, work, results, writes) })
+            }
+            loop {
+                while b.in_flight < cap {
+                    let .Some(job) = b.next_job(plan, config, mut texts, mut cache) else { break }
+                    b.in_flight += 1
+                    // The queue has room for every job in flight and is still open.
+                    match work.send(move job) {
+                        .Ok(_) => (),
+                        .Err(.Closed { item }) | .Err(.Full { item }) => item.release(),
                     }
                 }
-                if !dispatched {
-                    if ready_a.peek() is .Some(m) {
-                        if blocked[m] {
-                            let _ = ready_a.pop(pri_a, nodes)
-                            continue
-                        }
-                        let a_bytes = nodes[m].src_byte_len * 4 + 8192
-                        let can_admit_a = reserved_bytes + a_bytes <= cfg.max_active_bytes || ready_b.is_empty() && active_stage_b == 0 && in_flight == 0
-                        if can_admit_a {
-                            if !ensure_skipped_deps_loaded(nodes[m], nodes, cfg, needs_stage_b, by_name, is_skipped, final_fps, mut iface_slot, mut sem_ifaces, mut sem_exports, mut sem_sum_slot, mut sem_sum_pool, mut opt_slot, mut opt_pool, mut mod_errors, mut warm, use_warm) {
-                                let _ = ready_a.pop(pri_a, nodes)
-                                block_compile_branch(m, dependents, mut blocked, mut held_b_bundles, mut b_reserved, mut reserved_bytes, mut remaining_mods)
-                                continue
-                            }
-                            let ajob = build_stage_a_job(m, mut nodes, cfg, needs_stage_b, iface_slot, sem_sum_slot, final_fps, sem_ifaces, sem_exports, sem_sum_pool, trans_bits, warm, use_warm)
-                            reserved_bytes += a_bytes
-                            match work.try_send(.JobStageA(StageAJobWrap { job: move ajob, reserved_bytes: a_bytes })) {
-                                .Ok(_) => {
-                                    let _ = ready_a.pop(pri_a, nodes)
-                                    in_flight += 1
-                                    was_compiled[m] = true
-                                    dispatched = true
-                                },
-                                .Err(.Full { item }) | .Err(.Closed { item }) => {
-                                    reserved_bytes -= a_bytes
-                                    dispose_compile_job(move item)
-                                    break
-                                },
-                            }
-                        }
-                    }
-                }
-                if !dispatched { break }
+                if b.in_flight == 0 { break }
+                let assert .Ok(result) = try results.recv()
+                b.receive(move result, plan, config, mut cache)
+                b.check_modules(plan, manifest, config, mut cache)
             }
-            if in_flight == 0 {
-                if remaining_mods == 0 { break }
-                aborting = true
-                break
-            }
-            match try results.recv() {
-                .Err(std.sync.ChannelClosed { .. }) => { aborting = true },
-                .Ok(res) => {
-                    in_flight -= 1
-                    reserved_bytes -= res.reserved_bytes
-                    if res.is_stage_b { active_stage_b -= 1 }
-                    if blocked[res.mod_idx] {
-                        dispose_compile_result(move res)
-                        continue
-                    }
-                    let CompileJobResult { mod_idx: m, outcome, .. } = move res
-                    match move outcome {
-                        .StageAOk(payload) => {
-                            let StageAOkPayload { iface, exports, sem_summary, has_instances, fingerprints, artifacts, stage_b, warnings } = move payload
-                            mod_warnings[m].append_move(move warnings)
-                            if use_warm {
-                                warm.put(cfg.output_dir, nodes[m].module_name, fingerprints.semantic, std.sync.Shared.share(iface), std.sync.Shared.share(exports))
-                                warm.put_sem_summary(cfg.output_dir, nodes[m].module_name, std.sync.Shared.share(sem_summary))
-                            }
-                            let slot = Vec.len_linear(sem_ifaces)
-                            Vec.push_linear(mut sem_ifaces, move iface)
-                            Vec.push_linear(mut sem_exports, move exports)
-                            iface_slot[m] = slot
-                            let sslot = Vec.len_linear(sem_sum_pool)
-                            Vec.push_linear(mut sem_sum_pool, move sem_summary)
-                            sem_sum_slot[m] = sslot
-                            final_fps[m] = .Some(fingerprints.clone())
-                            final_sem_leaves[m] = .Some(bpurs_cache.dep_sem_leaf(nodes[m].module_name, fingerprints.semantic))
-                            final_has_instances[m] = has_instances
-                            if has_instances {
-                                index_mod_class_instances(m, true, sem_sum_slot, sem_sum_pool, mut class_inst_idx)
-                            }
-                            if needs_stage_b {
-                                match move stage_b {
-                                    .Some(bundle) => {
-                                        let est = std.Box.view(bundle).byte_est
-                                        let _ = Vec.replace(mut held_b_bundles, m, .Some(move bundle)) ?? .None
-                                        b_reserved[m] = est
-                                        reserved_bytes += est
-                                        waiting_b[m] = true
-                                        if stage_b_rem[m] == 0u32 { ready_b.push(m, pri_b, nodes) }
-                                    },
-                                    .None => { remaining_mods -= 1 },
-                                }
-                            } else {
-                                remaining_mods -= 1
-                                succeeded_entries.push(completed_entry(m, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_leaves, has_instances, opt_slot[m], opt_pool, move fingerprints, move artifacts))
-                            }
-                            for kid in dependents[m] {
-                                if blocked[kid] { continue }
-                                stage_a_rem[kid] -= 1u32
-                                if stage_a_rem[kid] == 0u32 { eval_queue.push(kid) }
-                            }
-                        },
-                        .StageBOk(payload) => {
-                            let StageBOkPayload { artifacts, final_fps: b_fps, opt_facts: b_opt, warnings } = move payload
-                            mod_warnings[m].append_move(move warnings)
-                            remaining_mods -= 1
-                            if (move b_opt) is .Some(opt_sh) {
-                                if use_warm { warm.put_opt_facts(cfg.output_dir, nodes[m].module_name, std.sync.Shared.share(opt_sh)) }
-                                let oslot = Vec.len_linear(opt_pool)
-                                Vec.push_linear(mut opt_pool, move opt_sh)
-                                opt_slot[m] = oslot
-                            }
-                            if (move b_fps) is .Some(ff) {
-                                final_sem_leaves[m] = .Some(bpurs_cache.dep_sem_leaf(nodes[m].module_name, ff.semantic))
-                                final_fps[m] = .Some(move ff)
-                            }
-                            let fps = match final_fps[m] {
-                                .Some(f) => f.clone(),
-                                .None => bpurs_cache.Fingerprints6.zero(),
-                            }
-                            succeeded_entries.push(completed_entry(m, nodes, mod_names, trans_bits, cfg, by_name, final_fps, final_sem_leaves, final_has_instances[m], opt_slot[m], opt_pool, move fps, move artifacts))
-                            for kid in dependents[m] {
-                                if blocked[kid] { continue }
-                                if stage_b_rem[kid] > 0u32 {
-                                    stage_b_rem[kid] -= 1u32
-                                    if stage_b_rem[kid] == 0u32 {
-                                        if waiting_b[kid] {
-                                            ready_b.push(kid, pri_b, nodes)
-                                        } else if deferred_eval[kid] {
-                                            deferred_eval[kid] = false
-                                            eval_queue.push(kid)
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                        .StageFailed(payload) => {
-                            let StageFailedPayload { errors, warnings } = move payload
-                            mod_warnings[m].append_move(move warnings)
-                            mod_errors[m].append_move(move errors)
-                            block_compile_branch(m, dependents, mut blocked, mut held_b_bundles, mut b_reserved, mut reserved_bytes, mut remaining_mods)
-                        },
-                        .StageCancelled => { aborting = true },
-                    }
-                    propagate_eval_queue(nodes, mod_names, trans_bits, dependents, cfg, by_name, false, pri_a, blocked, mut eval_queue, mut stage_a_rem, mut stage_b_rem, mut deferred_eval, mut is_skipped, mut final_fps, mut final_sem_leaves, mut final_has_instances, mut sem_sum_slot, mut sem_sum_pool, mut class_inst_idx, mut opt_slot, mut opt_pool, mut warm, use_warm, mut ready_a, mut refreshed_entries, mut skipped_count, mut remaining_mods)
-                },
-            }
+            std.sync.Channel.close(work)
+            Vec.drain_with(move worker_handles) { move h => std.tasks.Task.join_ok(move h) }
+            std.sync.Channel.close(writes)
+            Vec.drain_with(move writer_handles) { move h => failures.append_move(std.tasks.Task.join_ok(move h)) }
         }
-        if aborting { cancelled.store(true, .Release) }
-        std.sync.Channel.close(work)
-        drain_compile_channels_on_exit(work, results, nodes, mod_names, trans_bits, cfg, by_name, needs_stage_b, mut in_flight, mut reserved_bytes, mut active_stage_b, mut final_fps, mut final_sem_leaves, final_has_instances, mut opt_slot, mut opt_pool, mut mod_warnings, mut mod_errors, mut succeeded_entries)
-        Vec.drain_with(move worker_handles) { move h => std.tasks.Task.join_ok(move h) }
-        std.sync.Channel.close(writes)
-        Vec.drain_with(move writer_handles) { move h => write_failures.append_move(std.tasks.Task.join_ok(move h)) }
-    }
-    let lost: Vec<u64> = Vec.new()
-    for wf in write_failures {
-        mod_errors[wf.mod_idx].push(CompileResolvedDiag {
-            severity: .Error,
-            code: .Custom("FileIOError"),
-            message: "  Failed to write '${wf.dest}': ${wf.reason}\n",
-            filename: .Some(wf.dest.clone()),
-            module_name: .Some(nodes[wf.mod_idx].module_name.clone()),
-            primary: .None,
-            all_spans: Vec.new(),
-        })
-        lost.push(wf.mod_idx)
-    }
-    while !lost.is_empty() {
-        let m = lost.try_pop() ?? 0
-        if blocked[m] { continue }
-        blocked[m] = true
-        for kid in dependents[m] {
-            if !blocked[kid] { lost.push(kid) }
+        for failure in failures {
+            let m = failure.mod_idx
+            b.errors[m].push(CompileResolvedDiag { code: .Custom("FileIOError"), message: "  Failed to write '${failure.dest}': ${failure.reason}\n", filename: .Some(failure.dest.clone()), module_name: .Some(plan.name(m).to_owned()) })
+            b.block(m, plan)
         }
     }
-    if !write_failures.is_empty() {
-        succeeded_entries.retain { e => !blocked[by_name.get_view_str(e.module_name) ?? 0] }
-        refreshed_entries.retain { e => !blocked[by_name.get_view_str(e.module_name) ?? 0] }
+    let skipped = b.skipped()
+    let ModuleBuilder { by_name, state, blocked, errors, warnings, succeeded, refreshed, .. } = move b
+    // Only a failed write can take back a module that was done.
+    succeeded.retain { entry => !blocked[by_name.lookup_str(entry.module_name) ?? 0] }
+    refreshed.retain { entry => !blocked[by_name.lookup_str(entry.module_name) ?? 0] }
+    let out = CompileDagOutput { compiled: [], skipped, succeeded: succeeded.len(), entries: move succeeded, unfinished: [], errors: [], warnings: [] }
+    out.entries.append_move(move refreshed)
+    for at in plan.graph.topo_order {
+        let m = at.to_u64()
+        if blocked[m] { out.unfinished.push(m) }
+        // Its errors would only follow from those of the dependency.
+        if plan.nodes[m].direct_deps.any({ dep => blocked[dep] }) { continue }
+        if state[m] == .Started { out.compiled.push(m) }
+        out.errors.append_move(std.mem.take(mut errors[m]))
+        out.warnings.append_move(std.mem.take(mut warnings[m]))
     }
-    let rank_order: Vec<(u64, u64)> = [(nodes[k].topo_rank.to_u64(), k) for k in 0..n]
-    rank_order.sort()
-    let compiled_order: Vec<u64> = Vec.with_capacity(n)
-    let all_errors: Vec<CompileResolvedDiag> = Vec.new()
-    let all_warnings: Vec<CompileResolvedDiag> = Vec.new()
-    for ranked in rank_order {
-        let m = ranked.1
-        if nodes[m].direct_deps.any({ dep => blocked[dep] }) { continue }
-        if was_compiled[m] { compiled_order.push(m) }
-        let ws = Vec.replace(mut mod_warnings, m, Vec.new()) ?? Vec.new()
-        all_warnings.append_move(move ws)
-        let es = Vec.replace(mut mod_errors, m, Vec.new()) ?? Vec.new()
-        all_errors.append_move(move es)
-    }
-    let unfinished_modules = [nodes[r.1].module_name.clone() for r in rank_order if blocked[r.1] || aborting && !is_skipped[r.1]]
-    let has_errors = aborting || !all_errors.is_empty() || !unfinished_modules.is_empty()
-    CompileDagOutput {
-        compiled_order: move compiled_order,
-        skipped_count,
-        succeeded_entries: move succeeded_entries,
-        refreshed_entries: move refreshed_entries,
-        unfinished_modules: move unfinished_modules,
-        errors: move all_errors,
-        warnings: move all_warnings,
-        has_errors,
-    }
+    out
 }

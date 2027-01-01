@@ -12,7 +12,7 @@ Focus on clean build time, peak RSS, incremental latency, native binary size and
 
 ### 2.1 Toolchain
 
-Use stock Blood 0.0.26+ and `blood guide`. Edit the workspace packages directly. Only the Unicode tables are generated. Regenerate them with `scripts/gen_unicode_table.py` using the pinned Unicode data.
+Use stock Blood 0.0.29+ and `blood guide`. Edit the workspace packages directly. Only the Unicode tables are generated. Regenerate them with `scripts/gen_unicode_table.py` using the pinned Unicode data.
 
 ### 2.2 Engineering rules
 

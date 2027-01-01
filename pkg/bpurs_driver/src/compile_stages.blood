@@ -1,0 +1,384 @@
+namespace bpurs_driver
+
+/// What Stage A leaves for Stage B, which runs when every dependency has its optimization facts.
+priv struct StageBInput {
+    priv elab: bpurs_elab.ElaboratedResult
+    priv strs: bpurs_base.PsStrInterner
+    priv line_index: bpurs_base.LineIndex
+    priv src_text: str
+    priv foreign_js: Option<str>
+    priv psmi: bpurs_cache.PsmiModule
+    priv corefn: Option<bpurs_elab.CoreFnSource>
+    /// Of the files that Stage A wrote.
+    priv artifacts: Vec<bpurs_cache.ArtifactRecord>
+}
+
+priv enum StageInput {
+    StageA(SourceText)
+    StageB(std.Box<StageBInput>)
+}
+
+/// One stage of module `m`. The lists belong to its dependencies. The coordinator goes on adding
+/// to the pools that they come from, so a job shares its values.
+pub linear struct CompileJob {
+    priv m: u64
+    priv input: StageInput
+    /// Of the direct dependencies.
+    priv exports: Vec<std.sync.Shared<bpurs_resolve.ModuleExports>>
+    /// Of all dependencies, in topological order.
+    priv ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>
+    /// Of all dependencies, by module name.
+    priv sums: Vec<std.sync.Shared<CachedSemSummary>>
+    /// Of the dependencies that the elaborated module imports.
+    priv opts: Vec<std.sync.Shared<CachedOptFacts>>
+}
+
+pub fn CompileJob.new(m: u64, move input: StageInput) -> CompileJob {
+    CompileJob { m, input: move input, exports: Vec.new_linear(), ifaces: Vec.new_linear(), sums: Vec.new_linear(), opts: Vec.new_linear() }
+}
+
+pub fn CompileJob.release(move job: CompileJob) {
+    let CompileJob { exports, ifaces, sums, opts, .. } = move job
+    release_all(move exports)
+    release_all(move ifaces)
+    release_all(move sums)
+    release_all(move opts)
+}
+
+priv struct StageAOutput {
+    priv iface: bpurs_typecheck.ModuleInterface
+    priv exports: bpurs_resolve.ModuleExports
+    priv summary: CachedSemSummary
+    priv has_instances: bool
+    priv fingerprints: bpurs_cache.Fingerprints6
+    priv artifacts: Vec<bpurs_cache.ArtifactRecord>
+    /// `.None` if the build writes no JavaScript.
+    priv stage_b: Option<std.Box<StageBInput>>
+}
+
+priv struct StageBOutput {
+    priv fingerprints: bpurs_cache.Fingerprints6
+    priv opt_facts: CachedOptFacts
+    priv artifacts: Vec<bpurs_cache.ArtifactRecord>
+}
+
+priv enum StageOutput {
+    StageA(StageAOutput)
+    StageB(StageBOutput)
+    Failed
+}
+
+priv struct CompileResult {
+    priv m: u64
+    priv output: StageOutput
+    priv errors: Vec<CompileResolvedDiag> = []
+    priv warnings: Vec<CompileResolvedDiag> = []
+}
+
+/// Queue one artifact of a stage and record its hash for the manifest.
+priv fn stage_artifact(mut files: Vec<ArtifactFile>, mut artifacts: Vec<bpurs_cache.ArtifactRecord>, module_name: view str, kind: bpurs_cache.ArtifactKind, move data: std.bytes.Bytes) -> bpurs_cache.Digest32 {
+    let filename = kind.default_filename()
+    let record = bpurs_cache.ArtifactRecord.from_bytes(kind, "${module_name}/${filename}", data.view_of())
+    let hash = record.content_hash
+    artifacts.push(move record)
+    files.push(ArtifactFile { filename: move filename, data: .Generated(move data) })
+    hash
+}
+
+/// The queue closes only after every worker is done, so the send can't be refused.
+priv fn queue_artifacts(writes: std.sync.Channel<ArtifactBatch>, move batch: ArtifactBatch) {
+    let _ = writes.send(move batch)
+}
+
+priv fn push_encode_error(what: view str, module_name: str, shown_path: str, mut diags: bpurs_base.DiagBag) {
+    diags.push(bpurs_base.Diagnostic.error(.Custom("CacheEncodeError"), .None, "  Failed to encode ${what} interface for module ${module_name}.\n", .Some(module_name.clone()), .Some(shown_path.clone())))
+}
+
+priv fn only_export_errors(diags: bpurs_base.DiagBag) -> bool {
+    diags.errors.all({ e => e.code.as_str() == "TransitiveExportError" })
+}
+
+/// Everything between type checking and publishing the interface that can fail.
+priv fn elaborate_checked(rm: bpurs_resolve.ResolvedModule, checked: bpurs_typecheck.CheckedModule, syms: bpurs_base.SymInterner, mut strs: bpurs_base.PsStrInterner, ifaces: Vec<std.sync.Shared<bpurs_typecheck.ModuleInterface>>, foreign_js: Option<str>, target_js: bool, shown_path: str, mut diags: bpurs_base.DiagBag) -> Option<bpurs_elab.ElaboratedResult> {
+    if !checked.ok || diags.has_errors() {
+        if !diags.has_errors() {
+            diags.push(bpurs_base.Diagnostic.error(.Custom("TypecheckInternalError"), .None, "  Typecheck failed without diagnostic for module ${rm.module_name}.\n", .Some(rm.module_name.clone()), .Some(shown_path.clone())))
+        }
+        return .None
+    }
+    let elab = match try bpurs_elab.elaborate_checked_module(rm, checked, syms, mut strs, ifaces, shown_path, mut diags) {
+        .Ok(done) => move done,
+        .Err(err) => {
+            diags.push_internal(err)
+            return .None
+        },
+    }
+    if diags.has_errors() {
+        // A strict value cycle is caught during regrouping, before stock
+        // runs type and import lint. Instance dictionaries are generated later.
+        for err in diags.errors {
+            if err.code.as_str() != "CycleInDeclaration" { continue }
+            let .Some(site) = err.span else { continue }
+            let in_instance = rm.decls.any({ decl => decl is .ResDeclInstance { span, .. } && span.start <= site.span.start && span.end >= site.span.end })
+            if !in_instance {
+                diags.warnings = [w.clone() for w in diags.warnings if w.code != .MissingTypeDeclaration && w.code != .UnusedImport]
+                break
+            }
+        }
+        return .None
+    }
+    let js_view: Option<view str> = if foreign_js is .Some(js) { .Some(js) } else { .None }
+    let _ = bpurs_resolve.validate_ffi(target_js, rm.module_name, rm.source_id, rm.module_span, .Some(shown_path.clone()), rm.foreign_values, js_view, mut diags)
+    if diags.has_errors() { .None } else { .Some(move elab) }
+}
+
+/// Parse, resolve, type-check and elaborate. Dependents wait only for this, so with JavaScript
+/// output the `.psmi` file and `corefn.json` are left to Stage B.
+priv fn check_module(job: CompileJob, plan: BuildPlan, cfg: CompileSchedConfig, move text: SourceText, move src_text: str, line_index: bpurs_base.LineIndex, shown_path: str, writes: std.sync.Channel<ArtifactBatch>, mut diags: bpurs_base.DiagBag) -> Option<StageAOutput> {
+    let node = plan.nodes[job.m]
+    let target_js = cfg.codegen.needs_js()
+    let keep_cst = cfg.codegen.docs || cfg.codegen.corefn
+    let parsed = if (move text.preparsed) is .Some(boxed) { std.Box.take(mut boxed) } else {
+        parse_whole(0, src_text, line_index.clone(), keep_cst, mut diags) ?? return .None
+    }
+    let PreparsedStageA { cst, syms, strs, saved_trivia, warnings } = move parsed
+    for w in move warnings { diags.push(move w) }
+    let exports = Vec.view_linear(job.exports)
+    let rm = match try bpurs_resolve.resolve_module_shared(cst, .Some(shown_path.clone()), exports, mut syms, mut diags) {
+        .Ok(done) => move done,
+        .Err(err) => {
+            diags.push_internal(err)
+            return .None
+        },
+    }
+    let module_id = canonical_module_id(rm.module_name)
+    if diags.has_errors() {
+        // Export transitivity is checked early, but declaration lint logically
+        // precedes it. Only a fully resolved module can safely proceed to inference.
+        if rm.decls.is_empty() || !only_export_errors(diags) { return .None }
+        let lint = bpurs_base.DiagBag.new()
+        bpurs_typecheck.check_resolved_module(rm, syms, strs, job.ifaces, mut lint, module_id, .Some(shown_path.clone())).release()
+        for w in lint.warnings {
+            if w.code == .MissingKindDeclaration || w.code == .MissingTypeDeclaration || w.code.as_str() == "UnusedDeclaration" { diags.push(w.clone()) }
+        }
+        return .None
+    }
+    let lookups: Vec<(str, u8, str)> = []
+    collect_resolution_sem_reads(cst, rm, syms, exports, mut lookups)
+    let checked = bpurs_typecheck.check_resolved_module(rm, syms, strs, job.ifaces, mut diags, module_id, .Some(shown_path.clone()))
+    let foreign_js = move text.foreign_js
+    let .Some(elab) = elaborate_checked(rm, checked, syms, mut strs, job.ifaces, foreign_js, target_js, shown_path, mut diags) else {
+        checked.release()
+        return .None
+    }
+    let type_reads = std.mem.take(mut checked.sem_reads)
+    let class_reads = std.mem.take(mut checked.class_inst_reads)
+    let raw = checked.into_iface()
+    let compacted = raw.with { iface => compact_module_interface(iface, rm.exports) }
+    std.sync.Shared.release(move raw)
+    let corefn: Option<bpurs_elab.CoreFnSource> = if cfg.codegen.corefn && saved_trivia is .Some(trivia) {
+        .Some(bpurs_elab.corefn_source_from_cst(elab.arena, elab.module_, src_text, syms, cst, trivia))
+    } else {
+        .None
+    }
+    let artifacts: Vec<bpurs_cache.ArtifactRecord> = []
+    let files: Vec<ArtifactFile> = []
+    let sem_reads = build_stage_a_sem_reads(rm.module_name, move lookups, move type_reads, move class_reads, Vec.view_linear(job.sums))
+    let (psmi, fingerprints) = build_psmi_module(rm.exports, compacted, node.file.source_fp, node.file.foreign_fp, node.build.artifacts, move sem_reads)
+    let psmi_hash = bpurs_cache.Digest32.zero()
+    if !target_js {
+        let .Ok(bytes) = try bpurs_cache.encode_psmi(psmi) else {
+            push_encode_error(".psmi", rm.module_name, shown_path, mut diags)
+            return .None
+        }
+        psmi_hash = stage_artifact(mut files, mut artifacts, rm.module_name, .ModulePsmi, move bytes)
+        if corefn.take() is .Some(source) {
+            let _ = stage_artifact(mut files, mut artifacts, rm.module_name, .CoreFnJson, bpurs_elab.emit_corefn_json_with_source_bytes(elab.arena, strs, elab.module_, mut source, .Some(rm.line_index), src_text))
+        }
+    }
+    if cfg.codegen.docs {
+        let assert .Some(trivia) = move saved_trivia
+        let _ = stage_artifact(mut files, mut artifacts, rm.module_name, .DocsJson, bpurs_elab.emit_docs_json_with_cst(rm, compacted.arena, job.ifaces, syms, strs, src_text, shown_path, move cst, move trivia))
+    }
+    if !files.is_empty() {
+        queue_artifacts(writes, ArtifactBatch { mod_idx: job.m, module_dir: join_out_path(cfg.output_dir, rm.module_name), files: move files, ensure_dir: true, expect_new: node.previous is .None, drop_foreign: false })
+    }
+    let summary = CachedSemSummary {
+        module_name: rm.module_name.clone(),
+        semantic_fp: fingerprints.semantic,
+        psmi_hash,
+        symbols: psmi.sem_summary.clone(),
+        reads: if cfg.keep_reads { .Some(psmi.sem_reads.clone()) } else { .None },
+    }
+    let stage_b: Option<std.Box<StageBInput>> = if target_js {
+        .Some(std.Box.new(StageBInput {
+            elab: move elab,
+            strs: move strs,
+            line_index: move rm.line_index,
+            src_text: move src_text,
+            foreign_js: move foreign_js,
+            psmi: move psmi,
+            corefn: move corefn,
+            artifacts: std.mem.take(mut artifacts),
+        }))
+    } else {
+        .None
+    }
+    .Some(StageAOutput {
+        has_instances: !compacted.arena.instances.is_empty(),
+        iface: move compacted,
+        exports: move rm.exports,
+        summary: move summary,
+        fingerprints: move fingerprints,
+        artifacts: move artifacts,
+        stage_b: move stage_b,
+    })
+}
+
+priv fn run_stage_a(job: CompileJob, plan: BuildPlan, cfg: CompileSchedConfig, move text: SourceText, writes: std.sync.Channel<ArtifactBatch>) -> CompileResult needs { std.sys.Fs } {
+    let node = plan.nodes[job.m]
+    let shown_path = path_within(node.file.rel_path, cfg.source_base)
+    // The scan reads neither a source nor a foreign file that the manifest knows.
+    if text.content is .None {
+        match try snapshot_source_file(node.file.rel_path) {
+            .Ok(snap) => { text.content = .Some(move snap.content) },
+            .Err(err) => return CompileResult { m: job.m, output: .Failed, errors: [source_error(shown_path, err.message(), .Some(plan.name(job.m).to_owned()))] },
+        }
+    }
+    if node.file.has_foreign && text.foreign_js is .None {
+        let assert .Some(js_path) = sibling_js_path(node.file.rel_path)
+        match try snapshot_source_file(js_path) {
+            .Ok(snap) => { text.foreign_js = .Some(move snap.content) },
+            .Err(err) => return CompileResult { m: job.m, output: .Failed, errors: [source_error(js_path, err.message(), .Some(plan.name(job.m).to_owned()))] },
+        }
+    }
+    let assert .Some(src_text) = text.content.take()
+    let line_index = text.line_index.take() ?? build_line_index(src_text)
+    let diags = bpurs_base.DiagBag.new(500u32, 500u32)
+    let checked = check_module(job, plan, cfg, move text, src_text.clone(), line_index, shown_path, writes, mut diags)
+    let (errors, warnings) = resolve_bag_diags(diags, src_text, line_index, shown_path)
+    CompileResult {
+        m: job.m,
+        output: if (move checked) is .Some(output) { .StageA(move output) } else { .Failed },
+        errors: move errors,
+        warnings: move warnings,
+    }
+}
+
+/// BLAKE3 of the exact prelude 6.0.3 and parsing 11.0.0 producers.
+/// A different source (or a replacement Eq.js) keeps ordinary lowering.
+priv fn known_library(name: view str, bundle: StageBInput) -> bpurs_core.LibraryImplementation {
+    if name == "Data.Eq" && bundle.foreign_js is .Some(js)
+        && bpurs_cache.Digest32.hash_str(bundle.src_text).to_hex() == "2ab6add228dee706dd7ac61c82110c56f54df658e1cf1114ab5a06aba14ee21b"
+        && bpurs_cache.Digest32.hash_str(js).to_hex() == "335c6e586bf402c0ceef54eb0e0533e4feefcda750c419cdfa9271d19c09b434" {
+        return .PreludeEquality
+    }
+    if name == "Parsing" && bpurs_cache.Digest32.hash_str(bundle.src_text).to_hex() == "b5072fb4b99740bf391ea94af220434867b928fc31d9bff5c6a0d2ff528491cb" {
+        return .Parsing
+    }
+    if name == "Parsing.String" && bpurs_cache.Digest32.hash_str(bundle.src_text).to_hex() == "450d7609172645ebad4c95f980dffab97f1068632a74a2202600c13ea6df91e4" {
+        return .ParsingString
+    }
+    .Ordinary
+}
+
+priv struct OptimizedModule {
+    priv core: bpurs_core.CoreArena
+    priv cmod: bpurs_core.CoreModule
+    priv dep_facts: bpurs_core.DepOptFacts
+    priv js: std.bytes.Bytes
+    priv sourcemap: Option<std.bytes.Bytes>
+}
+
+priv fn optimize_module(m: u64, deps: [std.sync.Shared<CachedOptFacts>], plan: BuildPlan, cfg: CompileSchedConfig, bundle: StageBInput, mut diags: bpurs_base.DiagBag) -> Option<OptimizedModule> fails { bpurs_base.InternalError } {
+    let node = plan.nodes[m]
+    let name = plan.name(m).to_owned()
+    let library = known_library(name, bundle)
+    let libraries = node.build.libraries
+    let directives = bpurs_opt.parse_inline_directives_from_source(bundle.src_text)
+    let (core, cmod) = bpurs_core.lower_elab_to_core(bundle.elab.arena, bundle.elab.module_, bundle.strs)?
+    let dep_facts = merge_shared_dep_opt_facts(deps)
+    bpurs_opt.apply_import_directives(directives, mut dep_facts)
+    let opt_config = bpurs_opt.OptConfig {
+        verify_each_pass: cfg.verify_ir,
+        libraries,
+        known_prelude_bounds: name == "Data.Bounded" && (bundle.foreign_js is .Some(js) && bpurs_opt.has_prelude_bounds(js)),
+    }
+    let optimized = bpurs_opt.optimize(mut core, mut cmod, opt_config, directives, dep_facts)?
+    for failure in optimized.verify_failures {
+        let details = std.bytes.Bytes.with_capacity(128)
+        details.push_str("  Core IR verification failed after pass '${failure.pass_name}' in module ${name}:\n")
+        let errors = failure.verify_result.errors
+        for i in 0..std.num.min(errors.len(), 8) { details.push_str("    - ${errors[i].message}\n") }
+        diags.push(bpurs_base.Diagnostic.error(.InternalCompilerError, .None, details.into_str_lossy(), .Some(name.clone()), .Some(node.file.rel_path.clone())))
+    }
+    if diags.has_errors() { return .None }
+    let js_options = bpurs_js.JsEmitOptions {
+        no_prefix: cfg.no_prefix,
+        sourcemap_url: if cfg.codegen.sourcemaps { .Some("index.js.map") } else { .None },
+    }
+    let (js, sourcemap): (std.bytes.Bytes, Option<std.bytes.Bytes>) = if cfg.codegen.sourcemaps {
+        let emitted = bpurs_core.emit_core_to_js_with_sourcemap(core, cmod, bundle.strs, "index.js", source_map_path(cfg, node.file.rel_path), bundle.line_index, bundle.src_text, js_options, library, libraries.array_append)?
+        (move emitted.js, move emitted.sourcemap)
+    } else {
+        (bpurs_core.emit_core_to_js(core, cmod, bundle.strs, js_options, library, libraries.array_append)?, .None)
+    }
+    .Some(OptimizedModule { core: move core, cmod: move cmod, dep_facts: move dep_facts, js: move js, sourcemap: move sourcemap })
+}
+
+/// Optimize a module and write everything that Stage A did not.
+priv fn run_stage_b(job: CompileJob, plan: BuildPlan, cfg: CompileSchedConfig, move bundle: StageBInput, writes: std.sync.Channel<ArtifactBatch>) -> CompileResult {
+    let node = plan.nodes[job.m]
+    let name = plan.name(job.m).to_owned()
+    let deps = Vec.view_linear(job.opts)
+    let diags = bpurs_base.DiagBag.new(64u32, 64u32)
+    let optimized: Option<OptimizedModule> = match try optimize_module(job.m, deps, plan, cfg, bundle, mut diags) {
+        .Ok(done) => move done,
+        .Err(err) => {
+            diags.push_internal(err)
+            .None
+        },
+    }
+    if (move optimized) is .Some(out) {
+        let ensure_dir = bundle.artifacts.is_empty()
+        let artifacts = move bundle.artifacts
+        let files: Vec<ArtifactFile> = Vec.with_capacity(5)
+        let _ = stage_artifact(mut files, mut artifacts, name, .IndexJs, move out.js)
+        if (move out.sourcemap) is .Some(map) { let _ = stage_artifact(mut files, mut artifacts, name, .IndexJsMap, move map) }
+        let (psmi, fingerprints) = finalize_psmi_stage_b(move bundle.psmi, out.core, out.cmod, deps, out.dep_facts, .Some(bundle.strs))
+        if (try bpurs_cache.encode_psmi(psmi)) is .Ok(bytes) {
+            let psmi_hash = stage_artifact(mut files, mut artifacts, name, .ModulePsmi, move bytes)
+            if (move bundle.corefn) is .Some(source) {
+                let _ = stage_artifact(mut files, mut artifacts, name, .CoreFnJson, bpurs_elab.emit_corefn_json_with_source_bytes(bundle.elab.arena, bundle.strs, bundle.elab.module_, mut source, .Some(bundle.line_index), bundle.src_text))
+            }
+            let expect_new = node.previous is .None
+            let drop_foreign = bundle.foreign_js is .None && !expect_new
+            if (move bundle.foreign_js) is .Some(js) {
+                artifacts.push(bpurs_cache.ArtifactRecord.from_bytes(.ForeignJs, "${name}/foreign.js", js))
+                files.push(ArtifactFile { filename: "foreign.js", data: .ForeignSource(move js) })
+            }
+            queue_artifacts(writes, ArtifactBatch { mod_idx: job.m, module_dir: join_out_path(cfg.output_dir, name), files: move files, ensure_dir, expect_new, drop_foreign })
+            let output = StageBOutput {
+                opt_facts: CachedOptFacts.from_section(name, fingerprints.opt_facts, move psmi.opt_facts, psmi_hash),
+                fingerprints: move fingerprints,
+                artifacts: move artifacts,
+            }
+            return CompileResult { m: job.m, output: .StageB(move output) }
+        }
+        push_encode_error("Stage-B .psmi", name, node.file.rel_path, mut diags)
+    }
+    let (errors, _) = resolve_bag_diags(diags, bundle.src_text, bundle.line_index, node.file.rel_path)
+    CompileResult { m: job.m, output: .Failed, errors: move errors }
+}
+
+priv fn compile_worker_loop(plan: BuildPlan, cfg: CompileSchedConfig, work: std.sync.Channel<CompileJob>, results: std.sync.Channel<CompileResult>, writes: std.sync.Channel<ArtifactBatch>) needs { std.sys.Fs } {
+    loop {
+        let .Ok(job) = try work.recv() else { break }
+        let result = match std.mem.replace(mut job.input, .StageA(SourceText {})) {
+            .StageA(text) => run_stage_a(job, plan, cfg, move text, writes),
+            .StageB(boxed) => run_stage_b(job, plan, cfg, std.Box.take(mut boxed), writes),
+        }
+        job.release()
+        let _ = results.send(move result)
+    }
+}
