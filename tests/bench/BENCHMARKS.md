@@ -16,7 +16,7 @@ Reproducible compiler, memory, incremental-rebuild, bundle-size, and generated-J
 
 | Tool | Version | Size on Disk | Notes |
 | --- | --- | ---: | --- |
-| `bpurs` | `0.15.17` | **6.40 MiB** | Stripped native ELF, `libc.so.6` only |
+| `bpurs` | `0.15.17` | **6.54 MiB** | Stripped native ELF, `libc.so.6` only |
 | `iris` | `0.5.0-dev.20261231.08ce387f3028` | 25.19 MiB | Native Rust binary |
 | `purs` | `0.15.17` | 88.15 MiB | Native Haskell binary |
 | `purs-backend-es` | `1.4.3` | 0.30 MiB | JS bundle; requires `purs` (88.15 MiB) + Node (146.55 MiB) |
@@ -180,8 +180,8 @@ All 1,302 reachable modules compile cleanly with `--verify-ir` (`0.61s`, 262.4 M
 | --- | ---: | ---: | ---: |
 | Cold CLI `--dev --main Test.Main` (1,302 mods, `--no-cache`) | **460 ms** (127 MiB RSS) | 1,201.6 ms | **2.61×** |
 | Cold CLI `--dev` (all 2,721 mods vs 1,303 mods) | **993.9 ms** | 1,201.6 ms | **1.21×** (2.09× mods) |
-| Cold CLI `--release --main Test.Main` (1,302 mods, `--no-cache`) | **550 ms** (260.6 MiB RSS) | 7,964.0 ms | **14.48×** |
-| Cold CLI `--release --verify-ir --main Test.Main` (1,302 mods) | **610 ms** (262.4 MiB RSS) | — | — |
+| Cold CLI `--release --main Test.Main` (1,368 mods, `--no-cache`) | **840–940 ms** (282.8 MiB RSS) | 7,964.0 ms | **8.5×–9.5×** |
+| Cold CLI `--release --verify-ir --main Test.Main` (1,368 mods) | **exit 0** (all passes verified) | — | — |
 | Cold CLI `--release` (all 2,721 mods) | **1,831.8 ms** | 7,964.0 ms | **4.35×** |
 | Daemon `--release --main Test.Main` (warm no-op / 1-mod leaf edit) | **1.84 ms / 6.84 ms** | 6.2 ms / 66.5–115.5 ms | **3.4×–16.9×** |
 
@@ -189,28 +189,35 @@ All 1,302 reachable modules compile cleanly with `--verify-ir` (`0.61s`, 262.4 M
 
 Fresh 3-round interleaved runs on Node V8 (`v26.15.1`), 148/148 exact oracle matches verified across all 4 variants, 1-vs-N worker byte-identical (including `.psmi` and manifest), `--verify-ir` clean on all 303 modules:
 
-| Pipeline | Cold Compile (`--no-cache`) | Peak RSS | Geomean vs `purjs` (median / best) | Total Runtime (median / best) | Red-Black Tree | Exported ESM ABI |
+| Pipeline | Cold Compile (`--no-cache`) | Peak RSS | Bundle Size | Geomean vs `purjs` (median / best) | Total Runtime (median / best) | Exported ESM ABI |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **`bpurs --release --bundle` (CW-ADT)** | **220 ms** (**6.45×** faster; **120 ms** cached) | **77.6 MiB** (**14.8×** less) | **`0.9648×` / `0.9634×`** (70/148 wins) | 47.52 ms / **45.87 ms** | **25.32 ms** (**0.97×**) | Closed-world bundle |
-| `purjs 1.1.1 --release --bundle` | 1,420 ms | 1,148 MiB | `1.0000×` | 46.04 ms / 45.86 ms | 26.09 ms | Custom tagged objects |
-| **`bpurs --release` (per-module ESM)** | **190 ms** (**7.5×–8.1×** faster) | **77.6 MiB** | **`0.9773×` / `0.9771×`** (63/148 wins) | 57.20 ms / 56.93 ms | 34.30 ms | **100% stock `0.15.17`** |
-| `purjs 1.1.1 --release` (modular ESM) | 1,420 ms | 1,148 MiB | `1.0000×` | 47.81 ms / 47.67 ms | 27.70 ms | Custom tagged objects |
+| **`bpurs --release --bundle` (CW-ADT)** | **190 ms** (**8.3×** faster) | **73.2 MiB** (**15.4×** less) | **538.2 KB** (**−17.1%**) | **`0.9247×` / `0.9206×`** | 47.24 ms / 46.09 ms | Closed-world bundle |
+| `purjs 1.1.1 --release --bundle` | 1,570 ms | 1,128 MiB | 649.0 KB | `1.0000×` | 45.24 ms / 44.36 ms | Custom tagged objects |
+| **`bpurs --release` (per-module ESM)** | **160 ms** (**9.8×** faster) | **73.8 MiB** | — | **`0.9349×` / `0.9340×`** (`0.9703×` vs `purjs` bundle) | 57.79 ms / 55.19 ms | **100% stock `0.15.17`** |
+| `purjs 1.1.1 --release` (modular ESM) | 1,570 ms | 1,128 MiB | — | `1.0000×` | 48.76 ms / 47.61 ms | Custom tagged objects |
 
-Selected per-case highlights from the soundness + Phases 1–5 + Wave-2 optimizer campaign (3 interleaved rounds, median µs, lower is better):
+Selected per-case highlights from the Wave 1–3 optimizer campaign (3 interleaved rounds, median µs, lower is better):
 
 | Case | `bpurs --bundle` | `purjs 1.1.1 --bundle` | Ratio (`bpurs`/`purjs`) | Key Optimization |
 | --- | ---: | ---: | ---: | --- |
 | `Lazy Evaluation` | **0.03 µs** | 0.31 µs | **0.10×** (10.3× faster) | Exact O(1) affine thunk-accumulator SCEV (`Math.imul`, 0-iter identity) |
 | `State Monad` | **0.04 µs** | 0.24 µs | **0.17×** (6.0× faster) | Direct `State` loop fusion + SCEV |
-| `array/zip-unzip-10000` | **32.6 µs** | 171.3 µs | **0.19×** (5.3× faster) | Fused array loop lowering |
-| `foldable/traverse-effect-1000` | **1.9 µs** | 9.8 µs | **0.20×** (5.2× faster) | Unboxed `Effect` traversal loop |
-| `enum/enumFromTo-10000` | **17.3 µs** | 84.3 µs | **0.21×** (4.9× faster) | Direct array range builder |
+| `array/zip-unzip-10000` | **33.0 µs** | 192.1 µs | **0.17×** (5.8× faster) | Fused array loop lowering |
+| `foldable/traverse-effect-1000` | **1.9 µs** | 9.7 µs | **0.20×** (5.1× faster) | Unboxed `Effect` traversal loop |
+| `enum/enumFromTo-10000` | **17.5 µs** | 82.4 µs | **0.21×** (4.7× faster) | Direct array range builder |
+| `transformers/reader-state-effect-1000` | **1.5 µs** | 6.3 µs | **0.24×** (4.1× faster) | `CE_UNCURRIED_APP` `is_anf_immediate_app` + `CE_CASE`/`CE_LET` thunk unwrapping + `loopify` |
 | `st/ref-write-10000` / `effect/ref-write-10000` | **2.5 µs** | 10.2 µs | **0.24×** (4.1× faster) | Direct unboxed `Ref` mutation loop |
-| `game/sudoku-solver` | **243.3 µs** | 493.6 µs | **0.49×** (2.03× faster) | Unboxed local workers + decision trees |
-| `num/kmeans-200` | **57.3 µs** | 70.5 µs | **0.81×** (1.23× faster) | Unboxed `ST` array loops |
-| `string/cp-take-unicode-1500` | **7.5 µs** | 9.1 µs | **0.82×** (1.21× faster) | Zero-alloc `$cpTake` (`codePointAt` + `slice`) |
-| `number/show-loop-1000` | **32.5 µs** | 36.0 µs | **0.90×** (1.11× faster) | Inline exact `showNumberImpl` |
-| `app/spreadsheet-eval-200` | **8.1 µs** | 8.8 µs | **0.93×** (1.09× faster) | Mutual-recursion local effect worker unwrapping |
-| `Red-Black Tree` | **25,318.0 µs** | 26,092.4 µs | **0.97×** (1.03× faster) | Pure-enum SMI literal inlining + monomorphic `const C = {};` mixed nullary singletons |
-| `string/fromCodePointArray-1k` | **8.2 µs** | 8.0 µs | **1.02×** | Fast UTF-16 `$fromCodePointArray` helper |
-| `record/merge-show-1000` | **108.5 µs** | 101.1 µs | **1.07×** | Closed-record `unsafeUnionFn` folding + inline `showIntImpl` |
+| `array/st-splice-sort-5000` | **194.4 µs** | 399.3 µs | **0.49×** (2.05× faster) | Unboxed `ST` array loops + native int sort |
+| `game/sudoku-solver` | **247.2 µs** | 498.0 µs | **0.50×** (2.01× faster) | Unboxed local workers + decision trees |
+| `array/nub-1000` | **60.5 µs** | 112.4 µs | **0.54×** (1.86× faster) | Exact-semantics `$nubByInt` lowering |
+| `vm/brainfuck-interp` | **93.4 µs** | 156.0 µs | **0.60×** (1.67× faster) | Unboxed `ST` loops + switch dispatch |
+| `rowtolist/record-codec-2000` | **88.2 µs** | 139.1 µs | **0.63×** (1.58× faster) | Record builder fusion + dictionary specialization |
+| `tailrec/tailRecM-either-10000` | **47.1 µs** | 61.3 µs | **0.77×** (1.30× faster) | `tailRecM monadRecEither` fusion + linear `CE_LET` case-of-case + record SROA |
+| `list/sort-guard-struct-1000` | **336.9 µs** | 421.8 µs | **0.80×** (1.25× faster) | 3-arg `Data.Ord.ord*Impl` folding + `Data.List` `foldl` loop fusion |
+| `list/pipeline-10000` | **163.5 µs** | 193.2 µs | **0.85×** (1.18× faster) | Fused `Data.List.Types.foldableList.foldl` loop |
+| `foreign-object/fromFoldable-1000` | **120.3 µs** | 131.9 µs | **0.91×** (1.10× faster) | Direct `$objFromArray` intrinsic |
+| `foreign-object/union-1000` | **421.0 µs** | 425.0 µs | **0.99×** (1.01× faster) | Direct `$objUnion` / `$objFold` intrinsics |
+| `foreign-object/map-filter-1000` | **236.9 µs** | 226.9 µs | **1.04×** | Direct `$objFilter` / `$objFold` intrinsics |
+| `map/string-keys-1000` | **337.3 µs** | 322.1 µs | **1.05×** | Recursive-worker unfolding guard (`141 KB -> 3.4 KB`) |
+| `graph/grid-dijkstra-24` | **52.5 µs** | 49.0 µs | **1.07×** | Non-recursive local `CE_LET` effect worker unwrapping |
+| `mtl/tagless-appm-2000` | **32.8 µs** | 23.7 µs | **1.38×** | `CE_LET`/`CE_JOIN` case-of-lambda argument pushing |
