@@ -699,6 +699,68 @@ result =
   , showM: show (M4 1 2 3)
   }
 `,
+  AuditWave10: String.raw`
+import Control.Monad.Rec.Class (Step(..), tailRecM)
+import Data.Array as A
+import Data.Eq.Generic (genericEq)
+import Data.Generic.Rep (class Generic)
+import Data.Ord.Generic (genericCompare)
+import Data.Set as Set
+import Effect (Effect)
+import Effect.Ref as Ref
+import Effect.Unsafe (unsafePerformEffect)
+import Record.Builder as RB
+import Type.Proxy (Proxy(..))
+
+-- P0 (Wave 9 audit): two Ord instances (derived + generic) specializing Set.fromFoldable/insert must not collide
+data DupA = DupA0 | DupA1
+derive instance Eq DupA
+derive instance Ord DupA
+
+data DupB = DupB0 | DupB1 String Int
+derive instance Generic DupB _
+instance Eq DupB where eq = genericEq
+instance Ord DupB where compare = genericCompare
+
+-- P1 (Wave 9 audit): Record.Builder.disjointUnion with open tail in chain
+disjointBuilder :: { a :: Int } -> Int
+disjointBuilder r =
+  let p = Proxy :: Proxy "p"
+      s = RB.build (RB.modify p (_ - 1) <<< RB.disjointUnion { q: 1 } <<< RB.insert p 10) r
+  in s.p + s.a + s.q
+
+-- P1 (Wave 9 audit): user binding named hoist_0 must not be overwritten by hoisted helper
+hoist_0 :: Array Int
+hoist_0 = A.range 1 3
+
+class HoistCls a where
+  hMethod :: a -> Int -> Int
+
+data HA = HA
+data HB = HB
+instance HoistCls HA where hMethod _ = \n -> n + 1
+instance HoistCls HB where hMethod _ = \n -> n + 3
+
+-- tailRecM on Effect.Ref must fuse into a zero-allocation while loop
+tailRecRef :: Int -> Int
+tailRecRef limit = unsafePerformEffect do
+  ref <- Ref.new 0
+  let step i
+        | i > limit = pure (Done unit)
+        | otherwise = do
+            Ref.write i ref
+            pure (Loop (i + 1))
+  tailRecM step 1
+  Ref.read ref
+
+result =
+  { dupSet: [ Set.size (Set.fromFoldable [ DupA0, DupA1 ]), Set.size (Set.fromFoldable [ DupB0, DupB1 "" 1, DupB0 ]) ]
+  , disjoint: disjointBuilder { a: 40 }
+  , hoistUser: map (_ * 2) hoist_0
+  , hoistCls: [ hMethod HA 10, hMethod HB 10 ]
+  , tailRecRef: tailRecRef 100
+  }
+`,
   PrimitiveComparisons: String.raw`
 strings :: (String -> String -> Boolean) -> Array Boolean
 strings cmp = [cmp "😀" "", cmp "a" "aa", cmp "a" "a"]
@@ -1988,6 +2050,7 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.match(code("CrossAppUse"), /while \(/, `${mode}: CrossAppUse.loopN was not loopified after AppM specialization`);
       assert.doesNotMatch(code("CrossVariantLib"), /var on\$6\$7 =[\s\S]*var on\$6\$7 =/, `${mode}: duplicate mixed-lambda worker on$6$7 emitted`);
       assert.doesNotMatch(code("CrossVariantUse"), /Record_Builder/, `${mode}: Record.Builder fusion did not eliminate Record.Builder in CrossVariantUse`);
+      assert.doesNotMatch(code("AuditWave10"), /Control\.Monad\.Rec\.Class/, `${mode}: tailRecM Effect.Ref loop was not fused in AuditWave10`);
     }
     const size = fs.statSync(path.join(tmp, out, "Continuations/index.js")).size;
     assert(size < 100_000, `${mode}: Continuations emitted ${size} bytes`);
@@ -2128,6 +2191,22 @@ function diagnostics(tmp, deps) {
   const rxConf = reject(compiler, "rx-qual-conf", path.join(rxDir, "RxO.purs"), path.join(rxDir, "RxQualConfM.purs"));
   assert(rxConf.some(e => e.moduleName === "RxQualConfM" && e.errorCode === "ExportConflict"),
     `Expected ExportConflict for RxQualConfM: ${JSON.stringify(rxConf)}`);
+  // Wave 10 custom-prelude re-export parity across values, types+ctors, classes, ops, and merged aliases
+  fs.writeFileSync(path.join(rxDir, "RxPreludeA.purs"), "module RxPreludeA (module RxO, module RxP) where\nimport RxO\nimport RxP (x)\n");
+  fs.writeFileSync(path.join(rxDir, "RxPreludeAUse.purs"), "module RxPreludeAUse where\nimport RxPreludeA (x, y)\nresult :: Array Int\nresult = [x, y]\n");
+  fs.writeFileSync(path.join(rxDir, "RxPreludeC.purs"), "module RxPreludeC (module RxO) where\nimport RxO\nimport RxP (x)\n");
+  fs.writeFileSync(path.join(rxDir, "RxPreludeCUse.purs"), "module RxPreludeCUse where\nimport RxPreludeC (x, y)\nresult :: Array Int\nresult = [x, y]\n");
+  fs.writeFileSync(path.join(rxDir, "RxAliasM.purs"), "module RxAliasM (module A) where\nimport RxO (x) as A\nimport RxP hiding (x) as A\n");
+  fs.writeFileSync(path.join(rxDir, "RxAliasUse.purs"), "module RxAliasUse where\nimport RxAliasM (x)\nresult :: Int\nresult = x\n");
+  for (const [tag, files, mod, want] of [
+    ["rx-prel-a", ["RxO.purs", "RxP.purs", "RxPreludeA.purs", "RxPreludeAUse.purs"], "RxPreludeAUse", "7,2"],
+    ["rx-prel-c", ["RxO.purs", "RxP.purs", "RxPreludeC.purs", "RxPreludeCUse.purs"], "RxPreludeCUse", "7,2"],
+    ["rx-alias", ["RxO.purs", "RxP.purs", "RxAliasM.purs", "RxAliasUse.purs"], "RxAliasUse", "1"],
+  ]) {
+    run(rxDir, compiler, ["compile", "--no-cache", "-o", tag, ...files]);
+    const got = run(rxDir, "node", ["--input-type=module", "-e", `import * as M from "./${tag}/${mod}/index.js"; process.stdout.write(String(M.result));`]).stdout;
+    assert.equal(got, want, `${tag}: expected ${want}, got ${got}`);
+  }
   console.log("PASS P1-7/8/9 readable errors, strict deriving, re-exports and independent sibling failures");
 }
 
