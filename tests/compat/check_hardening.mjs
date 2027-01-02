@@ -646,6 +646,59 @@ keyOrder =
 
 result = { stepA: stepA { a: 3, b: 9 }, twiceMod: twiceMod { a: 1 }, lamMod: lamMod { a: 1 }, mapOrder, keyOrder }
 `,
+  AuditWave9: String.raw`
+import Data.Either (either)
+import Data.Eq.Generic (genericEq)
+import Data.Generic.Rep (class Generic)
+import Data.Ord.Generic (genericCompare)
+import Data.Show.Generic (genericShow)
+import Effect.Exception (message, try)
+import Effect.Unsafe (unsafePerformEffect)
+import Partial.Unsafe (unsafeCrashWith)
+import Record.Builder as RB
+import Type.Proxy (Proxy(..))
+
+rowOps :: { a :: Int, b :: String, c :: Int, d :: Boolean } -> String
+rowOps base =
+  let built = RB.build
+        ( RB.insert (Proxy :: Proxy "extra") 7
+            <<< RB.modify (Proxy :: Proxy "a") (_ + 5)
+            <<< RB.rename (Proxy :: Proxy "c") (Proxy :: Proxy "count")
+            <<< RB.delete (Proxy :: Proxy "d")
+            <<< RB.merge { tag: "v1" }
+        )
+        base
+  in show built
+
+caseOrder :: String
+caseOrder = unsafePerformEffect do
+  res <- try do
+    pure unit
+    pure case (unsafeCrashWith "first" :: Int), (unsafeCrashWith "second" :: Int) of
+      1, 2 -> 3
+      _, _ -> 4
+  pure (either message show res)
+
+data S = S0 Int | S1 Int Int | S2 Int Int | S3 Int
+derive instance Generic S _
+instance Eq S where eq = genericEq
+instance Ord S where compare = genericCompare
+instance Show S where show = genericShow
+
+data M = M0 Int Int | M1 Int Int Int | M2 Int Int Int | M3 Int Int | M4 Int Int Int | M5 Int Int Int | M6 Int Int | M7 Int Int Int
+derive instance Generic M _
+instance Eq M where eq = genericEq
+instance Ord M where compare = genericCompare
+instance Show M where show = genericShow
+
+result =
+  { rowOps: rowOps { a: 10, b: "alpha", c: 99, d: true }
+  , caseOrder
+  , genS: [ S1 1 2 == S1 1 2, S0 1 < S2 1 2 ]
+  , genM: [ M5 1 2 3 == M5 1 2 3, M2 1 2 3 < M7 1 2 3 ]
+  , showM: show (M4 1 2 3)
+  }
+`,
   PrimitiveComparisons: String.raw`
 strings :: (String -> String -> Boolean) -> Array Boolean
 strings cmp = [cmp "😀" "", cmp "a" "aa", cmp "a" "a"]
@@ -2049,7 +2102,33 @@ function diagnostics(tmp, deps) {
     for (const name of bad) assert(failed.some(e => e.moduleName === name && e.errorCode === "NoInstanceFound"),
       `${bin}: unexpected ${name} diagnostics ${JSON.stringify(failed)}`);
   }
-  console.log("PASS P1-7/8/9 readable errors, strict deriving and independent sibling failures");
+  // Wave 9 re-export parity: shadowed open re-exports must still export the imported module,
+  // open-import shadowed local exports resolve to the local (like ResolvableScopeConflict3),
+  // and qualified re-export conflicting with a local export must report ExportConflict.
+  const rxDir = path.join(tmp, "reexports");
+  fs.mkdirSync(rxDir);
+  fs.writeFileSync(path.join(rxDir, "RxO.purs"), "module RxO where\nx :: Int\nx = 1\ny :: Int\ny = 2\n");
+  fs.writeFileSync(path.join(rxDir, "RxP.purs"), "module RxP where\nx :: Int\nx = 7\n");
+  fs.writeFileSync(path.join(rxDir, "RxLocalM.purs"), "module RxLocalM (module RxO) where\nimport RxO\nx :: Int\nx = 9\n");
+  fs.writeFileSync(path.join(rxDir, "RxLocalUse.purs"), "module RxLocalUse where\nimport RxLocalM (x)\nresult :: Int\nresult = x\n");
+  fs.writeFileSync(path.join(rxDir, "RxExpM.purs"), "module RxExpM (module RxP) where\nimport RxO (x)\nimport RxP\n");
+  fs.writeFileSync(path.join(rxDir, "RxExpUse.purs"), "module RxExpUse where\nimport RxExpM (x)\nresult :: Int\nresult = x\n");
+  fs.writeFileSync(path.join(rxDir, "RxShadowM.purs"), "module RxShadowM (module RxO, x) where\nimport RxO\nx :: Int\nx = 9\n");
+  fs.writeFileSync(path.join(rxDir, "RxShadowUse.purs"), "module RxShadowUse where\nimport RxShadowM (x, y)\nresult :: Array Int\nresult = [x, y]\n");
+  fs.writeFileSync(path.join(rxDir, "RxQualConfM.purs"), "module RxQualConfM (module RxO, x) where\nimport RxO as RxO\nx :: Int\nx = 9\n");
+  for (const [tag, files, mod, want] of [
+    ["rx-local", ["RxO.purs", "RxLocalM.purs", "RxLocalUse.purs"], "RxLocalUse", "1"],
+    ["rx-exp", ["RxO.purs", "RxP.purs", "RxExpM.purs", "RxExpUse.purs"], "RxExpUse", "7"],
+    ["rx-shadow", ["RxO.purs", "RxShadowM.purs", "RxShadowUse.purs"], "RxShadowUse", "9,2"],
+  ]) {
+    run(rxDir, compiler, ["compile", "--no-cache", "-o", tag, ...files]);
+    const got = run(rxDir, "node", ["--input-type=module", "-e", `import * as M from "./${tag}/${mod}/index.js"; process.stdout.write(String(M.result));`]).stdout;
+    assert.equal(got, want, `${tag}: expected ${want}, got ${got}`);
+  }
+  const rxConf = reject(compiler, "rx-qual-conf", path.join(rxDir, "RxO.purs"), path.join(rxDir, "RxQualConfM.purs"));
+  assert(rxConf.some(e => e.moduleName === "RxQualConfM" && e.errorCode === "ExportConflict"),
+    `Expected ExportConflict for RxQualConfM: ${JSON.stringify(rxConf)}`);
+  console.log("PASS P1-7/8/9 readable errors, strict deriving, re-exports and independent sibling failures");
 }
 
 // Use the pinned workspace lockfile instead of invoking Spago in its read-only checkout.

@@ -64,7 +64,7 @@ try {
   const report = path.join(tmp, "parity.json");
   execFileSync(process.execPath, [path.join(here, "backend_es_parity.mjs"), "--compiler", compiler,
     "--runs", "3", "--out", report, "--md-out", path.join(tmp, "parity.md")], { stdio: "inherit" });
-  const { tools, realApp } = JSON.parse(fs.readFileSync(report, "utf8"));
+  const { tools, snapshots, realApp } = JSON.parse(fs.readFileSync(report, "utf8"));
   const { bpurs, purs } = realApp.modes;
   budget("Stripped binary (MiB)", tools.bpursSizeBytes / MiB, 7.25);
   budget("Application minified JS (bytes)", bpurs.realAppBundleMinBytes, 27500);
@@ -74,6 +74,16 @@ try {
       const ratio = bpurs[metric][workload] / purs[metric][workload];
       budget(engine + " " + workload + " time relative to purs", ratio, 0.75);
     }
+  }
+  for (const [name, maxRatio] of [
+    ["ST.for + modify (1000)", 1.0],
+    ["ST.for + if/modify (1000)", 1.0],
+    ["Halogen diffWithIxE (200)", 1.0],
+    ["Halogen diffWithKeyAndIxE (50)", 1.5],
+    ["Maybe of an enum", 1.5],
+  ]) {
+    const ns = snapshots.micro.node[name];
+    budget(`node micro ${name} vs backend-es`, ns.bpurs / ns.bes_default, maxRatio);
   }
   if (failures.length) throw Error("Performance budgets exceeded for " + failures.join(", "));
 } finally {

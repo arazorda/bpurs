@@ -135,6 +135,11 @@ priv fn count_stmt(js: JsArena, mut cx: Simplifier, s: JsStmtId, add: bool) {
     match n.tag {
         S_ASSIGN => count_assign(js, mut cx, JsExprId { raw: n.a }, JsExprId { raw: n.b }, add),
         S_FN_DECL => count_list(js, mut cx, js.fn_descs[n.a.to_u64()].body, add),
+        S_FOR_IN => {
+            count_name(mut cx.writes, n.d, add)
+            count_expr(js, mut cx, stmt_value(n), add)
+            count_list(js, mut cx, n.nested(), add)
+        },
         _ => {
             count_expr(js, mut cx, stmt_value(n), add)
             count_list(js, mut cx, n.nested(), add)
@@ -1147,6 +1152,40 @@ priv fn sroa_rewrite_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, targ
 /// Scalar replacement of local non-escaping `{ ...$src }` record builders that only undergo
 /// straight-line static property stores/deletes and static property reads. Eliminates object
 /// spread copies and `delete` dictionary-mode deopts in V8.
+/// Match `for (var $k in src) { if ({}.hasOwnProperty.call(src, $k)) { target[$k] = src[$k]; } }`
+/// and return `src`'s text id when verified.
+priv fn match_for_in_copy(js: JsArena, sid: JsStmtId, target: u32) -> Option<u32> {
+    if sid == INVALID_JS_STMT { return .None }
+    let fi = js.stmts[sid.raw.to_u64()]
+    if fi.tag != S_FOR_IN || fi.c != 1u32 { return .None }
+    let src_n = js.exprs[fi.a.to_u64()]
+    if src_n.tag != E_IDENT || src_n.a == target { return .None }
+    let src = src_n.a
+    let kvar = fi.d
+    let body_id = js.stmt_lists[fi.b.to_u64()]
+    let body = js.stmts[body_id.raw.to_u64()]
+    if body.tag != S_IF || body.c != 1u32 || body.d != 0u32 { return .None }
+    // Condition: `{}.hasOwnProperty.call(src, $k)`
+    let cond = js.exprs[body.a.to_u64()]
+    if cond.tag != E_CALL || cond.c != 2u32 { return .None }
+    let a0 = js.exprs[js.expr_lists[cond.b.to_u64()].raw.to_u64()]
+    let a1 = js.exprs[js.expr_lists[(cond.b + 1u32).to_u64()].raw.to_u64()]
+    if a0.tag != E_IDENT || a0.a != src || a1.tag != E_IDENT || a1.a != kvar { return .None }
+    // Body: `target[$k] = src[$k]`
+    let asgn = js.stmts[js.stmt_lists[body.b.to_u64()].raw.to_u64()]
+    if asgn.tag != S_ASSIGN { return .None }
+    let lhs = js.exprs[asgn.a.to_u64()]
+    let rhs = js.exprs[asgn.b.to_u64()]
+    if lhs.tag != E_INDEX || rhs.tag != E_INDEX { return .None }
+    let lo = js.exprs[lhs.a.to_u64()]
+    let lk = js.exprs[lhs.b.to_u64()]
+    let ro = js.exprs[rhs.a.to_u64()]
+    let rk = js.exprs[rhs.b.to_u64()]
+    if lo.tag != E_IDENT || lo.a != target || lk.tag != E_IDENT || lk.a != kvar { return .None }
+    if ro.tag != E_IDENT || ro.a != src || rk.tag != E_IDENT || rk.a != kvar { return .None }
+    .Some(src)
+}
+
 priv fn sroa_local_record_builders(mut js: JsArena, mut cx: Simplifier, mut stmts: Vec<JsStmtId>) fails { bpurs_base.InternalError } {
     let i = 0
     while i < stmts.len() {
@@ -1156,31 +1195,48 @@ priv fn sroa_local_record_builders(mut js: JsArena, mut cx: Simplifier, mut stmt
             continue
         }
         let d = js.stmts[sid.raw.to_u64()]
-        if d.tag != S_VAR_DECL || d.kind != .Const || d.b == INVALID_JS_EXPR.raw || cx.is_written(d.a) {
+        if d.tag != S_VAR_DECL || d.b == INVALID_JS_EXPR.raw || cx.is_written(d.a) {
             i += 1
             continue
         }
         let init = js.exprs[d.b.to_u64()]
-        if init.tag != E_OBJECT_LIT || init.b != 1u32 {
-            i += 1
-            continue
-        }
-        let prop = js.prop_lists[init.a.to_u64()]
-        if prop.key != .Spread {
-            i += 1
-            continue
-        }
-        let src_n = js.exprs[prop.value.raw.to_u64()]
-        if src_n.tag != E_IDENT || src_n.a == d.a {
+        if init.tag != E_OBJECT_LIT {
             i += 1
             continue
         }
         let target = d.a
-        let src = src_n.a
+        let src = 0u32
+        let setup_start = i + 1
+        let is_for_in_copy = false
+        if d.kind == .Const && init.b == 1u32 {
+            let prop = js.prop_lists[init.a.to_u64()]
+            if prop.key != .Spread {
+                i += 1
+                continue
+            }
+            let src_n = js.exprs[prop.value.raw.to_u64()]
+            if src_n.tag != E_IDENT || src_n.a == target {
+                i += 1
+                continue
+            }
+            src = src_n.a
+        } else if d.kind == .Var && init.b == 0u32 && i + 1 < stmts.len() {
+            if match_for_in_copy(js, stmts[i + 1], target) is .Some(s) {
+                src = s
+                setup_start = i + 2
+                is_for_in_copy = true
+            } else {
+                i += 1
+                continue
+            }
+        } else {
+            i += 1
+            continue
+        }
         let in_setup = true
         let wrote_or_deleted = false
         let deleted: Vec<str> = []
-        let ok = for k in (i + 1)..stmts.len() {
+        let ok = for k in setup_start..stmts.len() {
             let sk_id = stmts[k]
             if sk_id == INVALID_JS_STMT { continue }
             let sk = js.stmts[sk_id.raw.to_u64()]
@@ -1219,10 +1275,15 @@ priv fn sroa_local_record_builders(mut js: JsArena, mut cx: Simplifier, mut stmt
         }
         let fields: Vec<(str, JsExprId)> = []
         stmts[i] = INVALID_JS_STMT
-        if cx.uses[src.to_u64()] > 0u32 { cx.uses[src.to_u64()] -= 1u32 }
+        if is_for_in_copy {
+            stmts[i + 1] = INVALID_JS_STMT
+            if cx.uses[src.to_u64()] >= 3u32 { cx.uses[src.to_u64()] -= 3u32 } else { cx.uses[src.to_u64()] = 0u32 }
+        } else if cx.uses[src.to_u64()] > 0u32 {
+            cx.uses[src.to_u64()] -= 1u32
+        }
         cx.uses[target.to_u64()] = 0u32
         let setup_phase = true
-        for k in (i + 1)..stmts.len() {
+        for k in setup_start..stmts.len() {
             let sk_id = stmts[k]
             if sk_id == INVALID_JS_STMT { continue }
             let sk = js.stmts[sk_id.raw.to_u64()]
@@ -1704,7 +1765,7 @@ priv fn simplify_stmt(mut js: JsArena, mut cx: Simplifier, s: JsStmtId, mut out:
             let rest = simplify_list(mut js, mut cx, if_else_range(n))?
             push_if(mut js, mut cx, n, move chosen, move rest, mut out)?
         },
-        S_WHILE => {
+        S_WHILE | S_FOR_IN => {
             simplify_expr(mut js, mut cx, JsExprId { raw: n.a })?
             let r = simplify_range(mut js, mut cx, n.nested())?
             js.stmts[at].b = r.start
