@@ -1679,7 +1679,7 @@ pub fn run_saturated_worker_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_c
             // Require pure-uncurried OR pure-curried outer params so direct call matching is exact.
             if !uparams.is_empty() && !cparams.is_empty() { continue }
             let k = uparams.len() + cparams.len()
-            if k == 0 || k > 6 || latent != .PureValue { continue }
+            if k == 0 || k > 6 || latent == .EffectThunk || latent == .StThunk { continue }
             let btag = arena.exprs[body.raw.to_u64()].tag
             if btag != bpurs_core.CE_LET && btag != bpurs_core.CE_CASE { continue }
             if !uparams.all({ p => arena.vars[p.raw.to_u64()].repr == .Canonical }) || !cparams.all({ p => arena.vars[p.raw.to_u64()].repr == .Canonical }) { continue }
@@ -1738,7 +1738,7 @@ pub fn run_saturated_worker_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_c
         let b = arena.binds[grp.binds.start.to_u64() + bi]
         let self_rec_candidate = grp.is_rec && expr_references_var(arena, b.expr, b.var_id)
         if !hits[ci] && !self_rec_candidate { continue }
-        let (uparams, cparams, body, _, ureg) = peel_mixed_lam_spine(arena, b.expr)
+        let (uparams, cparams, body, orig_lat, ureg) = peel_mixed_lam_spine(arena, b.expr)
         let cost = bpurs_core.compute_expr_cost(arena, body, 481u16).to_u32()
         if !fuel.has_growth(cost) || !fuel.consume(cost) { continue }
         let orig_name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
@@ -1821,4 +1821,593 @@ pub fn run_saturated_worker_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_c
         }
     }
     any_rewritten
+}
+
+// ---------------------------------------------------------------------------
+// Sound uncurried-return worker pass (`f$r<M>`)
+// ---------------------------------------------------------------------------
+// For functions `f(p1..pk) = <prefix> in \a1 .. \am -> body` (m >= 2) whose
+// prefix work prevents unconditional eta-lifting (e.g. recursive `fromInt`,
+// `c10k`, parser combinators), synthesize a private worker `f$r<M>` returning
+// an uncurried `m`-arg function `(a1, ..., am) => body`.
+// `f` itself becomes `p1..pk => { const $u = f$r<M>(p1..pk); return a1 => ... => am => $u(a1, ..., am); }`,
+// preserving exact partial-application divergence, side-effect timing, and work sharing!
+
+@derive(Copy)
+priv struct RetWorkerEntry {
+    priv orig_var: bpurs_core.CoreVarId
+    priv worker_var: bpurs_core.CoreVarId
+    priv base_arity: u16
+    priv ret_arity: u16
+    priv is_base_uncurried: bool
+}
+
+/// If `vid` is a top-level `CE_MATERIALIZE(CE_VAR(worker))` of uncurried arity `ret_arity`,
+/// return `Some(worker)`.
+priv fn lookup_materialized_worker(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, vid: bpurs_core.CoreVarId, ret_arity: u16) -> Option<bpurs_core.CoreVarId> {
+    let vi = arena.vars[vid.raw.to_u64()]
+    if vi.kind != .VarTopLevel || vi.arity != ret_arity || vi.repr != .Canonical || vi.is_lazy { return .None }
+    for g in m.bind_groups {
+        if g.is_rec { continue }
+        let bs = g.binds.start.to_u64()
+        for bi in bs..(bs + g.binds.len.to_u64()) {
+            let tb = arena.binds[bi]
+            if tb.var_id == vid {
+                let tbn = arena.exprs[tb.expr.raw.to_u64()]
+                if tbn.tag == bpurs_core.CE_MATERIALIZE {
+                    let md = arena.mat_descs[tbn.a.to_u64()]
+                    let inn = arena.exprs[md.expr.raw.to_u64()]
+                    if inn.tag == bpurs_core.CE_VAR && arena.vars[inn.a.to_u64()].repr == (bpurs_core.ReprKind.UncurriedFn { arity: ret_arity }) {
+                        return .Some(bpurs_core.CoreVarId { raw: inn.a })
+                    }
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Peel `ret_arity` consecutive immediate `.Canonical`-param `CE_LAM`s whose first `ret_arity - 1`
+/// lambdas are `.PureValue` and whose innermost body is `.Canonical`.
+priv fn peel_exact_ret_lams(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, ret_arity: u16) -> Option<(Vec<bpurs_core.CoreVarId>, bpurs_core.CoreExprId, bpurs_core.LatentEffect)> {
+    let ps: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(ret_arity.to_u64())
+    let cur = eid
+    let last_lat: bpurs_core.LatentEffect = .PureValue
+    for i in 0u16..ret_arity {
+        let n = arena.exprs[cur.raw.to_u64()]
+        if n.tag != bpurs_core.CE_LAM || arena.vars[n.a.to_u64()].repr != .Canonical { return .None }
+        if i + 1u16 < ret_arity && n.effect.latent != .PureValue { return .None }
+        ps.push(bpurs_core.CoreVarId { raw: n.a })
+        last_lat = n.effect.latent
+        cur = bpurs_core.CoreExprId { raw: n.b }
+    }
+    if arena.exprs[cur.raw.to_u64()].repr != .Canonical { return .None }
+    .Some((move ps, cur, last_lat))
+}
+
+priv fn ret_check_leaves(arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, e: bpurs_core.CoreExprId, ret_arity: u16, mut leaf_count: u32, depth: u32) -> bool {
+    if depth > 24u32 || e == bpurs_core.INVALID_CORE_EXPR { return false }
+    let n = arena.exprs[e.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_FAIL => true,
+        bpurs_core.CE_LAM => {
+            let .Some((_, ib, _)) = peel_exact_ret_lams(arena, e, ret_arity) else { return false }
+            if !can_clone_expr(arena, ib, 192u32) { return false }
+            leaf_count += 1u32
+            true
+        },
+        bpurs_core.CE_MATERIALIZE => {
+            let md = arena.mat_descs[n.a.to_u64()]
+            let inn = arena.exprs[md.expr.raw.to_u64()]
+            if inn.tag == bpurs_core.CE_VAR && arena.vars[inn.a.to_u64()].repr == (bpurs_core.ReprKind.UncurriedFn { arity: ret_arity }) {
+                leaf_count += 1u32
+                return true
+            }
+            false
+        },
+        bpurs_core.CE_VAR => {
+            if lookup_materialized_worker(arena, m, bpurs_core.CoreVarId { raw: n.a }, ret_arity) is .Some(_) {
+                leaf_count += 1u32
+                return true
+            }
+            false
+        },
+        bpurs_core.CE_LET => {
+            let b = arena.binds[n.a.to_u64()]
+            if b.is_lazy || b.is_exported || b.directive == .Never { return false }
+            ret_check_leaves(arena, m, bpurs_core.CoreExprId { raw: n.b }, ret_arity, mut leaf_count, depth + 1u32)
+        },
+        bpurs_core.CE_CASE => {
+            if n.repr != .Canonical { return false }
+            let d = arena.case_descs[n.a.to_u64()]
+            for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+                if !ret_check_leaves(arena, m, arena.alts[i].branch.body, ret_arity, mut leaf_count, depth + 1u32) { return false }
+            }
+            d.default_branch == bpurs_core.INVALID_CORE_EXPR || ret_check_leaves(arena, m, d.default_branch, ret_arity, mut leaf_count, depth + 1u32)
+        },
+        _ => false,
+    }
+}
+
+priv fn ret_uncurry_leaves(mut arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, e: bpurs_core.CoreExprId, ret_arity: u16, ret_repr: bpurs_core.ReprKind, wreg: bpurs_core.RegionId, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let n = arena.exprs[e.raw.to_u64()]
+    match n.tag {
+        bpurs_core.CE_FAIL => push_node(mut arena, bpurs_core.CoreExprNode { repr: ret_repr, ..n }),
+        bpurs_core.CE_LAM => {
+            let .Some((ps, ib, lat)) = peel_exact_ret_lams(arena, e, ret_arity) else { return e }
+            arena.expr_uncurried_lam(ps.view_of(), ib, ret_arity, lat, wreg, n.span)?
+        },
+        bpurs_core.CE_MATERIALIZE => {
+            let md = arena.mat_descs[n.a.to_u64()]
+            let inn = arena.exprs[md.expr.raw.to_u64()]
+            arena.expr_var(bpurs_core.CoreVarId { raw: inn.a }, n.span)?
+        },
+        bpurs_core.CE_VAR => {
+            let .Some(wv) = lookup_materialized_worker(arena, m, bpurs_core.CoreVarId { raw: n.a }, ret_arity) else { return e }
+            arena.expr_var(wv, n.span)?
+        },
+        bpurs_core.CE_LET => {
+            let b = arena.binds[n.a.to_u64()]
+            let nbody = ret_uncurry_leaves(mut arena, m, bpurs_core.CoreExprId { raw: n.b }, ret_arity, ret_repr, wreg, depth + 1u32)?
+            arena.expr_let(b, nbody, n.span)?
+        },
+        bpurs_core.CE_CASE => {
+            let d = arena.case_descs[n.a.to_u64()]
+            let nalts: Vec<bpurs_core.CoreAlt> = Vec.with_capacity(d.alts.len.to_u64())
+            for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
+                let alt = arena.alts[i]
+                let nb = ret_uncurry_leaves(mut arena, m, alt.branch.body, ret_arity, ret_repr, wreg, depth + 1u32)?
+                let nbn = arena.exprs[nb.raw.to_u64()]
+                nalts.push(bpurs_core.CoreAlt {
+                    pat: alt.pat,
+                    branch: bpurs_core.CoreBranch { body: nb, repr: nbn.repr, effect: nbn.effect, span: alt.branch.span },
+                })
+            }
+            let ndef = if d.default_branch != bpurs_core.INVALID_CORE_EXPR {
+                ret_uncurry_leaves(mut arena, m, d.default_branch, ret_arity, ret_repr, wreg, depth + 1u32)?
+            } else {
+                bpurs_core.INVALID_CORE_EXPR
+            }
+            arena.expr_case(d.scrutinee, nalts.view_of(), ndef, d.is_partial, ret_repr, n.region_id, n.span)?
+        },
+        _ => e,
+    }
+}
+
+priv fn match_ret_base_call(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, w: RetWorkerEntry) -> Option<Vec<bpurs_core.CoreExprId>> {
+    let n = arena.exprs[eid.raw.to_u64()]
+    if w.is_base_uncurried {
+        if n.tag == bpurs_core.CE_UNCURRIED_APP && n.c == w.base_arity.to_u32() && is_ref(arena, bpurs_core.CoreExprId { raw: n.a }, w.orig_var) {
+            return .Some(arena.expr_lists[n.b.to_u64()..(n.b + n.c).to_u64()].to_vec())
+        }
+        return .None
+    }
+    if n.tag != bpurs_core.CE_APP { return .None }
+    let (h, args, _) = collect_core_app_spine(arena, eid)
+    if args.len() == w.base_arity.to_u64() && is_ref(arena, h, w.orig_var) {
+        return .Some(move args)
+    }
+    .None
+}
+
+priv fn make_ret_worker_call(mut arena: bpurs_core.CoreArena, w: RetWorkerEntry, base_args: [bpurs_core.CoreExprId], template: bpurs_core.CoreExprNode, sp: bpurs_base.Span) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    let ret_repr: bpurs_core.ReprKind = .UncurriedFn { arity: w.ret_arity }
+    let wref = arena.expr_var(w.worker_var, sp)?
+    if w.is_base_uncurried {
+        return arena.expr_uncurried_app(wref, base_args, w.base_arity, template.effect, ret_repr, template.region_id, (template.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, sp)?
+    }
+    let cur = wref
+    for i in 0..base_args.len {
+        let is_last = i + 1 == base_args.len
+        let r: bpurs_core.ReprKind = if is_last { ret_repr } else { .Canonical }
+        let eff = if is_last { template.effect } else { bpurs_core.EffectSummary.unknown() }
+        cur = arena.expr_app(cur, base_args[i], eff, r, template.region_id, false, sp)?
+    }
+    cur
+}
+
+/// Returns `(all_ok, hit_count)` checking whether every occurrence of `v` inside `eid` is either:
+/// - the head of a `CE_APP` spine with at least `needed` arguments, OR
+/// - the head of a partial ANF `let t = v(a1..aj) in rest` (with `j < needed` and all `a_i`
+///   atoms not mentioning `v`) where every use of `t` in `rest` consumes the remaining
+///   `needed - j` arguments!
+priv fn all_uses_saturated_curried(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, v: bpurs_core.CoreVarId, needed: u16, depth: u32 = 0u32) -> (bool, u32) {
+    if eid == bpurs_core.INVALID_CORE_EXPR { return (true, 0u32) }
+    if depth > 64u32 { return (false, 0u32) }
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag == bpurs_core.CE_VAR {
+        return (n.a != v.raw, 0u32)
+    }
+    if n.tag <= bpurs_core.CE_LIT_UNIT || n.tag == bpurs_core.CE_FAIL || n.tag == bpurs_core.CE_LAZY_FORCE {
+        return (true, 0u32)
+    }
+    if n.tag == bpurs_core.CE_LET {
+        let lb = arena.binds[n.a.to_u64()]
+        let rest = bpurs_core.CoreExprId { raw: n.b }
+        if !lb.is_lazy && !lb.is_exported && lb.repr == .Canonical && arena.exprs[lb.expr.raw.to_u64()].tag == bpurs_core.CE_APP {
+            let (h, args, _) = collect_core_app_spine(arena, lb.expr)
+            if is_ref(arena, h, v) && args.len() < needed.to_u64() && args.view_of().all({ a => arena.is_atom(a) && !expr_references_var(arena, a, v) }) {
+                let rem = needed - args.len().to_u16()
+                let (tok, thits) = all_uses_saturated_curried(arena, rest, lb.var_id, rem, depth + 1u32)
+                if !tok || thits == 0u32 { return (false, 0u32) }
+                let (rok, rhits) = all_uses_saturated_curried(arena, rest, v, needed, depth + 1u32)
+                if !rok { return (false, 0u32) }
+                return (true, thits + rhits)
+            }
+        }
+        let (eok, ehits) = all_uses_saturated_curried(arena, lb.expr, v, needed, depth + 1u32)
+        if !eok { return (false, 0u32) }
+        let (rok, rhits) = all_uses_saturated_curried(arena, rest, v, needed, depth + 1u32)
+        if !rok { return (false, 0u32) }
+        return (true, ehits + rhits)
+    }
+    if n.tag == bpurs_core.CE_APP {
+        let (h, args, _) = collect_core_app_spine(arena, eid)
+        let hits = 0u32
+        if is_ref(arena, h, v) {
+            if args.len() < needed.to_u64() { return (false, 0u32) }
+            hits = 1u32
+        } else {
+            let (hok, hhits) = all_uses_saturated_curried(arena, h, v, needed, depth + 1u32)
+            if !hok { return (false, 0u32) }
+            hits = hhits
+        }
+        for a in args {
+            let (aok, ahits) = all_uses_saturated_curried(arena, a, v, needed, depth + 1u32)
+            if !aok { return (false, 0u32) }
+            hits += ahits
+        }
+        return (true, hits)
+    }
+    let ok = true
+    let hits = 0u32
+    let kids: Vec<bpurs_core.CoreExprId> = []
+    push_opt_children(arena, n, mut kids)
+    for k in kids {
+        let (kok, khits) = all_uses_saturated_curried(arena, k, v, needed, depth + 1u32)
+        if !kok {
+            ok = false
+            break
+        }
+        hits += khits
+    }
+    (ok, hits)
+}
+
+priv fn rewrite_sat_var_uses(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target_var: bpurs_core.CoreVarId, match_var: bpurs_core.CoreVarId, prefix_args: [bpurs_core.CoreExprId], needed: u16, total_arity: u16, depth: u32 = 0u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    if eid == bpurs_core.INVALID_CORE_EXPR || depth > 64u32 { return eid }
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag <= bpurs_core.CE_VAR || n.tag == bpurs_core.CE_FAIL || n.tag == bpurs_core.CE_LAZY_FORCE { return eid }
+    if n.tag == bpurs_core.CE_LET {
+        let lb = arena.binds[n.a.to_u64()]
+        let rest = bpurs_core.CoreExprId { raw: n.b }
+        if !lb.is_lazy && !lb.is_exported && lb.repr == .Canonical && arena.exprs[lb.expr.raw.to_u64()].tag == bpurs_core.CE_APP {
+            let (h, args, _) = collect_core_app_spine(arena, lb.expr)
+            if is_ref(arena, h, match_var) && args.len() < needed.to_u64() && args.view_of().all({ a => arena.is_atom(a) && !expr_references_var(arena, a, match_var) }) {
+                let new_prefix: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(prefix_args.len + args.len())
+                for pa in prefix_args { new_prefix.push(pa) }
+                for a in args { new_prefix.push(a) }
+                let rem = needed - args.len().to_u16()
+                let r1 = rewrite_sat_var_uses(mut arena, rest, target_var, lb.var_id, new_prefix.view_of(), rem, total_arity, depth + 1u32)?
+                return rewrite_sat_var_uses(mut arena, r1, target_var, match_var, prefix_args, needed, total_arity, depth + 1u32)?
+            }
+        }
+    }
+    if n.tag == bpurs_core.CE_APP {
+        let (h, args, apps) = collect_core_app_spine(arena, eid)
+        if is_ref(arena, h, match_var) && args.len() >= needed.to_u64() {
+            let nargs: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(args.len())
+            for a in args { nargs.push(rewrite_sat_var_uses(mut arena, a, target_var, match_var, prefix_args, needed, total_arity, depth + 1u32)?) }
+            let k = needed.to_u64()
+            let all_args: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(total_arity.to_u64())
+            for pa in prefix_args { all_args.push(pa) }
+            for i in 0..k { all_args.push(nargs[i]) }
+            let outer_n = arena.exprs[apps[k - 1].raw.to_u64()]
+            let vref = arena.expr_var(target_var, outer_n.span)?
+            let call = arena.expr_uncurried_app(vref, all_args.view_of(), total_arity, outer_n.effect, outer_n.repr, outer_n.region_id, (outer_n.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, outer_n.span)?
+            return reapply_spine(mut arena, call, nargs, apps, k)
+        }
+    }
+    let kids: Vec<bpurs_core.CoreExprId> = []
+    push_opt_children(arena, n, mut kids)
+    let ch = false
+    for i in 0..kids.len() {
+        let nk = rewrite_sat_var_uses(mut arena, kids[i], target_var, match_var, prefix_args, needed, total_arity, depth + 1u32)?
+        if nk != kids[i] {
+            ch = true
+            kids[i] = nk
+        }
+    }
+    finish_children(mut arena, eid, 0, ch, mut kids)?
+}
+
+priv fn match_direct_ret_call(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, entries: [RetWorkerEntry]) -> Option<(RetWorkerEntry, Vec<bpurs_core.CoreExprId>, Vec<bpurs_core.CoreExprId>, Vec<bpurs_core.CoreExprId>, u64)> {
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag != bpurs_core.CE_APP { return .None }
+    let (h, args, apps) = collect_core_app_spine(arena, eid)
+    let hn = arena.exprs[h.raw.to_u64()]
+    if hn.tag == bpurs_core.CE_UNCURRIED_APP && arena.exprs[hn.a.to_u64()].tag == bpurs_core.CE_VAR {
+        let hv = bpurs_core.CoreVarId { raw: arena.exprs[hn.a.to_u64()].a }
+        for w in entries {
+            if w.orig_var == hv && w.is_base_uncurried && hn.c == w.base_arity.to_u32() && args.len() >= w.ret_arity.to_u64() {
+                let base_args = arena.expr_lists[hn.b.to_u64()..(hn.b + hn.c).to_u64()].to_vec()
+                return .Some((w, move base_args, move args, move apps, w.ret_arity.to_u64()))
+            }
+        }
+    } else if hn.tag == bpurs_core.CE_VAR {
+        let hv = bpurs_core.CoreVarId { raw: hn.a }
+        for w in entries {
+            if w.orig_var == hv && !w.is_base_uncurried {
+                let base = w.base_arity.to_u64()
+                let total = base + w.ret_arity.to_u64()
+                if args.len() >= total {
+                    let base_args = args[0..base].to_vec()
+                    return .Some((w, move base_args, move args, move apps, total))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn scan_ret_call_hits(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, entries: [RetWorkerEntry], mut hits: Vec<bool>, mut kids: Vec<bpurs_core.CoreExprId>, depth: u32 = 0u32) {
+    if depth > MAX_OPT_RECURSION || eid == bpurs_core.INVALID_CORE_EXPR { return }
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag <= bpurs_core.CE_VAR || n.tag == bpurs_core.CE_FAIL || n.tag == bpurs_core.CE_LAZY_FORCE { return }
+    if n.tag == bpurs_core.CE_APP {
+        if match_direct_ret_call(arena, eid, entries) is .Some((w, _, _, _, _)) {
+            for i in 0..entries.len {
+                if entries[i].orig_var == w.orig_var { hits[i] = true }
+            }
+        }
+    } else if n.tag == bpurs_core.CE_LET {
+        let lb = arena.binds[n.a.to_u64()]
+        if !lb.is_lazy && !lb.is_exported && lb.repr == .Canonical {
+            let cont = bpurs_core.CoreExprId { raw: n.b }
+            for i in 0..entries.len {
+                if !hits[i] && match_ret_base_call(arena, lb.expr, entries[i]) is .Some(_) {
+                    let (ok, cnt) = all_uses_saturated_curried(arena, cont, lb.var_id, entries[i].ret_arity)
+                    if ok && cnt > 0u32 { hits[i] = true }
+                }
+            }
+        }
+    }
+    let mark = kids.len()
+    push_opt_children(arena, n, mut kids)
+    let end = kids.len()
+    for i in mark..end { scan_ret_call_hits(arena, kids[i], entries, mut hits, mut kids, depth + 1u32) }
+    kids.truncate(mark)
+}
+
+priv fn rewrite_ret_calls_expr(mut arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, entries: [RetWorkerEntry], mut fuel: OptFuel, mut changed: bool, depth: u32 = 0u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
+    if depth > MAX_OPT_RECURSION || fuel.exhausted || eid == bpurs_core.INVALID_CORE_EXPR { return eid }
+    let n = arena.exprs[eid.raw.to_u64()]
+    if n.tag <= bpurs_core.CE_VAR || n.tag == bpurs_core.CE_FAIL || n.tag == bpurs_core.CE_LAZY_FORCE { return eid }
+    if n.tag == bpurs_core.CE_LET {
+        let lb = arena.binds[n.a.to_u64()]
+        let obody = bpurs_core.CoreExprId { raw: n.b }
+        let nrhs = rewrite_ret_calls_expr(mut arena, lb.expr, entries, mut fuel, mut changed, depth + 1u32)?
+        let nbody = rewrite_ret_calls_expr(mut arena, obody, entries, mut fuel, mut changed, depth + 1u32)?
+        if !lb.is_lazy && !lb.is_exported && lb.repr == .Canonical {
+            for w in entries {
+                if match_ret_base_call(arena, nrhs, w) is .Some(base_args) {
+                    let (ok, cnt) = all_uses_saturated_curried(arena, nbody, lb.var_id, w.ret_arity)
+                    if ok && cnt > 0u32 && fuel.consume() {
+                        let wcall = make_ret_worker_call(mut arena, w, base_args.view_of(), arena.exprs[nrhs.raw.to_u64()], lb.span)?
+                        arena.vars[lb.var_id.raw.to_u64()].repr = .UncurriedFn { arity: w.ret_arity }
+                        let nbody2 = rewrite_sat_var_uses(mut arena, nbody, lb.var_id, lb.var_id, [], w.ret_arity, w.ret_arity)?
+                        changed = true
+                        return arena.expr_let(rebind(arena, lb, wcall), nbody2, n.span)?
+                    }
+                }
+            }
+        }
+        if nrhs == lb.expr && nbody == obody { return eid }
+        return arena.expr_let(rebind(arena, lb, nrhs), nbody, n.span)?
+    }
+    let mark = fuel.kids.len()
+    push_opt_children(arena, n, mut fuel.kids)
+    let ch = false
+    for i in mark..fuel.kids.len() {
+        let nk = rewrite_ret_calls_expr(mut arena, fuel.kids[i], entries, mut fuel, mut changed, depth + 1u32)?
+        if nk != fuel.kids[i] {
+            ch = true
+            fuel.kids[i] = nk
+        }
+    }
+    let rebuilt = finish_children(mut arena, eid, mark, ch, mut fuel.kids)?
+    if arena.exprs[rebuilt.raw.to_u64()].tag == bpurs_core.CE_APP {
+        if match_direct_ret_call(arena, rebuilt, entries) is .Some((w, base_args, spine_args, apps, consumed)) && fuel.consume() {
+            let ret_start = if w.is_base_uncurried { 0 } else { w.base_arity.to_u64() }
+            let ret_end = ret_start + w.ret_arity.to_u64()
+            let outer_n = arena.exprs[apps[consumed - 1].raw.to_u64()]
+            let wcall = make_ret_worker_call(mut arena, w, base_args.view_of(), outer_n, n.span)?
+            let call = arena.expr_uncurried_app(wcall, spine_args[ret_start..ret_end], w.ret_arity, outer_n.effect, outer_n.repr, outer_n.region_id, (outer_n.flags & bpurs_core.CEFLAG_PURE_ANNOT) != 0u8, n.span)?
+            changed = true
+            return reapply_spine(mut arena, call, spine_args, apps, consumed)
+        }
+    }
+    rebuilt
+}
+
+/// Synthesize private uncurried-return workers (`f$r<M>`) for top-level functions whose prefix
+/// work returns an `M`-arg curried closure (`M >= 2`). Preserves exact partial-application
+/// divergence, evaluation order, and work sharing while eliminating inner curried closures.
+pub fn run_uncurried_return_pass(mut arena: bpurs_core.CoreArena, mut m: bpurs_core.CoreModule, mut fuel: OptFuel) -> bool fails { bpurs_base.InternalError } {
+    if fuel.exhausted || fuel.growth_capped { return false }
+    let existing_names: Set<str> = Set.new()
+    for grp in m.bind_groups {
+        let bs = grp.binds.start.to_u64()
+        for bi in bs..(bs + grp.binds.len.to_u64()) {
+            let _ = existing_names.insert_str_view(arena.resolve_text(arena.vars[arena.binds[bi].var_id.raw.to_u64()].name))
+        }
+    }
+    let candidates: Vec<(u64, u64, RetWorkerEntry)> = []
+    let probe_entries: Vec<RetWorkerEntry> = []
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
+        let bs = grp.binds.start.to_u64()
+        for bi in 0..grp.binds.len.to_u64() {
+            let b = arena.binds[bs + bi]
+            if b.is_lazy || b.is_dict || b.directive == .Never || b.partial_recursion { continue }
+            let orig_name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name)
+            if orig_name.contains(r"$r") || orig_name.contains(r"$sat") { continue }
+            let (uparams, cparams, body, latent, _) = peel_mixed_lam_spine(arena, b.expr)
+            if !uparams.is_empty() && !cparams.is_empty() { continue }
+            let k = uparams.len() + cparams.len()
+            if k == 0 || k > 6 || latent == .EffectThunk || latent == .StThunk { continue }
+            let btag = arena.exprs[body.raw.to_u64()].tag
+            if btag != bpurs_core.CE_LET && btag != bpurs_core.CE_CASE { continue }
+            if !uparams.all({ p => arena.vars[p.raw.to_u64()].repr == .Canonical }) || !cparams.all({ p => arena.vars[p.raw.to_u64()].repr == .Canonical }) { continue }
+            if bpurs_core.compute_expr_cost(arena, body, 481u16) > 480u16 || !can_clone_expr(arena, body, 512u32) { continue }
+            let chosen_ret = 0u16
+            let try_m = 4u16
+            while try_m >= 2u16 {
+                let leaves = 0u32
+                if ret_check_leaves(arena, m, body, try_m, mut leaves, 0u32) && leaves > 0u32 {
+                    chosen_ret = try_m
+                    break
+                }
+                try_m -= 1u16
+            }
+            if chosen_ret == 0u16 { continue }
+            let dollar_r = r"$r"
+            let wname = "${orig_name}${dollar_r}${chosen_ret}"
+            if existing_names.contains_str(wname) { continue }
+            let entry = RetWorkerEntry {
+                orig_var: b.var_id,
+                worker_var: bpurs_core.INVALID_CORE_VAR,
+                base_arity: k.to_u16(),
+                ret_arity: chosen_ret,
+                is_base_uncurried: !uparams.is_empty(),
+            }
+            candidates.push((gi, bi, entry))
+            probe_entries.push(entry)
+        }
+    }
+    if candidates.is_empty() { return false }
+    let hits = Vec.filled(candidates.len(), false)
+    let scan_kids: Vec<bpurs_core.CoreExprId> = []
+    for grp in m.bind_groups {
+        let bs = grp.binds.start.to_u64()
+        for bi in bs..(bs + grp.binds.len.to_u64()) {
+            scan_ret_call_hits(arena, arena.binds[bi].expr, probe_entries.view_of(), mut hits, mut scan_kids)
+        }
+    }
+    let active: Vec<RetWorkerEntry> = []
+    let grp_workers: Vec<(u64, bpurs_core.CoreBind)> = []
+    for ci in 0..candidates.len() {
+        if !hits[ci] { continue }
+        let (gi, bi, entry) = candidates[ci]
+        let grp = m.bind_groups[gi]
+        let b = arena.binds[grp.binds.start.to_u64() + bi]
+        let (uparams, cparams, body, orig_lat, ureg) = peel_mixed_lam_spine(arena, b.expr)
+        let cost = bpurs_core.compute_expr_cost(arena, body, 481u16).to_u32()
+        if !fuel.has_growth(cost) || !fuel.consume(cost) { continue }
+        let orig_name = arena.resolve_text(arena.vars[b.var_id.raw.to_u64()].name).to_owned()
+        let dollar_r = r"$r"
+        let wname = "${orig_name}${dollar_r}${entry.ret_arity}"
+        let wtid = arena.intern_text(wname)?
+        let wreg = if ureg != bpurs_core.PUBLIC_REGION { ureg } else { m.alloc_closed_region() }
+        let wrepr: bpurs_core.ReprKind = if entry.is_base_uncurried { .UncurriedFn { arity: entry.base_arity } } else { .Canonical }
+        let wvid = arena.alloc_var(wtid, .VarTopLevel, bpurs_core.INVALID_CORE_TEXT, wrepr, wreg, bpurs_core.EffectSummary.pure(), entry.base_arity, bpurs_core.CoreVarFlags.default(), b.span)?
+        let remaps: Vec<VarRemap> = Vec.with_capacity(entry.base_arity.to_u64())
+        let w_params: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(entry.base_arity.to_u64())
+        for p in uparams {
+            let fp = clone_fresh_var(mut arena, p)?
+            w_params.push(fp)
+            remaps.push(VarRemap { from: p, to: fp })
+        }
+        for p in cparams {
+            let fp = clone_fresh_var(mut arena, p)?
+            w_params.push(fp)
+            remaps.push(VarRemap { from: p, to: fp })
+        }
+        let cloned = clone_expr_alpha(mut arena, body, remaps, [])?
+        let ret_repr: bpurs_core.ReprKind = .UncurriedFn { arity: entry.ret_arity }
+        let uncurried_body = ret_uncurry_leaves(mut arena, m, cloned, entry.ret_arity, ret_repr, wreg, 0u32)?
+        let w_expr = if entry.is_base_uncurried {
+            arena.expr_uncurried_lam(w_params.view_of(), uncurried_body, entry.base_arity, .UnknownLatent, wreg, b.span)?
+        } else {
+            let cur = uncurried_body
+            let pi = w_params.len()
+            while pi > 0 {
+                pi -= 1
+                let lat: bpurs_core.LatentEffect = if pi + 1 == w_params.len() { .UnknownLatent } else { .PureValue }
+                cur = arena.expr_lam(w_params[pi], cur, lat, wreg, b.span)?
+            }
+            cur
+        }
+        let wbind = bpurs_core.CoreBind { directive: b.directive, ..local_bind(arena, wvid, w_expr, b.span) }
+        let final_entry = RetWorkerEntry { worker_var: wvid, ..entry }
+        // Rewrite original binding `b` to: `p1..pk => { const $u = wvid(p1..pk); return a1 => ... => am => $u(a1, ..., am); }`
+        let orig_ps = if entry.is_base_uncurried { uparams } else { cparams }
+        let orig_arg_es: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(orig_ps.len())
+        for p in orig_ps { orig_arg_es.push(arena.expr_var(p, b.span)?) }
+        let tmpl = bpurs_core.CoreExprNode { tag: bpurs_core.CE_APP, effect: bpurs_core.EffectSummary.unknown(), repr: ret_repr, region_id: b.region_id, span: b.span }
+        let wcall = make_ret_worker_call(mut arena, final_entry, orig_arg_es.view_of(), tmpl, b.span)?
+        let uvar = arena.alloc_local_var(r"$retu", ret_repr, b.region_id, b.span)?
+        let ret_ps: Vec<bpurs_core.CoreVarId> = Vec.with_capacity(entry.ret_arity.to_u64())
+        let ret_arg_es: Vec<bpurs_core.CoreExprId> = Vec.with_capacity(entry.ret_arity.to_u64())
+        for _ in 0u16..entry.ret_arity {
+            let rp = arena.alloc_param_var(r"$ra", .Canonical, bpurs_core.PUBLIC_REGION, b.span)?
+            ret_ps.push(rp)
+            ret_arg_es.push(arena.expr_var(rp, b.span)?)
+        }
+        let ucall = arena.expr_uncurried_app(arena.expr_var(uvar, b.span)?, ret_arg_es.view_of(), entry.ret_arity, bpurs_core.EffectSummary.unknown(), .Canonical, b.region_id, false, b.span)?
+        let lam_wrap = ucall
+        let ri = ret_ps.len()
+        while ri > 0 {
+            ri -= 1
+            let lat: bpurs_core.LatentEffect = if ri + 1 == ret_ps.len() { .UnknownLatent } else { .PureValue }
+            lam_wrap = arena.expr_lam(ret_ps[ri], lam_wrap, lat, b.region_id, b.span)?
+        }
+        let let_wrap = arena.expr_let(local_bind(arena, uvar, wcall, b.span), lam_wrap, b.span)?
+        let new_orig_expr = if entry.is_base_uncurried {
+            arena.expr_uncurried_lam(orig_ps.view_of(), let_wrap, entry.base_arity, orig_lat, ureg, b.span)?
+        } else {
+            let cur = let_wrap
+            let pi = orig_ps.len()
+            while pi > 0 {
+                pi -= 1
+                let lat: bpurs_core.LatentEffect = if pi + 1 == orig_ps.len() { orig_lat } else { .PureValue }
+                cur = arena.expr_lam(orig_ps[pi], cur, lat, b.region_id, b.span)?
+            }
+            cur
+        }
+        arena.binds[grp.binds.start.to_u64() + bi] = rebind(arena, b, new_orig_expr)
+        fuel.commit_growth(cost.to_i64())
+        grp_workers.push((gi, wbind))
+        active.push(final_entry)
+    }
+    if active.is_empty() { return false }
+    let new_groups: Vec<bpurs_core.CoreBindGroup> = Vec.with_capacity(m.bind_groups.len())
+    for gi in 0..m.bind_groups.len() {
+        let grp = m.bind_groups[gi]
+        let added: Vec<bpurs_core.CoreBind> = []
+        for (wgi, wb) in grp_workers {
+            if wgi == gi { added.push(wb) }
+        }
+        if added.is_empty() {
+            new_groups.push(grp)
+        } else {
+            let bs = grp.binds.start.to_u64()
+            let blen = grp.binds.len.to_u64()
+            let combined: Vec<bpurs_core.CoreBind> = Vec.with_capacity(added.len() + blen)
+            combined.append_copy(added)
+            for bi in bs..(bs + blen) { combined.push(arena.binds[bi]) }
+            new_groups.push(bpurs_core.CoreBindGroup { is_rec: grp.is_rec, binds: arena.push_binds(combined.view_of())? })
+        }
+    }
+    m.bind_groups = move new_groups
+    let any_rewritten = false
+    for grp in m.bind_groups {
+        let bs = grp.binds.start.to_u64()
+        for bi in bs..(bs + grp.binds.len.to_u64()) {
+            let nrhs = rewrite_ret_calls_expr(mut arena, arena.binds[bi].expr, active.view_of(), mut fuel, mut any_rewritten)?
+            if nrhs != arena.binds[bi].expr { arena.binds[bi] = rebind(arena, arena.binds[bi], nrhs) }
+        }
+    }
+    true
 }

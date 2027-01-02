@@ -158,6 +158,11 @@ pub struct ModuleBuilder {
     priv iface: Vec<u64>
     priv sum: Vec<u64>
     priv opt: Vec<u64>
+    /// Cached module indices referenced by each module's exported unfoldings (resolved once).
+    priv unfolding_deps: Vec<Option<Vec<u64>>>
+    /// Reusable O(1) stamp table for BFS/dedup on the coordinator thread.
+    priv seen_mark: Vec<u32>
+    priv seen_gen: u32 = 0u32
     /// Results of Stage A that wait for Stage B.
     priv held: Vec<Option<std.Box<StageBInput>>>
     priv errors: Vec<Vec<CompileResolvedDiag>>
@@ -192,6 +197,8 @@ pub fn ModuleBuilder.start(plan: BuildPlan, manifest: bpurs_cache.BuildManifest,
         iface: Vec.filled(n, NO_SLOT),
         sum: Vec.filled(n, NO_SLOT),
         opt: Vec.filled(n, NO_SLOT),
+        unfolding_deps: Vec.filled(n, .None),
+        seen_mark: Vec.filled(n, 0u32),
         held: [.None for _ in 0..n],
         errors: Vec.filled(n, []),
         warnings: Vec.filled(n, []),
@@ -292,6 +299,12 @@ priv fn ModuleBuilder.dep_changes(b: ModuleBuilder, m: u64, plan: BuildPlan, man
 /// can be skipped.
 @inline(never)
 priv fn ModuleBuilder.check_modules(mut b: ModuleBuilder, plan: BuildPlan, manifest: bpurs_cache.BuildManifest, cfg: CompileSchedConfig, mut cache: ModuleCache) needs { std.sys.Fs, std.tasks.Tasks } {
+    if manifest.modules.is_empty() {
+        for m in std.mem.take(mut b.unchecked) {
+            if !b.blocked[m] { b.ready_a.push((b.priority_a[m], ready_order(plan, m), m)) }
+        }
+        return
+    }
     while !b.unchecked.is_empty() {
         let wave = [m for m in std.mem.take(mut b.unchecked) if !b.blocked[m]]
         let changes = [b.dep_changes(m, plan, manifest) for m in wave]
@@ -505,16 +518,20 @@ priv fn ModuleBuilder.current_opt_reads(mut b: ModuleBuilder, m: u64, plan: Buil
 priv fn ModuleBuilder.stage_b_job(mut b: ModuleBuilder, m: u64, plan: BuildPlan, cfg: CompileSchedConfig, mut cache: ModuleCache) -> CompileJob needs { std.sys.Fs, std.tasks.Tasks } {
     let assert .Some(bundle) = b.held[m].take()
     let deps = plan.nodes[m].direct_deps.clone()
+    b.seen_gen += 1u32
+    let gen = b.seen_gen
+    for dep in deps { b.seen_mark[dep] = gen }
     let elab = std.Box.view(bundle).elab
     for imported in elab.module_.imports {
         let dep = b.by_name.lookup_str(elab.arena.resolve_text(imported.module_name)) ?? continue
-        if plan.bits.contains(m, dep) && !deps.contains(dep) { deps.push(dep) }
+        if plan.bits.contains(m, dep) && b.seen_mark[dep] != gen {
+            b.seen_mark[dep] = gen
+            deps.push(dep)
+        }
     }
     // Compute the exact transitive fixpoint of modules referenced inside exported unfoldings
-    // (e.g. `ReaderT` unfolding -> `Data.Function.const`), so consumer optimization is identical
-    // between clean and incremental builds without pulling in unrelated `dep_reads`.
-    let in_set: Set<u64> = Set.new()
-    for dep in deps { let _ = in_set.insert(dep) }
+    // (e.g. `ReaderT` unfolding -> `Data.Function.const`), using cached per-module ID lists
+    // and O(1) stamp deduplication so the coordinator does zero string cloning or hashing.
     let wave_start = 0u64
     while wave_start < deps.len() {
         let wave_end = deps.len()
@@ -524,24 +541,37 @@ priv fn ModuleBuilder.stage_b_job(mut b: ModuleBuilder, m: u64, plan: BuildPlan,
             let opt_facts = b.fps_of(dep).opt_facts
             if cache.opt_facts.find(cache.opt_facts.slot(module_key(cfg.output_dir, plan.name(dep))), { o => o.opt_facts_fp == opt_facts }) is .Some(slot) { b.opt[dep] = slot } else { missing.push(dep) }
         }
-        let loaded = std.tasks.par_map_dynamic(missing, 4u64) { dep => load_cached_opt_facts(cfg.output_dir, plan.name(dep).to_owned()) }
-        let next = 0u64
-        for item in move loaded {
-            let dep = missing[next]
-            next += 1
-            if (move item) is .Some(facts) { b.opt[dep] = cache.put_opt_facts(module_key(cfg.output_dir, plan.name(dep)), move facts) }
-        }
-        let reached: Vec<str> = []
-        for dep in deps[wave_start..wave_end] {
-            if b.opt[dep] == NO_SLOT { continue }
-            let items = Vec.view_linear(cache.opt_facts.items)
-            items[b.opt[dep]].with { o =>
-                for name in o.unfolding_modules { reached.push(name.clone()) }
+        if !missing.is_empty() {
+            let loaded = std.tasks.par_map_dynamic(missing, 4u64) { dep => load_cached_opt_facts(cfg.output_dir, plan.name(dep).to_owned()) }
+            let next = 0u64
+            for item in move loaded {
+                let dep = missing[next]
+                next += 1
+                if (move item) is .Some(facts) { b.opt[dep] = cache.put_opt_facts(module_key(cfg.output_dir, plan.name(dep)), move facts) }
             }
         }
-        for name in reached {
-            let dep = b.by_name.lookup_str(name) ?? continue
-            if plan.bits.contains(m, dep) && in_set.insert(dep) { deps.push(dep) }
+        for wi in wave_start..wave_end {
+            let dep = deps[wi]
+            if b.opt[dep] == NO_SLOT { continue }
+            if b.unfolding_deps[dep] is .None {
+                let items = Vec.view_linear(cache.opt_facts.items)
+                let ids: Vec<u64> = items[b.opt[dep]].with { o =>
+                    let out: Vec<u64> = Vec.with_capacity(o.unfolding_modules.len())
+                    for name in o.unfolding_modules {
+                        if b.by_name.lookup_str(name) is .Some(id) { out.push(id) }
+                    }
+                    out
+                }
+                b.unfolding_deps[dep] = .Some(move ids)
+            }
+            if b.unfolding_deps[dep] is .Some(ids) {
+                for id in ids {
+                    if plan.bits.contains(m, id) && b.seen_mark[id] != gen {
+                        b.seen_mark[id] = gen
+                        deps.push(id)
+                    }
+                }
+            }
         }
         wave_start = wave_end
     }
@@ -667,17 +697,28 @@ priv fn ModuleBuilder.succeed(mut b: ModuleBuilder, m: u64, plan: BuildPlan, cfg
     // The graph has its modules in order of their names.
     let direct = node.direct_deps.clone()
     direct.sort()
-    let direct_deps: Vec<str> = [plan.name(dep).to_owned() for dep in direct]
-    let names = direct_deps.clone()
+    b.seen_gen += 1u32
+    let gen = b.seen_gen
+    let direct_deps: Vec<str> = Vec.with_capacity(direct.len())
+    let captured: Vec<bpurs_cache.DependencyFingerprint> = Vec.with_capacity(direct.len() + read.len())
+    for dep in direct {
+        b.seen_mark[dep] = gen
+        let dname = plan.name(dep).to_owned()
+        captured.push(bpurs_cache.DependencyFingerprint.capture(dname.clone(), b.fps_of(dep)))
+        direct_deps.push(move dname)
+    }
     for name in read {
-        if !names.contains(name) && b.by_name.lookup_str(name) is .Some(dep) && plan.bits.contains(m, dep) { names.push(name.clone()) }
+        if b.by_name.lookup_str(name) is .Some(dep) && plan.bits.contains(m, dep) && b.seen_mark[dep] != gen {
+            b.seen_mark[dep] = gen
+            captured.push(bpurs_cache.DependencyFingerprint.capture(name, b.fps_of(dep)))
+        }
     }
     b.succeeded.push(bpurs_cache.ManifestModuleEntry {
         module_name: plan.name(m).to_owned(),
         source_path: node.file.abs_path.clone(),
         fingerprints: fps.clone(),
         direct_deps: move direct_deps,
-        dependencies: b.capture(names),
+        dependencies: move captured,
         produced_targets: cfg.codegen,
         has_foreign: node.file.has_foreign,
         artifacts: move artifacts,
@@ -770,6 +811,9 @@ pub fn ModuleBuilder.run(move b: ModuleBuilder, plan: BuildPlan, manifest: bpurs
                 if b.in_flight == 0 { break }
                 let assert .Ok(result) = try results.recv()
                 b.receive(move result, plan, config, mut cache)
+                while results.try_recv() is .Ok(more) {
+                    b.receive(move more, plan, config, mut cache)
+                }
                 b.check_modules(plan, manifest, config, mut cache)
             }
             std.sync.Channel.close(work)

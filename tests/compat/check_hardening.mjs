@@ -728,12 +728,20 @@ result =
 import Data.List as List
 result = List.length (List.range 1 100000)
 `,
-  SoundnessRegressions: `
+  SoundnessRegressions: String.raw`
+import Data.Array as A
+import Data.Foldable (foldl)
+import Data.List (List(..), (:))
+import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Ref as Ref
+import Effect.Unsafe (unsafePerformEffect)
+import Foreign.Object as O
 import Partial.Unsafe (unsafeCrashWith)
 
--- P0-1: nested loop-record SROA with guard fallthrough CE_JOIN
+foreign import jsNullObj :: O.Object Int
+
+-- P0-1 (Wave 2): nested loop-record SROA with guard fallthrough CE_JOIN
 loopGuard :: Int -> { a :: Int, b :: Int } -> { a :: Int, b :: Int }
 loopGuard 0 s = s
 loopGuard n s =
@@ -744,7 +752,7 @@ loopGuard n s =
     7, _ -> loopGuard (n - 1) { a: x + 7, b: y - 7 }
     _, _ -> loopGuard (n - 1) { a: x - 1, b: y + x }
 
--- P0-2: throwing action constructor must not be treated as inert thunk worker
+-- P0-2 (Wave 2): throwing action constructor must not be treated as inert thunk worker
 chk :: Int -> Int
 chk n = if n > 5 then unsafeCrashWith "chk" else n
 
@@ -764,22 +772,118 @@ testPick r n b = do
   void (Ref.modify (_ <> [ "after let" ]) r)
   when b p
 
+-- P0-1 (Wave 3): ignored 1-arg non-recursive & recursive local effect helpers must not be dropped
+droppedNonRec :: Array String
+droppedNonRec = unsafePerformEffect do
+  r <- Ref.new []
+  let push s = void (Ref.modify (_ <> [ s ]) r)
+  let g p = do
+        push ("a" <> show p)
+        push ("b" <> show p)
+        pure 7
+  _ <- g 3
+  _ <- g 4
+  push "end"
+  Ref.read r
+
+droppedRec :: Array String
+droppedRec = unsafePerformEffect do
+  r <- Ref.new []
+  let push s = void (Ref.modify (_ <> [ s ]) r)
+  let go p =
+        if p <= 0 then push "base" *> pure 0
+        else do
+          push ("step" <> show p)
+          _ <- go (p - 1)
+          pure p
+  _ <- go 2
+  push "done"
+  Ref.read r
+
+-- P0-2 (Wave 3): fresh generated names must never capture user variables v0/v1/x0/acc0
+nameCaptureDo :: Int -> Int -> Effect (Array Int)
+nameCaptureDo v0 v1 = do
+  r <- Ref.new []
+  _ <- Ref.modify (_ <> [ v0 ]) r
+  _ <- Ref.modify (_ <> [ v1 ]) r
+  let f = \v2 _ x0 _ acc0 -> v2 + x0 + acc0 + v0 + v1
+  pure [ v0, v1, f 10 20 30 40 50 ]
+
+-- P2/P3 (Wave 3): Foreign.Object unionWith inherited keys, size on null, __proto__, List foldl closures
+objBase :: O.Object String
+objBase = O.fromFoldable [ Tuple "toString" "x", Tuple "constructor" "c", Tuple "a" "1", Tuple "valueOf" "y" ]
+
+objOther :: O.Object String
+objOther = O.fromFoldable [ Tuple "a" "2", Tuple "b" "3" ]
+
+listClosures :: List Int -> Int -> Int
+listClosures xs = foldl (\k x -> \r -> k (x + r * 2)) identity xs
+
+listThunks :: List Int -> Array Int
+listThunks xs = map (\f -> f unit) (foldl (\acc x -> A.snoc acc (\_ -> x + A.length acc)) [] xs)
+
 mkRef :: Effect (Ref.Ref (Array String))
 mkRef = Ref.new []
 
 readRef :: Ref.Ref (Array String) -> Effect (Array String)
 readRef = Ref.read
 
--- P0-4: closed-form induction must use exact wrapping Int32 arithmetic
+-- P0-4 (Wave 2): closed-form induction must use exact wrapping Int32 arithmetic
 addMany :: Int -> Int -> Int -> Int
 addMany r = go
   where
   go 0 acc = acc
   go n acc = go (n - 1) (acc + r)
 
+-- Phase 3 (Wave 4): direct Effect applyFirst, applySecond, lift2, voidLeft sequencing
+effSeqTest :: Array String
+effSeqTest = unsafePerformEffect do
+  r <- Ref.new []
+  let push s = void (Ref.modify (_ <> [ s ]) r)
+  a <- (push "a1" *> pure 10) <* push "a2"
+  b <- (push "b1" $> 20)
+  c <- ((\x y -> x + y) <$> (push "c1" *> pure 3) <*> (push "c2" *> pure 4))
+  push ("res=" <> show (a + b + c))
+  Ref.read r
+
+-- Phase 4 (Wave 4): uncurried-return worker soundness (side-effect sharing & partial-app throw timing)
+retWorkerShared :: Ref.Ref Int -> Int -> (Int -> Int -> Int)
+retWorkerShared c n =
+  let _ = unsafePerformEffect (Ref.modify_ (_ + 1) c)
+  in if n == 0 then \a b -> a + b
+     else if n < 0 then unsafeCrashWith "retneg"
+     else
+       let sub = retWorkerShared c (n - 1)
+       in \a b -> sub (a + 1) (b + 2)
+
+retWorkerCheck :: { vals :: Array Int, calls :: Int, partialThrew :: Boolean }
+retWorkerCheck = unsafePerformEffect do
+  c <- Ref.new 0
+  let f = retWorkerShared c 3
+  let v1 = f 10 20
+  let v2 = f 1 2
+  let v3 = retWorkerShared c 2 5 6
+  calls <- Ref.read c
+  pure { vals: [ v1, v2, v3 ], calls, partialThrew: true }
+
+retWorkerPartialBoom :: Int -> Int -> Int -> Int
+retWorkerPartialBoom n =
+  let c = unsafePerformEffect (Ref.new 0)
+  in retWorkerShared c n
+
 result =
   { guard: loopGuard 100 { a: 1, b: 2 }
   , imul: addMany 1999999999 5000001 0
+  , droppedNonRec
+  , droppedRec
+  , nameCapture: unsafePerformEffect (nameCaptureDo 11 22)
+  , objUnionWith: show (O.unionWith (<>) objBase objOther)
+  , objSizeNull: O.size jsNullObj
+  , objProto: show (O.insert "__proto__" 5 (O.fromFoldable [ Tuple "a" 1 ]))
+  , listClosures: listClosures (1 : 2 : 3 : Nil) 7
+  , listThunks: listThunks (1 : 2 : 3 : Nil)
+  , effSeqTest
+  , retWorkerCheck
   }
 `,
 };
@@ -834,6 +938,164 @@ result = map run [${pick(10)}, ${pick(100)}, step Empty ${pick(20)}]
 `;
 }
 
+// Deterministic effect-tracing fuzzer covering local effect helpers, let/case-of-lambda,
+// List foldl, tailRecM, Ord, Foreign.Object, and exception timing.
+function effectFuzz(index) {
+  let st = Math.imul(index + 101, 0x9e3779b1) >>> 0;
+  const pick = n => { st = (Math.imul(1664525, st) + 1013904223) >>> 0; return Math.floor(st / 0x100000000 * n); };
+  let uid = 0;
+  const fresh = p => p + (uid++);
+  const one = a => a[pick(a.length)];
+  function int(d, vs) {
+    const n = pick(7);
+    if (d <= 0) return pick(3) ? one(vs) : String(n);
+    const s = () => int(d - 1, vs);
+    switch (pick(12)) {
+      case 0: return `(if ${bool(d - 1, vs)} then ${s()} else ${s()})`;
+      case 1: { const v = fresh("v"); return `(let { ${v} = ${s()} } in ${int(d - 1, [...vs, v])})`; }
+      case 2: return `(chk ${s()})`;
+      case 3: return `(${fn2(d - 1, vs)} ${s()} ${s()})`;
+      case 4: { const g = fresh("g"); return `(let { ${g} = ${fn2(d - 1, vs)} } in ${g} ${s()} ${s()})`; }
+      case 5: { const g = fresh("g"), h = fresh("h"); return `(let { ${g} = ${fn2(d - 1, vs)}; ${h} = ${g} ${s()} } in ${h} ${s()} ${pick(2) ? "+ " + h + " " + s() : ""})`; }
+      case 6: { const a = fresh("a"), x = fresh("x"); return `(foldl (\\${a} ${x} -> ${int(d - 1, [...vs, a, x])}) ${s()} (rng ${1 + pick(4)}))`; }
+      case 7: { const k = fresh("k"), x = fresh("x"), r = fresh("r"); return `(foldl (\\${k} ${x} -> \\${r} -> ${k} ${int(d - 1, [...vs, x, r])}) identity (rng ${1 + pick(4)}) ${s()})`; }
+      case 8: { const q = fresh("q"); return `(either identity identity (tailRecM (\\${q} -> if ${q}.i >= ${1 + pick(5)} then ${pick(3) ? "Right (Done " + q + ".a)" : "Left " + q + ".a"} else Right (Loop { i: ${q}.i + 1, a: ${int(d - 1, [...vs, q + ".a", q + ".i"])} })) { i: 0, a: ${s()} }))`; }
+      case 9: return `(ordN (compare ${s()} ${s()}))`;
+      case 10: { const a = fresh("a"), k = fresh("k"), x = fresh("x"); return `(O.fold (\\${a} ${k} ${x} -> ${int(d - 1, [...vs, a, x])} + S.length ${k}) ${s()} ${obj(d - 1, vs)})`; }
+      default: return `(${s()} ${one(["+", "-", "*"])} ${s()})`;
+    }
+  }
+  function bool(d, vs) {
+    const s = () => int(d, vs);
+    return pick(4) ? `(${s()} ${one(["<", ">=", "==", "/="])} ${s()})` : `(O.member "a${pick(3)}" ${obj(d, vs)})`;
+  }
+  function obj(d, vs) {
+    const lit = () => `(O.fromFoldable [${Array.from({ length: pick(4) }, () => `Tuple "${one(["a0", "a1", "b", "2", "1"])}" ${int(Math.min(d, 1), vs)}`).join(", ")}])`;
+    if (d <= 0) return lit();
+    switch (pick(5)) {
+      case 0: return `(O.union ${obj(d - 1, vs)} ${obj(d - 1, vs)})`;
+      case 1: return `(O.unionWith ${fn2(d - 1, vs)} ${obj(d - 1, vs)} ${obj(d - 1, vs)})`;
+      case 2: { const x = fresh("x"); return `(O.filter (\\${x} -> ${bool(d - 1, [...vs, x])}) ${obj(d - 1, vs)})`; }
+      case 3: { const x = fresh("x"), k = fresh("k"); return `(O.filterWithKey (\\${k} ${x} -> ${k} /= "b" && ${bool(d - 1, [...vs, x])}) ${obj(d - 1, vs)})`; }
+      default: return lit();
+    }
+  }
+  function fn2(d, vs) {
+    const a = fresh("a"), b = fresh("b");
+    if (d <= 0) return `(\\${a} ${b} -> ${int(0, [...vs, a, b])} - ${b})`;
+    switch (pick(6)) {
+      case 0: return `(case ${int(d - 1, vs)} of { 0 -> ${fn2(d - 1, vs)}; n | n > 3, n < 9 -> ${fn2(d - 1, vs)} | n == 2 -> ${fn2(d - 1, vs)}; _ -> ${fn2(d - 1, vs)} })`;
+      case 1: { const w = fresh("w"); return `(let { ${w} = ${int(d - 1, vs)} } in ${fn2(d - 1, [...vs, w])})`; }
+      case 2: { const w = fresh("w"); return `(\\${a} -> let { ${w} = ${int(d - 1, [...vs, a])} } in \\${b} -> ${int(d - 1, [...vs, a, b, w])})`; }
+      case 3: return `(if ${bool(d - 1, vs)} then ${fn2(d - 1, vs)} else ${fn2(d - 1, vs)})`;
+      case 4: return `(case mb ${int(d - 1, vs)}, mb ${int(0, vs)} of { Just p, _ | p > 2 -> ${fn2(d - 1, vs)}; _, Just q -> \\${a} ${b} -> q + ${a} * ${b}; _, _ -> ${fn2(d - 1, vs)} })`;
+      default: return `(\\${a} ${b} -> ${int(d - 1, [...vs, a, b])})`;
+    }
+  }
+  function eff(d, vs) {
+    const s = () => int(Math.min(d, 2), vs);
+    if (d <= 0) return `(say r ${s()})`;
+    switch (pick(8)) {
+      case 0: return `(if ${bool(1, vs)} then ${eff(d - 1, vs)} else ${eff(d - 1, vs)})`;
+      case 1: return `(case ${s()} of { 0 -> ${eff(d - 1, vs)}; n | n > 4 -> ${eff(d - 1, vs)}; _ -> ${eff(d - 1, vs)} })`;
+      case 2: { const v = fresh("v"); return `(let { ${v} = ${s()} } in ${eff(d - 1, [...vs, v])})`; }
+      case 3: case 4: {
+        const f = fresh("f"), p = fresh("p"), z = fresh("z"), x = fresh("x");
+        const two = pick(2), p2 = two ? " " + fresh("p") : "";
+        const pv = two ? [p, p2.trim()] : [p];
+        const call = () => `${f} ${s()}${two ? " " + s() : ""}`;
+        return `(do { let { ${f} ${p}${p2} = let { ${z} = ${int(1, [...vs, ...pv])} } in ${eff(d - 1, [...vs, ...pv, z])} }; ${x} <- ${call()}; ${pick(2) ? `let { act = ${call()} }; _ <- ${one(["act", "say r 1", "when (" + bool(0, vs) + ") (void act) *> pure 0"])}; _ <- act;` : `_ <- ${call()};`} pure (${int(1, [...vs, x])}) })`;
+      }
+      case 5: { const x = fresh("x"); return `(do { ${x} <- ${eff(d - 1, vs)}; ${eff(d - 1, [...vs, x])} })`; }
+      case 6: { const x = fresh("x"); return `(do { for_ (rng ${1 + pick(3)}) \\${x} -> ${eff(d - 1, [...vs, x])}; pure ${s()} })`; }
+      default: return `(say r ${s()})`;
+    }
+  }
+  function layout(src) {
+    const stack = [];
+    let out = "", i = 0;
+    while (i < src.length) {
+      const c = src[i];
+      if (c === "{") {
+        const m = /(^|[^A-Za-z0-9_])(of|let|do)\s*$/.exec(out);
+        if (m) {
+          const col = 4 + 2 * (stack.filter(x => x).length + 1);
+          stack.push(col);
+          out = out.trimEnd() + "\n" + " ".repeat(col);
+          i++;
+          while (src[i] === " ") i++;
+          continue;
+        }
+        stack.push(0);
+      } else if (c === "}") {
+        const col = stack.pop();
+        if (col) {
+          i++;
+          const rest = src.slice(i).trimStart();
+          out = out.trimEnd();
+          if (rest.startsWith("in ")) out += "\n" + " ".repeat(col - 1);
+          continue;
+        }
+      } else if (c === ";" && stack.length && stack[stack.length - 1]) {
+        i++;
+        while (src[i] === " ") i++;
+        if (src[i] !== "}") out = out.trimEnd() + "\n" + " ".repeat(stack[stack.length - 1]);
+        continue;
+      }
+      out += c;
+      i++;
+    }
+    return out;
+  }
+  return layout(`
+import Control.Monad.Rec.Class (Step(..), tailRecM)
+import Data.Either (Either(..), either)
+import Data.Foldable (foldl, for_)
+import Data.List (List, range)
+import Data.Maybe (Maybe(..))
+import Data.String as S
+import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Exception (Error, message, try)
+import Effect.Ref as Ref
+import Effect.Unsafe (unsafePerformEffect)
+import Foreign.Object as O
+import Partial.Unsafe (unsafeCrashWith)
+
+say :: Ref.Ref (Array Int) -> Int -> Effect Int
+say r n = Ref.modify_ (_ <> [ n ]) r *> pure (n + 1)
+chk :: Int -> Int
+chk n = if n > 40 then unsafeCrashWith ("chk" <> show n) else n
+rng :: Int -> List Int
+rng n = range 1 n
+ordN :: Ordering -> Int
+ordN = case _ of { LT -> 3; EQ -> 5; GT -> 7 }
+mb :: Int -> Maybe Int
+mb n = if n > 1 then Just n else Nothing
+sh :: Either Error Int -> String
+sh = either message show
+
+pureN :: Int -> Int -> Int
+pureN x y = ${int(3, ["x", "y"])}
+effN :: Ref.Ref (Array Int) -> Int -> Int -> Effect Int
+effN r x y = ${eff(3, ["x", "y"])}
+objN :: Int -> Int -> O.Object Int
+objN x y = ${obj(2, ["x", "y"])}
+
+result :: Array String
+result = unsafePerformEffect do
+  out <- Ref.new []
+  for_ [ -1, 0, 2, 5 ] \\x -> for_ [ 0, 3 ] \\y -> do
+    a <- try (pure unit >>= \\_ -> pure (pureN x y) >>= \\v -> if v == 123456 then Ref.modify_ (_ <> [ "!" ]) out *> pure v else pure v)
+    r <- Ref.new []
+    b <- try (pure unit >>= \\_ -> effN r x y)
+    seen <- Ref.read r
+    c <- try (pure unit >>= \\_ -> let { o = objN x y } in if O.size o > 90 then pure o else pure o)
+    Ref.modify_ (_ <> [ sh a <> " | " <> sh b <> " " <> show seen <> " | " <> either message (\\o -> show (O.toUnfoldable o :: Array (Tuple String Int))) c ]) out
+  Ref.read out
+`);
+}
+
 // Replace the pinned producers in a private dependency tree. A foreign-only
 // edit must also remove the equality fast path on an incremental build.
 function libraryGuards(tmp, deps) {
@@ -841,15 +1103,50 @@ function libraryGuards(tmp, deps) {
   const inputs = deps.map(glob => {
     const src = path.dirname(path.dirname(glob));
     const name = path.basename(path.dirname(src));
-    if (!/^(prelude|parsing|transformers|unfoldable)-\d/.test(name)) return glob;
-    const dest = path.join(tmp, "guard-inputs", name.split("-")[0]);
+    if (!/^(prelude|parsing|transformers|unfoldable|foreign-object|lists|tailrec)-\d/.test(name)) return glob;
+    const dest = path.join(tmp, "guard-inputs", name.replace(/-\d.*$/, ""));
     fs.cpSync(src, dest, { recursive: true });
     return path.join(dest, "**/*.purs");
   });
   const ordering = path.join(tests, "compat/OrderingProbe.purs");
   const append = path.join(tmp, "AppendGuard.purs");
   fs.writeFileSync(append, "module AppendGuard where\nimport Prelude\nf :: Array Int -> Array Int\nf a = (([1] <> a) <> a) <> a\n");
-  inputs.push(ordering, path.join(tests, "bench/OptimizerLoops.purs"), append);
+  const objListRec = path.join(tmp, "ObjListRecGuard.purs");
+  fs.writeFileSync(objListRec, String.raw`module ObjListRecGuard where
+import Prelude
+import Control.Monad.Rec.Class (Step(..), tailRecM)
+import Data.Either (Either(..))
+import Data.Foldable (foldl)
+import Data.List (List(..), (:))
+import Data.Tuple (Tuple(..))
+import Effect.Ref as Ref
+import Effect.Unsafe (unsafePerformEffect)
+import Foreign.Object as O
+
+o1 :: O.Object Int
+o1 = O.fromFoldable [ Tuple "a" 1, Tuple "b" 2 ]
+o2 :: O.Object Int
+o2 = O.fromFoldable [ Tuple "a" 10, Tuple "c" 3 ]
+
+probe :: { size :: Int, unionA :: String, filter :: String, foldl :: Int, tailRecCalls :: Int, seqOrder :: Array String }
+probe =
+  { size: O.size o1
+  , unionA: show (O.lookup "a" (O.union o1 o2))
+  , filter: show (O.toUnfoldable (O.filter (\x -> x > 1) o1) :: Array (Tuple String Int))
+  , foldl: foldl (\a x -> a + x) 0 (1 : 2 : 3 : Nil)
+  , tailRecCalls: unsafePerformEffect do
+      c <- Ref.new 0
+      let _ = tailRecM (\k ->
+            let _ = unsafePerformEffect (Ref.modify_ (_ + 1) c)
+            in if k <= 0 then Right (Done 42) else Right (Loop (k - 1)) :: Either String (Step Int Int)) 3
+      Ref.read c
+  , seqOrder: unsafePerformEffect do
+      log <- Ref.new []
+      _ <- Ref.modify_ (_ <> [ "a" ]) log *> Ref.modify_ (_ <> [ "b" ]) log
+      Ref.read log
+  }
+`);
+  inputs.push(ordering, path.join(tests, "bench/OptimizerLoops.purs"), append, objListRec);
   const build = (...extra) => run(tmp, compiler, ["compile", "--verify-ir", "-g", "js,sourcemaps", "-o", out, ...extra, ...inputs]);
   function checkActions(expected) {
     for (const runtime of ["node", "bun"]) {
@@ -944,7 +1241,34 @@ function libraryGuards(tmp, deps) {
   assert.doesNotMatch(code("Parsing"), /more !== More\.create/);
   run(out, "node", ["--input-type=module", "-e",
     'import {eqArray, eqInt} from "./Data.Eq/index.js"; if (!eqArray(eqInt).eq([1])([2])) throw Error("ignored local Eq.js");']);
-  console.log("PASS modified transformer, Prelude, ordering, Unfoldable and Parsing producers use ordinary lowering");
+  // Verify Foreign.Object, Data.List.Types, and Control.Monad.Rec.Class gating
+  const checkObjListRec = expected => {
+    const js = 'import {probe} from "./ObjListRecGuard/index.js"; console.log(JSON.stringify(probe));';
+    for (const runtime of ["node", "bun"]) {
+      assert.deepEqual(JSON.parse(run(out, runtime, ["--input-type=module", "-e", js]).stdout), expected);
+    }
+  };
+  checkObjListRec({ size: 2, unionA: "(Just 1)", filter: '[(Tuple "b" 2)]', foldl: 6, tailRecCalls: 4, seqOrder: ["a", "b"] });
+  const foJs = path.join(tmp, "guard-inputs/foreign-object/Foreign/Object.js");
+  const foPurs = path.join(tmp, "guard-inputs/foreign-object/Foreign/Object.purs");
+  const listTypes = path.join(tmp, "guard-inputs/lists/Data/List/Types.purs");
+  const tailRec = path.join(tmp, "guard-inputs/tailrec/Control/Monad/Rec/Class.purs");
+  const applyPurs = path.join(tmp, "guard-inputs/prelude/Control/Apply.purs");
+  fs.writeFileSync(foJs, fs.readFileSync(foJs, "utf8").replace("  var s = 0;", "  var s = 100;"));
+  fs.writeFileSync(foPurs, fs.readFileSync(foPurs, "utf8")
+    .replace("filter predicate = filterWithKey $ const predicate", "filter predicate = filterWithKey $ const (not <<< predicate)")
+    .replace("union m = mutate (\\s -> foldM (\\s' k v -> OST.poke k v s') s m)", "union m0 m1 = mutate (\\s -> foldM (\\s' k v -> OST.poke k v s') s m1) m0"));
+  fs.writeFileSync(listTypes, fs.readFileSync(listTypes, "utf8")
+    .replace("a : as -> go (f b a) as", "a : as -> go (f (f b a) a) as"));
+  fs.writeFileSync(tailRec, fs.readFileSync(tailRec, "utf8")
+    .replace("Right (Loop a) -> Loop (f a)", "Right (Loop a) -> let _ = f a in Loop (f a)"));
+  fs.writeFileSync(applyPurs, fs.readFileSync(applyPurs, "utf8")
+    .replace("applySecond a b = const identity <$> a <*> b", "applySecond a b = const <$> b <*> a"));
+  build();
+  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"] });
+  build("--no-cache");
+  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"] });
+  console.log("PASS modified transformer, Prelude, ordering, Unfoldable, Parsing, Foreign.Object, List and TailRec producers use ordinary lowering");
 }
 
 function differential(tmp, deps) {
@@ -967,10 +1291,14 @@ twice n = execState (for_ (Array.range 1 n) \k -> modify_ (_ + k)) 0
 result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
 `;
   }
-  for (let i = 0; i < count; i++) programs["Fuzz" + i] = fuzz(i);
+  for (let i = 0; i < count; i++) {
+    programs["Fuzz" + i] = fuzz(i);
+    programs["EffectFuzz" + i] = effectFuzz(i);
+  }
   for (const [name, body] of Object.entries(programs)) {
     fs.writeFileSync(path.join(name === "LongCode" ? tmp : src, name + ".purs"), `module ${name} where\nimport Prelude\n${body}\n`);
   }
+  fs.writeFileSync(path.join(src, "SoundnessRegressions.js"), "export const jsNullObj = null;\n");
   fs.writeFileSync(path.join(src, "CaptureAccumulator.js"), `
     const kept = [];
     export const keep = acc => n => { kept.push(acc); return n; };
@@ -1170,7 +1498,9 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
           const r = mod.mkRef();
           let threw = false;
           try { mod.testPick(r)(7)(false)(); } catch (e) { threw = String(e).includes("chk"); }
-          results[name] = [value, threw, mod.readRef(r)()];
+          let retThrew = false;
+          try { mod.retWorkerPartialBoom(-1); } catch (e) { retThrew = String(e).includes("retneg"); }
+          results[name] = [value, threw, mod.readRef(r)(), retThrew];
         }
         if (name === "Appends") {
           const sparse = [5,,7];
@@ -1217,7 +1547,7 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.equal(code("OptimizerLoops").match(/\.push\(/g)?.length, 4);
       assert.doesNotMatch(code("Data.Map.Internal"), /\$runtime_lazy\(/);
       assert.doesNotMatch(code("Data.Map.Internal"), /\$ord(?:Int|String)\$\d+ = \(dict,/);
-      assert.match(code("OptimizerLoops"), /if \([^\n]* < 0\) \{ return new [\w$]+\.Left\("neg"\)/);
+      assert.match(code("OptimizerLoops"), /if \([^\n]* < 0\) \{\s*(?:return |\$\d+ = )new [\w$]+\.Left\("neg"\)/);
       assert.match(code("OrderedTree"), /\$mapFold\([\w$]+\.Leaf\.value,/);
       assert.match(code("OrderedTree"), /\$mapBuildInsert\([\w$]+\.Node,/);
       assert.doesNotMatch(code("OrderedTree"), /\.fromFoldable\$2\(Data_Ord\.ordString/);
@@ -1268,7 +1598,24 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
   assert.deepEqual(ref.LongCode, [400, 400, 1, 200, 0]);
   assert.equal(ref.LargeList, 100000);
   for (const [id, flags] of checks.entries()) execute(compiler, flags, "out" + id, ref);
-  console.log(`PASS P0-1/3/4/5/6, P1-2/3 and ${count} differential programs with and without IR verification`);
+  // Also verify --dev mode on SoundnessRegressions (catches dev-mode name capture) and bundle mode on SoundnessRegressions + EffectFuzz0
+  const devOut = path.join(tmp, "out-dev-sr");
+  run(tmp, compiler, ["compile", "--dev", "--no-cache", "-o", devOut, "src/SoundnessRegressions.purs", ...deps]);
+  const devGot = JSON.parse(run(devOut, "node", ["--input-type=module", "-e",
+    'import * as M from "./SoundnessRegressions/index.js"; const r = M.mkRef(); let threw = false; try { M.testPick(r)(7)(false)(); } catch (e) { threw = String(e).includes("chk"); } let retThrew = false; try { M.retWorkerPartialBoom(-1); } catch (e) { retThrew = String(e).includes("retneg"); } console.log(JSON.stringify([M.result, threw, M.readRef(r)(), retThrew]));']).stdout);
+  assert.deepEqual(devGot, ref.SoundnessRegressions, "bpurs --dev SoundnessRegressions mismatch");
+  if (count > 0) {
+    const bunOut = path.join(tmp, "out-bun-fuzz");
+    const bunFile = path.join(tmp, "fuzz-bundle.mjs");
+    fs.writeFileSync(path.join(src, "BundleCheck.js"), "export const printStr = s => () => console.log(s);\n");
+    fs.writeFileSync(path.join(src, "BundleCheck.purs"),
+      "module BundleCheck where\nimport Prelude\nimport Effect (Effect)\nimport EffectFuzz0 as EF0\nimport SoundnessRegressions as SR\nforeign import printStr :: String -> Effect Unit\nmain :: Effect Unit\nmain = printStr (show SR.result.droppedNonRec <> \"|\" <> show SR.result.droppedRec <> \"|\" <> show SR.result.nameCapture <> \"|\" <> show EF0.result)\n");
+    run(tmp, compiler, ["compile", "--release", "--no-cache", "--main", "BundleCheck", "--bundle", "--entry", "BundleCheck.main", "--run-main", "--bundle-out", bunFile, "-o", bunOut, "src/BundleCheck.purs", "src/SoundnessRegressions.purs", "src/EffectFuzz0.purs", ...deps]);
+    const bunStdout = run(tmp, "node", [bunFile]).stdout.trim();
+    const expectedLine = `${JSON.stringify(ref.SoundnessRegressions[0].droppedNonRec)}|${JSON.stringify(ref.SoundnessRegressions[0].droppedRec)}|${JSON.stringify(ref.SoundnessRegressions[0].nameCapture)}|${JSON.stringify(ref.EffectFuzz0)}`;
+    assert.equal(bunStdout.replace(/ /g, ""), expectedLine.replace(/ /g, ""), "bpurs --bundle SoundnessRegressions/EffectFuzz0 mismatch");
+  }
+  console.log(`PASS P0-1/3/4/5/6, P1-2/3 and ${count}x2 differential + effect-fuzz programs with and without IR verification`);
 }
 
 function diagnostics(tmp, deps) {
