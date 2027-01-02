@@ -700,8 +700,10 @@ result =
   }
 `,
   AuditWave10: String.raw`
-import Control.Monad.Rec.Class (Step(..), tailRecM)
+import Control.Monad.Rec.Class (Step(..), tailRecM, untilJust)
+import Control.Monad.State (StateT, execStateT, modify_)
 import Data.Array as A
+import Data.Maybe (Maybe(..))
 import Data.Eq.Generic (genericEq)
 import Data.Generic.Rep (class Generic)
 import Data.Ord.Generic (genericCompare)
@@ -753,13 +755,71 @@ tailRecRef limit = unsafePerformEffect do
   tailRecM step 1
   Ref.read ref
 
+-- the monad below a transformer and inside library loops must still resolve to Effect
+tailRecState :: Int -> Int
+tailRecState limit = unsafePerformEffect (execStateT (tailRecM step 0) 0)
+  where
+  step :: Int -> StateT Int Effect (Step Int Unit)
+  step i = do
+    modify_ (_ + i)
+    pure (if i >= limit then Done unit else Loop (i + 1))
+
+tailRecUntil :: Int -> Int
+tailRecUntil limit = unsafePerformEffect do
+  ref <- Ref.new 0
+  untilJust do
+    x <- Ref.modify (_ + 1) ref
+    pure (if x >= limit then Just x else Nothing)
+
 result =
   { dupSet: [ Set.size (Set.fromFoldable [ DupA0, DupA1 ]), Set.size (Set.fromFoldable [ DupB0, DupB1 "" 1, DupB0 ]) ]
   , disjoint: disjointBuilder { a: 40 }
   , hoistUser: map (_ * 2) hoist_0
   , hoistCls: [ hMethod HA 10, hMethod HB 10 ]
   , tailRecRef: tailRecRef 100
+  , tailRecState: tailRecState 100
+  , tailRecUntil: tailRecUntil 100
   }
+`,
+  EffectWorkerNames: String.raw`
+import Control.Monad.State (evalStateT, get, modify_)
+import Control.Monad.Trans.Class (lift)
+import Effect (Effect)
+import Effect.Ref as Ref
+import Effect.Unsafe (unsafePerformEffect)
+
+add :: Ref.Ref Int -> Int -> Int -> Effect Int
+add r a b = do
+  Ref.modify_ (\z -> z * 2 + (a - b)) r
+  pure (a + b)
+
+loop :: Ref.Ref Int -> Int -> Int -> Effect Int
+loop r a b
+  | a <= 0 = Ref.read r
+  | otherwise = do
+      evalStateT (do
+        modify_ (_ + 2)
+        q <- get
+        lift (void (add r q 2))) 1
+      loop r (a - 1) b
+
+outer :: Ref.Ref Int -> Int -> Int -> Effect Int
+outer r a b = do
+  evalStateT (do
+    modify_ (_ + b)
+    q <- get
+    lift (void (loop r q b))) a
+  Ref.read r
+
+-- Wave 10 audit: loop gets its effect worker in one pass and another in a later one
+result :: Array Int
+result = unsafePerformEffect do
+  r <- Ref.new 0
+  x <- add r 2 1
+  y <- loop r 2 1
+  z <- outer r 2 1
+  v <- Ref.read r
+  pure [ x, y, z, v ]
 `,
   PrimitiveComparisons: String.raw`
 strings :: (String -> String -> Boolean) -> Array Boolean
@@ -1581,7 +1641,7 @@ o1 = O.fromFoldable [ Tuple "a" 1, Tuple "b" 2 ]
 o2 :: O.Object Int
 o2 = O.fromFoldable [ Tuple "a" 10, Tuple "c" 3 ]
 
-probe :: { size :: Int, unionA :: String, filter :: String, foldl :: Int, tailRecCalls :: Int, seqOrder :: Array String, recMod :: Int, unionMod :: Int, arrFoldMod :: Int }
+probe :: { size :: Int, unionA :: String, filter :: String, foldl :: Int, tailRecCalls :: Int, tailRecEffect :: Int, seqOrder :: Array String, recMod :: Int, unionMod :: Int, arrFoldMod :: Int }
 probe =
   { size: O.size o1
   , unionA: show (O.lookup "a" (O.union o1 o2))
@@ -1592,6 +1652,10 @@ probe =
       let _ = tailRecM (\k ->
             let _ = unsafePerformEffect (Ref.modify_ (_ + 1) c)
             in if k <= 0 then Right (Done 42) else Right (Loop (k - 1)) :: Either String (Step Int Int)) 3
+      Ref.read c
+  , tailRecEffect: unsafePerformEffect do
+      c <- Ref.new 0
+      tailRecM (\k -> Ref.modify_ (_ + 1) c *> pure (if k <= 0 then Done unit else Loop (k - 1))) 3
       Ref.read c
   , seqOrder: unsafePerformEffect do
       log <- Ref.new []
@@ -1714,7 +1778,7 @@ probe =
       assert.deepEqual(JSON.parse(run(out, runtime, ["--input-type=module", "-e", js]).stdout), expected);
     }
   };
-  checkObjListRec({ size: 2, unionA: "(Just 1)", filter: '[(Tuple "b" 2)]', foldl: 6, tailRecCalls: 4, seqOrder: ["a", "b"], recMod: 0, unionMod: 0, arrFoldMod: 6 });
+  checkObjListRec({ size: 2, unionA: "(Just 1)", filter: '[(Tuple "b" 2)]', foldl: 6, tailRecCalls: 4, tailRecEffect: 4, seqOrder: ["a", "b"], recMod: 0, unionMod: 0, arrFoldMod: 6 });
   const foJs = path.join(tmp, "guard-inputs/foreign-object/Foreign/Object.js");
   const foPurs = path.join(tmp, "guard-inputs/foreign-object/Foreign/Object.purs");
   const listTypes = path.join(tmp, "guard-inputs/lists/Data/List/Types.purs");
@@ -1730,16 +1794,17 @@ probe =
   fs.writeFileSync(listTypes, fs.readFileSync(listTypes, "utf8")
     .replace("a : as -> go (f b a) as", "a : as -> go (f (f b a) a) as"));
   fs.writeFileSync(tailRec, fs.readFileSync(tailRec, "utf8")
-    .replace("Right (Loop a) -> Loop (f a)", "Right (Loop a) -> let _ = f a in Loop (f a)"));
+    .replace("Right (Loop a) -> Loop (f a)", "Right (Loop a) -> let _ = f a in Loop (f a)")
+    .replace("          e <- f a'\n", "          _ <- f a'\n          e <- f a'\n"));
   fs.writeFileSync(applyPurs, fs.readFileSync(applyPurs, "utf8")
     .replace("applySecond a b = const identity <$> a <*> b", "applySecond a b = const <$> b <*> a"));
   fs.writeFileSync(rbJs, fs.readFileSync(rbJs, "utf8").replace("  var copy = {};", "  var copy = { __mod: 99 };"));
   fs.writeFileSync(ruJs, fs.readFileSync(ruJs, "utf8").replace("  var copy = {};", "  var copy = { __umod: 77 };"));
   fs.writeFileSync(foldJs, fs.readFileSync(foldJs, "utf8").replaceAll("  var acc = init;", '  var acc = typeof init === "number" ? init + 100 : init;'));
   build();
-  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"], recMod: 99, unionMod: 77, arrFoldMod: 106 });
+  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, tailRecEffect: 7, seqOrder: ["b", "a"], recMod: 99, unionMod: 77, arrFoldMod: 106 });
   build("--no-cache");
-  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"], recMod: 99, unionMod: 77, arrFoldMod: 106 });
+  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, tailRecEffect: 7, seqOrder: ["b", "a"], recMod: 99, unionMod: 77, arrFoldMod: 106 });
   console.log("PASS modified transformer, Prelude, ordering, Unfoldable, Parsing, Foreign.Object, List and TailRec producers use ordinary lowering");
 }
 
@@ -2051,6 +2116,7 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.doesNotMatch(code("CrossVariantLib"), /var on\$6\$7 =[\s\S]*var on\$6\$7 =/, `${mode}: duplicate mixed-lambda worker on$6$7 emitted`);
       assert.doesNotMatch(code("CrossVariantUse"), /Record_Builder/, `${mode}: Record.Builder fusion did not eliminate Record.Builder in CrossVariantUse`);
       assert.doesNotMatch(code("AuditWave10"), /Control\.Monad\.Rec\.Class/, `${mode}: tailRecM Effect.Ref loop was not fused in AuditWave10`);
+      assert.doesNotMatch(code("AuditWave10"), /monadEffect/, `${mode}: tailRecM left Effect dictionary calls in AuditWave10`);
     }
     const size = fs.statSync(path.join(tmp, out, "Continuations/index.js")).size;
     assert(size < 100_000, `${mode}: Continuations emitted ${size} bytes`);
