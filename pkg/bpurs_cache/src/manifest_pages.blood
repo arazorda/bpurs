@@ -13,14 +13,26 @@ pub fn manifest_page_path(dir: str, id: Digest32) -> str {
     join_output_path(dir, "bpurs-page-${id.to_hex()}.bin")
 }
 
-priv fn write_page(dir: str, m: BuildManifest, indices: Vec<u64>) -> Digest32 needs { std.sys.Fs } fails { CacheError } {
+priv fn write_new_page_file(dest: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(dest, .CreateNew) else { return false }
+    let wrote = (try std.sys.Fs.write_all(fd, data)) is .Ok(_)
+    let closed = (try std.sys.Fs.close(move fd)) is .Ok(_)
+    if wrote && closed { return true }
+    std.sys.Fs.remove(dest) ?? ()
+    false
+}
+
+priv fn write_page(dir: str, m: BuildManifest, indices: Vec<u64>, prefer_new: bool = false) -> Digest32 needs { std.sys.Fs } fails { CacheError } {
     if indices.is_empty() { return Digest32.zero() }
     let buf = std.buf.new<u8>()
     bind.Pack.pack(indices.len(), mut buf)
     for i in indices { bind.Pack.pack(m.modules[i], mut buf) }
     let data = std.buf.view_of(buf)
     let id = Digest32.hash_bytes(data)
-    std.sys.Fs.write_atomic(manifest_page_path(dir, id), data) ?? fail .IoFailed
+    let dest = manifest_page_path(dir, id)
+    if !(prefer_new && write_new_page_file(dest, data)) {
+        std.sys.Fs.write_atomic(dest, data) ?? fail .IoFailed
+    }
     id
 }
 
@@ -46,8 +58,73 @@ priv fn write_manifest_pages(dir: str, mut m: BuildManifest, dirty: Vec<bool>) n
             if !reuse || dirty[part] { indices[part].push(i) }
         }
         for i in 0..PAGE_COUNT {
-            let id = if reuse && !dirty[i] { old[i] } else { write_page(dir, m, indices[i])? }
+            let id = if reuse && !dirty[i] { old[i] } else { write_page(dir, m, indices[i], !reuse)? }
             root.pages.push(id)
+        }
+    }
+    let bytes = if root.pages.is_empty() { encode_manifest(m)? } else { encode_manifest(root)? }
+    if old.is_empty() { old = old_page_ids(dir) }
+    std.sys.Fs.write_atomic(manifest_path(dir), bytes.view_of()) ?? fail .IoFailed
+    m.pages = move root.pages
+    for id in old {
+        if id != Digest32.zero() && !m.pages.contains(id) { std.sys.Fs.remove(manifest_page_path(dir, id)) ?? () }
+    }
+}
+
+priv fn write_pages_worker(dir: str, m: BuildManifest, indices: Vec<Vec<u64>>, dirty_pages: Vec<u64>, prefer_new: bool) -> Vec<(u64, Result<Digest32, CacheError>)> needs { std.sys.Fs, std.tasks.Tasks } {
+    let workers = std.num.min(8u64, std.num.max(1u64, std.tasks.Tasks.width()))
+    let next = std.sync.Atomic.new(0u64)
+    let done_pages: Vec<(u64, Result<Digest32, CacheError>)> = Vec.with_capacity(dirty_pages.len())
+    scope {
+        let handles: Vec<std.tasks.Task<Vec<(u64, Result<Digest32, CacheError>)>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..workers {
+            Vec.push_linear(mut handles, fork {
+                let local: Vec<(u64, Result<Digest32, CacheError>)> = []
+                loop {
+                    let start = next.fetch_add(4u64, .Relaxed)
+                    if start >= dirty_pages.len() { break }
+                    let end = std.num.min(start + 4u64, dirty_pages.len())
+                    for k in start..end {
+                        let pi = dirty_pages[k]
+                        local.push((pi, try write_page(dir, m, indices[pi], prefer_new)))
+                    }
+                }
+                local
+            })
+        }
+        Vec.drain_with(move handles) { move h => done_pages.append_move(std.tasks.Task.join_ok(move h)) }
+    }
+    done_pages
+}
+
+/// Parallel variant of `write_manifest_pages` used by the CLI and daemon on multi-module builds.
+priv fn write_manifest_pages_parallel(dir: str, mut m: BuildManifest, dirty: Vec<bool>) needs { std.sys.Fs, std.tasks.Tasks } fails { CacheError } {
+    let old = move m.pages
+    m.pages = []
+    let root = BuildManifest.empty()
+    if m.modules.len() > INLINE_MODULES {
+        let reuse = old.len() == PAGE_COUNT
+        let indices: Vec<Vec<u64>> = Vec.filled(PAGE_COUNT, [])
+        for i in 0..m.modules.len() {
+            let part = manifest_bucket(m.modules[i].module_name)
+            if !reuse || dirty[part] { indices[part].push(i) }
+        }
+        let dirty_pages: Vec<u64> = [i for i in 0..PAGE_COUNT if !(reuse && !dirty[i]) && !indices[i].is_empty()]
+        if dirty_pages.len() >= 4 {
+            let done_pages = write_pages_worker(dir, m, indices, dirty_pages, !reuse)
+            let by_page = if reuse { old.clone() } else { Vec.filled(PAGE_COUNT, Digest32.zero()) }
+            for item in move done_pages {
+                match item.1 {
+                    .Ok(id) => { by_page[item.0] = id },
+                    .Err(e) => fail e,
+                }
+            }
+            root.pages = move by_page
+        } else {
+            for i in 0..PAGE_COUNT {
+                let id = if reuse && !dirty[i] { old[i] } else { write_page(dir, m, indices[i], !reuse)? }
+                root.pages.push(id)
+            }
         }
     }
     let bytes = if root.pages.is_empty() { encode_manifest(m)? } else { encode_manifest(root)? }

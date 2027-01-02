@@ -1398,7 +1398,7 @@ function libraryGuards(tmp, deps) {
   const inputs = deps.map(glob => {
     const src = path.dirname(path.dirname(glob));
     const name = path.basename(path.dirname(src));
-    if (!/^(prelude|parsing|transformers|unfoldable|foreign-object|lists|tailrec)-\d/.test(name)) return glob;
+    if (!/^(prelude|parsing|transformers|unfoldable|foreign-object|lists|tailrec|record)-\d/.test(name)) return glob;
     const dest = path.join(tmp, "guard-inputs", name.replace(/-\d.*$/, ""));
     fs.cpSync(src, dest, { recursive: true });
     return path.join(dest, "**/*.purs");
@@ -1417,13 +1417,16 @@ import Data.Tuple (Tuple(..))
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
 import Foreign.Object as O
+import Record.Builder as RB
+import Type.Proxy (Proxy(..))
+import Unsafe.Coerce (unsafeCoerce)
 
 o1 :: O.Object Int
 o1 = O.fromFoldable [ Tuple "a" 1, Tuple "b" 2 ]
 o2 :: O.Object Int
 o2 = O.fromFoldable [ Tuple "a" 10, Tuple "c" 3 ]
 
-probe :: { size :: Int, unionA :: String, filter :: String, foldl :: Int, tailRecCalls :: Int, seqOrder :: Array String }
+probe :: { size :: Int, unionA :: String, filter :: String, foldl :: Int, tailRecCalls :: Int, seqOrder :: Array String, recMod :: Int }
 probe =
   { size: O.size o1
   , unionA: show (O.lookup "a" (O.union o1 o2))
@@ -1439,6 +1442,12 @@ probe =
       log <- Ref.new []
       _ <- Ref.modify_ (_ <> [ "a" ]) log *> Ref.modify_ (_ <> [ "b" ]) log
       Ref.read log
+  , recMod:
+      let r :: { a :: Int, b :: Int }
+          r = RB.build (RB.insert (Proxy :: Proxy "a") 1 <<< RB.insert (Proxy :: Proxy "b") 2) {}
+          r2 :: { a :: Int, b :: Int, __mod :: Int }
+          r2 = unsafeCoerce r
+      in if r2.a == 1 && r2.b == 2 then (if (unsafeCoerce r2.__mod :: Int) == 99 then 99 else 0) else -1
   }
 `);
   inputs.push(ordering, path.join(tests, "bench/OptimizerLoops.purs"), append, objListRec);
@@ -1543,12 +1552,13 @@ probe =
       assert.deepEqual(JSON.parse(run(out, runtime, ["--input-type=module", "-e", js]).stdout), expected);
     }
   };
-  checkObjListRec({ size: 2, unionA: "(Just 1)", filter: '[(Tuple "b" 2)]', foldl: 6, tailRecCalls: 4, seqOrder: ["a", "b"] });
+  checkObjListRec({ size: 2, unionA: "(Just 1)", filter: '[(Tuple "b" 2)]', foldl: 6, tailRecCalls: 4, seqOrder: ["a", "b"], recMod: 0 });
   const foJs = path.join(tmp, "guard-inputs/foreign-object/Foreign/Object.js");
   const foPurs = path.join(tmp, "guard-inputs/foreign-object/Foreign/Object.purs");
   const listTypes = path.join(tmp, "guard-inputs/lists/Data/List/Types.purs");
   const tailRec = path.join(tmp, "guard-inputs/tailrec/Control/Monad/Rec/Class.purs");
   const applyPurs = path.join(tmp, "guard-inputs/prelude/Control/Apply.purs");
+  const rbJs = path.join(tmp, "guard-inputs/record/Record/Builder.js");
   fs.writeFileSync(foJs, fs.readFileSync(foJs, "utf8").replace("  var s = 0;", "  var s = 100;"));
   fs.writeFileSync(foPurs, fs.readFileSync(foPurs, "utf8")
     .replace("filter predicate = filterWithKey $ const predicate", "filter predicate = filterWithKey $ const (not <<< predicate)")
@@ -1559,10 +1569,11 @@ probe =
     .replace("Right (Loop a) -> Loop (f a)", "Right (Loop a) -> let _ = f a in Loop (f a)"));
   fs.writeFileSync(applyPurs, fs.readFileSync(applyPurs, "utf8")
     .replace("applySecond a b = const identity <$> a <*> b", "applySecond a b = const <$> b <*> a"));
+  fs.writeFileSync(rbJs, fs.readFileSync(rbJs, "utf8").replace("  var copy = {};", "  var copy = { __mod: 99 };"));
   build();
-  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"] });
+  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"], recMod: 99 });
   build("--no-cache");
-  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"] });
+  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"], recMod: 99 });
   console.log("PASS modified transformer, Prelude, ordering, Unfoldable, Parsing, Foreign.Object, List and TailRec producers use ordinary lowering");
 }
 

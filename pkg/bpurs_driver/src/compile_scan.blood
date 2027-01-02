@@ -122,7 +122,7 @@ priv fn read_foreign(mut file: SourceFile, target_js: bool, committed_at: i64, k
     }
     if st.kind == .Symlink { st = follow_stat(js_path) ?? return .None }
     if st.kind != .File { return .None }
-    match try snapshot_source_file(js_path) {
+    match try snapshot_source_file(js_path, DEFAULT_MAX_SOURCE_BYTES, false) {
         .Ok(js) => {
             file.has_foreign = true
             file.foreign_fp = bpurs_cache.fingerprint_foreign_bytes(true, .Some(js.content))
@@ -151,16 +151,19 @@ priv fn read_source(ctx: ScanContext, file_idx: u64, path: str) -> ScannedSource
             s.file.source_stamp = .Some(stamp)
         }
     }
+    let defer_meta = ctx.may_prune && ctx.previous.modules.is_empty()
     if known is .None {
-        let snap = match try snapshot_source_file(path) {
+        let snap = match try snapshot_source_file(path, DEFAULT_MAX_SOURCE_BYTES, !defer_meta) {
             .Ok(found) => move found,
             .Err(err) => {
                 s.errors.push(source_error(path, err.message()))
                 return s
             },
         }
-        s.file.source_fp = bpurs_cache.fingerprint_source(snap.content, ctx.frontend_flags)
-        if ctx.by_path.get_view_str(snap.abs_path) is .Some(i) && ctx.previous.modules[i].fingerprints.source == s.file.source_fp { known = .Some(i) }
+        if !defer_meta {
+            s.file.source_fp = bpurs_cache.fingerprint_source(snap.content, ctx.frontend_flags)
+            if ctx.by_path.get_view_str(snap.abs_path) is .Some(i) && ctx.previous.modules[i].fingerprints.source == s.file.source_fp { known = .Some(i) }
+        }
         s.file.abs_path = move snap.abs_path
         s.file.byte_len = snap.byte_len
         s.file.source_stamp = snap.stat_stamp
@@ -180,7 +183,9 @@ priv fn read_source(ctx: ScanContext, file_idx: u64, path: str) -> ScannedSource
             import_spans: Vec.filled(entry.direct_deps.len(), bpurs_base.Span.empty()),
         })
     }
-    s.text.foreign_js = read_foreign(mut s.file, ctx.target_js, ctx.committed_at, known_foreign, mut s.errors)
+    if !defer_meta {
+        s.text.foreign_js = read_foreign(mut s.file, ctx.target_js, ctx.committed_at, known_foreign, mut s.errors)
+    }
     s
 }
 
@@ -274,4 +279,59 @@ priv fn scan_sources(files: Vec<str>, ctx: ScanContext, jobs: u64) -> Vec<Scanne
         out.push(move s)
     }
     out
+}
+
+priv fn finalize_pruned_worker(files: Vec<SourceFile>, texts: Vec<SourceText>, frontend_flags: bpurs_cache.FrontendFlags, target_js: bool, committed_at: i64, workers: u64) -> Vec<(u64, SourceFile, Option<str>, Vec<CompileResolvedDiag>)> needs { std.sys.Fs, std.tasks.Tasks } {
+    let total = files.len()
+    let chunk: u64 = if total >= 512 { 16u64 } else if total >= 128 { 8u64 } else { 4u64 }
+    let next = std.sync.Atomic.new(0u64)
+    let done_all: Vec<(u64, SourceFile, Option<str>, Vec<CompileResolvedDiag>)> = Vec.with_capacity(total)
+    scope {
+        let handles: Vec<std.tasks.Task<Vec<(u64, SourceFile, Option<str>, Vec<CompileResolvedDiag>)>, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..workers {
+            Vec.push_linear(mut handles, fork {
+                let local: Vec<(u64, SourceFile, Option<str>, Vec<CompileResolvedDiag>)> = []
+                loop {
+                    let start = next.fetch_add(chunk, .Relaxed)
+                    if start >= total { break }
+                    let end = std.num.min(start + chunk, total)
+                    for i in start..end {
+                        let f = files[i].clone()
+                        let errs: Vec<CompileResolvedDiag> = []
+                        if f.abs_path.is_empty() { f.abs_path = std.sys.Fs.resolve(f.rel_path) ?? f.rel_path.clone() }
+                        if texts[i].content is .Some(content) { f.source_fp = bpurs_cache.fingerprint_source(content, frontend_flags) }
+                        let fjs = read_foreign(mut f, target_js, committed_at, .None, mut errs)
+                        local.push((i, move f, move fjs, move errs))
+                    }
+                }
+                local
+            })
+        }
+        Vec.drain_with(move handles) { move h => done_all.append_move(std.tasks.Task.join_ok(move h)) }
+    }
+    done_all
+}
+
+/// Complete deferred `abs_path`, `source_fp`, and `foreign.js` reads for the surviving
+/// reachable modules after `--main`/`--bundle` pruning on a cold build.
+priv fn finalize_pruned_sources(mut files: Vec<SourceFile>, mut texts: Vec<SourceText>, frontend_flags: bpurs_cache.FrontendFlags, target_js: bool, committed_at: i64, jobs: u64) -> Vec<CompileResolvedDiag> needs { std.sys.Fs, std.tasks.Tasks } {
+    let total = files.len()
+    let errors: Vec<CompileResolvedDiag> = []
+    if total <= 1 || jobs == 1 {
+        for i in 0..total {
+            if files[i].abs_path.is_empty() { files[i].abs_path = std.sys.Fs.resolve(files[i].rel_path) ?? files[i].rel_path.clone() }
+            if texts[i].content is .Some(content) { files[i].source_fp = bpurs_cache.fingerprint_source(content, frontend_flags) }
+            texts[i].foreign_js = read_foreign(mut files[i], target_js, committed_at, .None, mut errors)
+        }
+        return errors
+    }
+    let workers = effective_worker_count(jobs, total)
+    let done_all = finalize_pruned_worker(files, texts, frontend_flags, target_js, committed_at, workers)
+    for item in move done_all {
+        let (i, f, fjs, errs) = move item
+        files[i] = move f
+        texts[i].foreign_js = move fjs
+        errors.append_move(move errs)
+    }
+    errors
 }
