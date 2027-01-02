@@ -16,7 +16,7 @@ Reproducible compiler, memory, incremental-rebuild, bundle-size, and generated-J
 
 | Tool | Version | Size on Disk | Notes |
 | --- | --- | ---: | --- |
-| `bpurs` | `0.15.17` | **6.59 MiB** | Stripped native ELF, `libc.so.6` only |
+| `bpurs` | `0.15.17` | **6.61 MiB** | Stripped native ELF, `libc.so.6` only (`7.76 MiB` with PGO) |
 | `iris` | `0.5.0-dev.20261231.08ce387f3028` | 25.19 MiB | Native Rust binary |
 | `purs` | `0.15.17` | 88.15 MiB | Native Haskell binary |
 | `purs-backend-es` | `1.4.3` | 0.30 MiB | JS bundle; requires `purs` (88.15 MiB) + Node (146.55 MiB) |
@@ -180,7 +180,7 @@ All 1,302 reachable modules compile cleanly with `--verify-ir` (exit 0) and are 
 | --- | ---: | ---: | ---: |
 | Cold CLI `--dev --main Test.Main` (1,302 mods, `--no-cache`) | **460 ms** (127 MiB RSS) | 1,201.6 ms | **2.61×** |
 | Cold CLI `--dev` (all 2,721 mods vs 1,302 mods) | **993.9 ms** | 1,201.6 ms | **1.21×** (2.09× mods) |
-| Cold CLI `--release --main Test.Main` (1,302 mods, `--no-cache`, `-j 16`) | **540–570 ms** (292 MiB RSS) | 7,964.0 ms | **14.0×–14.7×** |
+| Cold CLI `--release --main Test.Main` (1,302 mods, `--no-cache`, `-j 14` / PGO) | **550 ms** (255 MiB) / **504.7 ms** PGO | 7,964.0 ms | **14.5× / 15.8×** |
 | Cold CLI `--release --main Test.Main` (1,302 mods, `--no-cache`, `-j 1`) | **3,560 ms** (120 MiB RSS) | 7,964.0 ms | **2.24×** (1 thread) |
 | Cold CLI `--release --verify-ir --main Test.Main` (1,302 mods) | **exit 0** (all passes verified) | — | — |
 | Cold CLI `--release` (all 2,721 mods) | **1,831.8 ms** | 7,964.0 ms | **4.35×** |
@@ -220,3 +220,17 @@ Selected per-case highlights from the Wave 1–4 optimizer campaign (3 interleav
 | `Red-Black Tree` | **25,275 µs** | 25,332 µs | **1.00×** | Closed-world SMI enums + tagless plain-object ADTs |
 | `foreign-object/union-1000` | **417.1 µs** | 416.5 µs | **1.00×** | Verified `$objUnion` / `$objFold` intrinsics |
 | `Church Numerals` | **600.4 µs** | 464.0 µs | **1.29×** | Sound uncurried-return workers (`f$r<M>`, 3.7× speedup preserving partial-app divergence) |
+
+### 4.3 Wave 5 & Wave 6 Additions (2027-01-02)
+
+- **PGO (`./scripts/build_pgo.sh`)**: Interleaved 3-round comparison on the 360-module corpus (`--codegen js,sourcemaps --no-cache`): `bpurs` PGO **150.7 ms** median (`148.2 ms` min, `91 MiB` RSS) vs `iris 0.5.0-dev` **169.6 ms** median (`163.8 ms` min, `457 MiB` RSS — **1.13× faster, 5.0× less RAM**). On `b8x --release --main Test.Main` (1,302 modules): **504.7 ms** PGO / **550.3 ms** standard ThinLTO (`255–260 MiB` RSS; **15.8× faster** than `purjs 1.1.1`).
+- **Cross-module derived `newtype AppM` specialization**: 300-step `AppM` loop drops from `63 µs/iter` to **`0.335 µs/iter`** (**188×** speedup vs prior `bpurs`, **401×** faster than stock `purs` `134.4 µs/iter`, zero runtime dictionary imports).
+- **Wave 6 `polypurs` runtime wins** (quiet 2-round interleaved vs Wave 5, 148/148 exact oracle matches, `--verify-ir` clean):
+  - Total runtime drops from **46.54 ms → 42.67 ms** (`−3.87 ms`, **`0.9169×`**; geomean **`0.9746×`** vs Wave 5, **`~0.902×`** vs `purjs 1.1.1`).
+  - `variant/open-dispatch-2000`: **`1,774.9 µs → 207.5 µs` (`0.117×`, 8.56× faster)** via verified `Record.Builder` literal fusion + exported-worker unfolding preservation.
+  - `set/ops-1000`: **`492.9 µs → 355.8 µs` (`0.722×`, 1.39× faster)** via generalized `$mapBuildInsert` for `Set.fromFoldable` and custom `Map.insert` folds (`app/sales-join-1000`: `71.9 → 66.7 µs`).
+  - `Data.Map.Internal.unsafeSplit` now specializes cross-module on composite-key comparators (`unsafeSplit_spec_0`, zero `Data.Ordering` overhead).
+- **Official Upstream & Ecosystem Compatibility**:
+  - Upstream PureScript `v0.15.17` suite: **824/825** (`395/395` failing, `63/63` warning, `366/367` passing in 5.11 s; sole diff is `passing/TCOMutRec` where `bpurs` TCOs `ntco1..4` instead of stack-overflowing).
+  - Ecosystem 4-target suites (Node & Bun `PARITY_OK`): `codec-suite` **157.5 ms** (vs `4,983 ms` purs, 31.6×), `halogen-suite` **227.8 ms** (vs `7,793 ms` purs, 34.2×), `core-tests` **233.9 ms** (vs `12,844 ms` purs, 54.9×), `spago-self` 1,030 mods **635.9 ms** (vs `32,189 ms` purs, 50.6×).
+  - CoreFn → `purs-backend-es 1.4.3`: all 360 corpus modules compile cleanly (`rc=0`) with byte-identical `Main.main()` stdout.

@@ -187,7 +187,7 @@ priv fn read_source(ctx: ScanContext, file_idx: u64, path: str) -> ScannedSource
 // Charge the major retained arenas after parsing. The source allowance accounts
 // for interned names, auxiliary lists and spare capacity. In-flight parsers may
 // exceed this soft limit by one module per worker.
-priv const PREPARSE_BUDGET: u64 = 12u64 * 1024u64 * 1024u64
+priv const PREPARSE_BUDGET: u64 = 24u64 * 1024u64 * 1024u64
 
 priv fn preparse_cost(pp: PreparsedStageA, source_bytes: u64) -> u64 {
     let a = pp.cst.arena
@@ -225,9 +225,8 @@ priv fn parse_source(ctx: ScanContext, file_idx: u64, mut s: ScannedSource, used
     }
 }
 
-/// Streaming bounded-reader scan: bounds filesystem readers to 3-4 threads (APFS sweet spot)
-/// while streaming uncached/changed files into full-core CST->AST parse workers for direct
-/// Stage A handoff (eliminating redundant header + full re-parsing on cold builds!).
+/// Lock-free chunked parallel scanner: reads and parses changed/cold sources directly on
+/// worker threads with zero inter-thread channel traffic and O(N) indexed assembly.
 priv fn scan_sources(files: Vec<str>, ctx: ScanContext, jobs: u64) -> Vec<ScannedSource> needs { std.sys.Fs, std.tasks.Tasks } {
     let total = files.len()
     let used_bytes = std.sync.Atomic.new(0u64)
@@ -240,81 +239,39 @@ priv fn scan_sources(files: Vec<str>, ctx: ScanContext, jobs: u64) -> Vec<Scanne
         }
         return out
     }
-    let parsers = effective_worker_count(jobs, total)
-    if ctx.may_prune {
-        let workers = std.num.min(8u64, parsers)
-        let next = std.sync.Atomic.new(0u64)
-        let scanned: Vec<(u64, ScannedSource)> = Vec.with_capacity(total)
-        scope {
-            let handles: Vec<std.tasks.Task<Vec<(u64, ScannedSource)>, std.tasks.NoError>> = Vec.new_linear()
-            for _ in 0..workers {
-                Vec.push_linear(mut handles, fork {
-                    let done: Vec<(u64, ScannedSource)> = []
-                    loop {
-                        let start = next.fetch_add(16u64, .Relaxed)
-                        if start >= total { break }
-                        let end = std.num.min(start + 16, total)
-                        for i in start..end {
-                            let s = read_source(ctx, i, files[i])
-                            if s.header is .None && s.text.content is .Some(_) { parse_source(ctx, i, mut s, used_bytes) }
-                            done.push((i, move s))
-                        }
-                    }
-                    done
-                })
-            }
-            Vec.drain_with(move handles) { move h => scanned.append_move(std.tasks.Task.join_ok(move h)) }
-        }
-        let ordered: Vec<Option<ScannedSource>> = [.None for _ in 0..total]
-        for pair in move scanned {
-            let (i, s) = move pair
-            ordered[i] = .Some(move s)
-        }
-        let out: Vec<ScannedSource> = Vec.with_capacity(total)
-        for item in move ordered {
-            let assert .Some(s) = move item
-            out.push(move s)
-        }
-        return out
-    }
-    let readers = std.num.min(4u64, parsers)
-    let unparsed: std.sync.Channel<(u64, ScannedSource)> = std.sync.Channel.new(std.num.max(parsers * 2, 8))
-    defer std.sync.Channel.release(move unparsed)
+    let workers = effective_worker_count(jobs, total)
+    let chunk: u64 = if total >= 512 { 16u64 } else if total >= 128 { 8u64 } else { 4u64 }
     let next = std.sync.Atomic.new(0u64)
-    let readers_done = std.sync.Atomic.new(0u64)
     let scanned: Vec<(u64, ScannedSource)> = Vec.with_capacity(total)
     scope {
         let handles: Vec<std.tasks.Task<Vec<(u64, ScannedSource)>, std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..readers {
+        for _ in 0..workers {
             Vec.push_linear(mut handles, fork {
                 let done: Vec<(u64, ScannedSource)> = []
                 loop {
-                    let i = next.fetch_add(1u64, .AcqRel)
-                    if i >= total { break }
-                    let s = read_source(ctx, i, files[i])
-                    if s.header is .None && s.text.content is .Some(_) {
-                        let _ = unparsed.send((i, move s))
-                    } else {
+                    let start = next.fetch_add(chunk, .Relaxed)
+                    if start >= total { break }
+                    let end = std.num.min(start + chunk, total)
+                    for i in start..end {
+                        let s = read_source(ctx, i, files[i])
+                        if s.header is .None && s.text.content is .Some(_) { parse_source(ctx, i, mut s, used_bytes) }
                         done.push((i, move s))
                     }
-                }
-                if readers_done.fetch_add(1u64, .AcqRel) + 1u64 == readers { std.sync.Channel.close(unparsed) }
-                done
-            })
-        }
-        for _ in 0..parsers {
-            Vec.push_linear(mut handles, fork {
-                let done: Vec<(u64, ScannedSource)> = []
-                loop {
-                    let .Ok((i, s)) = try unparsed.recv() else { break }
-                    parse_source(ctx, i, mut s, used_bytes)
-                    done.push((i, move s))
                 }
                 done
             })
         }
         Vec.drain_with(move handles) { move h => scanned.append_move(std.tasks.Task.join_ok(move h)) }
     }
-    bpurs_cache.apply_order(bpurs_cache.row_order([bpurs_cache.RowKey { num: s.0 } for s in scanned]), mut scanned)
-    [move s.1 for s in move scanned]
+    let ordered: Vec<Option<ScannedSource>> = [.None for _ in 0..total]
+    for pair in move scanned {
+        let (i, s) = move pair
+        ordered[i] = .Some(move s)
+    }
+    let out: Vec<ScannedSource> = Vec.with_capacity(total)
+    for item in move ordered {
+        let assert .Some(s) = move item
+        out.push(move s)
+    }
+    out
 }

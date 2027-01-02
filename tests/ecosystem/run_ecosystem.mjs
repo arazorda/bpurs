@@ -82,24 +82,40 @@ function bytesToMiB(b) {
   return b === null || b === undefined ? null : round(b / (1024 * 1024), 2);
 }
 
-function parseMacTimeL(stderr) {
-  const realMatch = stderr.match(/([\d.]+)\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys/);
-  const rssMatch = stderr.match(/(\d+)\s+maximum resident set size/);
-  const fpMatch = stderr.match(/(\d+)\s+peak memory footprint/);
+function parseTimeOutput(stderr) {
+  if (process.platform === "darwin") {
+    const realMatch = stderr.match(/([\d.]+)\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys/);
+    const rssMatch = stderr.match(/(\d+)\s+maximum resident set size/);
+    const fpMatch = stderr.match(/(\d+)\s+peak memory footprint/);
+    return {
+      timeRealSec: realMatch ? parseFloat(realMatch[1]) : null,
+      userCpuSec: realMatch ? parseFloat(realMatch[2]) : null,
+      sysCpuSec: realMatch ? parseFloat(realMatch[3]) : null,
+      peakRssBytes: rssMatch ? parseInt(rssMatch[1], 10) : null,
+      peakRssMiB: rssMatch ? bytesToMiB(parseInt(rssMatch[1], 10)) : null,
+      peakFootprintBytes: fpMatch ? parseInt(fpMatch[1], 10) : null,
+      peakFootprintMiB: fpMatch ? bytesToMiB(parseInt(fpMatch[1], 10)) : null,
+    };
+  }
+  const userMatch = stderr.match(/User time \(seconds\):\s*([\d.]+)/);
+  const sysMatch = stderr.match(/System time \(seconds\):\s*([\d.]+)/);
+  const rssKbMatch = stderr.match(/Maximum resident set size \(kbytes\):\s*(\d+)/);
+  const rssBytes = rssKbMatch ? parseInt(rssKbMatch[1], 10) * 1024 : null;
   return {
-    timeRealSec: realMatch ? parseFloat(realMatch[1]) : null,
-    userCpuSec: realMatch ? parseFloat(realMatch[2]) : null,
-    sysCpuSec: realMatch ? parseFloat(realMatch[3]) : null,
-    peakRssBytes: rssMatch ? parseInt(rssMatch[1], 10) : null,
-    peakRssMiB: rssMatch ? bytesToMiB(parseInt(rssMatch[1], 10)) : null,
-    peakFootprintBytes: fpMatch ? parseInt(fpMatch[1], 10) : null,
-    peakFootprintMiB: fpMatch ? bytesToMiB(parseInt(fpMatch[1], 10)) : null,
+    timeRealSec: null,
+    userCpuSec: userMatch ? parseFloat(userMatch[1]) : null,
+    sysCpuSec: sysMatch ? parseFloat(sysMatch[1]) : null,
+    peakRssBytes: rssBytes,
+    peakRssMiB: rssBytes !== null ? bytesToMiB(rssBytes) : null,
+    peakFootprintBytes: null,
+    peakFootprintMiB: null,
   };
 }
 
 function timedExec(cmd, args, { cwd, env, timeoutMs = 180_000 } = {}) {
   const startNs = process.hrtime.bigint();
-  const res = spawnSync("/usr/bin/time", ["-l", cmd, ...args], {
+  const timeFlag = process.platform === "darwin" ? "-l" : "-v";
+  const res = spawnSync("/usr/bin/time", [timeFlag, cmd, ...args], {
     cwd,
     env: env || process.env,
     encoding: "utf8",
@@ -109,7 +125,7 @@ function timedExec(cmd, args, { cwd, env, timeoutMs = 180_000 } = {}) {
   const wallMs = Number(process.hrtime.bigint() - startNs) / 1e6;
   const stderr = res.stderr || "";
   const stdout = res.stdout || "";
-  const metrics = parseMacTimeL(stderr);
+  const metrics = parseTimeOutput(stderr);
   return {
     status: res.status,
     signal: res.signal || null,
@@ -122,8 +138,11 @@ function timedExec(cmd, args, { cwd, env, timeoutMs = 180_000 } = {}) {
 }
 
 function stripTimeL(stderr) {
-  // `/usr/bin/time -l` appends stats lines at the end of stderr.
-  const idx = stderr.search(/\n?\s*[\d.]+\s+real\s+[\d.]+\s+user\s+[\d.]+\s+sys/);
+  if (process.platform === "darwin") {
+    const idx = stderr.search(/\n?\s*[\d.]+\s+real\s+[\d.]+\s+user\s+[\d.]+\s+sys/);
+    return idx >= 0 ? stderr.slice(0, idx).trim() : stderr.trim();
+  }
+  const idx = stderr.search(/\n?\s*Command being timed:/);
   return idx >= 0 ? stderr.slice(0, idx).trim() : stderr.trim();
 }
 

@@ -739,3 +739,147 @@ priv fn build_record_dict(mut arena: bpurs_core.CoreArena, dd: DictDefs, mut m: 
     }
     .Some(wrap_binds(mut arena, outer, made, sp)?)
 }
+
+priv fn is_empty_record_lit(arena: bpurs_core.CoreArena, dd: DictDefs, eid: bpurs_core.CoreExprId) -> bool {
+    let cur = eid
+    for _ in 0u32..8u32 {
+        let n = arena.exprs[cur.raw.to_u64()]
+        if n.tag == bpurs_core.CE_RECORD_LIT { return n.b == 0u32 }
+        if n.tag == bpurs_core.CE_VAR {
+            cur = dd.get(n.a) ?? return false
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// Fuse verified `Record.Builder.build (x => insert d_k _ v_k (... insert d_0 _ v_0 x)) {}`
+/// (and `buildFromScratch`, including ANF `CE_LET`-bound intermediate steps) into a single
+/// direct `CE_RECORD_LIT` preserving insertion order.
+priv fn try_fuse_record_builder_call(mut arena: bpurs_core.CoreArena, dd: DictDefs, eid: bpurs_core.CoreExprId) -> Option<bpurs_core.CoreExprId> fails { bpurs_base.InternalError } {
+    let node = arena.exprs[eid.raw.to_u64()]
+    let (head, args) = collect_any_app_spine(arena, eid)
+    let hname = imported_name(arena, head, "Record.Builder")
+    let builder_fn = if (hname == "build" || hname == r"build$2") && args.len() == 2 {
+        if !is_empty_record_lit(arena, dd, args[1]) { return .None }
+        args[0]
+    } else if hname == "buildFromScratch" && args.len() == 1 {
+        args[0]
+    } else {
+        return .None
+    }
+    let fn_e = builder_fn
+    if arena.exprs[fn_e.raw.to_u64()].tag == bpurs_core.CE_VAR {
+        fn_e = dd.get(arena.exprs[fn_e.raw.to_u64()].a) ?? fn_e
+    }
+    let fn_n = arena.exprs[fn_e.raw.to_u64()]
+    if fn_n.tag != bpurs_core.CE_LAM { return .None }
+    let rec_param = bpurs_core.CoreVarId { raw: fn_n.a }
+    // Peel ANF `CE_LET` bindings inside `x => ...`, keeping non-insert bindings to re-wrap
+    // around the resulting record literal and resolving intermediate `insert$6` bindings.
+    let inner_binds: Vec<bpurs_core.CoreBind> = []
+    let cur = bpurs_core.CoreExprId { raw: fn_n.b }
+    while arena.exprs[cur.raw.to_u64()].tag == bpurs_core.CE_LET && inner_binds.len() < 48 {
+        let ln = arena.exprs[cur.raw.to_u64()]
+        let b = arena.binds[ln.a.to_u64()]
+        if b.is_lazy { return .None }
+        inner_binds.push(b)
+        cur = bpurs_core.CoreExprId { raw: ln.b }
+    }
+    let used_as_insert = Vec.filled(inner_binds.len(), false)
+    let fields: Vec<bpurs_core.CoreFieldEntry> = []
+    let seen: Vec<u32> = []
+    let steps = 0u32
+    while steps < 32u32 {
+        if is_ref(arena, cur, rec_param) { break }
+        let cn = arena.exprs[cur.raw.to_u64()]
+        if cn.tag == bpurs_core.CE_VAR {
+            let found_idx: Option<u64> = for bi in 0..inner_binds.len() {
+                if inner_binds[bi].var_id.raw == cn.a && !used_as_insert[bi] { break .Some(bi) }
+            } else { .None }
+            let bi = found_idx ?? return .None
+            used_as_insert[bi] = true
+            cur = inner_binds[bi].expr
+            continue
+        }
+        let (ih, iargs) = collect_any_app_spine(arena, cur)
+        let iname = imported_name(arena, ih, "Record.Builder")
+        if (iname != "insert" && iname != r"insert$6") || iargs.len() != 6 { return .None }
+        let label_e = symbol_label(arena, dd, iargs[2]) ?? return .None
+        let key_tid = writable_label(arena, label_e) ?? return .None
+        if seen.contains(key_tid.raw) { return .None }
+        let val_e = iargs[4]
+        if expr_references_var(arena, val_e, rec_param) { return .None }
+        if !bpurs_core.can_dce(arena.exprs[val_e.raw.to_u64()].effect) { return .None }
+        seen.push(key_tid.raw)
+        fields.push(bpurs_core.CoreFieldEntry { key_text: key_tid, key_ps: bpurs_base.INVALID_PS_STR_ID, value: val_e, use_ps: false })
+        cur = iargs[5]
+        steps += 1u32
+    }
+    if !is_ref(arena, cur, rec_param) { return .None }
+    // Verify no kept inner binding references `rec_param` or any eliminated insert binding.
+    let kept_binds: Vec<bpurs_core.CoreBind> = []
+    for bi in 0..inner_binds.len() {
+        if used_as_insert[bi] { continue }
+        let b = inner_binds[bi]
+        if !bpurs_core.can_dce(arena.exprs[b.expr.raw.to_u64()].effect) || expr_references_var(arena, b.expr, rec_param) { return .None }
+        for oi in 0..inner_binds.len() {
+            if used_as_insert[oi] && expr_references_var(arena, b.expr, inner_binds[oi].var_id) { return .None }
+        }
+        kept_binds.push(b)
+    }
+    for f in fields {
+        for oi in 0..inner_binds.len() {
+            if used_as_insert[oi] && expr_references_var(arena, f.value, inner_binds[oi].var_id) { return .None }
+        }
+    }
+    fields.reverse()
+    let lit = arena.expr_record_lit(fields.view_of(), .Canonical, node.region_id, node.span)?
+    .Some(wrap_binds(mut arena, kept_binds, lit, node.span)?)
+}
+
+pub fn run_record_builder_fusion_pass(mut arena: bpurs_core.CoreArena, m: bpurs_core.CoreModule, mut fuel: OptFuel) -> u32 fails { bpurs_base.InternalError } {
+    if fuel.exhausted || !fuel.libraries.record_builder { return 0u32 }
+    let has_rb = for v in arena.vars {
+        if v.kind == .VarImported && v.module_name != bpurs_core.INVALID_CORE_TEXT && arena.resolve_text(v.module_name) == "Record.Builder" { break true }
+    } else { false }
+    if !has_rb { return 0u32 }
+    let dd = DictDefs { defs: Vec.filled(arena.vars.len(), bpurs_core.INVALID_CORE_EXPR.raw) }
+    for b in arena.binds {
+        if b.is_lazy || b.directive == .Never { continue }
+        let tag = arena.exprs[b.expr.raw.to_u64()].tag
+        if tag == bpurs_core.CE_APP || tag == bpurs_core.CE_LET || tag == bpurs_core.CE_DICT_PROJ || tag == bpurs_core.CE_VAR || tag == bpurs_core.CE_DICT_LIT || tag == bpurs_core.CE_RECORD_LIT || tag == bpurs_core.CE_LAM {
+            dd.defs[b.var_id.raw.to_u64()] = b.expr.raw
+        }
+    }
+    let work: Vec<bpurs_core.CoreExprId> = []
+    for grp in m.bind_groups {
+        for i in grp.binds.start.to_u64()..(grp.binds.start + grp.binds.len).to_u64() {
+            work.push(arena.binds[i].expr)
+        }
+    }
+    let seen_joins = Vec.filled(arena.joins.len(), false)
+    let fused = 0u32
+    while work.try_pop() is .Some(eid) {
+        if eid == bpurs_core.INVALID_CORE_EXPR { continue }
+        let node = arena.exprs[eid.raw.to_u64()]
+        if node.tag <= bpurs_core.CE_VAR { continue }
+        if node.tag == bpurs_core.CE_JOIN {
+            if seen_joins[node.a.to_u64()] {
+                work.push(bpurs_core.CoreExprId { raw: node.b })
+                continue
+            }
+            seen_joins[node.a.to_u64()] = true
+        }
+        if (node.tag == bpurs_core.CE_APP || node.tag == bpurs_core.CE_UNCURRIED_APP) && !fuel.exhausted {
+            if try_fuse_record_builder_call(mut arena, dd, eid)? is .Some(lit) && fuel.consume() {
+                node = arena.exprs[lit.raw.to_u64()]
+                arena.exprs[eid.raw.to_u64()] = node
+                fused += 1u32
+            }
+        }
+        push_opt_children(arena, node, mut work)
+    }
+    fused
+}

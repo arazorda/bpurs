@@ -1118,6 +1118,42 @@ benchN n = Ref.new 0 >>= runAppM (loopN n)
 result :: Int
 result = unsafePerformEffect (benchN 300)
 `,
+  CrossVariantLib: String.raw`
+import Data.Symbol (class IsSymbol)
+import Prim.Row as Row
+import Record as Record
+import Record.Builder (Builder, build, insert)
+import Type.Proxy (Proxy)
+
+inj :: forall l a r' r res. IsSymbol l => Row.Cons l (a -> res) r' r => Proxy l -> a -> Record r -> res
+inj p a handlers = Record.get p handlers a
+
+case_ :: Builder (Record ()) (Record ())
+case_ = identity
+
+on :: forall l a r' r res. IsSymbol l => Row.Cons l (a -> res) r' r => Row.Lacks l r' => Proxy l -> (a -> res) -> Builder (Record ()) (Record r') -> Builder (Record ()) (Record r)
+on p f prev = insert p f <<< prev
+
+match :: forall r res. Builder (Record ()) (Record r) -> (Record r -> res) -> res
+match builder openVal = openVal (build builder {})
+
+result :: Int
+result = 1
+`,
+  CrossVariantUse: String.raw`
+import CrossVariantLib (inj, on, case_, match)
+import Type.Proxy (Proxy(..))
+
+evalOpen :: Int -> ({ add :: Int -> Int, mul :: Int -> Int, sub :: Int -> Int } -> Int) -> Int
+evalOpen base ev = match (on (Proxy :: Proxy "sub") (\x -> base - x) (on (Proxy :: Proxy "mul") (\x -> base * x) (on (Proxy :: Proxy "add") (\x -> base + x) case_))) ev
+
+result :: Array Int
+result =
+  [ evalOpen 10 (inj (Proxy :: Proxy "add") 5)
+  , evalOpen 10 (inj (Proxy :: Proxy "mul") 3)
+  , evalOpen 10 (inj (Proxy :: Proxy "sub") 4)
+  ]
+`,
 };
 
 // Each index has its own deterministic stream. Increasing --fuzz-count preserves every prefix.
@@ -1835,6 +1871,8 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.match(code("SoundnessRegressions"), /retWorkerShared\$2\$r2/, `${mode}: Phase 4 uncurried-return worker did not fire on recursive retWorkerShared`);
       assert.doesNotMatch(code("CrossAppUse"), /CrossAppM\.(bindAppM|applicativeAppM|monadEffectAppM|monadAskRefIntAppM)/, `${mode}: cross-module derived newtype AppM instances were not specialized`);
       assert.match(code("CrossAppUse"), /while \(/, `${mode}: CrossAppUse.loopN was not loopified after AppM specialization`);
+      assert.doesNotMatch(code("CrossVariantLib"), /var on\$6\$7 =[\s\S]*var on\$6\$7 =/, `${mode}: duplicate mixed-lambda worker on$6$7 emitted`);
+      assert.doesNotMatch(code("CrossVariantUse"), /Record_Builder/, `${mode}: Record.Builder fusion did not eliminate Record.Builder in CrossVariantUse`);
     }
     const size = fs.statSync(path.join(tmp, out, "Continuations/index.js")).size;
     assert(size < 100_000, `${mode}: Continuations emitted ${size} bytes`);
@@ -1872,11 +1910,11 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
     const bunFile = path.join(tmp, "fuzz-bundle.mjs");
     fs.writeFileSync(path.join(src, "BundleCheck.js"), "export const printStr = s => () => console.log(s);\n");
     fs.writeFileSync(path.join(src, "BundleCheck.purs"),
-      "module BundleCheck where\nimport Prelude\nimport Effect (Effect)\nimport EffectFuzz0 as EF0\nimport SoundnessRegressions as SR\nforeign import printStr :: String -> Effect Unit\nmain :: Effect Unit\nmain = printStr (show SR.result.droppedNonRec <> \"|\" <> show SR.result.droppedRec <> \"|\" <> show SR.result.nameCapture <> \"|\" <> show EF0.result)\n");
-    run(tmp, compiler, ["compile", "--release", "--no-cache", "--main", "BundleCheck", "--bundle", "--entry", "BundleCheck.main", "--run-main", "--bundle-out", bunFile, "-o", bunOut, "src/BundleCheck.purs", "src/SoundnessRegressions.purs", "src/EffectFuzz0.purs", ...deps]);
+      "module BundleCheck where\nimport Prelude\nimport Effect (Effect)\nimport EffectFuzz0 as EF0\nimport SoundnessRegressions as SR\nimport CrossVariantUse as CVU\nforeign import printStr :: String -> Effect Unit\nmain :: Effect Unit\nmain = printStr (show SR.result.droppedNonRec <> \"|\" <> show SR.result.droppedRec <> \"|\" <> show SR.result.nameCapture <> \"|\" <> show EF0.result <> \"|\" <> show CVU.result)\n");
+    run(tmp, compiler, ["compile", "--release", "--no-cache", "--main", "BundleCheck", "--bundle", "--entry", "BundleCheck.main", "--run-main", "--bundle-out", bunFile, "-o", bunOut, "src/BundleCheck.purs", "src/SoundnessRegressions.purs", "src/EffectFuzz0.purs", "src/CrossVariantLib.purs", "src/CrossVariantUse.purs", ...deps]);
     const bunStdout = run(tmp, "node", [bunFile]).stdout.trim();
-    const expectedLine = `${JSON.stringify(ref.SoundnessRegressions[0].droppedNonRec)}|${JSON.stringify(ref.SoundnessRegressions[0].droppedRec)}|${JSON.stringify(ref.SoundnessRegressions[0].nameCapture)}|${JSON.stringify(ref.EffectFuzz0)}`;
-    assert.equal(bunStdout.replace(/ /g, ""), expectedLine.replace(/ /g, ""), "bpurs --bundle SoundnessRegressions/EffectFuzz0 mismatch");
+    const expectedLine = `${JSON.stringify(ref.SoundnessRegressions[0].droppedNonRec)}|${JSON.stringify(ref.SoundnessRegressions[0].droppedRec)}|${JSON.stringify(ref.SoundnessRegressions[0].nameCapture)}|${JSON.stringify(ref.EffectFuzz0)}|${JSON.stringify(ref.CrossVariantUse)}`;
+    assert.equal(bunStdout.replace(/ /g, ""), expectedLine.replace(/ /g, ""), "bpurs --bundle SoundnessRegressions/EffectFuzz0/CrossVariantUse mismatch");
   }
   console.log(`PASS P0-1/3/4/5/6, P1-2/3 and ${count}x2 differential + effect-fuzz programs with and without IR verification`);
 }
