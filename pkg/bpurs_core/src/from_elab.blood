@@ -48,6 +48,19 @@ priv fn ElabToCoreCtx.line_of(ctx: ElabToCoreCtx, span: bpurs_base.Span) -> u32 
     }
 }
 
+/// Format a stock-style pattern-match failure message with module name and line/column range.
+priv fn ElabToCoreCtx.pattern_failure_msg(ctx: ElabToCoreCtx, elab: bpurs_elab.ElabArena, span: bpurs_base.Span) -> str {
+    let mod_name = elab.resolve_text(ctx.current_mod)
+    if ctx.line_index is .Some(li) && bpurs_elab.has_elab_span(span) {
+        let l1 = li.line_of_offset(span.start)
+        let c1 = std.num.min(span.start, li.byte_len) - li.line_starts[l1.to_u64()] + 1u32
+        let l2 = li.line_of_offset(span.end)
+        let c2 = std.num.min(span.end, li.byte_len) - li.line_starts[l2.to_u64()] + 1u32
+        return "Failed pattern match at ${mod_name} (line ${l1 + 1u32}, column ${c1} - line ${l2 + 1u32}, column ${c2})"
+    }
+    "Failed pattern match at ${mod_name}"
+}
+
 priv fn ElabToCoreCtx.fresh_name(mut ctx: ElabToCoreCtx, prefix: view str) -> str {
     let n = ctx.fresh_counter
     ctx.fresh_counter += 1u32
@@ -184,6 +197,37 @@ priv fn expand_hoisted_spine(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, hea
     (cur, move full)
 }
 
+/// Also peel `Data.Function.apply` (`$`) and `Data.Function.applyFlipped` (`#`) at the head of
+/// a `bind`/`discard` spine so `bind a $ \x -> b` matches MagicDo just like stock `purs`.
+priv fn expand_magic_do_spine(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, head: bpurs_elab.ElabExprId, args: [bpurs_elab.ElabExprId]) -> (bpurs_elab.ElabExprId, Vec<bpurs_elab.ElabExprId>) {
+    let (h, full) = expand_hoisted_spine(elab, ctx, head, args)
+    for _ in 0u32..4u32 {
+        if full.len() >= 2 && elab_expr_is_named(elab, ctx, h, "Data.Function", "apply") {
+            let (fh, fargs) = bpurs_elab.collect_app_spine(elab, full[0])
+            let combined: Vec<bpurs_elab.ElabExprId> = Vec.with_capacity(fargs.len() + full.len() - 1)
+            for fa in fargs { combined.push(fa) }
+            for i in 1..full.len() { combined.push(full[i]) }
+            let (nh, nfull) = expand_hoisted_spine(elab, ctx, fh, combined.view_of())
+            h = nh
+            full = move nfull
+            continue
+        }
+        if full.len() >= 2 && elab_expr_is_named(elab, ctx, h, "Data.Function", "applyFlipped") {
+            let (fh, fargs) = bpurs_elab.collect_app_spine(elab, full[1])
+            let combined: Vec<bpurs_elab.ElabExprId> = Vec.with_capacity(fargs.len() + full.len() - 1)
+            for fa in fargs { combined.push(fa) }
+            combined.push(full[0])
+            for i in 2..full.len() { combined.push(full[i]) }
+            let (nh, nfull) = expand_hoisted_spine(elab, ctx, fh, combined.view_of())
+            h = nh
+            full = move nfull
+            continue
+        }
+        break
+    }
+    (h, move full)
+}
+
 priv fn elab_expr_is_named(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, eid: bpurs_elab.ElabExprId, want_mod: view str, want_name: view str) -> bool {
     let n = elab.exprs[eid.raw.to_u64()]
     if n.tag != bpurs_elab.EE_VAR { return false }
@@ -201,15 +245,68 @@ priv fn elab_bind_dict_latent(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, ei
     .None
 }
 
-/// Recognize syntactic `Effect`/`ST` `bind`/`discard` applied to an action and a syntactic lambda
+@derive(Copy)
+priv enum MagicDoCont {
+    Lam { lam: bpurs_elab.ElabExprId, partial_param: Option<bpurs_elab.ElabTextId> }
+    Compose { outer_fn: bpurs_elab.ElabExprId, inner_fn: bpurs_elab.ElabExprId }
+}
+
+/// True iff `eid` is a simple, guaranteed-pure function operand that stock `purs` inlines
+/// through `<<<` / `>>>` before MagicDo (variables, lambdas, or pure dictionary applications).
+priv fn elab_is_simple_cont_part(elab: bpurs_elab.ElabArena, eid: bpurs_elab.ElabExprId) -> bool {
+    let n = elab.exprs[eid.raw.to_u64()]
+    n.tag == bpurs_elab.EE_VAR || n.tag == bpurs_elab.EE_ABS || (n.tag == bpurs_elab.EE_APP && (n.flags & bpurs_elab.EEFLAG_DICT_APP) != 0u8)
+}
+
+/// Recognize MagicDo continuations: direct lambdas, `unsafePartial`/`unsafeCoerce` wrappers,
+/// and `<<<`/`>>>` compositions of simple function operands (matching stock `purs` Inliner+MagicDo).
+priv fn match_magic_do_cont(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, cont: bpurs_elab.ElabExprId) -> Option<MagicDoCont> {
+    let cur = cont
+    let partial_param: Option<bpurs_elab.ElabTextId> = .None
+    for _ in 0u32..4u32 {
+        let n = elab.exprs[cur.raw.to_u64()]
+        if n.tag == bpurs_elab.EE_ABS {
+            return .Some(.Lam { lam: cur, partial_param })
+        }
+        if n.tag != bpurs_elab.EE_APP { return .None }
+        let (h0, a0) = bpurs_elab.collect_app_spine(elab, cur)
+        let (h, full) = expand_hoisted_spine(elab, ctx, h0, a0.view_of())
+        if full.len() == 1 && elab_expr_is_named(elab, ctx, h, "Unsafe.Coerce", "unsafeCoerce") {
+            cur = full[0]
+            continue
+        }
+        if full.len() == 1 && partial_param is .None && elab_expr_is_named(elab, ctx, h, "Partial.Unsafe", "unsafePartial") {
+            let fn_n = elab.exprs[full[0].raw.to_u64()]
+            if fn_n.tag == bpurs_elab.EE_ABS {
+                partial_param = .Some(bpurs_elab.ElabTextId { raw: fn_n.a })
+                cur = bpurs_elab.ElabExprId { raw: fn_n.b }
+                continue
+            }
+        }
+        if partial_param is .None && full.len() == 3 && elab_expr_is_named(elab, ctx, full[0], "Control.Semigroupoid", "semigroupoidFn") {
+            if elab_is_simple_cont_part(elab, full[1]) && elab_is_simple_cont_part(elab, full[2]) {
+                if elab_expr_is_named(elab, ctx, h, "Control.Semigroupoid", "compose") {
+                    return .Some(.Compose { outer_fn: full[1], inner_fn: full[2] })
+                }
+                if elab_expr_is_named(elab, ctx, h, "Control.Semigroupoid", "composeFlipped") {
+                    return .Some(.Compose { outer_fn: full[2], inner_fn: full[1] })
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Recognize syntactic `Effect`/`ST` `bind`/`discard` applied to an action and a MagicDo
 /// continuation (matching stock `purs 0.15.17`'s `MagicDo`, so the first statement is evaluated
 /// inside the returned thunk in both `--dev` and `--release`).
-priv fn match_magic_do_bind(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, head: bpurs_elab.ElabExprId, args: [bpurs_elab.ElabExprId]) -> Option<(LatentEffect, bpurs_elab.ElabExprId, bpurs_elab.ElabExprId)> {
+priv fn match_magic_do_bind(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, head: bpurs_elab.ElabExprId, args: [bpurs_elab.ElabExprId]) -> Option<(LatentEffect, bpurs_elab.ElabExprId, MagicDoCont)> {
     let cur_mod = elab.resolve_text(ctx.current_mod)
     if cur_mod == "Effect" || cur_mod == "Control.Bind" || cur_mod == "Control.Applicative" || cur_mod == "Control.Monad.ST.Internal" {
         return .None
     }
-    let (h, full) = expand_hoisted_spine(elab, ctx, head, args)
+    let (h, full) = expand_magic_do_spine(elab, ctx, head, args)
     let matched: Option<(LatentEffect, bpurs_elab.ElabExprId, bpurs_elab.ElabExprId)> = if full.len() == 2 && elab_expr_is_named(elab, ctx, h, "Effect", "bindE") {
         .Some((.EffectThunk, full[0], full[1]))
     } else if full.len() == 2 && elab_expr_is_named(elab, ctx, h, "Control.Monad.ST.Internal", "bind") {
@@ -221,9 +318,26 @@ priv fn match_magic_do_bind(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, head
     } else {
         .None
     }
-    let .Some((lat, act, cont)) = matched else { return .None }
-    if elab.exprs[cont.raw.to_u64()].tag != bpurs_elab.EE_ABS { return .None }
+    let .Some((lat, act, cont_expr)) = matched else { return .None }
+    let cont = match_magic_do_cont(elab, ctx, cont_expr)?
     .Some((lat, act, cont))
+}
+
+priv fn elab_is_magic_do_pure_fn(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, eid: bpurs_elab.ElabExprId, latent: LatentEffect) -> bool {
+    let (h0, a0) = bpurs_elab.collect_app_spine(elab, eid)
+    let (h, full) = expand_hoisted_spine(elab, ctx, h0, a0.view_of())
+    if latent == .EffectThunk {
+        if full.is_empty() && elab_expr_is_named(elab, ctx, h, "Effect", "pureE") { return true }
+        if full.len() == 1 && elab_expr_is_named(elab, ctx, h, "Control.Applicative", "pure") && elab_expr_is_named(elab, ctx, full[0], "Effect", "applicativeEffect") {
+            return true
+        }
+    } else if latent == .StThunk {
+        if full.is_empty() && elab_expr_is_named(elab, ctx, h, "Control.Monad.ST.Internal", "pure") { return true }
+        if full.len() == 1 && elab_expr_is_named(elab, ctx, h, "Control.Applicative", "pure") && (elab_expr_is_named(elab, ctx, full[0], "Control.Monad.ST.Internal", "applicativeST") || elab_expr_is_named(elab, ctx, full[0], "Control.Monad.ST", "applicativeST")) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn match_magic_do_pure(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, eid: bpurs_elab.ElabExprId, latent: LatentEffect) -> Option<bpurs_elab.ElabExprId> {
@@ -244,41 +358,98 @@ priv fn match_magic_do_pure(elab: bpurs_elab.ElabArena, ctx: ElabToCoreCtx, eid:
     .None
 }
 
+/// Lower one action expression inside a MagicDo thunk (`pure`, `whileE`, `untilE`, or invoke `()`).
+priv fn lower_magic_do_action(elab: bpurs_elab.ElabArena, mut ctx: ElabToCoreCtx, act: bpurs_elab.ElabExprId, latent: LatentEffect, call_eff: EffectSummary, prefix: view str, mut pending: Vec<CoreBind>, sp: bpurs_base.Span) -> CoreExprId fails { bpurs_base.InternalError } {
+    if match_magic_do_pure(elab, ctx, act, latent) is .Some(pure_arg) {
+        return lower_expr(elab, mut ctx, pure_arg)?
+    }
+    if latent == .EffectThunk && elab.exprs[act.raw.to_u64()].tag == bpurs_elab.EE_APP {
+        let (h0, a0) = bpurs_elab.collect_app_spine(elab, act)
+        let (h, full) = expand_hoisted_spine(elab, ctx, h0, a0.view_of())
+        if full.len() == 2 && elab_expr_is_named(elab, ctx, h, "Effect", "whileE") {
+            let jname = ctx.core.intern_text(ctx.fresh_name(r"$j_while"))?
+            let jid = ctx.core.alloc_join(jname, [], INVALID_CORE_EXPR, .Canonical, PUBLIC_REGION, true, sp)?
+            let head_binds: Vec<CoreBind> = []
+            let cond_e = lower_magic_do_action(elab, mut ctx, full[0], latent, call_eff, r"$whc", mut head_binds, sp)?
+            let cond_atom = atomize(mut ctx, cond_e, r"$whb", mut head_binds)?
+            let step_binds: Vec<CoreBind> = []
+            let body_e = lower_magic_do_action(elab, mut ctx, full[1], latent, call_eff, r"$whs", mut step_binds, sp)?
+            let _ = atomize(mut ctx, body_e, r"$whr", mut step_binds)?
+            let again = wrap_lets(mut ctx.core, step_binds, ctx.core.expr_jump(jid, [], .Canonical, PUBLIC_REGION, sp)?)?
+            let done = ctx.core.expr_unit(PUBLIC_REGION, sp)?
+            let alt = CoreAlt { pat: .PatLitBool(true), branch: CoreBranch { body: again, repr: .Canonical, effect: EffectSummary.foreign_call(), span: sp } }
+            let branch = ctx.core.expr_case(cond_atom, [alt], done, false, .Canonical, PUBLIC_REGION, sp)?
+            ctx.core.set_join_body(jid, wrap_lets(mut ctx.core, head_binds, branch)?)
+            return ctx.core.expr_join(jid, ctx.core.expr_jump(jid, [], .Canonical, PUBLIC_REGION, sp)?, sp)?
+        }
+        if full.len() == 1 && elab_expr_is_named(elab, ctx, h, "Effect", "untilE") {
+            let jname = ctx.core.intern_text(ctx.fresh_name(r"$j_until"))?
+            let jid = ctx.core.alloc_join(jname, [], INVALID_CORE_EXPR, .Canonical, PUBLIC_REGION, true, sp)?
+            let head_binds: Vec<CoreBind> = []
+            let cond_e = lower_magic_do_action(elab, mut ctx, full[0], latent, call_eff, r"$unc", mut head_binds, sp)?
+            let cond_atom = atomize(mut ctx, cond_e, r"$unb", mut head_binds)?
+            let done = ctx.core.expr_unit(PUBLIC_REGION, sp)?
+            let again = ctx.core.expr_jump(jid, [], .Canonical, PUBLIC_REGION, sp)?
+            let alt = CoreAlt { pat: .PatLitBool(true), branch: CoreBranch { body: done, repr: .Canonical, effect: EffectSummary.pure(), span: sp } }
+            let branch = ctx.core.expr_case(cond_atom, [alt], again, false, .Canonical, PUBLIC_REGION, sp)?
+            ctx.core.set_join_body(jid, wrap_lets(mut ctx.core, head_binds, branch)?)
+            return ctx.core.expr_join(jid, ctx.core.expr_jump(jid, [], .Canonical, PUBLIC_REGION, sp)?, sp)?
+        }
+    }
+    let act_atom = lower_atom(elab, mut ctx, act, prefix, mut pending)?
+    ctx.core.expr_uncurried_app(act_atom, [], 0u16, call_eff, .Canonical, PUBLIC_REGION, false, sp)?
+}
+
 @inline(never)
-priv fn lower_magic_do_bind(elab: bpurs_elab.ElabArena, mut ctx: ElabToCoreCtx, latent: LatentEffect, first_act: bpurs_elab.ElabExprId, first_cont: bpurs_elab.ElabExprId, sp: bpurs_base.Span) -> CoreExprId fails { bpurs_base.InternalError } {
+priv fn lower_magic_do_bind(elab: bpurs_elab.ElabArena, mut ctx: ElabToCoreCtx, latent: LatentEffect, first_act: bpurs_elab.ElabExprId, first_cont: MagicDoCont, sp: bpurs_base.Span) -> CoreExprId fails { bpurs_base.InternalError } {
     let pending: Vec<CoreBind> = []
     let scope_mark = ctx.local_scope.len()
     let cur_act = first_act
     let cur_cont = first_cont
     let call_eff = EffectSummary { flags: EffectSummary.foreign_call().flags, provenance: .ForeignAliased, latent }
     let final_expr = INVALID_CORE_EXPR
-    for step in 0u32..1024u32 {
-        let val_e = if match_magic_do_pure(elab, ctx, cur_act, latent) is .Some(pure_arg) {
-            lower_expr(elab, mut ctx, pure_arg)?
-        } else {
-            let act_atom = lower_atom(elab, mut ctx, cur_act, r"$doact", mut pending)?
-            ctx.core.expr_uncurried_app(act_atom, [], 0u16, call_eff, .Canonical, PUBLIC_REGION, false, sp)?
+    for step in 0u32..8192u32 {
+        let val_e = lower_magic_do_action(elab, mut ctx, cur_act, latent, call_eff, r"$doact", mut pending, sp)?
+        match cur_cont {
+            .Compose { outer_fn, inner_fn } => {
+                let val_atom = atomize(mut ctx, val_e, r"$dov", mut pending)?
+                let in_atom = lower_atom(elab, mut ctx, inner_fn, r"$docf", mut pending)?
+                let mid = ctx.core.expr_app(in_atom, val_atom, EffectSummary.unknown(), .Canonical, PUBLIC_REGION, false, sp)?
+                if elab_is_magic_do_pure_fn(elab, ctx, outer_fn, latent) {
+                    final_expr = mid
+                } else {
+                    let mid_atom = atomize(mut ctx, mid, r"$docm", mut pending)?
+                    let out_atom = lower_atom(elab, mut ctx, outer_fn, r"$doco", mut pending)?
+                    let tail_act = ctx.core.expr_app(out_atom, mid_atom, EffectSummary.unknown(), .Canonical, PUBLIC_REGION, false, sp)?
+                    let tail_atom = atomize(mut ctx, tail_act, r"$dores", mut pending)?
+                    final_expr = ctx.core.expr_uncurried_app(tail_atom, [], 0u16, call_eff, .Canonical, PUBLIC_REGION, false, sp)?
+                }
+                break
+            },
+            .Lam { lam, partial_param } => {
+                if partial_param is .Some(pname) {
+                    let prim_mod = ctx.core.intern_text("Prim")?
+                    let undef_id = ctx.core.intern_text("undefined")?
+                    let uvar = ctx.intern_external_var(prim_mod, undef_id, .VarImported, 0u16, sp, CoreVarFlags {})?
+                    ctx.local_scope.push(ScopeEntry { elab_name: pname, var_id: uvar })
+                }
+                let cont_node = elab.exprs[lam.raw.to_u64()]
+                let p_var = alloc_scoped_var(elab, mut ctx, bpurs_elab.ElabTextId { raw: cont_node.a }, .VarLocal, cont_node.span)?
+                let vn = ctx.core.exprs[val_e.raw.to_u64()]
+                pending.push(CoreBind { var_id: p_var, expr: val_e, effect: vn.effect, repr: vn.repr, region_id: vn.region_id, span: cont_node.span })
+                let cont_body = bpurs_elab.ElabExprId { raw: cont_node.b }
+                if step + 1u32 < 8192u32 && elab.exprs[cont_body.raw.to_u64()].tag == bpurs_elab.EE_APP {
+                    let (nh, nargs) = bpurs_elab.collect_app_spine(elab, cont_body)
+                    if match_magic_do_bind(elab, ctx, nh, nargs.view_of()) is .Some((nlat, nact, ncont)) && nlat == latent {
+                        cur_act = nact
+                        cur_cont = ncont
+                        continue
+                    }
+                }
+                final_expr = lower_magic_do_action(elab, mut ctx, cont_body, latent, call_eff, r"$dores", mut pending, cont_node.span)?
+                break
+            },
         }
-        let cont_node = elab.exprs[cur_cont.raw.to_u64()]
-        let p_var = alloc_scoped_var(elab, mut ctx, bpurs_elab.ElabTextId { raw: cont_node.a }, .VarLocal, cont_node.span)?
-        let vn = ctx.core.exprs[val_e.raw.to_u64()]
-        pending.push(CoreBind { var_id: p_var, expr: val_e, effect: vn.effect, repr: vn.repr, region_id: vn.region_id, span: cont_node.span })
-        let cont_body = bpurs_elab.ElabExprId { raw: cont_node.b }
-        if step + 1u32 < 1024u32 && elab.exprs[cont_body.raw.to_u64()].tag == bpurs_elab.EE_APP {
-            let (nh, nargs) = bpurs_elab.collect_app_spine(elab, cont_body)
-            if match_magic_do_bind(elab, ctx, nh, nargs.view_of()) is .Some((nlat, nact, ncont)) && nlat == latent {
-                cur_act = nact
-                cur_cont = ncont
-                continue
-            }
-        }
-        if match_magic_do_pure(elab, ctx, cont_body, latent) is .Some(pure_arg) {
-            final_expr = lower_expr(elab, mut ctx, pure_arg)?
-        } else {
-            let tail_atom = lower_atom(elab, mut ctx, cont_body, r"$dores", mut pending)?
-            final_expr = ctx.core.expr_uncurried_app(tail_atom, [], 0u16, call_eff, .Canonical, PUBLIC_REGION, false, cont_node.span)?
-        }
-        break
     }
     ctx.local_scope.truncate(scope_mark)
     let body = wrap_lets(mut ctx.core, pending, final_expr)?
@@ -449,7 +620,7 @@ priv fn lower_case(elab: bpurs_elab.ElabArena, mut ctx: ElabToCoreCtx, node: bpu
     for s in bpurs_elab.slice_of(elab.expr_lists, desc.scrutinees) {
         scrutinees.push(lower_atom(elab, mut ctx, s, r"$scrut", mut pending)?)
     }
-    let cur = ctx.core.expr_pattern_failure(ctx.core.intern_text("Failed pattern match")?, .Canonical, PUBLIC_REGION, node.span)?
+    let cur = ctx.core.expr_pattern_failure(ctx.core.intern_text(ctx.pattern_failure_msg(elab, node.span))?, .Canonical, PUBLIC_REGION, node.span)?
     let alts = bpurs_elab.slice_of(elab.case_alts, desc.alts)
     let ai = alts.len
     while ai > 0 {

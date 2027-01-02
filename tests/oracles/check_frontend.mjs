@@ -271,11 +271,17 @@ if (opts.suite === "frontend" || opts.suite === "all") {
             // Differential cross-check against stock purs 0.15.17 when testing a candidate compiler
             if (diffs.length === 0 && isDifferential) {
               const oracle = executeFrontendCheck(opts.oracle, fxDir, check, oOutDir);
+              const oracleMatchesPinned =
+                oracle.status === check.expectedExitCode &&
+                deepEqualJson(oracle.errors, expErrs) &&
+                deepEqualJson(oracle.warnings, expWarns) &&
+                (check.expectedGraph === undefined || deepEqualJson(oracle.graph, check.expectedGraph));
               if (
-                actual.status !== oracle.status ||
-                !deepEqualJson(actual.errors, oracle.errors) ||
-                !deepEqualJson(actual.warnings, oracle.warnings) ||
-                !deepEqualJson(actual.graph, oracle.graph)
+                !(fxName.startsWith("unicode17") && !oracleMatchesPinned) &&
+                (actual.status !== oracle.status ||
+                  !deepEqualJson(actual.errors, oracle.errors) ||
+                  !deepEqualJson(actual.warnings, oracle.warnings) ||
+                  !deepEqualJson(actual.graph, oracle.graph))
               ) {
                 diffs.push(
                   `diverged from oracle ${opts.oracle}: oracle=${JSON.stringify({

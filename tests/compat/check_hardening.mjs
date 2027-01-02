@@ -50,7 +50,7 @@ const fixtures = {
   StrictCountdown: String.raw`
 import Control.Monad.State (StateT, execStateT, modify_)
 import Data.Either (Either(..))
-import Partial.Unsafe (unsafeCrashWith)
+import Partial.Unsafe (unsafeCrashWith, unsafePartial)
 
 class Monad m <= Counter m where
   bump :: Int -> m Unit
@@ -736,7 +736,7 @@ import Data.Foldable (foldl)
 import Data.List (List(..), (:))
 import Data.Maybe (Maybe(..), fromJust)
 import Data.Tuple (Tuple(..))
-import Effect (Effect)
+import Effect (Effect, whileE)
 import Effect.Exception (message, try)
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
@@ -976,6 +976,78 @@ tryDoFirstStmt = unsafePerformEffect do
   log <- Ref.read tr
   pure (log <> [ tag "1" r1, tag "2" r2 ])
 
+-- Wave 5 N1 (P0): partial case action must not be sunk past effects or skipped when unused
+partialChoiceHelper :: Ref.Ref (Array String) -> Int -> Effect Unit
+partialChoiceHelper tr n = unsafePartial case n of
+  1 -> do
+    Ref.modify_ (_ <> [ "one" ]) tr
+    Ref.modify_ (_ <> [ "one'" ]) tr
+
+partialChoiceDo :: Array String
+partialChoiceDo = unsafePerformEffect do
+  tr <- Ref.new []
+  r1 <- try do
+    Ref.modify_ (_ <> [ "a:start" ]) tr
+    when (opaque false) (partialChoiceHelper tr (opaque 9))
+    Ref.modify_ (_ <> [ "a:end" ]) tr
+  r2 <- try do
+    Ref.modify_ (_ <> [ "d:start" ]) tr
+    let act = unsafePartial case opaque 9 of
+          1 -> do
+            Ref.modify_ (_ <> [ "one" ]) tr
+            Ref.modify_ (_ <> [ "one'" ]) tr
+    if opaque false then act else pure unit
+    Ref.modify_ (_ <> [ "d:end" ]) tr
+  let tag s = case _ of
+        Left _ -> "caught-" <> s
+        Right _ -> "ok-" <> s
+  log <- Ref.read tr
+  pure (log <> [ tag "a" r1, tag "d" r2 ])
+
+-- Wave 5 N2 (P1): MagicDo continuations through <<<, $, unsafePartial, and whileE inside do
+loadCrash :: Maybe Int -> Effect Int
+loadCrash m = pure (unsafePartial (fromJust m))
+
+magicDoContForms :: Array String
+magicDoContForms = unsafePerformEffect do
+  tr <- Ref.new []
+  r1 <- try (loadCrash (opaque Nothing) >>= (pure <<< (_ + 1)))
+  r2 <- try (bind (loadCrash (opaque Nothing)) $ \x -> pure (x + 1))
+  r3 <- try do
+    Ref.modify_ (_ <> [ "w:before" ]) tr
+    whileE (pure (opaque 1 > 3)) (unsafeCrashWith "whileboom")
+    Ref.modify_ (_ <> [ "w:after" ]) tr
+  let tagI s = case _ of
+        Left _ -> "caught-" <> s
+        Right v -> "ok-" <> s <> ":" <> show v
+  let tagU s = case _ of
+        Left _ -> "caught-" <> s
+        Right _ -> "ok-" <> s
+  log <- Ref.read tr
+  pure (log <> [ tagI "compose" r1, tagI "dollar" r2, tagU "while" r3 ])
+
+-- Wave 5 N3 (P1): let inside ado must evaluate between curried lambdas, before later actions
+adoLetOrder :: Array String
+adoLetOrder = unsafePerformEffect do
+  tr <- Ref.new []
+  let sayI s v = Ref.modify_ (_ <> [ s ]) tr *> pure v
+  let say s = Ref.modify_ (_ <> [ s ]) tr
+  r1 <- try ado
+    x <- sayI "x" 1
+    let z = unsafePerformEffect (Ref.modify_ (_ <> [ "z" ]) tr *> pure (x + 1))
+    y <- sayI "y" 2
+    in x + y + z
+  r2 <- try ado
+    x <- sayI "bx" 1
+    let z = (unsafeCrashWith "adoboom" :: Int)
+    _ <- say "CHARGED"
+    in x + z
+  let tagI s = case _ of
+        Left e -> "caught-" <> s <> ":" <> message e
+        Right v -> "ok-" <> s <> ":" <> show v
+  log <- Ref.read tr
+  pure (log <> [ tagI "a" r1, tagI "b" r2 ])
+
 result =
   { guard: loopGuard 100 { a: 1, b: 2 }
   , imul: addMany 1999999999 5000001 0
@@ -994,7 +1066,57 @@ result =
   , sinkAtomOrder
   , prefixWhenOrder
   , tryDoFirstStmt
+  , partialChoiceDo
+  , magicDoContForms
+  , adoLetOrder
   }
+`,
+  CrossAppM: String.raw`
+import Control.Monad.Reader.Trans (ReaderT, runReaderT, class MonadAsk)
+import Effect (Effect)
+import Effect.Class (class MonadEffect)
+import Effect.Ref as Ref
+
+newtype AppM a = AppM (ReaderT (Ref.Ref Int) Effect a)
+derive newtype instance Functor AppM
+derive newtype instance Apply AppM
+derive newtype instance Applicative AppM
+derive newtype instance Bind AppM
+derive newtype instance Monad AppM
+derive newtype instance MonadEffect AppM
+derive newtype instance MonadAsk (Ref.Ref Int) AppM
+
+runAppM :: forall a. AppM a -> Ref.Ref Int -> Effect a
+runAppM (AppM r) = runReaderT r
+
+result :: Int
+result = 1
+`,
+  CrossAppUse: String.raw`
+import CrossAppM (AppM, runAppM)
+import Control.Monad.Reader.Trans (ask)
+import Effect (Effect)
+import Effect.Class (liftEffect)
+import Effect.Ref as Ref
+import Effect.Unsafe (unsafePerformEffect)
+
+stepN :: Int -> AppM Int
+stepN n = do
+  r <- ask
+  liftEffect (Ref.modify_ (_ + n) r)
+  v <- liftEffect (Ref.read r)
+  pure (v + n)
+
+loopN :: Int -> AppM Int
+loopN n = if n <= 0 then pure 0 else do
+  _ <- stepN n
+  loopN (n - 1)
+
+benchN :: Int -> Effect Int
+benchN n = Ref.new 0 >>= runAppM (loopN n)
+
+result :: Int
+result = unsafePerformEffect (benchN 300)
 `,
 };
 
@@ -1105,7 +1227,7 @@ function effectFuzz(index) {
   function eff(d, vs) {
     const s = () => int(Math.min(d, 2), vs);
     if (d <= 0) return `(say r ${s()})`;
-    switch (pick(11)) {
+    switch (pick(13)) {
       case 0: return `(if ${bool(1, vs)} then ${eff(d - 1, vs)} else ${eff(d - 1, vs)})`;
       case 1: return `(case ${s()} of { 0 -> ${eff(d - 1, vs)}; n | n > 4 -> ${eff(d - 1, vs)}; _ -> ${eff(d - 1, vs)} })`;
       case 2: { const v = fresh("v"); return `(let { ${v} = ${s()} } in ${eff(d - 1, [...vs, v])})`; }
@@ -1129,6 +1251,14 @@ function effectFuzz(index) {
       }
       case 8: return `(${eff(d - 1, vs)} ${one(["*>", "<*"])} ${eff(d - 1, vs)})`;
       case 9: return `(do { n0 <- Ref.read gref; _ <- Ref.modify_ (_ + 1) gref; _ <- say r n0; ${eff(d - 1, vs)} })`;
+      case 10: {
+        const k = fresh("k");
+        return `(do { let { act = unsafePartial (case ${s()} of { 0 -> ${eff(d - 1, vs)}; 2 -> ${eff(d - 1, vs)} }) }; if ${bool(0, vs)} then act else say r 77 })`;
+      }
+      case 11: {
+        const a = fresh("a"), b = fresh("b"), z = fresh("z");
+        return `(ado { ${a} <- ${eff(d - 1, vs)}; let { ${z} = trc r ${700 + pick(20)} (if ${a} > 3 then unsafeCrashWith "adoz" else ${a} + 1) }; ${b} <- ${eff(d - 1, vs)}; in ${a} + ${b} + ${z} })`;
+      }
       default: return `(say r ${s()})`;
     }
   }
@@ -1138,7 +1268,7 @@ function effectFuzz(index) {
     while (i < src.length) {
       const c = src[i];
       if (c === "{") {
-        const m = /(^|[^A-Za-z0-9_])(of|let|do)\s*$/.exec(out);
+        const m = /(^|[^A-Za-z0-9_])(of|let|do|ado)\s*$/.exec(out);
         if (m) {
           const col = 4 + 2 * (stack.filter(x => x).length + 1);
           stack.push(col);
@@ -1182,7 +1312,7 @@ import Effect.Exception (Error, message, try)
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
 import Foreign.Object as O
-import Partial.Unsafe (unsafeCrashWith)
+import Partial.Unsafe (unsafeCrashWith, unsafePartial)
 
 gref :: Ref.Ref Int
 gref = unsafePerformEffect (Ref.new 0)
@@ -1200,7 +1330,7 @@ ordN = case _ of { LT -> 3; EQ -> 5; GT -> 7 }
 mb :: Int -> Maybe Int
 mb n = if n > 1 then Just n else Nothing
 sh :: Either Error Int -> String
-sh = either message show
+sh = either (\\e -> if S.take 20 (message e) == "Failed pattern match" then "Failed pattern match" else message e) show
 
 pureN :: Int -> Int -> Int
 pureN x y = ${int(3, ["x", "y"])}
@@ -1701,7 +1831,10 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.match(code("InlineConsumer"), /partial = .*\.combine\(3\)/);
       assert.doesNotMatch(code("Records"), /RowCons|RecordCons|FieldsCons/, `${mode}: a record instance was not specialized`);
       assert.doesNotMatch(code("Fusion"), /Effect_Ref\.|ST_Internal\.(for|foreach|modify)/, `${mode}: a loop or ref was not fused`);
+      assert.match(code("SoundnessRegressions"), /Failed pattern match at SoundnessRegressions \(line \d+, column \d+ - line \d+, column \d+\)/, `${mode}: missing location in pattern-match error`);
       assert.match(code("SoundnessRegressions"), /retWorkerShared\$2\$r2/, `${mode}: Phase 4 uncurried-return worker did not fire on recursive retWorkerShared`);
+      assert.doesNotMatch(code("CrossAppUse"), /CrossAppM\.(bindAppM|applicativeAppM|monadEffectAppM|monadAskRefIntAppM)/, `${mode}: cross-module derived newtype AppM instances were not specialized`);
+      assert.match(code("CrossAppUse"), /while \(/, `${mode}: CrossAppUse.loopN was not loopified after AppM specialization`);
     }
     const size = fs.statSync(path.join(tmp, out, "Continuations/index.js")).size;
     assert(size < 100_000, `${mode}: Continuations emitted ${size} bytes`);
