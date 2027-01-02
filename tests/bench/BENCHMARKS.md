@@ -178,11 +178,11 @@ All 1,302 reachable modules compile cleanly with `--verify-ir` (exit 0) and are 
 
 | Build Mode | `bpurs` | `purjs 1.1.1` | Speedup |
 | --- | ---: | ---: | ---: |
-| Cold CLI `--dev --main Test.Main` (1,302 mods, `--no-cache`) | **460 ms** (127 MiB RSS) | 1,201.6 ms | **2.61×** |
+| Cold CLI `--dev --main Test.Main` (1,302 mods, `--no-cache`) | **367.7 ms** (118.2 MiB RSS) | 1,201.6 ms | **3.27×** |
 | Cold CLI `--dev` (all 2,721 mods vs 1,302 mods) | **993.9 ms** | 1,201.6 ms | **1.21×** (2.09× mods) |
-| Cold CLI `--release --main Test.Main` (1,302 mods, `--no-cache`, `-j 14` / PGO) | **550 ms** (255 MiB) / **504.7 ms** PGO | 7,964.0 ms | **14.5× / 15.8×** |
-| Cold CLI `--release --main Test.Main` (1,302 mods, `--no-cache`, `-j 1`) | **3,560 ms** (120 MiB RSS) | 7,964.0 ms | **2.24×** (1 thread) |
-| Cold CLI `--release --verify-ir --main Test.Main` (1,302 mods) | **exit 0** (all passes verified) | — | — |
+| Cold CLI `--release --main Test.Main` (1,302 mods, `--no-cache`, `-j 14`, non-PGO) | **489.6 ms** min / **497.1 ms** med (**225.9 MiB** RSS) | 7,964.0 ms | **16.0×** |
+| Cold CLI `--release --main Test.Main` (1,302 mods, `--no-cache`, `-j 1`) | **3,013.7 ms** (**106.5 MiB** RSS) | 7,964.0 ms | **2.64×** (1 thread) |
+| Cold CLI `--release --verify-ir --main Test.Main` (1,302 mods) | **exit 0** (**560 ms**, 220.1 MiB RSS) | — | — |
 | Cold CLI `--release` (all 2,721 mods) | **1,831.8 ms** | 7,964.0 ms | **4.35×** |
 | Daemon `--release --main Test.Main` (warm no-op / 1-mod leaf edit) | **1.84 ms / 6.84 ms** | 6.2 ms / 66.5–115.5 ms | **3.4×–16.9×** |
 
@@ -234,3 +234,15 @@ Selected per-case highlights from the Wave 1–4 optimizer campaign (3 interleav
   - Upstream PureScript `v0.15.17` suite: **824/825** (`395/395` failing, `63/63` warning, `366/367` passing in 5.11 s; sole diff is `passing/TCOMutRec` where `bpurs` TCOs `ntco1..4` instead of stack-overflowing).
   - Ecosystem 4-target suites (Node & Bun `PARITY_OK`): `codec-suite` **157.5 ms** (vs `4,983 ms` purs, 31.6×), `halogen-suite` **227.8 ms** (vs `7,793 ms` purs, 34.2×), `core-tests` **233.9 ms** (vs `12,844 ms` purs, 54.9×), `spago-self` 1,030 mods **635.9 ms** (vs `32,189 ms` purs, 50.6×).
   - CoreFn → `purs-backend-es 1.4.3`: all 360 corpus modules compile cleanly (`rc=0`) with byte-identical `Main.main()` stdout.
+
+### 4.4 Wave 8 Additions (2027-01-02)
+
+- **360-module corpus interleaved cold build (`--codegen js,sourcemaps --no-cache`, 7 runs, non-PGO ThinLTO)**: `bpurs --release` **158.9 ms** min / **163.7 ms** med (`1.00s` user, **95.4 MiB** peak RSS) beats `iris 0.5-dev` **160.9 ms** min / **168.7 ms** med (`1.12s` user, 471.7 MiB RSS — **4.9× less RAM**) without PGO; `bpurs --dev` hits **115.7 ms** min / **117.1 ms** med (**69.0 MiB** RSS — **1.44× faster than `iris`**, **6.8× less RAM**).
+- **`b8x` cold compile & memory (`--main Test.Main`, 1,302 reachable modules, `--no-cache`, non-PGO)**:
+  - `--release -j 14`: **489.6 ms** min / **497.1 ms** med (**225.9 MiB** peak RSS, down from 565 ms / 266 MiB); `-j 1`: **3,013.7 ms** (**106.5 MiB** RSS, **−30%** vs Wave 7); `--verify-ir` clean across all 1,302 modules in **560 ms** (**220.1 MiB** RSS).
+  - `--dev -j 14`: **367.7 ms** min / **370.9 ms** med (**118.2 MiB** RSS).
+- **Runtime & Parity (`check_performance.mjs` 21/21 PASS + `polypurs` 148/148 exact match)**:
+  - `Snapshot.KnownConstructors05` (`Maybe` of an enum): drops from `5.5 ns` (`3.24×`) to **1.6 ns** on Node and **1.9 ns** on Bun (**1.00×** parity with `purs-backend-es`); `147/147` snapshots (`131/131` exact values on Node & Bun vs `backend-es` `128/131`).
+  - `RealAppBench` (362 modules): **15.07 ms** short-run / **48.30 µs/iter** warm on Node (**4.61×** vs `purs`, **4.00×** vs `backend-es`); **41.55 ms** / **58.71 µs/iter** warm on Bun (**4.60×** vs `purs`, **5.02×** vs `backend-es`); minified JS **18.0 KB** (gz **5.6 KB**).
+  - `polypurs` `fold/existential-stream-2000`: **1,474.9 µs → 987.3 µs** (**1.49× faster**) via O(N) ANF let-of-let flattening + stale `cx.cands` join-mutation fix; all 303 modules pass `--verify-ir` with 148/148 exact outputs.
+  - Hardening: immutable `Record.Builder` literal fusion, `Data.Map` `foldlWithIndex` evaluation-order guard, diamond re-export resolution, manifest-page stale-bucket clearing, deterministic cold/warm `--main` diagnostics & foreign error deferral, in-place `Record.modify`/`set` key order, and verified-library gates for `Record/Unsafe/Union.js` & `Data/Foldable.js`.

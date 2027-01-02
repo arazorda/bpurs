@@ -607,6 +607,45 @@ partial :: (Int -> Int -> Int) -> (Int -> Int)
 partial op = op 3
 result = { sums, products, both, comparisons: ints (<), value: captured.value, partial: partial (-) 7 }
 `,
+  AuditWave7: String.raw`
+import Data.Either (either)
+import Data.FoldableWithIndex (foldlWithIndex)
+import Data.Map as Map
+import Data.Tuple (Tuple(..))
+import Effect.Exception (message, try)
+import Effect.Unsafe (unsafePerformEffect)
+import Partial.Unsafe (unsafeCrashWith)
+import Record as Rec
+import Record.Builder as RB
+import Type.Proxy (Proxy(..))
+
+stepA :: { a :: Int, b :: Int } -> Array Int
+stepA r =
+  let s = RB.build (RB.modify (Proxy :: Proxy "a") (_ * 2)) r
+  in [ s.a * 2, s.b ]
+
+twiceMod :: { a :: Int } -> Int
+twiceMod r = (RB.build (RB.modify (Proxy :: Proxy "a") (_ + 1) >>> RB.modify (Proxy :: Proxy "a") (_ + 1)) r).a
+
+lamMod :: { a :: Int } -> Int
+lamMod r = (RB.build (RB.modify (Proxy :: Proxy "a") (\x _ -> x)) r).a unit
+
+mapOrder :: String
+mapOrder = unsafePerformEffect do
+  res <- try do
+    pure unit
+    let m = Map.fromFoldable [ Tuple 1 10, Tuple 2 20, Tuple 3 30 ]
+    pure (foldlWithIndex (\k -> if k == 2 then unsafeCrashWith "A" else \acc v -> if k == 1 then unsafeCrashWith "B" else acc + v) 0 m)
+  pure (either message show res)
+
+keyOrder :: Array String
+keyOrder =
+  [ show (Rec.set (Proxy :: Proxy "a") 9 { a: 1, b: 2, c: 3 })
+  , show (Rec.modify (Proxy :: Proxy "a") (_ + 1) { a: 1, b: 2, c: 3 })
+  ]
+
+result = { stepA: stepA { a: 3, b: 9 }, twiceMod: twiceMod { a: 1 }, lamMod: lamMod { a: 1 }, mapOrder, keyOrder }
+`,
   PrimitiveComparisons: String.raw`
 strings :: (String -> String -> Boolean) -> Array Boolean
 strings cmp = [cmp "😀" "", cmp "a" "aa", cmp "a" "a"]
@@ -1398,7 +1437,7 @@ function libraryGuards(tmp, deps) {
   const inputs = deps.map(glob => {
     const src = path.dirname(path.dirname(glob));
     const name = path.basename(path.dirname(src));
-    if (!/^(prelude|parsing|transformers|unfoldable|foreign-object|lists|tailrec|record)-\d/.test(name)) return glob;
+    if (!/^(prelude|parsing|transformers|unfoldable|foreign-object|lists|tailrec|record|foldable-traversable)-\d/.test(name)) return glob;
     const dest = path.join(tmp, "guard-inputs", name.replace(/-\d.*$/, ""));
     fs.cpSync(src, dest, { recursive: true });
     return path.join(dest, "**/*.purs");
@@ -1417,6 +1456,7 @@ import Data.Tuple (Tuple(..))
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
 import Foreign.Object as O
+import Record as Rec
 import Record.Builder as RB
 import Type.Proxy (Proxy(..))
 import Unsafe.Coerce (unsafeCoerce)
@@ -1426,7 +1466,7 @@ o1 = O.fromFoldable [ Tuple "a" 1, Tuple "b" 2 ]
 o2 :: O.Object Int
 o2 = O.fromFoldable [ Tuple "a" 10, Tuple "c" 3 ]
 
-probe :: { size :: Int, unionA :: String, filter :: String, foldl :: Int, tailRecCalls :: Int, seqOrder :: Array String, recMod :: Int }
+probe :: { size :: Int, unionA :: String, filter :: String, foldl :: Int, tailRecCalls :: Int, seqOrder :: Array String, recMod :: Int, unionMod :: Int, arrFoldMod :: Int }
 probe =
   { size: O.size o1
   , unionA: show (O.lookup "a" (O.union o1 o2))
@@ -1448,6 +1488,13 @@ probe =
           r2 :: { a :: Int, b :: Int, __mod :: Int }
           r2 = unsafeCoerce r
       in if r2.a == 1 && r2.b == 2 then (if (unsafeCoerce r2.__mod :: Int) == 99 then 99 else 0) else -1
+  , unionMod:
+      let u :: { a :: Int, b :: Int }
+          u = Rec.union { a: 1 } { b: 2 }
+          u2 :: { a :: Int, b :: Int, __umod :: Int }
+          u2 = unsafeCoerce u
+      in if u2.a == 1 && u2.b == 2 then (if (unsafeCoerce u2.__umod :: Int) == 77 then 77 else 0) else -1
+  , arrFoldMod: foldl (\a x -> a + x) 0 [ 1, 2, 3 ]
   }
 `);
   inputs.push(ordering, path.join(tests, "bench/OptimizerLoops.purs"), append, objListRec);
@@ -1552,13 +1599,15 @@ probe =
       assert.deepEqual(JSON.parse(run(out, runtime, ["--input-type=module", "-e", js]).stdout), expected);
     }
   };
-  checkObjListRec({ size: 2, unionA: "(Just 1)", filter: '[(Tuple "b" 2)]', foldl: 6, tailRecCalls: 4, seqOrder: ["a", "b"], recMod: 0 });
+  checkObjListRec({ size: 2, unionA: "(Just 1)", filter: '[(Tuple "b" 2)]', foldl: 6, tailRecCalls: 4, seqOrder: ["a", "b"], recMod: 0, unionMod: 0, arrFoldMod: 6 });
   const foJs = path.join(tmp, "guard-inputs/foreign-object/Foreign/Object.js");
   const foPurs = path.join(tmp, "guard-inputs/foreign-object/Foreign/Object.purs");
   const listTypes = path.join(tmp, "guard-inputs/lists/Data/List/Types.purs");
   const tailRec = path.join(tmp, "guard-inputs/tailrec/Control/Monad/Rec/Class.purs");
   const applyPurs = path.join(tmp, "guard-inputs/prelude/Control/Apply.purs");
   const rbJs = path.join(tmp, "guard-inputs/record/Record/Builder.js");
+  const ruJs = path.join(tmp, "guard-inputs/record/Record/Unsafe/Union.js");
+  const foldJs = path.join(tmp, "guard-inputs/foldable-traversable/Data/Foldable.js");
   fs.writeFileSync(foJs, fs.readFileSync(foJs, "utf8").replace("  var s = 0;", "  var s = 100;"));
   fs.writeFileSync(foPurs, fs.readFileSync(foPurs, "utf8")
     .replace("filter predicate = filterWithKey $ const predicate", "filter predicate = filterWithKey $ const (not <<< predicate)")
@@ -1570,10 +1619,12 @@ probe =
   fs.writeFileSync(applyPurs, fs.readFileSync(applyPurs, "utf8")
     .replace("applySecond a b = const identity <$> a <*> b", "applySecond a b = const <$> b <*> a"));
   fs.writeFileSync(rbJs, fs.readFileSync(rbJs, "utf8").replace("  var copy = {};", "  var copy = { __mod: 99 };"));
+  fs.writeFileSync(ruJs, fs.readFileSync(ruJs, "utf8").replace("  var copy = {};", "  var copy = { __umod: 77 };"));
+  fs.writeFileSync(foldJs, fs.readFileSync(foldJs, "utf8").replaceAll("  var acc = init;", '  var acc = typeof init === "number" ? init + 100 : init;'));
   build();
-  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"], recMod: 99 });
+  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"], recMod: 99, unionMod: 77, arrFoldMod: 106 });
   build("--no-cache");
-  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"], recMod: 99 });
+  checkObjListRec({ size: 102, unionA: "(Just 10)", filter: '[(Tuple "a" 1)]', foldl: 12, tailRecCalls: 7, seqOrder: ["b", "a"], recMod: 99, unionMod: 77, arrFoldMod: 106 });
   console.log("PASS modified transformer, Prelude, ordering, Unfoldable, Parsing, Foreign.Object, List and TailRec producers use ordinary lowering");
 }
 

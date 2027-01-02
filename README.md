@@ -101,22 +101,22 @@ Measured on a 16-vCPU Linux x86_64 host (Intel Xeon Platinum 8581C, Node `v26.15
 
 | Metric (360-module corpus, 47.8k LOC) | `bpurs` | `iris 0.5.0-dev` | `purs 0.15.17` | `purs` + `backend-es` |
 | --- | ---: | ---: | ---: | ---: |
-| Compiler binary size | **6.61 MiB** (7.76 MiB PGO) | 25.19 MiB | 88.15 MiB | 88.15 + 0.30 MiB (+Node) |
-| Cold build (`js,sourcemaps`, interleaved PGO / std) | **150.7 ms** PGO (**33.9 ms** cache) | 169.6 ms | 8,772 ms | 10,973 ms *(js)* |
-| Cold build peak RSS | **83.8–91 MiB** | 457–460 MiB | 680.9 MiB | 710.6 MiB max |
+| Compiler binary size | **6.64 MiB** (7.76 MiB PGO) | 25.19 MiB | 88.15 MiB | 88.15 + 0.30 MiB (+Node) |
+| Cold build (`js,sourcemaps`, interleaved non-PGO / `--dev`) | **163.7 ms** / **117.1 ms** `--dev` (**33.9 ms** cache) | 168.7 ms | 8,772 ms | 10,973 ms *(js)* |
+| Cold build peak RSS (`--release` / `--dev`) | **95.4 MiB** / **69.0 MiB** | 471.7 MiB | 680.9 MiB | 710.6 MiB max |
 | No-op rebuild (CLI / daemon `inotify`) | **10.9 ms** / **0.32 ms** | 125.3 ms | 256.6 ms | 3,152 ms *(ES alone)* |
 | 1-module body edit (CLI / daemon `inotify`) | **14.0 ms** / **2.61 ms** | 121.7 ms | 324.8 ms | — |
 | Cold build, 589-module Halogen (`js,sourcemaps`) | **142.9 ms** (**78.5 MiB** RSS) | 163.1 ms (406.1 MiB) | 6,405 ms (462.8 MiB) | 8,677 ms (466.6 MiB) |
-| `RealAppBench` warm runtime, Node V8 (µs/iter) | **48.9 µs** (**4.40×**) | 216.4 µs | 215.2 µs | 183.7 µs (`--int-tags`) |
-| `RealAppBench` warm runtime, Bun JSC (µs/iter) | **57.8 µs** (**4.57×**) | 271.4 µs | 264.0 µs | 268.6 µs (`--int-tags`) |
-| `RealAppBench` / `Main` minified bundle | **17.9** / **9.1 KB** | 25.8 / 15.6 KB | 36.8 / 20.0 KB | 21.0 / 10.9 KB (`--int-tags`) |
+| `RealAppBench` warm runtime, Node V8 (µs/iter) | **48.3 µs** (**4.61×**) | 216.4 µs | 222.8 µs | 193.1 µs |
+| `RealAppBench` warm runtime, Bun JSC (µs/iter) | **58.7 µs** (**4.60×**) | 271.4 µs | 270.4 µs | 278.3 µs (`--int-tags`) |
+| `RealAppBench` / `Main` minified bundle | **18.0** / **9.2 KB** | 25.8 / 15.6 KB | 36.8 / 20.0 KB | 21.0 / 10.9 KB (`--int-tags`) |
 
 ### Large-Scale & Ecosystem Benchmarks (`b8x`, `polypurs`, & Upstream/Ecosystem Suites)
 
 Against `purjs 1.1.1` on the 2,721-module `b8x` monorepo (`1,302` reachable modules under `--main Test.Main`) and the 148-case `polypurs` JS Core (`AppStable`, 303 modules, 100% oracle-validated, `--verify-ir` clean, 1-vs-N worker byte-identical):
 
-- **`b8x` cold `--dev` (`--main Test.Main`, 1,302 modules)**: `bpurs` **460 ms** (127 MiB RSS) vs `purjs --dev` 1,201.6 ms (**2.61× faster**); all 2,721 modules: **993.9 ms** (**1.21× faster** than `purjs --dev` on half as many modules).
-- **`b8x` `--release` (`--main Test.Main`, 1,302 reachable modules, `--no-cache`)**: `bpurs` CLI cold **550 ms** (255 MiB RSS; **504.7 ms** with PGO = **15.8× faster** than `purjs --release` 7,964 ms; `-j 1`: 3.59 s / 121 MiB RSS; `--verify-ir` exit 0 & 1-vs-16 byte-identical); daemon warm no-op **1.84 ms** and 1-file leaf edit **6.84 ms**.
+- **`b8x` cold `--dev` (`--main Test.Main`, 1,302 modules, `--no-cache`)**: `bpurs` **367.7 ms** (118.2 MiB RSS) vs `purjs --dev` 1,201.6 ms (**3.27× faster**); all 2,721 modules: **993.9 ms** (**1.21× faster** than `purjs --dev` on half as many modules).
+- **`b8x` `--release` (`--main Test.Main`, 1,302 reachable modules, `--no-cache`)**: `bpurs` CLI cold **489.6 ms** min / **497.1 ms** med without PGO (**225.9 MiB** RSS — **16.0× faster** than `purjs --release` 7,964 ms; `-j 1`: **3.01 s** / **106.5 MiB** RSS; `--verify-ir` exit 0 in **0.56 s** / **220.1 MiB** RSS & 1-vs-16 byte-identical); daemon warm no-op **1.84 ms** and 1-file leaf edit **6.84 ms**.
 - **Cross-module derived `newtype AppM` (300-step loop, Node V8)**: `bpurs` **0.335 µs/iter** (zero runtime dictionary imports, identical to raw `ReaderT`) vs stock `purs` **134.4 µs/iter** (**401× faster**).
 - **`polypurs` 148-case JS Core (`AppStable`, 303 modules, Node V8)**:
   - **Standalone bundle**: `bpurs --release --bundle` (closed-world tagless plain-object ADTs, pure-enum SMI literal inlining + monomorphic `const C = {};` mixed nullary singletons, verified `Record.Builder` literal fusion, generalized `$mapBuildInsert` for `Map`/`Set`/custom folds, `mkFnN` comparator-specialized `Data.Map.Internal.unsafeSplit`, cross-module derived newtype instance specialization, direct `Effect` sequencing, sound uncurried-return workers `f$r<M>`, ternary-IIFE loop lowering, verified `Data.Ord`/`Data.List`/`tailRecM`/`Foreign.Object` lowering, code-point fold fusion, exact-semantics `$nubByInt`/`$sortByInt`, O(1) thunk-accumulator SCEV) compiles + bundles in **140 ms** cold (`--no-cache`, **73.9 MiB** peak RSS) vs `purjs 1.1.1 --bundle`'s 1,610 ms (**1,163.5 MiB** RSS — **11.5× faster**, **15.7× less RAM**) with a **17.1% smaller bundle** (**537.7 KB** vs **649.0 KB**), achieving **`~0.90×` geomean runtime** (~10% faster than `purjs 1.1.1` overall) and **42.67 ms** total runtime (`variant/open-dispatch-2000` **8.56×** faster at `207.5 µs`, `set/ops-1000` `355.8 µs`, `app/sales-join-1000` `66.7 µs`, `transformers/reader-state-effect-1000` `0.26×`, `array/st-splice-sort-5000` `0.49×`, `game/sudoku-solver` `0.50×`, `array/nub-1000` `0.53×`, `Lazy Evaluation` `0.10×`, `State Monad` `0.17×`).
