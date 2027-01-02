@@ -30,6 +30,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveTool } from "../oracles/resolve_tools.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const { tools } = JSON.parse(fs.readFileSync(path.join(__dirname, "../oracles/manifest.json"), "utf8"));
@@ -39,10 +40,10 @@ const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 function parseArgs(argv) {
   const opts = {
     bpurs: path.resolve(__dirname, "../../bpurs"),
-    stockPurs: tools.purs.path,
-    spago: tools.spago.path,
-    nodeBin: process.env.NODE_BIN || tools.node.path,
-    bunBin: process.env.BUN_BIN || tools.bun.path,
+    stockPurs: resolveTool("purs", tools.purs.path, "PURS_BIN"),
+    spago: resolveTool("spago", tools.spago.path, "SPAGO_BIN"),
+    nodeBin: resolveTool("node", tools.node.path, "NODE_BIN"),
+    bunBin: resolveTool("bun", tools.bun.path, "BUN_BIN"),
     targets: Object.keys(manifest.targets),
     outFile: path.join(__dirname, "results.json"),
     keepOutputs: false,

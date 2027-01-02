@@ -20,13 +20,14 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveTool } from "./resolve_tools.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "manifest.json"), "utf8"));
 
 function parseArgs(argv) {
   const opts = {
-    oracle: manifest.tools.purs.path,
+    oracle: resolveTool("purs", manifest.tools.purs.path, "PURS_BIN"),
     candidate: path.resolve(__dirname, "../../bpurs"),
     suite: "all",
     fixturesDir: path.join(__dirname, "fixtures"),
@@ -54,8 +55,8 @@ function parseArgs(argv) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-const nodeBin = manifest.tools.node.path;
-const bunBin = manifest.tools.bun.path;
+const nodeBin = resolveTool("node", manifest.tools.node.path, "NODE_BIN");
+const bunBin = resolveTool("bun", manifest.tools.bun.path, "BUN_BIN");
 const backendEsBin = path.join(__dirname, ".vendor", "purs-backend-es", "package", "index.js");
 
 function findPursFiles(dir) {

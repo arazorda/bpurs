@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { resolveTool } from "./resolve_tools.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
@@ -30,7 +31,7 @@ const SUITE_MAP = {
 function parseArgs(argv) {
   const opts = {
     compiler: path.join(repoRoot, "bpurs"),
-    oracle: manifest.tools.purs.path,
+    oracle: resolveTool("purs", manifest.tools.purs.path, "PURS_BIN"),
     suite: "all",
     json: false,
   };
@@ -56,8 +57,8 @@ function parseArgs(argv) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-const nodeBin = manifest.tools.node.path;
-const bunBin = manifest.tools.bun.path;
+const nodeBin = resolveTool("node", manifest.tools.node.path, "NODE_BIN");
+const bunBin = resolveTool("bun", manifest.tools.bun.path, "BUN_BIN");
 const isDifferential = path.resolve(opts.compiler) !== path.resolve(opts.oracle);
 
 function findPursFiles(dir) {

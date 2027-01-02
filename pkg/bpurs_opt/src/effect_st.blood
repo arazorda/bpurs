@@ -1182,6 +1182,26 @@ priv fn run_loop_effect(mut arena: bpurs_core.CoreArena, h: EffHead, args: Vec<b
     wrap_binds(mut arena, out, loop_e, sp)?
 }
 
+/// Whether applying `f` to only `n` arguments just builds a closure with no side effects.
+priv fn partial_is_inert(arena: bpurs_core.CoreArena, f: bpurs_core.CoreExprId, n: u64, px: EffPass) -> bool {
+    let cur = f
+    let fnode = arena.exprs[f.raw.to_u64()]
+    if fnode.tag == bpurs_core.CE_VAR {
+        if expr_is_var_named(arena, f, "Data.Function", "const") { return n < 2 }
+        if px.find(bpurs_core.CoreVarId { raw: fnode.a }) is .Some(at) {
+            cur = px.env[at].expr
+        } else {
+            return arena.vars[fnode.a.to_u64()].arity.to_u64() > n
+        }
+    }
+    for _ in 0..(n + 1) {
+        let node = arena.exprs[cur.raw.to_u64()]
+        if node.tag != bpurs_core.CE_LAM { return false }
+        cur = bpurs_core.CoreExprId { raw: node.b }
+    }
+    true
+}
+
 /// `apply (apply (map f a) b) c` runs `a`, `b` and `c` and then calls `f` with all three.
 @inline(never)
 priv fn run_apply_chain(mut arena: bpurs_core.CoreArena, fs: bpurs_core.CoreExprId, last: bpurs_core.CoreExprId, latent: bpurs_core.LatentEffect, reg: bpurs_core.RegionId, sp: bpurs_base.Span, mut px: EffPass, mut fuel: OptFuel, depth: u32) -> bpurs_core.CoreExprId fails { bpurs_base.InternalError } {
@@ -1216,6 +1236,11 @@ priv fn run_apply_chain(mut arena: bpurs_core.CoreArena, fs: bpurs_core.CoreExpr
         i -= 1
         let done = run_effect(mut arena, actions[i], latent, mut px, mut fuel, depth + 1u32)?
         xs.push(bind_atom(mut arena, r"$apv", done, sp, mut out)?)
+        if i > 0 && !partial_is_inert(arena, cur, xs.len(), px) {
+            let step = apply_value(mut arena, cur, xs, reg, sp, mut px, mut fuel, depth + 1u32)?
+            cur = bind_atom(mut arena, r"$apf", step, sp, mut out)?
+            xs = []
+        }
     }
     let res = apply_value(mut arena, cur, xs, reg, sp, mut px, mut fuel, depth + 1u32)?
     wrap_binds(mut arena, out, res, sp)?
@@ -1930,6 +1955,8 @@ priv struct DirectEffWorker {
     priv orig_var: bpurs_core.CoreVarId
     priv worker_var: bpurs_core.CoreVarId
     priv arity: u16
+    /// True iff calling `orig_var(args)` performs no eager side effects/throws before returning its thunk.
+    priv pure_prefix: bool = false
 }
 
 /// Check whether `body` returns a fused 0-arg effect/ST thunk on at least one branch
@@ -2083,9 +2110,15 @@ priv fn match_saturated_worker_call(arena: bpurs_core.CoreArena, eid: bpurs_core
     .None
 }
 
+priv fn args_all_can_dce(arena: bpurs_core.CoreArena, args: [bpurs_core.CoreExprId]) -> bool {
+    args.all({ a => bpurs_core.can_dce(arena.exprs[a.raw.to_u64()].effect) })
+}
+
 /// Check if `v` is ONLY ever invoked as `v()` inside `eid`, with no escaping uses and
 /// no impure statements preceding `v()` along its path (safe to sink `let v = f(args)` to `v()`).
-priv fn check_single_thunk_var_invoked(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target: bpurs_core.CoreVarId, mut hits: u32, depth: u32 = 0u32) -> bool {
+/// When `require_unconditional` is true (worker has an impure prefix or an impure call argument),
+/// every non-`CE_FAIL` branch of any `CE_CASE` must invoke `v()` so eager prefix effects cannot be skipped.
+priv fn check_single_thunk_var_invoked(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExprId, target: bpurs_core.CoreVarId, mut hits: u32, require_unconditional: bool = true, depth: u32 = 0u32) -> bool {
     if depth > 64u32 || eid == bpurs_core.INVALID_CORE_EXPR { return false }
     let node = arena.exprs[eid.raw.to_u64()]
     if node.tag == bpurs_core.CE_UNCURRIED_APP && node.aux == 0u16 {
@@ -2101,12 +2134,12 @@ priv fn check_single_thunk_var_invoked(arena: bpurs_core.CoreArena, eid: bpurs_c
             let b = arena.binds[node.a.to_u64()]
             let body = bpurs_core.CoreExprId { raw: node.b }
             if expr_references_var(arena, b.expr, target) {
-                if !check_single_thunk_var_invoked(arena, b.expr, target, mut hits, depth + 1u32) { return false }
+                if !check_single_thunk_var_invoked(arena, b.expr, target, mut hits, require_unconditional, depth + 1u32) { return false }
                 return !expr_references_var(arena, body, target)
             }
             // No target in b.expr; only allow passing through pure lets before invoking target
             if !bpurs_core.can_dce(arena.exprs[b.expr.raw.to_u64()].effect) { return false }
-            check_single_thunk_var_invoked(arena, body, target, mut hits, depth + 1u32)
+            check_single_thunk_var_invoked(arena, body, target, mut hits, require_unconditional, depth + 1u32)
         },
         bpurs_core.CE_CASE => {
             let d = arena.case_descs[node.a.to_u64()]
@@ -2115,14 +2148,17 @@ priv fn check_single_thunk_var_invoked(arena: bpurs_core.CoreArena, eid: bpurs_c
             let total_branch_hits = 0u32
             for i in d.alts.start.to_u64()..(d.alts.start + d.alts.len).to_u64() {
                 let bh = 0u32
-                if !check_single_thunk_var_invoked(arena, arena.alts[i].branch.body, target, mut bh, depth + 1u32) { return false }
+                let bbody = arena.alts[i].branch.body
+                if !check_single_thunk_var_invoked(arena, bbody, target, mut bh, require_unconditional, depth + 1u32) { return false }
                 if bh > 1u32 { return false }
+                if require_unconditional && bh != 1u32 && arena.exprs[bbody.raw.to_u64()].tag != bpurs_core.CE_FAIL { return false }
                 total_branch_hits += bh
             }
             if d.default_branch != bpurs_core.INVALID_CORE_EXPR {
                 let bh = 0u32
-                if !check_single_thunk_var_invoked(arena, d.default_branch, target, mut bh, depth + 1u32) { return false }
+                if !check_single_thunk_var_invoked(arena, d.default_branch, target, mut bh, require_unconditional, depth + 1u32) { return false }
                 if bh > 1u32 { return false }
+                if require_unconditional && bh != 1u32 && arena.exprs[d.default_branch.raw.to_u64()].tag != bpurs_core.CE_FAIL { return false }
                 total_branch_hits += bh
             }
             hits += total_branch_hits
@@ -2203,7 +2239,8 @@ priv fn rewrite_direct_worker_calls_expr(mut arena: bpurs_core.CoreArena, eid: b
         let nrhs = rewrite_direct_worker_calls_expr(mut arena, b.expr, workers, mut anf_env, mut changed, mut fuel, depth + 1u32)?
         if match_saturated_worker_call(arena, nrhs, workers, anf_env) is .Some((w, args)) {
             let hits = 0u32
-            if check_single_thunk_var_invoked(arena, obody, b.var_id, mut hits) && hits == 1u32 {
+            let req_uncond = !w.pure_prefix || !args_all_can_dce(arena, args.view_of())
+            if check_single_thunk_var_invoked(arena, obody, b.var_id, mut hits, req_uncond) && hits == 1u32 {
                 let dcall = make_direct_worker_call(mut arena, w, args, arena.exprs[nrhs.raw.to_u64()])?
                 let replaced = replace_thunk_var_invoke(mut arena, obody, b.var_id, dcall)?
                 changed = true
@@ -2321,7 +2358,8 @@ priv fn check_all_uses_invoked(arena: bpurs_core.CoreArena, eid: bpurs_core.Core
                 if unwrap_fused_thunk_body(arena, body) is .Some(tb) { tb } else { body }
             } else { body }
             let hits = 0u32
-            if check_single_thunk_var_invoked(arena, check_body, b.var_id, mut hits) && hits == 1u32 {
+            let req_uncond = !w.pure_prefix || !args_all_can_dce(arena, args.view_of())
+            if check_single_thunk_var_invoked(arena, check_body, b.var_id, mut hits, req_uncond) && hits == 1u32 {
                 invoked_hits += 1u32
                 return check_all_uses_invoked(arena, check_body, w, mut anf_env, mut partial_vars, mut invoked_hits, in_tail, depth + 1u32)
             }
@@ -2388,9 +2426,10 @@ priv fn count_invoked_calls(arena: bpurs_core.CoreArena, eid: bpurs_core.CoreExp
     if node.tag == bpurs_core.CE_LET {
         let b = arena.binds[node.a.to_u64()]
         let body = bpurs_core.CoreExprId { raw: node.b }
-        if match_saturated_worker_call(arena, b.expr, [w], anf_env) is .Some(_) {
+        if match_saturated_worker_call(arena, b.expr, [w], anf_env) is .Some((_, args)) {
             let th = 0u32
-            if check_single_thunk_var_invoked(arena, body, b.var_id, mut th) && th == 1u32 {
+            let req_uncond = !w.pure_prefix || !args_all_can_dce(arena, args.view_of())
+            if check_single_thunk_var_invoked(arena, body, b.var_id, mut th, req_uncond) && th == 1u32 {
                 hits += 1u32
                 return
             }
@@ -2449,7 +2488,8 @@ priv fn unwrap_local_effect_fns(mut arena: bpurs_core.CoreArena, eid: bpurs_core
                 let (valid, saw_thunk) = body_returns_fused_thunk(arena, body_e)
                 if valid && saw_thunk {
                     let arity = ps.len().to_u16()
-                    let w = DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity }
+                    let (pure_prefix, _) = body_returns_fused_thunk(arena, body_e, true)
+                    let w = DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity, pure_prefix }
                     let hits = 0u32
                     let anf0: Vec<VarExprMap> = []
                     let pvars0: Vec<bpurs_core.CoreVarId> = []
@@ -2491,6 +2531,7 @@ priv fn unwrap_local_effect_fns(mut arena: bpurs_core.CoreArena, eid: bpurs_core
             binds.push(rebind(arena, b, nrhs))
         }
         let cand_flags: Vec<bool> = Vec.filled(binds.len(), false)
+        let cand_pure: Vec<bool> = Vec.filled(binds.len(), false)
         let cand_bodies = Vec.filled(binds.len(), bpurs_core.INVALID_CORE_EXPR)
         let cand_arities = Vec.filled(binds.len(), 0u16)
         let cand_regs = Vec.filled(binds.len(), bpurs_core.PUBLIC_REGION)
@@ -2502,7 +2543,9 @@ priv fn unwrap_local_effect_fns(mut arena: bpurs_core.CoreArena, eid: bpurs_core
             let .Some((ps, body_e, reg, sp)) = decompose_eff_fn(arena, b.expr) else { continue }
             let (valid, saw_thunk) = body_returns_fused_thunk(arena, body_e)
             if !valid || !saw_thunk { continue }
+            let (pure_prefix, _) = body_returns_fused_thunk(arena, body_e, true)
             cand_flags[i] = true
+            cand_pure[i] = pure_prefix
             cand_bodies[i] = body_e
             cand_arities[i] = ps.len().to_u16()
             cand_regs[i] = reg
@@ -2516,7 +2559,7 @@ priv fn unwrap_local_effect_fns(mut arena: bpurs_core.CoreArena, eid: bpurs_core
             for i in 0..binds.len() {
                 if !cand_flags[i] { continue }
                 let b = binds[i]
-                let w = DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity: cand_arities[i] }
+                let w = DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity: cand_arities[i], pure_prefix: cand_pure[i] }
                 let ok = true
                 let hits = 0u32
                 let anf0: Vec<VarExprMap> = []
@@ -2556,7 +2599,7 @@ priv fn unwrap_local_effect_fns(mut arena: bpurs_core.CoreArena, eid: bpurs_core
                 arena.expr_lam(cand_params[i][0], unwrapped, .PureValue, cand_regs[i], cand_spans[i])?
             }
             binds[i] = rebind(arena, b, new_fn)
-            converted.push(DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity })
+            converted.push(DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity, pure_prefix: cand_pure[i] })
             ch = true
             changed = true
         }
@@ -2645,7 +2688,8 @@ pub fn run_direct_effect_workers_pass(mut arena: bpurs_core.CoreArena, mut m: bp
                     continue
                 }
                 let arity = ps.len().to_u16()
-                let probe = DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity }
+                let (pure_prefix, _) = body_returns_fused_thunk(arena, body_e, true)
+                let probe = DirectEffWorker { orig_var: b.var_id, worker_var: b.var_id, arity, pure_prefix }
                 let hits = 0u32
                 for g2 in m.bind_groups {
                     let s2 = g2.binds.start.to_u64()
@@ -2680,7 +2724,7 @@ pub fn run_direct_effect_workers_pass(mut arena: bpurs_core.CoreArena, mut m: bp
                     arena.expr_lam(fresh_ps[0], unwrapped, .PureValue, reg, sp)?
                 }
                 added.push(bpurs_core.CoreBind { directive: b.directive, ..local_bind(arena, w_vid, w_fn, sp) })
-                top_workers.push(DirectEffWorker { orig_var: b.var_id, worker_var: w_vid, arity })
+                top_workers.push(DirectEffWorker { orig_var: b.var_id, worker_var: w_vid, arity, pure_prefix })
                 already_split.push(b.var_id)
                 already_split.push(w_vid)
                 if unwrap_fused_thunk_body(arena, body_e) is .Some(_) {
@@ -2730,7 +2774,7 @@ pub fn run_direct_effect_workers_pass(mut arena: bpurs_core.CoreArena, mut m: bp
                 for wi in 0..base_len {
                     let w = top_workers[wi]
                     if b.var_id != w.orig_var && b.var_id != w.worker_var && is_curried_wrapper_for(arena, b.expr, w.orig_var, w.arity) {
-                        top_workers.push(DirectEffWorker { orig_var: b.var_id, worker_var: w.worker_var, arity: w.arity })
+                        top_workers.push(DirectEffWorker { orig_var: b.var_id, worker_var: w.worker_var, arity: w.arity, pure_prefix: w.pure_prefix })
                         break
                     }
                 }

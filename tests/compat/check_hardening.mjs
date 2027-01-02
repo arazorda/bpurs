@@ -729,17 +729,22 @@ import Data.List as List
 result = List.length (List.range 1 100000)
 `,
   SoundnessRegressions: String.raw`
+import Control.Apply (lift2)
 import Data.Array as A
+import Data.Either (Either(..))
 import Data.Foldable (foldl)
 import Data.List (List(..), (:))
+import Data.Maybe (Maybe(..), fromJust)
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
+import Effect.Exception (message, try)
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
 import Foreign.Object as O
-import Partial.Unsafe (unsafeCrashWith)
+import Partial.Unsafe (unsafeCrashWith, unsafePartial)
 
 foreign import jsNullObj :: O.Object Int
+foreign import opaque :: forall a. a -> a
 
 -- P0-1 (Wave 2): nested loop-record SROA with guard fallthrough CE_JOIN
 loopGuard :: Int -> { a :: Int, b :: Int } -> { a :: Int, b :: Int }
@@ -871,6 +876,106 @@ retWorkerPartialBoom n =
   let c = unsafePerformEffect (Ref.new 0)
   in retWorkerShared c n
 
+-- Audit Bug 1 (P0): top-level Ref.read must not move past a later write (do, lift2, <*>, <*)
+globalCounter :: Ref.Ref Int
+globalCounter = unsafePerformEffect (Ref.new 0)
+
+bumpGlobal :: Effect Int
+bumpGlobal = do
+  Ref.modify_ (_ + 1) globalCounter
+  pure 1
+
+globalRefOrder :: Array Int
+globalRefOrder = unsafePerformEffect do
+  Ref.write 0 globalCounter
+  a <- Ref.read globalCounter
+  _ <- bumpGlobal
+  b <- Ref.read globalCounter
+  Ref.write 0 globalCounter
+  n <- lift2 (\x y -> x * 10 + y) (Ref.read globalCounter) bumpGlobal
+  m <- (\x y -> x * 10 + y) <$> Ref.read globalCounter <*> bumpGlobal
+  k <- Ref.read globalCounter <* bumpGlobal
+  pure [ a, b, n, m, k ]
+
+-- Audit Bug 2 (P0): lift2 / <*> must apply f a before running b when partial app is not inert
+priceCheck :: Int -> Int -> Int
+priceCheck q = if q < 0 then unsafeCrashWith "negqty" else \p -> q * p
+
+lift2ApplyOrder :: Array String
+lift2ApplyOrder = unsafePerformEffect do
+  tr <- Ref.new []
+  let charge = Ref.modify_ (_ <> [ "CHARGED" ]) tr *> pure 5
+  r1 <- try (lift2 priceCheck (pure (opaque (-1))) charge)
+  r2 <- try (priceCheck <$> pure (opaque (-1)) <*> charge)
+  let tag = case _ of
+        Left e -> "caught:" <> message e
+        Right v -> "ok:" <> show v
+  log <- Ref.read tr
+  pure (log <> [ tag r1, tag r2 ])
+
+-- Audit Bug 3 (P0): effectful binding must not sink past an early return in simplify.blood
+rateCheck :: Int -> Int -> Int -> Int
+rateCheck n =
+  let k = if n < 0 then unsafeCrashWith "negrate" else n * 3
+  in \a b -> a * b * n + a * a * k + b * b * n + a * n * n + b * k * k + a * b * k * n + a + b + n
+
+quoteCheck :: Int -> Int -> Int
+quoteCheck n y = let g = rateCheck n in if y > 3 then 1 else g y 2
+
+sinkAtomOrder :: Array String
+sinkAtomOrder = unsafePerformEffect do
+  r <- try (pure unit >>= \_ -> pure (quoteCheck (opaque (-1)) (opaque 9)))
+  let s1 = case r of
+        Left e -> "rejected:" <> message e
+        Right v -> "accepted:" <> show v
+  pure [ s1, show (quoteCheck 2 1) ]
+
+-- Audit Bug 4 (P0): when c (void (save x)) must not skip save's impure prefix when c is false
+savePrefix :: Ref.Ref (Array String) -> Int -> Int -> Effect Int
+savePrefix tr a n =
+  let _ = unsafePerformEffect (Ref.modify_ (_ <> [ "pre:" <> show n ]) tr)
+      m = { p: a, q: if n < 0 then unsafeCrashWith "badid" else n }
+  in if a == n then pure 1 else do
+       Ref.modify_ (_ <> [ "save:" <> show m.q ]) tr
+       pure m.q
+
+prefixWhenOrder :: Array String
+prefixWhenOrder = unsafePerformEffect do
+  tr <- Ref.new []
+  let g = opaque 4
+  when (g < 0) (void (savePrefix tr g 9))
+  Ref.modify_ (_ <> [ "mid" ]) tr
+  when (g > 0) (void (savePrefix tr g 10))
+  r <- try do
+    Ref.modify_ (_ <> [ "try" ]) tr
+    when (g < 0) (void (savePrefix tr g (-1)))
+    Ref.modify_ (_ <> [ "after" ]) tr
+  let s = case r of
+        Left e -> "caught:" <> message e
+        Right _ -> "noerr"
+  log <- Ref.read tr
+  pure (log <> [ s ])
+
+-- Audit Bug 5 (P1): MagicDo delays constructing the first statement of a do block into the thunk (even in --dev)
+firstDoCrash :: Ref.Ref (Array String) -> Maybe Int -> Effect Int
+firstDoCrash tr m = do
+  n <- pure (unsafePartial (fromJust m))
+  Ref.modify_ (_ <> [ "got" ]) tr
+  pure n
+
+tryDoFirstStmt :: Array String
+tryDoFirstStmt = unsafePerformEffect do
+  tr <- Ref.new []
+  r1 <- try do
+    Ref.modify_ (_ <> [ unsafeCrashWith "firstboom" ]) tr
+    Ref.modify_ (_ <> [ "unreach" ]) tr
+  r2 <- try (void (firstDoCrash tr (opaque Nothing)))
+  let tag s = case _ of
+        Left _ -> "caught-" <> s
+        Right _ -> "ok-" <> s
+  log <- Ref.read tr
+  pure (log <> [ tag "1" r1, tag "2" r2 ])
+
 result =
   { guard: loopGuard 100 { a: 1, b: 2 }
   , imul: addMany 1999999999 5000001 0
@@ -884,6 +989,11 @@ result =
   , listThunks: listThunks (1 : 2 : 3 : Nil)
   , effSeqTest
   , retWorkerCheck
+  , globalRefOrder
+  , lift2ApplyOrder
+  , sinkAtomOrder
+  , prefixWhenOrder
+  , tryDoFirstStmt
   }
 `,
 };
@@ -995,7 +1105,7 @@ function effectFuzz(index) {
   function eff(d, vs) {
     const s = () => int(Math.min(d, 2), vs);
     if (d <= 0) return `(say r ${s()})`;
-    switch (pick(8)) {
+    switch (pick(11)) {
       case 0: return `(if ${bool(1, vs)} then ${eff(d - 1, vs)} else ${eff(d - 1, vs)})`;
       case 1: return `(case ${s()} of { 0 -> ${eff(d - 1, vs)}; n | n > 4 -> ${eff(d - 1, vs)}; _ -> ${eff(d - 1, vs)} })`;
       case 2: { const v = fresh("v"); return `(let { ${v} = ${s()} } in ${eff(d - 1, [...vs, v])})`; }
@@ -1004,10 +1114,21 @@ function effectFuzz(index) {
         const two = pick(2), p2 = two ? " " + fresh("p") : "";
         const pv = two ? [p, p2.trim()] : [p];
         const call = () => `${f} ${s()}${two ? " " + s() : ""}`;
-        return `(do { let { ${f} ${p}${p2} = let { ${z} = ${int(1, [...vs, ...pv])} } in ${eff(d - 1, [...vs, ...pv, z])} }; ${x} <- ${call()}; ${pick(2) ? `let { act = ${call()} }; _ <- ${one(["act", "say r 1", "when (" + bool(0, vs) + ") (void act) *> pure 0"])}; _ <- act;` : `_ <- ${call()};`} pure (${int(1, [...vs, x])}) })`;
+        return `(do { let { ${f} ${p}${p2} = let { ${z} = trc r ${800 + pick(20)} (${int(1, [...vs, ...pv])}) } in ${eff(d - 1, [...vs, ...pv, z])} }; ${x} <- ${call()}; ${pick(2) ? `let { act = ${call()} }; _ <- ${one(["act", "say r 1", "when (" + bool(0, vs) + ") (void act) *> pure 0", "when (" + bool(0, vs) + ") (void (" + call() + ")) *> pure 0"])}; _ <- act;` : `_ <- ${call()};`} pure (${int(1, [...vs, x])}) })`;
       }
       case 5: { const x = fresh("x"); return `(do { ${x} <- ${eff(d - 1, vs)}; ${eff(d - 1, [...vs, x])} })`; }
       case 6: { const x = fresh("x"); return `(do { for_ (rng ${1 + pick(3)}) \\${x} -> ${eff(d - 1, [...vs, x])}; pure ${s()} })`; }
+      case 7: {
+        const a = fresh("a"), b = fresh("b");
+        const fn = pick(2)
+          ? `(\\${a} -> if ${a} > 3 then unsafeCrashWith "apboom" else \\${b} -> ${a} + ${b})`
+          : `(\\${a} ${b} -> ${a} * 3 + ${b})`;
+        return pick(2)
+          ? `(lift2 ${fn} ${eff(d - 1, vs)} ${eff(d - 1, vs)})`
+          : `(${fn} <$> ${eff(d - 1, vs)} <*> ${eff(d - 1, vs)})`;
+      }
+      case 8: return `(${eff(d - 1, vs)} ${one(["*>", "<*"])} ${eff(d - 1, vs)})`;
+      case 9: return `(do { n0 <- Ref.read gref; _ <- Ref.modify_ (_ + 1) gref; _ <- say r n0; ${eff(d - 1, vs)} })`;
       default: return `(say r ${s()})`;
     }
   }
@@ -1048,6 +1169,7 @@ function effectFuzz(index) {
     return out;
   }
   return layout(`
+import Control.Apply (lift2)
 import Control.Monad.Rec.Class (Step(..), tailRecM)
 import Data.Either (Either(..), either)
 import Data.Foldable (foldl, for_)
@@ -1062,8 +1184,13 @@ import Effect.Unsafe (unsafePerformEffect)
 import Foreign.Object as O
 import Partial.Unsafe (unsafeCrashWith)
 
+gref :: Ref.Ref Int
+gref = unsafePerformEffect (Ref.new 0)
+
 say :: Ref.Ref (Array Int) -> Int -> Effect Int
 say r n = Ref.modify_ (_ <> [ n ]) r *> pure (n + 1)
+trc :: Ref.Ref (Array Int) -> Int -> Int -> Int
+trc r tag v = let { _ = unsafePerformEffect (Ref.modify_ (_ <> [ tag ]) r) } in v
 chk :: Int -> Int
 chk n = if n > 40 then unsafeCrashWith ("chk" <> show n) else n
 rng :: Int -> List Int
@@ -1086,12 +1213,14 @@ result :: Array String
 result = unsafePerformEffect do
   out <- Ref.new []
   for_ [ -1, 0, 2, 5 ] \\x -> for_ [ 0, 3 ] \\y -> do
+    Ref.write 0 gref
     a <- try (pure unit >>= \\_ -> pure (pureN x y) >>= \\v -> if v == 123456 then Ref.modify_ (_ <> [ "!" ]) out *> pure v else pure v)
     r <- Ref.new []
-    b <- try (pure unit >>= \\_ -> effN r x y)
+    b <- try (do { _ <- say r (trc r 900 x); effN r x y })
     seen <- Ref.read r
+    gfin <- Ref.read gref
     c <- try (pure unit >>= \\_ -> let { o = objN x y } in if O.size o > 90 then pure o else pure o)
-    Ref.modify_ (_ <> [ sh a <> " | " <> sh b <> " " <> show seen <> " | " <> either message (\\o -> show (O.toUnfoldable o :: Array (Tuple String Int))) c ]) out
+    Ref.modify_ (_ <> [ sh a <> " | " <> sh b <> " " <> show seen <> " g=" <> show gfin <> " | " <> either message (\\o -> show (O.toUnfoldable o :: Array (Tuple String Int))) c ]) out
   Ref.read out
 `);
 }
@@ -1298,7 +1427,7 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
   for (const [name, body] of Object.entries(programs)) {
     fs.writeFileSync(path.join(name === "LongCode" ? tmp : src, name + ".purs"), `module ${name} where\nimport Prelude\n${body}\n`);
   }
-  fs.writeFileSync(path.join(src, "SoundnessRegressions.js"), "export const jsNullObj = null;\n");
+  fs.writeFileSync(path.join(src, "SoundnessRegressions.js"), "export const jsNullObj = null;\nexport const opaque = x => x;\n");
   fs.writeFileSync(path.join(src, "CaptureAccumulator.js"), `
     const kept = [];
     export const keep = acc => n => { kept.push(acc); return n; };
@@ -1572,6 +1701,7 @@ result = [map sum [1, 4, 0, -5], map twice [1, 4, 0, -5]]
       assert.match(code("InlineConsumer"), /partial = .*\.combine\(3\)/);
       assert.doesNotMatch(code("Records"), /RowCons|RecordCons|FieldsCons/, `${mode}: a record instance was not specialized`);
       assert.doesNotMatch(code("Fusion"), /Effect_Ref\.|ST_Internal\.(for|foreach|modify)/, `${mode}: a loop or ref was not fused`);
+      assert.match(code("SoundnessRegressions"), /retWorkerShared\$2\$r2/, `${mode}: Phase 4 uncurried-return worker did not fire on recursive retWorkerShared`);
     }
     const size = fs.statSync(path.join(tmp, out, "Continuations/index.js")).size;
     assert(size < 100_000, `${mode}: Continuations emitted ${size} bytes`);
